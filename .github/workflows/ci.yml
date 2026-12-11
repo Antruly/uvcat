@@ -15,6 +15,10 @@ jobs:
     name: build + tests
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    env:
+      # MySQL 8 默认 caching_sha2_password，MariaDB 客户端要能加载它的插件
+      MARIADB_PLUGIN_DIR: /usr/lib/x86_64-linux-gnu/libmariadb3/plugin
+      UVCAT_LIB_PATH: /opt/uvcpp/lib
     steps:
       - uses: actions/checkout@v4
 
@@ -78,10 +82,7 @@ jobs:
           done
 
       - name: 跑 CI 套件
-        run: |
-          export UVCAT_LIB_PATH=/opt/uvcpp/lib
-          export MARIADB_PLUGIN_DIR=/usr/lib/x86_64-linux-gnu/libmariadb3/plugin
-          ./scripts/run-ci-tests.sh
+        run: ./scripts/run-ci-tests.sh
 
       - name: 失败时贴服务日志
         if: failure()
