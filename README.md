@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/logo/uvcat-logo.png" width="320" alt="uvcat">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/uvcat-logo-dark.svg">
+    <img src="docs/logo/uvcat-logo.svg" width="320" alt="uvcat">
+  </picture>
 </p>
 
 # uvcat
