@@ -1,3 +1,4 @@
+SET FOREIGN_KEY_CHECKS=0;
 -- uvdbview SQL dump
 -- schema: uvcat_test
 -- created: 2026-12-10T22:02:42Z
@@ -51,3 +52,5 @@ INSERT INTO `users` (`id`, `name`, `email`, `age`, `balance`, `bio`, `avatar`, `
 INSERT INTO `users` (`id`, `name`, `email`, `age`, `balance`, `bio`, `avatar`, `is_active`, `created_at`, `updated_at`) VALUES ('2', '李四', 'li@example.com', '30', '220', NULL, NULL, '1', '2026-12-10 21:45:08', '2026-12-10 21:56:32');
 INSERT INTO `users` (`id`, `name`, `email`, `age`, `balance`, `bio`, `avatar`, `is_active`, `created_at`, `updated_at`) VALUES ('3', '王五', NULL, '25', '0', '无邮箱', NULL, '0', '2026-12-10 21:45:08', '2026-12-10 21:56:11');
 
+
+SET FOREIGN_KEY_CHECKS=1;
