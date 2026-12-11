@@ -81,6 +81,16 @@ jobs:
             sleep 1
           done
 
+      - name: 诊断连接
+        if: always()
+        run: |
+          echo "plugin dir: $MARIADB_PLUGIN_DIR"
+          ls /usr/lib/x86_64-linux-gnu/libmariadb3/plugin 2>/dev/null | head -5 || echo "无插件目录"
+          find /usr/lib -name 'caching_sha2_password.so' 2>/dev/null | head -3
+          curl -s -X POST http://127.0.0.1:8730/api/connect -H 'Content-Type: application/json' \
+            -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"uvcat_test"}'
+          echo
+
       - name: 跑 CI 套件
         run: ./scripts/run-ci-tests.sh
 
