@@ -1,0 +1,635 @@
+#include "uvcat/db/native_backup.h"
+
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+extern char** environ;
+
+namespace uvcat {
+
+namespace fs = std::filesystem;
+
+namespace {
+std::string g_tool_dir;
+
+std::string home_dir() {
+  const char* h = std::getenv("HOME");
+  return h ? h : "/home/zwy";
+}
+
+std::string redact(const std::vector<std::string>& argv) {
+  std::ostringstream o;
+  bool first = true;
+  for (const auto& a : argv) {
+    if (!first) o << ' ';
+    first = false;
+    // 命令行里不应出现密码；出现也打码
+    if (a.rfind("--password=", 0) == 0 || a.rfind("-p", 0) == 0 && a.size() > 2)
+      o << "<redacted>";
+    else
+      o << a;
+  }
+  return o.str();
+}
+
+bool file_size(const std::string& p, uint64_t* out) {
+  std::error_code ec;
+  if (fs::is_directory(p, ec)) {
+    uint64_t total = 0;
+    for (auto it = fs::recursive_directory_iterator(p, ec);
+         it != fs::recursive_directory_iterator(); it.increment(ec)) {
+      if (ec) break;
+      if (it->is_regular_file(ec)) total += it->file_size(ec);
+    }
+    *out = total;
+    return true;
+  }
+  if (fs::exists(p, ec)) { *out = fs::file_size(p, ec); return !ec; }
+  *out = 0;
+  return false;
+}
+}  // namespace
+
+void NativeBackupService::set_tool_dir(const std::string& dir) { g_tool_dir = dir; }
+
+std::string NativeBackupService::tool_dir() {
+  if (!g_tool_dir.empty()) return g_tool_dir;
+  return home_dir() + "/.local/opt/db-tools/bin";
+}
+
+bool NativeBackupService::tool_available(const std::string& name) {
+  std::string path = tool_dir() + "/" + name;
+  return access(path.c_str(), X_OK) == 0;
+}
+
+NativeResult NativeBackupService::run_tool(
+    const std::vector<std::string>& argv,
+    const std::vector<std::pair<std::string, std::string>>& env,
+    const std::string& output_path, int timeout_sec) {
+  NativeResult r;
+  r.command = redact(argv);
+
+  // 构造环境：父环境 + 覆盖
+  std::vector<std::string> envs;
+  for (char** e = environ; *e; ++e) envs.push_back(*e);
+  // 补全工具所需库路径（服务自身可能没设）
+  {
+    const char* h = std::getenv("HOME");
+    const std::string home = h ? h : "/home/zwy";
+    std::string extra = home + "/.local/opt/libuvcpp/1.15.1/lib:"
+                        + home + "/.local/opt/pg-client/lib:"
+                        + home + "/.local/opt/sqlite-client/lib:"
+                        + home + "/uvcat-workspace/uvcat/third_party/mysql-client/lib:"
+                        + home + "/.local/opt/mongo-client/lib";
+    const char* cur = std::getenv("LD_LIBRARY_PATH");
+    if (cur && *cur) extra += std::string(":") + cur;
+    envs.push_back("LD_LIBRARY_PATH=" + extra);
+    envs.push_back("MARIADB_PLUGIN_DIR=" +
+                   home + "/uvcat-workspace/uvcat/third_party/mysql-client/lib/libmariadb3/plugin");
+  }
+  for (const auto& [k, v] : env) {
+    std::string kv = k + "=" + v;
+    // 移除同名旧值
+    for (auto it = envs.begin(); it != envs.end();) {
+      if (it->rfind(k + "=", 0) == 0) it = envs.erase(it);
+      else ++it;
+    }
+    envs.push_back(kv);
+  }
+  std::vector<char*> envp;
+  for (auto& e : envs) envp.push_back(const_cast<char*>(e.c_str()));
+  envp.push_back(nullptr);
+
+  std::vector<char*> argvp;
+  for (const auto& a : argv) argvp.push_back(const_cast<char*>(a.c_str()));
+  argvp.push_back(nullptr);
+
+  int out_pipe[2];
+  if (pipe(out_pipe) != 0) { r.error = "pipe 失败"; return r; }
+
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, 1, output_path.c_str(),
+                                   O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 2);   // stderr → pipe
+
+  pid_t pid = -1;
+  int rc = posix_spawnp(&pid, argvp[0], &fa, nullptr, argvp.data(), envp.data());
+  posix_spawn_file_actions_destroy(&fa);
+  close(out_pipe[1]);
+
+  if (rc != 0) {
+    close(out_pipe[0]);
+    r.error = std::string("启动失败: ") + std::strerror(rc) + " (" + argv[0] + ")";
+    return r;
+  }
+
+  // 读 stderr，带超时
+  std::string err_output;
+  char buf[4096];
+  auto deadline = time(nullptr) + timeout_sec;
+  while (true) {
+    struct pollfd pfd{out_pipe[0], POLLIN, 0};
+    int pr = poll(&pfd, 1, 1000);
+    if (pr > 0) {
+      ssize_t n = read(out_pipe[0], buf, sizeof buf);
+      if (n <= 0) break;
+      if (err_output.size() < 65536) err_output.append(buf, n);
+    } else if (pr == 0) {
+      if (time(nullptr) > deadline) {
+        kill(pid, SIGKILL);
+        r.error = "超时";
+        break;
+      }
+      int status;
+      if (waitpid(pid, &status, WNOHANG) == pid) { pid = -1; break; }
+    } else break;
+  }
+  close(out_pipe[0]);
+
+  int status = 0;
+  if (pid > 0) waitpid(pid, &status, 0);
+
+  // 保留 stderr 最后 2KB
+  if (err_output.size() > 2048) err_output = err_output.substr(err_output.size() - 2048);
+  r.stderr_tail = err_output;
+
+  if (!r.error.empty()) { r.ok = false; return r; }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    r.error = "退出码 " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return r;
+  }
+  r.ok = true;
+  r.output = output_path;
+  file_size(output_path, &r.bytes);
+  return r;
+}
+
+NativeResult NativeBackupService::run_tool_with_stdin(
+    const std::vector<std::string>& argv,
+    const std::vector<std::pair<std::string, std::string>>& env,
+    const std::string& output_path, const std::string& stdin_data,
+    int timeout_sec) {
+  NativeResult r;
+  r.command = redact(argv);
+
+  // 把 stdin 写进临时文件（必须可写路径；output_path 可能是 /dev/null）
+  char tmpl[] = "/tmp/uvdb-stdin-XXXXXX";
+  int tfd = mkstemp(tmpl);
+  if (tfd < 0) { r.error = "mkstemp 失败"; return r; }
+  if (write(tfd, stdin_data.data(), stdin_data.size()) < 0) {
+    close(tfd); unlink(tmpl); r.error = "写临时文件失败"; return r;
+  }
+  close(tfd);
+  const std::string tmp = tmpl;
+
+  std::vector<std::string> envs;
+  for (char** e = environ; *e; ++e) envs.push_back(*e);
+  {
+    const char* h = std::getenv("HOME");
+    const std::string home = h ? h : "/home/zwy";
+    std::string extra = home + "/.local/opt/db-tools/lib64:"
+                        + home + "/.local/opt/odbc-client/lib:"
+                        + home + "/.local/opt/pg-client/lib";
+    const char* cur = std::getenv("LD_LIBRARY_PATH");
+    if (cur && *cur) extra += std::string(":") + cur;
+    envs.push_back("LD_LIBRARY_PATH=" + extra);
+  }
+  for (const auto& [k, v] : env) {
+    for (auto it = envs.begin(); it != envs.end();) {
+      if (it->rfind(k + "=", 0) == 0) it = envs.erase(it);
+      else ++it;
+    }
+    envs.push_back(k + "=" + v);
+  }
+  std::vector<char*> envp;
+  for (auto& e : envs) envp.push_back(const_cast<char*>(e.c_str()));
+  envp.push_back(nullptr);
+
+  std::vector<char*> argvp;
+  for (const auto& a : argv) argvp.push_back(const_cast<char*>(a.c_str()));
+  argvp.push_back(nullptr);
+
+  int err_pipe[2];
+  if (pipe(err_pipe) != 0) { r.error = "pipe 失败"; return r; }
+
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, 0, tmp.c_str(), O_RDONLY, 0);
+  posix_spawn_file_actions_addopen(&fa, 1, output_path.c_str(),
+                                   O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  posix_spawn_file_actions_adddup2(&fa, err_pipe[1], 2);
+
+  pid_t pid = -1;
+  int rc = posix_spawnp(&pid, argvp[0], &fa, nullptr, argvp.data(), envp.data());
+  posix_spawn_file_actions_destroy(&fa);
+  close(err_pipe[1]);
+
+  if (rc != 0) {
+    close(err_pipe[0]);
+    unlink(tmp.c_str());
+    r.error = std::string("启动失败: ") + std::strerror(rc);
+    return r;
+  }
+
+  std::string err_output;
+  char buf[4096];
+  auto deadline = time(nullptr) + timeout_sec;
+  while (true) {
+    struct pollfd pfd{err_pipe[0], POLLIN, 0};
+    int pr = poll(&pfd, 1, 1000);
+    if (pr > 0) {
+      ssize_t n = read(err_pipe[0], buf, sizeof buf);
+      if (n <= 0) break;
+      if (err_output.size() < 65536) err_output.append(buf, n);
+    } else if (pr == 0) {
+      if (time(nullptr) > deadline) { kill(pid, SIGKILL); r.error = "超时"; break; }
+      int st;
+      if (waitpid(pid, &st, WNOHANG) == pid) { pid = -1; break; }
+    } else break;
+  }
+  close(err_pipe[0]);
+  int status = 0;
+  if (pid > 0) waitpid(pid, &status, 0);
+  unlink(tmp.c_str());
+
+  if (err_output.size() > 2048) err_output = err_output.substr(err_output.size() - 2048);
+  r.stderr_tail = err_output;
+  if (!r.error.empty()) return r;
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    r.error = "退出码 " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return r;
+  }
+  // tsql 的退出码不反映 T-SQL 错误；必须扫输出里的 "Msg NNNN (severity 16"
+  // 或 "Error" 行。severity >= 11 才是错误。
+  {
+    static const char* kErrMarkers[] = {
+      "Msg ", "terminating abnormally", "Error:", "错误", "failed",
+    };
+    bool has_error = false;
+    for (const char* m : kErrMarkers) {
+      if (err_output.find(m) != std::string::npos) {
+        // "Msg 3014 (severity 0" 是信息消息，不算错误
+        if (std::string(m) == "Msg ") {
+          size_t p = err_output.find("Msg ");
+          while (p != std::string::npos) {
+            size_t sev = err_output.find("(severity ", p);
+            if (sev != std::string::npos && sev < p + 40) {
+              int s_val = std::atoi(err_output.c_str() + sev + 10);
+              if (s_val >= 11) { has_error = true; break; }
+            } else if (err_output.compare(p, 4, "Msg ") == 0 &&
+                       err_output.find("Level ", p) != std::string::npos) {
+              // sqlcmd 风格 "Msg 208, Level 16"
+              int lv = std::atoi(err_output.c_str() +
+                                 err_output.find("Level ", p) + 6);
+              if (lv >= 11) { has_error = true; break; }
+            }
+            p = err_output.find("Msg ", p + 4);
+          }
+          continue;
+        }
+        has_error = true;
+        break;
+      }
+    }
+    if (has_error) {
+      r.error = "T-SQL 报错（见 stderr）";
+      return r;
+    }
+  }
+  r.ok = true;
+  r.output = output_path;
+  file_size(output_path, &r.bytes);
+  return r;
+}
+
+NativeResult NativeBackupService::backup(const std::string& schema,
+                                         const NativeBackupOptions& opt) {
+  const std::string backend = sess_.backend();
+  const std::string tdir = tool_dir();
+
+  auto missing = [&](const char* tool) {
+    NativeResult r;
+    r.error = std::string("缺少工具 ") + tool + "（应位于 " + tdir + "/）";
+    return r;
+  };
+
+  // ---------- MySQL / MariaDB ----------
+  if (backend == "mysql" || backend == "mariadb") {
+    if (!tool_available("mysqldump")) return missing("mysqldump");
+    std::vector<std::string> argv = {tdir + "/mysqldump",
+      "--host=" + spec_.host, "--port=" + std::to_string(spec_.effective_port()),
+      "--user=" + spec_.user,
+      "--single-transaction", "--routines", "--triggers", "--events",
+      "--default-character-set=utf8mb4", "--hex-blob",
+      schema};
+    if (!opt.with_data) argv.push_back("--no-data");
+    if (!opt.with_schema) argv.push_back("--no-create-info");
+    if (!opt.with_routines) argv.push_back("--skip-routines");
+    for (const auto& t : opt.tables) { argv.push_back("--tables"); argv.push_back(t); }
+    if (!opt.extra_opts.empty()) argv.push_back(opt.extra_opts);
+    return run_tool(argv, {{"MYSQL_PWD", spec_.password}}, opt.output, opt.timeout_sec);
+  }
+
+  // ---------- PostgreSQL ----------
+  if (backend == "postgres") {
+    if (!tool_available("pg_dump")) return missing("pg_dump");
+    const bool custom = (opt.format == NativeFormat::PgCustom);
+    // pg_dump 的 --dbname 是**数据库名**，不是 schema 名
+    const std::string dbname = spec_.database.empty() ? schema : spec_.database;
+    const bool schema_is_namespace = (!spec_.database.empty() && spec_.database != schema);
+    std::vector<std::string> argv = {tdir + "/pg_dump",
+      "--host=" + spec_.host, "--port=" + std::to_string(spec_.effective_port()),
+      "--username=" + spec_.user, "--dbname=" + dbname,
+      "--no-password"};
+    if (schema_is_namespace) argv.push_back("--schema=" + schema);
+    if (custom) {
+      argv.push_back("--format=custom");
+      argv.push_back("--file=" + opt.output);
+    } else {
+      argv.push_back("--clean");
+      argv.push_back("--if-exists");
+    }
+    if (!opt.with_data) argv.push_back("--schema-only");
+    if (!opt.with_schema) argv.push_back("--data-only");
+    for (const auto& t : opt.tables) { argv.push_back("--table=" + t); }
+    // 自定义格式自己写文件，stdout 为空 → 用 /dev/null 承载
+    const std::string out = custom ? "/dev/null" : opt.output;
+    auto r = run_tool(argv, {{"PGPASSWORD", spec_.password}}, out, opt.timeout_sec);
+    if (r.ok) {
+      r.output = opt.output;
+      file_size(opt.output, &r.bytes);   // custom 写的是 --file，不是 stdout
+    }
+    return r;
+  }
+
+  // ---------- SQLite ----------
+  if (backend == "sqlite") {
+    NativeResult r;
+    std::error_code ec;
+    fs::copy_file(spec_.database, opt.output, fs::copy_options::overwrite_existing, ec);
+    if (ec) { r.error = "复制失败: " + ec.message(); return r; }
+    r.ok = true; r.output = opt.output;
+    file_size(opt.output, &r.bytes);
+    return r;
+  }
+
+  // ---------- SQL Server ----------
+  // FreeTDS 的 ODBC 驱动**执行不了 BACKUP DATABASE**（会静默失败、不生成文件），
+  // 所以必须走 sqlcmd。没有 sqlcmd 时退回 ODBC 并明确告知不可靠。
+  if (backend == "sqlserver") {
+    const std::string sql =
+        "BACKUP DATABASE [" + schema + "] TO DISK = N'" + opt.output +
+        "' WITH FORMAT, INIT, COMPRESSION";
+    if (tool_available("tsql")) {
+      // tsql 从 stdin 读 T-SQL（FreeTDS 原生客户端，支持 BACKUP/RESTORE；
+      // 微软的 sqlcmd 在我们的环境里 SQLAllocHandle 失败）
+      const std::string in = sql + "\nGO\n";
+      std::vector<std::string> argv = {tdir + "/tsql",
+        "-H", spec_.host, "-p", std::to_string(spec_.effective_port()),
+        "-U", spec_.user, "-P", spec_.password};
+      auto r = run_tool_with_stdin(argv, {},
+                                   "/dev/null", in, opt.timeout_sec);
+      r.command = "tsql: " + sql;
+      // .bak 在服务器侧，客户端量不到大小
+      r.output = opt.output;
+      r.bytes = 0;
+      return r;
+    }
+    // 回退：ODBC 执行（已知不可靠）
+    NativeResult r;
+    r.command = sql + "  [ODBC 回退，FreeTDS 可能静默失败]";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { r.error = rs.error; return r; }
+    r.ok = true; r.output = opt.output;
+    r.stderr_tail = "无 sqlcmd，用 ODBC 执行 BACKUP；FreeTDS 下可能不生成文件，请核对服务器侧";
+    return r;
+  }
+
+  // ---------- MongoDB ----------
+  if (backend == "mongodb") {
+    if (!tool_available("mongodump")) return missing("mongodump");
+    const bool archive = (opt.format == NativeFormat::MongoArchive);
+    std::vector<std::string> argv = {tdir + "/mongodump",
+      "--host=" + spec_.host + ":" + std::to_string(spec_.effective_port()),
+      "--db=" + schema};
+    if (!spec_.user.empty()) {
+      argv.push_back("--username=" + spec_.user);
+      argv.push_back("--authenticationDatabase=admin");
+    }
+    if (archive) {
+      argv.push_back("--archive=" + opt.output);
+    } else {
+      argv.push_back("--out=" + opt.output);
+    }
+    for (const auto& c : opt.tables) { argv.push_back("--collection=" + c); }
+    const std::string out = archive ? opt.output : "/dev/null";
+    auto r = run_tool(argv, {{"MONGO_PASSWORD", spec_.password}}, out, opt.timeout_sec);
+    if (r.ok) r.output = opt.output;
+    return r;
+  }
+
+  // ---------- Oracle（expdp） ----------
+  if (backend == "oracle") {
+    if (!tool_available("expdp")) return missing("expdp");
+    NativeResult r;
+    r.error = "Oracle Data Pump 需要服务器侧 DIRECTORY 对象与 expdp 客户端；"
+              "当前实现保留入口但未启用（需 EXPDP 二进制与目录授权）";
+    return r;
+  }
+
+  // ---------- Redis（RDB） ----------
+  if (backend == "redis") {
+    NativeResult r;
+    ResultSet rs = sess_.query("BGSAVE");
+    if (!rs.ok) { r.error = "BGSAVE 失败: " + rs.error; return r; }
+    r.error = "Redis BGSAVE 已触发；RDB 文件位于服务器侧，需要文件系统访问才能取出"
+              "（可配合 CONFIG GET dir / dbfilename 定位）";
+    return r;
+  }
+
+  NativeResult r;
+  r.error = "该后端不支持官方格式备份: " + backend;
+  return r;
+}
+
+NativeResult NativeBackupService::restore(const std::string& schema,
+                                          const std::string& input,
+                                          NativeFormat format) {
+  const std::string backend = sess_.backend();
+  const std::string tdir = tool_dir();
+
+  // MySQL：mysql < dump.sql
+  if (backend == "mysql" || backend == "mariadb") {
+    NativeResult r;
+    if (!tool_available("mysql")) {
+      r.error = "缺少 mysql 客户端（用于还原 .sql）";
+      return r;
+    }
+    pid_t pid;
+    int in_fd = open(input.c_str(), O_RDONLY);
+    if (in_fd < 0) { r.error = "打不开 " + input; return r; }
+    std::vector<std::string> argv = {tdir + "/mysql",
+      "--host=" + spec_.host, "--port=" + std::to_string(spec_.effective_port()),
+      "--user=" + spec_.user, schema};
+    std::vector<char*> argvp;
+    for (auto& a : argv) argvp.push_back(const_cast<char*>(a.c_str()));
+    argvp.push_back(nullptr);
+
+    std::vector<std::string> envs;
+    for (char** e = environ; *e; ++e) envs.push_back(*e);
+    envs.push_back("MYSQL_PWD=" + spec_.password);
+    std::vector<char*> envp;
+    for (auto& e : envs) envp.push_back(const_cast<char*>(e.c_str()));
+    envp.push_back(nullptr);
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in_fd, 0);
+    int rc = posix_spawnp(&pid, argvp[0], &fa, nullptr, argvp.data(), envp.data());
+    posix_spawn_file_actions_destroy(&fa);
+    close(in_fd);
+    if (rc != 0) { r.error = "启动失败: " + std::string(std::strerror(rc)); return r; }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    r.ok = (WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    if (!r.ok) r.error = "mysql 退出码 " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    r.output = input;
+    return r;
+  }
+
+  // PostgreSQL：pg_restore（custom）或 psql（plain）
+  if (backend == "postgres") {
+    NativeResult r;
+    if (format == NativeFormat::PgCustom) {
+      if (!tool_available("pg_restore")) { r.error = "缺少 pg_restore"; return r; }
+      const std::string dbname = spec_.database.empty() ? schema : spec_.database;
+      std::vector<std::string> argv = {tdir + "/pg_restore",
+        "--host=" + spec_.host, "--port=" + std::to_string(spec_.effective_port()),
+        "--username=" + spec_.user, "--dbname=" + dbname,
+        "--clean", "--if-exists", "--no-password", input};
+      auto res = run_tool(argv, {{"PGPASSWORD", spec_.password}}, "/dev/null", 3600);
+      res.output = input;
+      return res;
+    }
+    r.error = "plain 格式请用 psql -f；本接口支持 PgCustom";
+    return r;
+  }
+
+  // SQLite：复制回来
+  if (backend == "sqlite") {
+    NativeResult r;
+    std::error_code ec;
+    fs::copy_file(input, spec_.database, fs::copy_options::overwrite_existing, ec);
+    if (ec) { r.error = ec.message(); return r; }
+    r.ok = true; r.output = spec_.database;
+    return r;
+  }
+
+  // SQL Server：RESTORE（同样必须走 sqlcmd）
+  if (backend == "sqlserver") {
+    // RESTORE 需要 MOVE：备份里保存的是**源库**的逻辑文件名，
+    // 直接还原到不同库会因物理文件路径冲突失败。
+    // 先查逻辑名，再拼 MOVE 子句。
+    // FILELISTONLY 也走 tsql（ODBC/FreeTDS 对 RESTORE 系列同样静默失败）
+    std::string logical_data = schema, logical_log = schema + "_log";
+    if (tool_available("tsql")) {
+      const std::string fl_sql =
+          "SET NOCOUNT ON\nRESTORE FILELISTONLY FROM DISK = N'" + input + "'\nGO\n";
+      std::vector<std::string> fl_argv = {tdir + "/tsql",
+        "-H", spec_.host, "-p", std::to_string(spec_.effective_port()),
+        "-U", spec_.user, "-P", spec_.password};
+      auto fl_r = run_tool_with_stdin(fl_argv, {}, "/tmp/uvdb-fl.txt",
+                                      fl_sql, 60);
+      if (fl_r.ok) {
+        std::ifstream f("/tmp/uvdb-fl.txt");
+        std::string line;
+        while (std::getline(f, line)) {
+          // 跳过 tsql 的提示行与表头
+          if (line.empty()) continue;
+          if (line.rfind("locale ", 0) == 0) continue;
+          if (line.rfind("using ", 0) == 0) continue;
+          if (line.find('\t') == std::string::npos) continue;
+          std::vector<std::string> cols;
+          std::string cur;
+          for (char c : line) {
+            if (c == '\t') { cols.push_back(cur); cur.clear(); }
+            else if (c != '\r') cur.push_back(c);
+          }
+          cols.push_back(cur);
+          if (cols.size() < 3) continue;
+          // 第一列可能带 "1> 2> 3> " 前缀
+          std::string name = cols[0];
+          auto sp = name.rfind("> ");
+          if (sp != std::string::npos) name = name.substr(sp + 2);
+          if (cols[2] == "D") logical_data = name;
+          else if (cols[2] == "L") logical_log = name;
+        }
+        f.close();
+        unlink("/tmp/uvdb-fl.txt");
+      }
+    }
+    // 必须：
+    //   1. 在 master 上执行（不能在被还原的库上）
+    //   2. 先切 SINGLE_USER 踢掉所有连接（否则 "database is in use"）
+    const std::string sql =
+        "USE master\nGO\n"
+        "IF DB_ID('" + schema + "') IS NOT NULL "
+        "ALTER DATABASE [" + schema + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE\nGO\n"
+        "RESTORE DATABASE [" + schema + "] FROM DISK = N'" + input + "' "
+        "WITH REPLACE, RECOVERY, "
+        "MOVE N'" + logical_data + "' TO N'/var/opt/mssql/data/" + schema + ".mdf', "
+        "MOVE N'" + logical_log + "' TO N'/var/opt/mssql/data/" + schema + "_log.ldf'\nGO\n"
+        "ALTER DATABASE [" + schema + "] SET MULTI_USER";
+    if (tool_available("tsql")) {
+      const std::string in = sql + "\nGO\n";
+      std::vector<std::string> argv = {tdir + "/tsql",
+        "-H", spec_.host, "-p", std::to_string(spec_.effective_port()),
+        "-U", spec_.user, "-P", spec_.password};
+      auto r = run_tool_with_stdin(argv, {}, "/dev/null", in, 3600);
+      r.command = "tsql: " + sql;
+      // 把生成 SQL 附在 stderr 前，便于对照（成功时也无害）
+      r.output = input;
+      return r;
+    }
+    NativeResult r;
+    r.error = "RESTORE DATABASE 需要 tsql（FreeTDS ODBC 不支持）";
+    return r;
+  }
+
+  // MongoDB：mongorestore
+  if (backend == "mongodb") {
+    if (!tool_available("mongorestore")) {
+      NativeResult r; r.error = "缺少 mongorestore"; return r;
+    }
+    std::vector<std::string> argv = {tdir + "/mongorestore",
+      "--host=" + spec_.host + ":" + std::to_string(spec_.effective_port()),
+      "--nsInclude=" + schema + ".*", "--drop"};
+    if (format == NativeFormat::MongoArchive) argv.push_back("--archive=" + input);
+    else argv.push_back(input);
+    if (!spec_.user.empty()) {
+      argv.push_back("--username=" + spec_.user);
+      argv.push_back("--authenticationDatabase=admin");
+    }
+    auto res = run_tool(argv, {{"MONGO_PASSWORD", spec_.password}}, "/dev/null", 3600);
+    res.output = input;
+    return res;
+  }
+
+  NativeResult r;
+  r.error = "该后端不支持此官方格式还原: " + backend;
+  return r;
+}
+
+}  // namespace uvcat

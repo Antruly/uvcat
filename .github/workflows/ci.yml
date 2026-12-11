@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: build + tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ ninja-build pkg-config zlib1g-dev libuv1-dev \
+            libmariadb-dev libpq-dev libsqlite3-dev unixodbc-dev
+
+      - name: 构建并安装 libuvcpp
+        run: |
+          git clone --depth 1 https://github.com/Antruly/libuvcpp.git /tmp/libuvcpp
+          cmake -S /tmp/libuvcpp -B /tmp/libuvcpp/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/opt/uvcpp \
+            -DUVCPP_ENABLE_DB=ON -DUVCPP_ENABLE_WEB=ON \
+            -DUVCPP_ENABLE_DB_MYSQL=ON -DUVCPP_ENABLE_DB_PGSQL=ON \
+            -DUVCPP_ENABLE_DB_SQLITE=ON -DUVCPP_ENABLE_DB_ODBC=ON \
+            -DUVCPP_DB_ODBC=ON -DUVCPP_DB_RUNTIME_LOAD=ON
+          cmake --build /tmp/libuvcpp/build -j"$(nproc)"
+          sudo cmake --install /tmp/libuvcpp/build
+
+      - name: 构建 uvcat
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUVCPP_ROOT=/opt/uvcpp
+          cmake --build build -j"$(nproc)"
+
+      - name: 起测试库（容器名与脚本一致）
+        run: |
+          sudo docker run -d --name devdb-mysql -e MYSQL_ROOT_PASSWORD=root \
+            -e MYSQL_DATABASE=uvcat_test -e MYSQL_USER=dev -e MYSQL_PASSWORD=devpass \
+            -p 3306:3306 mysql:8.4 --character-set-server=utf8mb4
+          sudo docker run -d --name devdb-postgres \
+            -e POSTGRES_USER=dev -e POSTGRES_PASSWORD=jS99ax82k69OjzHK0N3xbN547GXhJYt \
+            -e POSTGRES_DB=uvcat_test -p 5432:5432 postgres:17
+          sudo docker run -d --name uvcat-redis -p 6379:6379 redis:7-alpine
+
+      - name: 等库就绪
+        run: |
+          for i in $(seq 1 60); do
+            sudo docker exec devdb-mysql mysqladmin ping -uroot -proot --silent >/dev/null 2>&1 && break
+            sleep 2
+          done
+          for i in $(seq 1 60); do
+            pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1 && break
+            sudo docker exec devdb-postgres pg_isready -U dev >/dev/null 2>&1 && break
+            sleep 2
+          done
+
+      - name: 导入测试数据
+        run: |
+          if [ -f data/uvcat_test.sql ]; then
+            sudo docker exec -i devdb-mysql mysql -uroot -proot < data/uvcat_test.sql
+          else
+            echo "没有 data/uvcat_test.sql，各套件自行建表"
+          fi
+
+      - name: 启动 uvcat
+        run: |
+          ./build/uvcat --port 8730 --web-root web >/tmp/uvcat.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8730/api/health && break
+            sleep 1
+          done
+
+      - name: 跑 CI 套件
+        run: |
+          export UVCAT_LIB_PATH=/opt/uvcpp/lib
+          ./scripts/run-ci-tests.sh
+
+      - name: 失败时贴服务日志
+        if: failure()
+        run: tail -100 /tmp/uvcat.log || true

@@ -1,0 +1,25 @@
+name: Docs
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  docs:
+    name: docs consistency
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: README 与路由一致
+        run: python3 tests/tools/check_routes_docs.py
+      - name: 链接与许可自检
+        run: |
+          test -f LICENSE && test -f README.md && test -f CONTRIBUTING.md
+          grep -q "## 许可证" README.md
+          grep -q "MIT" LICENSE
+          echo "OK"

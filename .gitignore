@@ -1,0 +1,10 @@
+build/
+data/
+*.o
+*.a
+*.so
+compile_commands.json
+.cc/
+build*/
+data/
+*.log

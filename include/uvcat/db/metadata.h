@@ -1,0 +1,222 @@
+#pragma once
+/**
+ * 元数据抽象 —— 每种后端实现自己的对象树查询。
+ *
+ * 为什么要单独一层
+ * ----------------
+ * MySQL 用 information_schema，PostgreSQL 用 pg_catalog + information_schema，
+ * SQLite 用 PRAGMA，Redis 用 SCAN/TYPE，MongoDB 用 listCollections。
+ * 它们的查询方式完全不同，但**返回的结构可以统一**，于是：
+ *
+ *   - Web 层只认 MetadataProvider
+ *   - 前端只认统一的 TableInfo / ColumnInfo ...
+ *   - 每个后端只写自己那份 SQL 映射
+ */
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "uvcat/db/session.h"
+
+namespace uvcat {
+
+// ---- 统一的数据结构（各后端映射到这些）----
+
+struct SchemaInfo {
+  std::string name;
+  std::string charset;      ///< 无此概念时留空
+  std::string collation;
+};
+
+struct TableInfo {
+  std::string name;
+  std::string type;         ///< BASE TABLE / VIEW / COLLECTION / KEYSPACE
+  std::string engine;       ///< 无此概念时留空
+  std::string collation;
+  uint64_t    rows_estimate = 0;
+  uint64_t    data_length = 0;
+  uint64_t    index_length = 0;
+  std::string comment;
+};
+
+struct ColumnInfo {
+  std::string name;
+  std::string data_type;
+  std::string column_type;
+  std::string is_nullable;
+  std::string column_key;
+  std::string column_default;
+  std::string extra;
+  std::string comment;
+  uint32_t    ordinal = 0;
+};
+
+struct IndexInfo {
+  std::string name;
+  bool        unique = false;
+  std::string column;
+  uint32_t    seq = 0;
+  std::string index_type;
+};
+
+struct ForeignKeyInfo {
+  std::string name;
+  std::string column;
+  std::string ref_schema;
+  std::string ref_table;
+  std::string ref_column;
+  std::string on_update;
+  std::string on_delete;
+};
+
+struct TriggerInfo {
+  std::string name;
+  std::string event;
+  std::string table;
+  std::string timing;
+  std::string statement;
+};
+
+struct RoutineInfo {
+  std::string name;
+  std::string type;        ///< PROCEDURE / FUNCTION
+  std::string ddl;         ///< SHOW CREATE {PROCEDURE|FUNCTION}
+  std::string signature;   ///< 参数签名，如 "(x int4)"；nb3 的对象名要用 name+signature
+};
+
+struct EventInfo {
+  std::string name;
+  std::string status;      ///< ENABLED / DISABLED
+  std::string ddl;         ///< SHOW CREATE EVENT
+};
+
+struct UserInfo {
+  std::string name;
+  std::string host;        ///< MySQL 用；PG 为空
+  std::string plugin;      ///< 认证插件
+  std::string privileges;  ///< 权限摘要
+};
+
+struct ViewInfo {
+  std::string name;
+  std::string is_updatable;
+  std::string definition;
+};
+
+// ---- 对象搜索 ----
+
+/// 搜索范围。`columns` 只覆盖基表的列（视图列不参与，避免同一逻辑表
+/// 因视图出现两条同名结果）。
+enum class SearchScope {
+  Tables,   ///< 表名 / 视图名
+  Columns,  ///< 列名（仅基表）
+  Both,
+};
+
+struct SearchOptions {
+  std::string pattern;              ///< LIKE 语义，`%` / `_` 由调用方给出
+  SearchScope scope = SearchScope::Both;
+  bool        case_sensitive = false;
+  size_t      limit = 200;
+};
+
+/// 一条搜索结果。
+///
+/// - 表 / 视图命中：`column` 留空（JSON 里不出现该字段），`kind` 为
+///   "table" 或 "view"，`match` 是表名；
+/// - 列命中：`column` 为列名，`kind` 为 "column"，`match` 是列名。
+struct SearchHit {
+  std::string schema;
+  std::string table;
+  std::string column;
+  std::string kind;
+  std::string match;
+};
+
+/// 元数据提供者接口。
+///
+/// 每个后端实现一个。能力不支持的方法返回 true + 空结果
+/// （这样上层不需要判断能力位，直接展示空列表）。
+class MetadataProvider {
+ public:
+  virtual ~MetadataProvider() = default;
+
+  virtual bool list_schemas(std::vector<SchemaInfo>* out, std::string* err) = 0;
+  virtual bool list_tables(const std::string& schema,
+                           std::vector<TableInfo>* out, std::string* err) = 0;
+  virtual bool list_columns(const std::string& schema, const std::string& table,
+                            std::vector<ColumnInfo>* out, std::string* err) = 0;
+  virtual bool list_indexes(const std::string& schema, const std::string& table,
+                            std::vector<IndexInfo>* out, std::string* err) = 0;
+  virtual bool list_foreign_keys(const std::string& schema,
+                                 const std::string& table,
+                                 std::vector<ForeignKeyInfo>* out,
+                                 std::string* err) = 0;
+  virtual bool list_triggers(const std::string& schema,
+                             std::vector<TriggerInfo>* out, std::string* err) = 0;
+  virtual bool list_views(const std::string& schema,
+                          std::vector<ViewInfo>* out, std::string* err) = 0;
+  /// 存储过程 / 函数
+  virtual bool list_routines(const std::string& schema,
+                             std::vector<RoutineInfo>* out,
+                             std::string* err) { (void)schema;(void)out;(void)err; return true; }
+
+  /// 事件调度器
+  virtual bool list_events(const std::string& schema,
+                           std::vector<EventInfo>* out,
+                           std::string* err) { (void)schema;(void)out;(void)err; return true; }
+
+  /// 数据库用户 / 角色
+  virtual bool list_users(std::vector<UserInfo>* out, std::string* err) {
+    (void)out; (void)err; return true;
+  }
+
+  /// 跨 schema 按名搜索表 / 列。
+  ///
+  /// `schemas` 为待搜索的 schema 列表（调用方负责决定省略时取哪些）。
+  /// 结果按 (schema, table, column) 排序，最多 `opts.limit` 条；被截断时
+  /// `truncated` 置 true。
+  ///
+  /// 默认实现基于 list_tables / list_columns 逐个列举后在内存里做 LIKE
+  /// 匹配；MySQL / PostgreSQL 覆写为单条 information_schema / pg_catalog
+  /// 查询，大小写规则交给各自的排序规则（PG 用 ILIKE）。
+  virtual bool search_objects(const std::vector<std::string>& schemas,
+                              const SearchOptions& opts,
+                              std::vector<SearchHit>* out,
+                              bool* truncated,
+                              std::string* err = nullptr);
+
+  virtual bool show_create_table(const std::string& schema,
+                                 const std::string& table,
+                                 std::string* ddl, std::string* err) = 0;
+
+  /// 参数占位符：MySQL/SQLite 是 "?"，PostgreSQL 是 "$1"、"$2"...
+  /// @param ordinal 从 1 开始的参数序号
+  virtual std::string placeholder(size_t ordinal) {
+    (void)ordinal;
+    return "?";
+  }
+
+  /// 标识符转义（各后端规则不同）
+  virtual std::string quote_ident(const std::string& ident) = 0;
+  /// 字符串字面量转义
+  virtual std::string quote_literal(const std::string& v) = 0;
+};
+
+/// 按后端类型创建元数据提供者；不支持的返回 nullptr。
+std::unique_ptr<MetadataProvider> make_metadata_provider(DbKind kind,
+                                                        DbSession& session);
+
+/// Oracle 专用实现（定义在 oracle_metadata.cpp）
+std::unique_ptr<MetadataProvider> make_oracle_metadata_provider(DbSession& session);
+
+/// SQL Server 专用实现（定义在 mssql_metadata.cpp）
+std::unique_ptr<MetadataProvider> make_mssql_metadata_provider(DbSession& session);
+
+/// SQLite 专用实现（定义在 sqlite_metadata.cpp）
+std::unique_ptr<MetadataProvider> make_sqlite_metadata_provider(DbSession& session);
+
+/// PostgreSQL 专用实现（定义在 pg_metadata.cpp）
+std::unique_ptr<MetadataProvider> make_pg_metadata_provider(DbSession& session);
+
+}  // namespace uvcat

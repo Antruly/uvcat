@@ -1,0 +1,252 @@
+/**
+ * SQL Server 元数据（INFORMATION_SCHEMA + sys 目录视图）。
+ */
+#include "uvcat/db/metadata.h"
+#include <sstream>
+
+namespace uvcat {
+namespace {
+
+std::string cell(const ResultSet& rs, size_t r, size_t c) {
+  if (r >= rs.rows.size() || c >= rs.rows[r].size()) return {};
+  return rs.rows[r][c] == "\\N" ? std::string() : rs.rows[r][c];
+}
+uint64_t u64(const ResultSet& rs, size_t r, size_t c) {
+  try { return std::stoull(cell(rs,r,c)); } catch (...) { return 0; }
+}
+uint32_t u32(const ResultSet& rs, size_t r, size_t c) {
+  try { return (uint32_t)std::stoul(cell(rs,r,c)); } catch (...) { return 0; }
+}
+
+class MssqlMetadata final : public MetadataProvider {
+ public:
+  explicit MssqlMetadata(DbSession& s) : sess_(s) {}
+
+  std::string placeholder(size_t) override { return "?"; }
+  std::string quote_ident(const std::string& id) override {
+    std::string o = "[";
+    for (char c : id) { if (c == ']') o += "]]"; o.push_back(c); }
+    return o + "]";
+  }
+  std::string quote_literal(const std::string& v) override {
+    std::string o = "N'";
+    for (char c : v) { if (c == '\'') o += "''"; o.push_back(c); }
+    return o + "'";
+  }
+
+  // SQL Server 的「schema」是数据库内的命名空间（dbo / sales ...）
+  bool list_schemas(std::vector<SchemaInfo>* out, std::string* err) override {
+    ResultSet rs = sess_.query(
+      "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA "
+      "WHERE SCHEMA_NAME NOT IN ('sys','INFORMATION_SCHEMA') ORDER BY SCHEMA_NAME");
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i)
+      out->push_back({cell(rs,i,0), "", ""});
+    return true;
+  }
+
+  bool list_tables(const std::string& schema,
+                   std::vector<TableInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT t.TABLE_NAME, t.TABLE_TYPE, '', '', "
+      "  (SELECT SUM(p.rows) FROM sys.partitions p "
+      "   JOIN sys.objects o2 ON o2.object_id=p.object_id "
+      "   WHERE o2.object_id=OBJECT_ID(QUOTENAME(t.TABLE_SCHEMA)+'.'+QUOTENAME(t.TABLE_NAME)) "
+      "     AND p.index_id IN (0,1)), 0, 0, '' "
+      "FROM INFORMATION_SCHEMA.TABLES t "
+      "WHERE t.TABLE_SCHEMA = " + quote_literal(schema) +
+      " ORDER BY t.TABLE_NAME";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      TableInfo t;
+      t.name = cell(rs,i,0);
+      const std::string ty = cell(rs,i,1);
+      t.type = (ty == "VIEW") ? "VIEW" : "BASE TABLE";
+      t.rows_estimate = u64(rs,i,4);
+      out->push_back(std::move(t));
+    }
+    return true;
+  }
+
+  bool list_columns(const std::string& schema, const std::string& table,
+                    std::vector<ColumnInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT c.COLUMN_NAME, c.DATA_TYPE, "
+      "  c.DATA_TYPE + CASE "
+      "    WHEN c.CHARACTER_MAXIMUM_LENGTH IS NOT NULL THEN "
+      "      '(' + CASE WHEN c.CHARACTER_MAXIMUM_LENGTH = -1 THEN 'MAX' "
+      "                  ELSE CAST(c.CHARACTER_MAXIMUM_LENGTH AS VARCHAR(10)) END + ')' "
+      "    WHEN c.NUMERIC_PRECISION IS NOT NULL AND c.DATA_TYPE IN ('decimal','numeric') THEN "
+      "      '(' + CAST(c.NUMERIC_PRECISION AS VARCHAR(10)) + ',' + "
+      "       CAST(c.NUMERIC_SCALE AS VARCHAR(10)) + ')' "
+      "    ELSE '' END, "
+      "  c.IS_NULLABLE, "
+      "  CASE WHEN EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc "
+      "        JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE k ON "
+      "          k.CONSTRAINT_NAME=tc.CONSTRAINT_NAME AND k.COLUMN_NAME=c.COLUMN_NAME "
+      "        WHERE tc.CONSTRAINT_TYPE='PRIMARY KEY' AND tc.TABLE_SCHEMA=c.TABLE_SCHEMA "
+      "          AND tc.TABLE_NAME=c.TABLE_NAME) THEN 'PRI' "
+      "       WHEN EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc "
+      "        JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE k ON "
+      "          k.CONSTRAINT_NAME=tc.CONSTRAINT_NAME AND k.COLUMN_NAME=c.COLUMN_NAME "
+      "        WHERE tc.CONSTRAINT_TYPE='UNIQUE' AND tc.TABLE_SCHEMA=c.TABLE_SCHEMA "
+      "          AND tc.TABLE_NAME=c.TABLE_NAME) THEN 'UNI' ELSE '' END, "
+      "  ISNULL(CAST(c.COLUMN_DEFAULT AS NVARCHAR(4000)),''), '', '', "
+      "  c.ORDINAL_POSITION "
+      "FROM INFORMATION_SCHEMA.COLUMNS c "
+      "WHERE c.TABLE_SCHEMA = " + quote_literal(schema) +
+      " AND c.TABLE_NAME = " + quote_literal(table) +
+      " ORDER BY c.ORDINAL_POSITION";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      ColumnInfo c;
+      c.name = cell(rs,i,0); c.data_type = cell(rs,i,1);
+      c.column_type = cell(rs,i,2); c.is_nullable = cell(rs,i,3);
+      c.column_key = cell(rs,i,4); c.column_default = cell(rs,i,5);
+      c.ordinal = u32(rs,i,9);
+      out->push_back(std::move(c));
+    }
+    return true;
+  }
+
+  bool list_indexes(const std::string& schema, const std::string& table,
+                    std::vector<IndexInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT i.name, i.is_unique, c.name, ic.key_ordinal, i.type_desc "
+      "FROM sys.indexes i "
+      "JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id "
+      "JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id "
+      "JOIN sys.objects o ON o.object_id=i.object_id "
+      "JOIN sys.schemas s ON s.schema_id=o.schema_id "
+      "WHERE s.name = " + quote_literal(schema) +
+      " AND o.name = " + quote_literal(table) +
+      " AND ic.is_included_column = 0 "
+      "ORDER BY i.name, ic.key_ordinal";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      IndexInfo x;
+      x.name = cell(rs,i,0);
+      const std::string u = cell(rs,i,1);
+      x.unique = (u == "1" || u == "true");
+      x.column = cell(rs,i,2);
+      x.seq = u32(rs,i,3);
+      x.index_type = cell(rs,i,4);
+      out->push_back(std::move(x));
+    }
+    return true;
+  }
+
+  bool list_foreign_keys(const std::string& schema, const std::string& table,
+                         std::vector<ForeignKeyInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT fk.name, pc.name, rs.name, rt.name, rc.name, "
+      "  fk.update_referential_action_desc, fk.delete_referential_action_desc "
+      "FROM sys.foreign_keys fk "
+      "JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id=fk.object_id "
+      "JOIN sys.tables pt ON pt.object_id=fk.parent_object_id "
+      "JOIN sys.schemas ps ON ps.schema_id=pt.schema_id "
+      "JOIN sys.columns pc ON pc.object_id=fkc.parent_object_id AND pc.column_id=fkc.parent_column_id "
+      "JOIN sys.tables rt ON rt.object_id=fk.referenced_object_id "
+      "JOIN sys.schemas rs ON rs.schema_id=rt.schema_id "
+      "JOIN sys.columns rc ON rc.object_id=fkc.referenced_object_id AND rc.column_id=fkc.referenced_column_id "
+      "WHERE ps.name = " + quote_literal(schema) +
+      " AND pt.name = " + quote_literal(table) +
+      " ORDER BY fk.name";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      ForeignKeyInfo f;
+      f.name = cell(rs,i,0); f.column = cell(rs,i,1);
+      f.ref_schema = cell(rs,i,2); f.ref_table = cell(rs,i,3);
+      f.ref_column = cell(rs,i,4);
+      f.on_update = cell(rs,i,5); f.on_delete = cell(rs,i,6);
+      out->push_back(std::move(f));
+    }
+    return true;
+  }
+
+  bool list_views(const std::string& schema,
+                  std::vector<ViewInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT TABLE_NAME, '', ISNULL(VIEW_DEFINITION,'') "
+      "FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA = " + quote_literal(schema) +
+      " ORDER BY TABLE_NAME";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i)
+      out->push_back({cell(rs,i,0), cell(rs,i,1), cell(rs,i,2)});
+    return true;
+  }
+
+  bool list_triggers(const std::string& schema,
+                     std::vector<TriggerInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT tr.name, "
+      "  CASE WHEN OBJECTPROPERTY(tr.object_id,'ExecIsInsertTrigger')=1 THEN 'INSERT' "
+      "       WHEN OBJECTPROPERTY(tr.object_id,'ExecIsDeleteTrigger')=1 THEN 'DELETE' "
+      "       WHEN OBJECTPROPERTY(tr.object_id,'ExecIsUpdateTrigger')=1 THEN 'UPDATE' "
+      "       ELSE '' END, "
+      "  o.name, "
+      "  CASE WHEN OBJECTPROPERTY(tr.object_id,'ExecIsAfterTrigger')=1 THEN 'AFTER' "
+      "       ELSE 'INSTEAD OF' END, "
+      "  ISNULL(OBJECT_DEFINITION(tr.object_id),'') "
+      "FROM sys.triggers tr "
+      "JOIN sys.objects o ON o.object_id=tr.parent_id "
+      "JOIN sys.schemas s ON s.schema_id=o.schema_id "
+      "WHERE tr.parent_class=1 AND s.name = " + quote_literal(schema) +
+      " ORDER BY tr.name";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i)
+      out->push_back({cell(rs,i,0), cell(rs,i,1), cell(rs,i,2),
+                      cell(rs,i,3), cell(rs,i,4)});
+    return true;
+  }
+
+  bool show_create_table(const std::string& schema, const std::string& table,
+                         std::string* ddl, std::string* err) override {
+    // SQL Server 无 SHOW CREATE TABLE；用列信息重建
+    std::vector<ColumnInfo> cols;
+    if (!list_columns(schema, table, &cols, err)) return false;
+    std::ostringstream o;
+    o << "CREATE TABLE " << quote_ident(schema) << "." << quote_ident(table) << " (\n";
+    for (size_t i = 0; i < cols.size(); ++i) {
+      if (i) o << ",\n";
+      o << "  " << quote_ident(cols[i].name) << " " << cols[i].column_type;
+      if (cols[i].is_nullable == "NO") o << " NOT NULL";
+      if (!cols[i].column_default.empty()) o << " DEFAULT " << cols[i].column_default;
+    }
+    // 主键
+    std::vector<std::string> pk;
+    for (const auto& c : cols) if (c.column_key == "PRI") pk.push_back(c.name);
+    if (!pk.empty()) {
+      o << ",\n  PRIMARY KEY (";
+      for (size_t i = 0; i < pk.size(); ++i) { if (i) o << ", "; o << quote_ident(pk[i]); }
+      o << ")";
+    }
+    o << "\n)";
+    *ddl = o.str();
+    return true;
+  }
+
+ private:
+  DbSession& sess_;
+};
+
+}  // namespace
+
+std::unique_ptr<MetadataProvider> make_mssql_metadata_provider(DbSession& s) {
+  return std::make_unique<MssqlMetadata>(s);
+}
+
+}  // namespace uvcat

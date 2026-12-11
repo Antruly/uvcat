@@ -1,0 +1,384 @@
+/**
+ * PostgreSQL 元数据（pg_catalog + information_schema）。
+ * 与 MySQL 版返回完全相同的结构，上层无需区分。
+ */
+#include "uvcat/db/metadata.h"
+#include <algorithm>
+#include <sstream>
+
+namespace uvcat {
+namespace {
+
+std::string cell(const ResultSet& rs, size_t r, size_t c) {
+  if (r >= rs.rows.size() || c >= rs.rows[r].size()) return {};
+  const std::string& v = rs.rows[r][c];
+  return v == "\\N" ? std::string() : v;
+}
+uint64_t u64(const ResultSet& rs, size_t r, size_t c) {
+  try { return std::stoull(cell(rs,r,c)); } catch (...) { return 0; }
+}
+uint32_t u32(const ResultSet& rs, size_t r, size_t c) {
+  try { return (uint32_t)std::stoul(cell(rs,r,c)); } catch (...) { return 0; }
+}
+
+class PgMetadata final : public MetadataProvider {
+ public:
+  explicit PgMetadata(DbSession& s) : sess_(s) {}
+
+  std::string placeholder(size_t ordinal) override {
+    return "$" + std::to_string(ordinal);
+  }
+  std::string quote_ident(const std::string& id) override {
+    std::string o = "\"";
+    for (char c : id) { if (c == '"') o += "\"\""; o.push_back(c); }
+    o.push_back('"');
+    return o;
+  }
+  std::string quote_literal(const std::string& v) override {
+    // PostgreSQL 标准转义：单引号 → 两个单引号；反斜杠在 standard_conforming_strings=on
+    //（PG 9.1+ 默认）时不做特殊处理。
+    std::string o = "'";
+    for (char c : v) {
+      if (c == '\'') o += "''";
+      else o.push_back(c);
+    }
+    o.push_back('\'');
+    return o;
+  }
+
+  // PG 的「schema」是 search_path 里的命名空间，不是 database
+  bool list_schemas(std::vector<SchemaInfo>* out, std::string* err) override {
+    ResultSet rs = sess_.query(
+      "SELECT nspname, '', '' FROM pg_namespace "
+      "WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' "
+      "ORDER BY nspname");
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i)
+      out->push_back({cell(rs,i,0), "", ""});
+    return true;
+  }
+
+  bool list_tables(const std::string& schema,
+                   std::vector<TableInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT c.relname, "
+      "  CASE c.relkind WHEN 'r' THEN 'BASE TABLE' WHEN 'v' THEN 'VIEW' "
+      "                 WHEN 'm' THEN 'MATERIALIZED VIEW' WHEN 'p' THEN 'PARTITIONED TABLE' "
+      "                 ELSE c.relkind::text END, "
+      "  COALESCE(am.amname,''), '', "
+      "  GREATEST(c.reltuples::bigint, 0), pg_total_relation_size(c.oid), "
+      "  pg_indexes_size(c.oid), COALESCE(obj_description(c.oid),'') "
+      "FROM pg_class c "
+      "JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "LEFT JOIN pg_am am ON am.oid = c.relam "
+      "WHERE n.nspname = " + quote_literal(schema) +
+      " AND c.relkind IN ('r','v','m','p') "
+      "ORDER BY c.relname";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      TableInfo t;
+      t.name = cell(rs,i,0); t.type = cell(rs,i,1); t.engine = cell(rs,i,2);
+      t.rows_estimate = u64(rs,i,4); t.data_length = u64(rs,i,5);
+      t.index_length = u64(rs,i,6); t.comment = cell(rs,i,7);
+      out->push_back(std::move(t));
+    }
+    return true;
+  }
+
+  bool list_columns(const std::string& schema, const std::string& table,
+                    std::vector<ColumnInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT a.attname, "
+      "  format_type(a.atttypid, a.atttypmod), "
+      "  format_type(a.atttypid, a.atttypmod), "
+      "  CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END, "
+      "  CASE WHEN EXISTS (SELECT 1 FROM pg_constraint pc "
+      "        WHERE pc.conrelid = c.oid AND pc.contype='p' AND a.attnum = ANY(pc.conkey)) "
+      "       THEN 'PRI' "
+      "       WHEN EXISTS (SELECT 1 FROM pg_constraint pc "
+      "        WHERE pc.conrelid = c.oid AND pc.contype='u' AND a.attnum = ANY(pc.conkey)) "
+      "       THEN 'UNI' ELSE '' END, "
+      "  COALESCE(pg_get_expr(d.adbin, d.adrelid),''), "
+      "  CASE WHEN a.attidentity <> '' THEN 'identity' "
+      "       WHEN a.attgenerated <> '' THEN 'generated' ELSE '' END, "
+      "  COALESCE(col_description(c.oid, a.attnum),''), a.attnum::int "
+      "FROM pg_attribute a "
+      "JOIN pg_class c ON c.oid = a.attrelid "
+      "JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum "
+      "WHERE n.nspname = " + quote_literal(schema) +
+      " AND c.relname = " + quote_literal(table) +
+      " AND a.attnum > 0 AND NOT a.attisdropped "
+      "ORDER BY a.attnum";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      ColumnInfo c;
+      c.name = cell(rs,i,0); c.data_type = cell(rs,i,1);
+      c.column_type = cell(rs,i,2); c.is_nullable = cell(rs,i,3);
+      c.column_key = cell(rs,i,4); c.column_default = cell(rs,i,5);
+      c.extra = cell(rs,i,6); c.comment = cell(rs,i,7); c.ordinal = u32(rs,i,8);
+      out->push_back(std::move(c));
+    }
+    return true;
+  }
+
+  bool list_indexes(const std::string& schema, const std::string& table,
+                    std::vector<IndexInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT i.relname, ix.indisunique, a.attname, "
+      "  (k.ord::int), COALESCE(am.amname,'') "
+      "FROM pg_index ix "
+      "JOIN pg_class i ON i.oid = ix.indexrelid "
+      "JOIN pg_class c ON c.oid = ix.indrelid "
+      "JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "LEFT JOIN pg_am am ON am.oid = i.relam "
+      "CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) "
+      "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum "
+      "WHERE n.nspname = " + quote_literal(schema) +
+      " AND c.relname = " + quote_literal(table) +
+      " ORDER BY i.relname, k.ord";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      IndexInfo x;
+      x.name = cell(rs,i,0);
+      x.unique = cell(rs,i,1) == "t" || cell(rs,i,1) == "true";
+      x.column = cell(rs,i,2); x.seq = u32(rs,i,3); x.index_type = cell(rs,i,4);
+      out->push_back(std::move(x));
+    }
+    return true;
+  }
+
+  bool list_foreign_keys(const std::string& schema, const std::string& table,
+                         std::vector<ForeignKeyInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT con.conname, a.attname, fn.nspname, fc.relname, fa.attname, "
+      "  CASE con.confupdtype WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' "
+      "       WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' "
+      "       ELSE '' END, "
+      "  CASE con.confdeltype WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' "
+      "       WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' "
+      "       ELSE '' END "
+      "FROM pg_constraint con "
+      "JOIN pg_class c ON c.oid = con.conrelid "
+      "JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "JOIN pg_class fc ON fc.oid = con.confrelid "
+      "JOIN pg_namespace fn ON fn.oid = fc.relnamespace "
+      "CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) "
+      "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum "
+      "JOIN pg_attribute fa ON fa.attrelid = fc.oid "
+      "  AND fa.attnum = con.confkey[k.ord] "
+      "WHERE con.contype = 'f' AND n.nspname = " + quote_literal(schema) +
+      " AND c.relname = " + quote_literal(table) +
+      " ORDER BY con.conname, k.ord";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      ForeignKeyInfo f;
+      f.name = cell(rs,i,0); f.column = cell(rs,i,1);
+      f.ref_schema = cell(rs,i,2); f.ref_table = cell(rs,i,3);
+      f.ref_column = cell(rs,i,4); f.on_update = cell(rs,i,5); f.on_delete = cell(rs,i,6);
+      out->push_back(std::move(f));
+    }
+    return true;
+  }
+
+  bool list_triggers(const std::string& schema,
+                     std::vector<TriggerInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT t.tgname, "
+      "  CASE WHEN t.tgtype & 4 <> 0 THEN 'INSERT' "
+      "       WHEN t.tgtype & 8 <> 0 THEN 'DELETE' "
+      "       WHEN t.tgtype & 16 <> 0 THEN 'UPDATE' ELSE 'TRUNCATE' END, "
+      "  c.relname, "
+      "  CASE WHEN t.tgtype & 2 <> 0 THEN 'BEFORE' "
+      "       WHEN t.tgtype & 64 <> 0 THEN 'INSTEAD OF' ELSE 'AFTER' END, "
+      "  pg_get_triggerdef(t.oid) "
+      "FROM pg_trigger t "
+      "JOIN pg_class c ON c.oid = t.tgrelid "
+      "JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "WHERE NOT t.tgisinternal AND n.nspname = " + quote_literal(schema) +
+      " ORDER BY t.tgname";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i)
+      out->push_back({cell(rs,i,0), cell(rs,i,1), cell(rs,i,2),
+                      cell(rs,i,3), cell(rs,i,4)});
+    return true;
+  }
+
+  bool list_views(const std::string& schema,
+                  std::vector<ViewInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT table_name, is_updatable, COALESCE(view_definition,'') "
+      "FROM information_schema.views "
+      "WHERE table_schema = " + quote_literal(schema) +
+      " ORDER BY table_name";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i)
+      out->push_back({cell(rs,i,0), cell(rs,i,1), cell(rs,i,2)});
+    return true;
+  }
+
+  bool list_routines(const std::string& schema,
+                     std::vector<RoutineInfo>* out, std::string* err) override {
+    // 同类桌面工具的 nb3 里，Function/Procedure 的对象名带参数签名
+    // （如 "fn_double(x int4)"），且 DDL 里也要带。这里一并取出。
+    std::string sql =
+      "SELECT p.proname, "
+      "  CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, "
+      "  COALESCE(pg_get_function_identity_arguments(p.oid), '') "
+      "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+      "WHERE n.nspname = " + quote_literal(schema) +
+      " ORDER BY p.proname";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      RoutineInfo r;
+      r.name = cell(rs,i,0); r.type = cell(rs,i,1);
+      const std::string ident_args = cell(rs,i,2);
+      r.signature = ident_args.empty() ? std::string() : "(" + ident_args + ")";
+      ResultSet d = sess_.query("SELECT pg_get_functiondef(p.oid) FROM pg_proc p "
+        "JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=" +
+        quote_literal(schema) + " AND p.proname=" + quote_literal(r.name) + " LIMIT 1");
+      if (d.ok && !d.rows.empty()) r.ddl = cell(d,0,0);
+      out->push_back(std::move(r));
+    }
+    return true;
+  }
+
+  bool list_users(std::vector<UserInfo>* out, std::string* err) override {
+    ResultSet rs = sess_.query(
+      "SELECT rolname, '', "
+      "  CASE WHEN rolsuper THEN 'superuser' "
+      "       WHEN rolcreatedb THEN 'createdb' "
+      "       WHEN rolcreaterole THEN 'createrole' ELSE '' END, "
+      "  CASE WHEN rolcanlogin THEN 'login' ELSE 'nologin' END "
+      "FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY rolname");
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      UserInfo u;
+      u.name = cell(rs,i,0); u.host = cell(rs,i,1);
+      u.plugin = cell(rs,i,2); u.privileges = cell(rs,i,3);
+      out->push_back(std::move(u));
+    }
+    return true;
+  }
+
+  /// PostgreSQL 的大小写由 ILIKE / LIKE 区分：case_sensitive=false 用
+  /// ILIKE（Locale 感知，非 ASCII 也按数据库排序规则比较），true 用 LIKE。
+  /// 列只查基表 / 分区表 / 外部表（relkind r/p/f），视图列与基表列重复，
+  /// 不纳入列搜索（表搜索仍然包含视图）。
+  bool search_objects(const std::vector<std::string>& schemas,
+                      const SearchOptions& opts,
+                      std::vector<SearchHit>* out, bool* truncated,
+                      std::string* err) override {
+    out->clear();
+    if (truncated) *truncated = false;
+    const bool want_tables = opts.scope != SearchScope::Columns;
+    const bool want_columns = opts.scope != SearchScope::Tables;
+    const char* like = opts.case_sensitive ? "LIKE" : "ILIKE";
+    const std::string pat = quote_literal(opts.pattern);
+    const std::string limit = std::to_string(opts.limit + 1);
+
+    for (const std::string& schema : schemas) {
+      const std::string sch = quote_literal(schema);
+      if (want_tables) {
+        std::string sql =
+            "SELECT c.relname, CASE c.relkind "
+            "  WHEN 'v' THEN 'view' WHEN 'm' THEN 'view' ELSE 'table' END "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = " + sch +
+            " AND c.relkind IN ('r','p','v','m')"
+            " AND c.relname " + like + " " + pat +
+            " ORDER BY c.relname LIMIT " + limit;
+        ResultSet rs = sess_.query(sql);
+        if (!rs.ok) { if (err) *err = rs.error; return false; }
+        for (size_t i = 0; i < rs.rows.size(); ++i) {
+          SearchHit h;
+          h.schema = schema;
+          h.table = cell(rs, i, 0);
+          h.kind = cell(rs, i, 1);
+          h.match = h.table;
+          out->push_back(std::move(h));
+        }
+      }
+      if (want_columns) {
+        // 只搜基表（r/p/f）的列
+        std::string sql =
+            "SELECT c.relname, a.attname "
+            "FROM pg_attribute a "
+            "JOIN pg_class c ON c.oid = a.attrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = " + sch +
+            " AND c.relkind IN ('r','p','f')"
+            " AND a.attnum > 0 AND NOT a.attisdropped"
+            " AND a.attname " + like + " " + pat +
+            " ORDER BY c.relname, a.attname LIMIT " + limit;
+        ResultSet rs = sess_.query(sql);
+        if (!rs.ok) { if (err) *err = rs.error; return false; }
+        for (size_t i = 0; i < rs.rows.size(); ++i) {
+          SearchHit h;
+          h.schema = schema;
+          h.table = cell(rs, i, 0);
+          h.column = cell(rs, i, 1);
+          h.kind = "column";
+          h.match = h.column;
+          out->push_back(std::move(h));
+        }
+      }
+    }
+
+    std::sort(out->begin(), out->end(), [](const SearchHit& a, const SearchHit& b) {
+      if (a.schema != b.schema) return a.schema < b.schema;
+      if (a.table != b.table) return a.table < b.table;
+      return a.column < b.column;
+    });
+    if (out->size() > opts.limit) {
+      out->resize(opts.limit);
+      if (truncated) *truncated = true;
+    }
+    return true;
+  }
+
+  bool show_create_table(const std::string& schema, const std::string& table,
+                         std::string* ddl, std::string* err) override {
+    // PG 没有 SHOW CREATE TABLE，用列信息重建
+    std::vector<ColumnInfo> cols;
+    if (!list_columns(schema, table, &cols, err)) return false;
+    std::ostringstream o;
+    o << "CREATE TABLE " << quote_ident(schema) << "." << quote_ident(table) << " (\n";
+    for (size_t i = 0; i < cols.size(); ++i) {
+      if (i) o << ",\n";
+      o << "  " << quote_ident(cols[i].name) << " " << cols[i].column_type;
+      if (cols[i].is_nullable == "NO") o << " NOT NULL";
+      if (!cols[i].column_default.empty()) o << " DEFAULT " << cols[i].column_default;
+    }
+    o << "\n)";
+    *ddl = o.str();
+    return true;
+  }
+
+ private:
+  DbSession& sess_;
+};
+
+}  // namespace
+
+std::unique_ptr<MetadataProvider> make_pg_metadata_provider(DbSession& s) {
+  return std::make_unique<PgMetadata>(s);
+}
+
+}  // namespace uvcat

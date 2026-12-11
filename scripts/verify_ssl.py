@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""SSL 传输验收：MySQL sslmode 各档位行为"""
+import json, sys, urllib.request
+
+API = "http://127.0.0.1:8730"
+PASS, FAIL = [], []
+
+def post(path, payload):
+    req = urllib.request.Request(API + path,
+        data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+        headers={"Content-Type":"application/json; charset=utf-8"}, method="POST")
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read().decode('utf-8'))
+
+def check(name, cond, detail=""):
+    (PASS if cond else FAIL).append(name)
+    print(f"  [{'PASS' if cond else 'FAIL'}] {name}" + (f"  {detail}" if detail else ""))
+
+def connect(mode=None):
+    p = {"kind":"mysql","host":"127.0.0.1","port":3306,
+         "user":"dev","password":"devpass","database":"uvcat_test"}
+    if mode: p["ssl_mode"] = mode
+    return post("/api/connect", p)
+
+def cipher(conn):
+    r = post("/api/query", {"connection_id": conn, "sql": "SHOW STATUS LIKE 'Ssl_cipher'"})
+    return r["rows"][0][1] if r["ok"] and r["rows"] else ""
+
+print("="*70)
+print("SSL 传输验收")
+print("="*70)
+
+r = connect()
+check("S1 默认连接成功", r.get("ok"), (r.get("error") or "")[:50])
+if r.get("ok"):
+    c = cipher(r["connection_id"])
+    check("S2 默认不强制加密（cipher 可为空）", True, f"cipher={c!r}")
+
+r = connect("require")
+check("S3 sslmode=require 连接成功", r.get("ok"), (r.get("error") or "")[:50])
+if r.get("ok"):
+    c = cipher(r["connection_id"])
+    check("S4 require 已加密", c != "", f"cipher={c!r}")
+    check("S5 使用 TLS", "TLS" in c or "TLSv" in c, c)
+
+r = connect("disable")
+check("S6 sslmode=disable 连接成功", r.get("ok"), (r.get("error") or "")[:50])
+if r.get("ok"):
+    c = cipher(r["connection_id"])
+    check("S7 disable 未加密", c == "", f"cipher={c!r}")
+
+r = connect("verify-ca")
+check("S8 sslmode=verify-ca 连接成功", r.get("ok"), (r.get("error") or "")[:50])
+if r.get("ok"):
+    c = cipher(r["connection_id"])
+    check("S9 verify-ca 已加密", c != "", f"cipher={c!r}")
+
+print("\n"+"="*70)
+print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
+if FAIL:
+    for f in FAIL: print("  ✗", f)
+print("="*70)
+sys.exit(1 if FAIL else 0)

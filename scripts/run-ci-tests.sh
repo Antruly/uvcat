@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# CI 子集：只跑不依赖 SQL Server / Oracle / ODBC 驱动的套件。
+# 本地全量用 ./scripts/run-all-tests.sh；这里刻意列白名单，
+# 新增套件要显式加进来（缺容器的套件在 CI 上会被跳过，跳过不是通过）。
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+export MARIADB_PLUGIN_DIR="${MARIADB_PLUGIN_DIR:-}"
+if [ -n "${UVCAT_LIB_PATH:-}" ]; then
+  export LD_LIBRARY_PATH="$UVCAT_LIB_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
+total_pass=0
+total_fail=0
+failed=()
+
+for s in \
+  scripts/verify_api.py \
+  scripts/verify_metadata.py \
+  scripts/verify_edit.py \
+  scripts/verify_backup.py \
+  scripts/verify_pg.py \
+  scripts/verify_sqlite.py \
+  scripts/verify_redis.py \
+  scripts/verify_sync.py \
+  scripts/verify_sync_cross.py \
+  scripts/verify_struct_full.py \
+  scripts/verify_extras.py ; do
+  [ -f "$s" ] || { echo "跳过（不存在）：$s"; continue; }
+  echo
+  echo "########## $s ##########"
+  out=$(python3 "$s" 2>&1)
+  echo "$out" | tail -4
+  p=$(echo "$out" | grep -oP 'PASS \K[0-9]+' | tail -1); p=${p:-0}
+  f=$(echo "$out" | grep -oP 'FAIL \K[0-9]+' | tail -1); f=${f:-0}
+  total_pass=$((total_pass + p)); total_fail=$((total_fail + f))
+  [ "$f" != "0" ] && failed+=("$s")
+done
+
+echo
+echo "=============================================="
+echo " CI 汇总: PASS $total_pass  FAIL $total_fail"
+if [ ${#failed[@]} -gt 0 ]; then echo " 失败套件: ${failed[*]}"; exit 1; fi
+echo " 全部通过"
+echo "=============================================="
