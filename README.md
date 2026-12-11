@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo/uvcat-logo.png" width="320" alt="uvcat">
+</p>
+
 # uvcat
 
 一个用 C++ 写的**本地多数据库管理服务**：HTTP JSON API + 可选的静态页面，对标 同类桌面工具的日常操作能力
@@ -32,7 +36,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | 数据编辑：改单元格 / 删行 / 插入行（主键定位、无主键拒绝） | ✅ |
 | 备份：自有格式、SQL 导出、`mysqldump`/`pg_dump`/`mongodump`、SQL Server `.bak` | ✅ |
 | 还原：自有格式（dry-run、冲突检测）、官方工具还原 | ✅ |
-| **参考实现 `.nb3`**：读、写、SHA1 校验（可在参考实现里实际还原） | ✅ |
+| **备份格式 `.uvb`**：写、读、SHA1 校验（协议兼容 `.nb3`，可被同类工具直接读取） | ✅ |
 | 导入：CSV / SQL（分批提交、坏行跳过并报行号） | ✅ |
 | 导出：CSV / JSON / SQL INSERT | ✅ |
 | 结构同步 / 数据同步 / 跨库传输（16 种后端组合） | ✅ |
@@ -80,6 +84,11 @@ curl -s -X POST http://127.0.0.1:8730/api/query \
   -d '{"connection_id":"c1","sql":"SELECT * FROM users WHERE id = ?","params":["1"]}'
 ```
 
+## 备份格式
+
+备份产物是 **`.uvb`** 文件（协议与 `.nb3` 兼容：同一种归档结构，可被同类工具直接读取），
+带 SHA1 校验；还原既支持本工具产出的 `.uvb`，也支持现成的 `.nb3`。
+
 ## 后端
 
 | 后端 | 接入方式 | 客户端库 |
@@ -105,7 +114,7 @@ OCI 后端在运行时 `dlopen` 本机的 `libclntsh`，没装时该后端返回
 - 编辑：`/api/edit/{locator,update_cell,delete_row,insert_row}`
 - 事务：`/api/tx/{begin,commit,rollback,autocommit,status}`
 - 导入导出：`/api/export`、`/api/import/{csv,sql}`
-- 备份还原：`/api/backup/{schema,dump_sql,native}`、`/api/backup/restore`、`/api/backup/nb3/*`
+- 备份还原：`/api/backup/{schema,dump_sql,native}`、`/api/backup/restore`、`/api/backup/uvb/*`
 - 同步：`/api/sync/{structure,data}`、`/api/transfer`
 - 对象与用户：`/api/create/:kind`、`/api/object/op`、`/api/user/alter`
 - 运维：`/api/schedule/*`、`/api/search`、`/api/health`
