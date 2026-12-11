@@ -31,10 +31,9 @@ jobs:
           cmake -S /tmp/libuvcpp -B /tmp/libuvcpp/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/opt/uvcpp \
-            -DUVCPP_ENABLE_DB=ON -DUVCPP_ENABLE_WEB=ON \
+            -DUVCPP_ENABLE_DB=ON -DUVCPP_BUILD_WEB=ON -DUVCPP_BUILD_WEBAPP=ON \
             -DUVCPP_ENABLE_DB_MYSQL=ON -DUVCPP_ENABLE_DB_PGSQL=ON \
-            -DUVCPP_ENABLE_DB_SQLITE=ON -DUVCPP_ENABLE_DB_ODBC=ON \
-            -DUVCPP_DB_ODBC=ON -DUVCPP_DB_RUNTIME_LOAD=ON
+            -DUVCPP_ENABLE_DB_SQLITE=ON
           cmake --build /tmp/libuvcpp/build -j"$(nproc)"
           sudo cmake --install /tmp/libuvcpp/build
 

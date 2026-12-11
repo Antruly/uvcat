@@ -54,7 +54,9 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 ```bash
 # 1) 先装 libuvcpp（或用官方 release），记下前缀
 git clone https://github.com/Antruly/libuvcpp.git
-cmake -S libuvcpp -B libuvcpp/build -DUVCPP_ENABLE_DB=ON -DUVCPP_ENABLE_WEB=ON \
+cmake -S libuvcpp -B libuvcpp/build \
+      -DUVCPP_ENABLE_DB=ON -DUVCPP_BUILD_WEB=ON -DUVCPP_BUILD_WEBAPP=ON \
+      -DUVCPP_ENABLE_DB_MYSQL=ON -DUVCPP_ENABLE_DB_PGSQL=ON -DUVCPP_ENABLE_DB_SQLITE=ON \
       -DCMAKE_INSTALL_PREFIX=$HOME/.local/opt/libuvcpp
 cmake --build libuvcpp/build -j && cmake --install libuvcpp/build
 
