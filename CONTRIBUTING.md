@@ -3,7 +3,7 @@
 ## 环境
 
 - CMake ≥ 3.20、C++20 编译器（g++ 12+ / clang 15+）
-- libuvcpp（DB + Web 模块）
+- libuvcpp（DB + Web 模块）+ nlohmann/json（`nlohmann-json3-dev`）
 - 测试要用的数据库：MySQL 8.x、PostgreSQL 14+、SQLite、Redis、MongoDB；
   可选 SQL Server 2022、Oracle 19c（ODBC 驱动 + Instant Client）
 
