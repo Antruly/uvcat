@@ -66,11 +66,8 @@ jobs:
 
       - name: 导入测试数据
         run: |
-          if [ -f data/uvcat_test.sql ]; then
-            sudo docker exec -i devdb-mysql mysql -uroot -proot < data/uvcat_test.sql
-          else
-            echo "没有 data/uvcat_test.sql，各套件自行建表"
-          fi
+          sudo docker exec -i devdb-mysql mysql -uroot -proot uvcat_test < tests/fixtures/schema_mysql.sql
+          sudo docker exec devdb-mysql mysql -uroot -proot -e "SELECT COUNT(*) FROM uvcat_test.users"
 
       - name: 启动 uvcat
         run: |
@@ -83,6 +80,7 @@ jobs:
       - name: 跑 CI 套件
         run: |
           export UVCAT_LIB_PATH=/opt/uvcpp/lib
+          export MARIADB_PLUGIN_DIR=/usr/lib/x86_64-linux-gnu/libmariadb3/plugin
           ./scripts/run-ci-tests.sh
 
       - name: 失败时贴服务日志

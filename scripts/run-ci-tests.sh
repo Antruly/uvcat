@@ -29,12 +29,18 @@ for s in \
   [ -f "$s" ] || { echo "跳过（不存在）：$s"; continue; }
   echo
   echo "########## $s ##########"
-  out=$(python3 "$s" 2>&1)
-  echo "$out" | tail -4
+  out=$(python3 "$s" 2>&1); rc=$?
+  echo "$out" | tail -6
   p=$(echo "$out" | grep -oP 'PASS \K[0-9]+' | tail -1); p=${p:-0}
   f=$(echo "$out" | grep -oP 'FAIL \K[0-9]+' | tail -1); f=${f:-0}
+  # 崩溃/连接不上必须算失败：退出码非 0，或者一条用例都没跑出来（0/0）
+  if [ "$rc" != "0" ] || [ "$p" -eq 0 ]; then
+    echo "  [SUITE FAIL] $s：退出码 $rc，PASS $p"
+    f=$((f + 1))
+    [ "${f:-0}" = "0" ] && f=1
+  fi
   total_pass=$((total_pass + p)); total_fail=$((total_fail + f))
-  [ "$f" != "0" ] && failed+=("$s")
+  if [ "$f" != "0" ]; then failed+=("$s"); fi
 done
 
 echo
