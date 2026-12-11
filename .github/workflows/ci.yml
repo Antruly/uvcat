@@ -37,7 +37,11 @@ jobs:
             -DCMAKE_INSTALL_PREFIX=/opt/uvcpp \
             -DUVCPP_ENABLE_DB=ON -DUVCPP_BUILD_WEB=ON -DUVCPP_BUILD_WEBAPP=ON \
             -DUVCPP_ENABLE_DB_MYSQL=ON -DUVCPP_ENABLE_DB_PGSQL=ON \
-            -DUVCPP_ENABLE_DB_SQLITE=ON
+            -DUVCPP_ENABLE_DB_SQLITE=ON \
+            -DUVCPP_DB_MYSQL_INCLUDE_DIR=/usr/include/mariadb \
+            -DUVCPP_DB_MYSQL_LIBRARY=/usr/lib/x86_64-linux-gnu/libmariadb.so \
+            -DUVCPP_DB_PGSQL_INCLUDE_DIR=/usr/include/postgresql \
+            -DUVCPP_DB_PGSQL_LIBRARY=/usr/lib/x86_64-linux-gnu/libpq.so
           cmake --build /tmp/libuvcpp/build -j"$(nproc)"
           sudo cmake --install /tmp/libuvcpp/build
 
