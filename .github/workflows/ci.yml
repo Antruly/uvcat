@@ -175,6 +175,39 @@ jobs:
           echo
           ls -l /tmp/sample.uvb || true
 
+      - name: 诊断（口令泄露 / ssl disable / tablespaces）
+        if: always()
+        run: |
+          set -x
+          API=http://127.0.0.1:8730
+          CID=$(curl -s -X POST $API/api/connect -H 'Content-Type: application/json' \
+            -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"uvcat_test"}' \
+            | python3 -c 'import json,sys;print(json.load(sys.stdin).get("connection_id",""))')
+          echo "cid=$CID"
+          echo "--- users 原始响应（找口令）"
+          curl -s "$API/api/meta/users?connection_id=$CID" > /tmp/u.json; head -c 600 /tmp/u.json; echo
+          grep -c devpass /tmp/u.json || true
+          echo "--- user_details 原始响应（找口令）"
+          curl -s "$API/api/meta/user_details?connection_id=$CID" > /tmp/d.json; head -c 600 /tmp/d.json; echo
+          grep -c devpass /tmp/d.json || true
+          echo "--- ssl: 普通连接与 disable 连接各自的 cipher"
+          C1=$(curl -s -X POST $API/api/connect -H 'Content-Type: application/json' \
+            -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"uvcat_test"}' \
+            | python3 -c 'import json,sys;print(json.load(sys.stdin).get("connection_id",""))')
+          C2=$(curl -s -X POST $API/api/connect -H 'Content-Type: application/json' \
+            -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"uvcat_test","ssl_mode":"disable"}' \
+            | python3 -c 'import json,sys;print(json.load(sys.stdin).get("connection_id",""))')
+          for c in "$C1" "$C2"; do
+            echo -n "conn=$c cipher="
+            curl -s -X POST $API/api/query -H 'Content-Type: application/json' \
+              -d "{\"connection_id\":\"$c\",\"sql\":\"SHOW STATUS LIKE 'Ssl_cipher'\"}" \
+              | head -c 200; echo
+          done
+          echo "--- tablespaces source 与原始视图"
+          curl -s "$API/api/meta/tablespaces?connection_id=$CID" | head -c 400; echo
+          sudo docker exec devdb-mysql mysql -uroot -proot -N \
+            -e "SELECT NAME FROM information_schema.INNODB_TABLESPACES LIMIT 5; SELECT COUNT(*) FROM information_schema.INNODB_TABLESPACES;"
+
       - name: 跑 CI 套件
         env:
           # verify_restore 用 root 建临时库；脚本默认口令是本机的，CI 的 root 口令是 root
