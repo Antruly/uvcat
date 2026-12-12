@@ -195,6 +195,17 @@ jobs:
           echo "--- user_details 原始响应（找口令）"
           curl -s "$API/api/meta/user_details?connection_id=$CID" > /tmp/d.json; head -c 600 /tmp/d.json; echo
           grep -c devpass /tmp/d.json || true
+          echo "--- PG 侧 users / user_details 原始响应（找口令）"
+          PID=$(curl -s -X POST $API/api/connect -H 'Content-Type: application/json' \
+            -d '{"kind":"postgres","host":"127.0.0.1","port":5432,"user":"dev","password":"jS99ax82k69OjzHK0N3xbN547GXhJYt","database":"uvcat_pg"}' \
+            | python3 -c 'import json,sys;print(json.load(sys.stdin).get("connection_id",""))')
+          echo "pg=$PID"
+          for ep in users user_details; do
+            curl -s "$API/api/meta/$ep?connection_id=$PID" > /tmp/pg_$ep.json
+            echo "== $ep"; head -c 500 /tmp/pg_$ep.json; echo
+            echo -n "devpass 命中: "; grep -c devpass /tmp/pg_$ep.json || true
+            echo -n "PG 口令命中: "; grep -c 'jS99ax82k69OjzHK0N3xbN547GXhJYt' /tmp/pg_$ep.json || true
+          done
           echo "--- ssl: 普通连接与 disable 连接各自的 cipher"
           C1=$(curl -s -X POST $API/api/connect -H 'Content-Type: application/json' \
             -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"uvcat_test"}' \
