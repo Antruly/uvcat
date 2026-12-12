@@ -248,7 +248,9 @@ try:
     check("3.1 out_dir 下出现备份文件", has_backup_files(OUT),
           str(sorted(files_state(OUT))[:5]))
     check("3.2 last_status=ok", task.get("last_status") == "ok",
-          mask(task.get("last_error", "")))
+          "status=%s err=%s task=%s" % (
+              task.get("last_status"), mask(task.get("last_error", "")),
+              json.dumps(task, ensure_ascii=False)[:260]))
     check("3.3 last_run 已填写", bool(task.get("last_run")),
           task.get("last_run", ""))
     first_run = task.get("last_run", "")

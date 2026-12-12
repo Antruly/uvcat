@@ -46,7 +46,22 @@ MSSQL = {"kind": "sqlserver", "host": "127.0.0.1", "port": 1433,
          "user": "sa", "password": "Uvcat!2026", "database": "uvcat_sqlsrv"}
 ORACLE = {"kind": "oracle", "host": "127.0.0.1", "port": 1521,
           "user": "system", "password": "OraclePwd123", "database": "ORCLPDB"}
-PASS, FAIL = [], []
+PASS, FAIL, SKIP = [], [], []
+
+def _reachable(host, port, timeout=1.5):
+    """后端在不在：连不上就把这一组用例标 SKIP，而不是判失败。
+
+    CI 里没有 SQL Server / Oracle 容器；判成 FAIL 会把「环境缺件」和
+    「代码坏了」混在一起，本机（两个容器都在）行为不变。
+    """
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 
 
 def _request(path, payload=None, method=None, timeout=120):
@@ -356,14 +371,21 @@ def run_odbc_suite(label, spec, create_sql, insert_sql, table,
     post("/api/disconnect", {"connection_id": other})
 
 
-run_odbc_suite("sqlserver", MSSQL,
-               "CREATE TABLE uv_tx_mssql (id INT PRIMARY KEY, v VARCHAR(20))",
-               "INSERT INTO uv_tx_mssql VALUES ({i}, '{v}')",
-               "uv_tx_mssql", ddl_rollback_visible=True)
-run_odbc_suite("oracle", ORACLE,
-               "CREATE TABLE uv_tx_oracle (id NUMBER PRIMARY KEY, v VARCHAR2(20))",
-               "INSERT INTO uv_tx_oracle VALUES ({i}, '{v}')",
-               "uv_tx_oracle", ddl_rollback_visible=False)
+if _reachable(MSSQL["host"], MSSQL["port"]):
+    run_odbc_suite("sqlserver", MSSQL,
+                   "CREATE TABLE uv_tx_mssql (id INT PRIMARY KEY, v VARCHAR(20))",
+                   "INSERT INTO uv_tx_mssql VALUES ({i}, '{v}')",
+                   "uv_tx_mssql", ddl_rollback_visible=True)
+else:
+    SKIP.append("sqlserver 事务：%s:%s 不可达" % (MSSQL["host"], MSSQL["port"]))
+
+if _reachable(ORACLE["host"], ORACLE["port"]):
+    run_odbc_suite("oracle", ORACLE,
+                   "CREATE TABLE uv_tx_oracle (id NUMBER PRIMARY KEY, v VARCHAR2(20))",
+                   "INSERT INTO uv_tx_oracle VALUES ({i}, '{v}')",
+                   "uv_tx_oracle", ddl_rollback_visible=False)
+else:
+    SKIP.append("oracle 事务：%s:%s 不可达" % (ORACLE["host"], ORACLE["port"]))
 
 # ---------------- 不支持事务的后端 ----------------
 print("\n[mongodb]")
@@ -540,7 +562,11 @@ def run_exit_rollback_case():
 run_exit_rollback_case()
 
 print("\n" + "=" * 66)
-print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
+if SKIP:
+    print("跳过项:")
+    for why in SKIP:
+        print(f"  - {why}")
+print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  SKIP {len(SKIP)}")
 if FAIL:
     for f in FAIL:
         print("  ✗", f)
