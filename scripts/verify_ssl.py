@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """SSL 传输验收：MySQL sslmode 各档位行为"""
-import json, sys, urllib.request
+import json
+import os, sys, urllib.request
 
 API = "http://127.0.0.1:8730"
 PASS, FAIL = [], []

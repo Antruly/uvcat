@@ -51,6 +51,12 @@ for s in \
   echo "########## $s ##########"
   out=$(python3 "$s" 2>&1); rc=$?
   echo "$out" | tail -25
+  # 只在套件红时把「每条判据 + 具体值」打出来：上面那 25 行常常只剩结论，
+  # 判据里的数字（共 N 项 / 前 5 / status=xxx）被切掉了，排查全靠猜。
+  if [ "${rc:-0}" -ne 0 ]; then
+    echo "--- 判据明细（失败项及其实际值）---"
+    echo "$out" | grep -aE '\[FAIL\]|✗' | head -40
+  fi
   p=$(echo "$out" | grep -oP 'PASS \K[0-9]+' | tail -1); p=${p:-0}
   f=$(echo "$out" | grep -oP 'FAIL \K[0-9]+' | tail -1); f=${f:-0}
   k=$(echo "$out" | grep -oP 'SKIP \K[0-9]+' | tail -1); k=${k:-0}

@@ -96,6 +96,15 @@ def check(name, cond, detail="", raw=None):
     return cond
 
 
+def _reachable(host, port, timeout=1.5):
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def skip(name, reason):
     SKIP.append(name)
     print(f"  [SKIP] {name}  {reason}")
@@ -318,8 +327,8 @@ def test_pg(avail):
 # ======================================================================
 def test_oracle(avail):
     print("\n[Oracle]")
-    if not avail.get("oracle"):
-        skip("oracle", "后端未编译或不可用")
+    if not avail.get("oracle") or not _reachable(ORACLE["host"], ORACLE["port"]):
+        skip("oracle", "后端不可用或 %s:%s 不可达" % (ORACLE["host"], ORACLE["port"]))
         return
     if not oracle_container_running():
         skip("oracle", "容器 uvcat-oracle19c 未运行")
@@ -411,8 +420,8 @@ def test_oracle(avail):
 # ======================================================================
 def test_mssql(avail):
     print("\n[SQL Server]")
-    if not avail.get("sqlserver"):
-        skip("sqlserver", "后端未编译或不可用")
+    if not avail.get("sqlserver") or not _reachable(MSSQL["host"], MSSQL["port"]):
+        skip("sqlserver", "后端不可用或 %s:%s 不可达" % (MSSQL["host"], MSSQL["port"]))
         return
     cid = connect(MSSQL)
     if not check("sqlserver 连接", cid is not None, str(cid)):
@@ -527,7 +536,7 @@ def main():
         for name in SKIP:
             print("  - " + name)
     else:
-        print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
+        print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  SKIP {len(SKIP)}")
     if FAIL:
         print("失败项：")
         for name in FAIL:

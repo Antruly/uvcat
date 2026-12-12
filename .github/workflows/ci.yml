@@ -84,6 +84,9 @@ jobs:
               -e "CREATE DATABASE IF NOT EXISTS \`$db\`; GRANT ALL ON \`$db\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
           done
           # verify_uvb 备份的是带存储过程/函数/触发器的库
+          # 导入带 DEFINER 的函数/触发器需要这个开关，否则语句被拒
+          sudo docker exec devdb-mysql mysql -uroot -proot \
+            -e "SET GLOBAL log_bin_trust_function_creators = 1"
           for f in mysql_nb3_routines mysql_nb3_complex mysql_nb3_encodings; do
             if [ -f tests/fixtures/$f.sql ]; then
               sudo docker exec -i devdb-mysql mysql -uroot -proot < tests/fixtures/$f.sql
@@ -92,6 +95,8 @@ jobs:
           # verify_ssl 的 verify-ca 要可信 CA：拿容器自签的那份
           sudo docker cp devdb-mysql:/var/lib/mysql/ca.pem /tmp/mysql-ca.pem || true
           ls -l /tmp/mysql-ca.pem || true
+          sudo docker exec devdb-mysql mysql -uroot -proot -N \
+            -e "SELECT ROUTINE_SCHEMA, COUNT(*) FROM information_schema.ROUTINES GROUP BY 1" || true
           for db in sync_src sync_dst xs_src sf_src sf_dst; do
             sudo docker exec -i devdb-mysql mysql -uroot -proot < "tests/fixtures/mysql_${db}.sql"
           done
