@@ -102,6 +102,18 @@ jobs:
             -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"uvcat_test"}'
           echo
 
+      - name: 诊断 PG 连接
+        if: always()
+        run: |
+          echo "--- 容器内直连"
+          sudo docker exec devdb-postgres psql -U dev -d uvcat_pg -c 'select current_database(), current_user' || true
+          echo "--- 经服务连接"
+          curl -s -X POST http://127.0.0.1:8730/api/connect -H 'Content-Type: application/json' \
+            -d '{"kind":"postgres","host":"127.0.0.1","port":5432,"user":"dev","password":"jS99ax82k69OjzHK0N3xbN547GXhJYt","database":"uvcat_pg"}'
+          echo
+          echo "--- 服务日志尾"
+          tail -20 /tmp/uvcat.log || true
+
       - name: 跑 CI 套件
         run: ./scripts/run-ci-tests.sh
 
