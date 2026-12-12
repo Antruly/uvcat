@@ -416,7 +416,7 @@ def run_max_body_case():
 
         r = bpost("/api/connect", dict(kind="mysql", **MYSQL))
         cid = r.get("connection_id")
-        if not check("B2 连上 MySQL", r.get("ok") is True, str(r.get("error", ""))[:120]):
+        if not check("B2 连上 MySQL", r.get("ok") is True, str(r)[:300]):
             return
         q2 = lambda sql: bpost("/api/query", {"connection_id": cid, "sql": sql})
         q2("DROP TABLE IF EXISTS uvcat_test.uv_import_maxbody")
