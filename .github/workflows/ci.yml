@@ -72,6 +72,13 @@ jobs:
             sleep 2
           done
 
+      - name: 建 PG 侧验收库
+        run: |
+          for db in uvcat_pg sync_src sync_dst sf_src sf_dst; do
+            sudo docker exec devdb-postgres psql -U dev -d uvcat_test \
+              -c "CREATE DATABASE $db" || true
+          done
+
       - name: 导入测试数据
         run: |
           sudo docker exec -i devdb-mysql mysql -uroot -proot uvcat_test < tests/fixtures/schema_mysql.sql
@@ -79,7 +86,7 @@ jobs:
 
       - name: 启动 uvcat
         run: |
-          ./build/uvcat --port 8730 --web-root web >/tmp/uvcat.log 2>&1 &
+          ./build/uvcat --port 8730 --web-root web --data-dir build/data >/tmp/uvcat.log 2>&1 &
           for i in $(seq 1 30); do
             curl -sf http://127.0.0.1:8730/api/health && break
             sleep 1

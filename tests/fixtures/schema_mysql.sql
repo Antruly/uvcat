@@ -54,3 +54,17 @@ INSERT INTO `users` (`id`, `name`, `email`, `age`, `balance`, `bio`, `avatar`, `
 
 
 SET FOREIGN_KEY_CHECKS=1;
+
+-- ---- 视图与分页用表（验收脚本依赖，本地导出时漏了）---------------------
+DROP TABLE IF EXISTS `uv_page_t`;
+CREATE TABLE `uv_page_t` (
+  `id` int NOT NULL,
+  `v` varchar(20) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+DROP VIEW IF EXISTS `v_active_users`;
+CREATE VIEW `v_active_users` AS
+  SELECT `id`, `name`, `email` FROM `users` WHERE `is_active` = 1;
+
+SET FOREIGN_KEY_CHECKS=1;
