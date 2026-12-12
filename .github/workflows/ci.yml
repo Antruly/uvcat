@@ -79,22 +79,28 @@ jobs:
           # dev 需要建库权限：恢复类套件会自己建临时库
           sudo docker exec devdb-mysql mysql -uroot -proot \
             -e "GRANT ALL ON *.* TO 'dev'@'%' WITH GRANT OPTION; FLUSH PRIVILEGES;"
-          for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst nb3_routines; do
+          for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst nb3_routines nb3_complex nb3_encodings; do
             sudo docker exec devdb-mysql mysql -uroot -proot \
               -e "CREATE DATABASE IF NOT EXISTS \`$db\`; GRANT ALL ON \`$db\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
           done
           # verify_uvb 备份的是带存储过程/函数/触发器的库
-          if [ -f tests/fixtures/mysql_nb3_routines.sql ]; then
-            sudo docker exec -i devdb-mysql mysql -uroot -proot < tests/fixtures/mysql_nb3_routines.sql
-          fi
+          for f in mysql_nb3_routines mysql_nb3_complex mysql_nb3_encodings; do
+            if [ -f tests/fixtures/$f.sql ]; then
+              sudo docker exec -i devdb-mysql mysql -uroot -proot < tests/fixtures/$f.sql
+            fi
+          done
+          # verify_ssl 的 verify-ca 要可信 CA：拿容器自签的那份
+          sudo docker cp devdb-mysql:/var/lib/mysql/ca.pem /tmp/mysql-ca.pem || true
+          ls -l /tmp/mysql-ca.pem || true
           for db in sync_src sync_dst xs_src sf_src sf_dst; do
             sudo docker exec -i devdb-mysql mysql -uroot -proot < "tests/fixtures/mysql_${db}.sql"
           done
           # PG：先建库（含 sync_pg），再灌内容
-          for db in uvcat_pg sync_pg sync_src sync_dst sf_src sf_dst; do
+          for db in uvcat_pg sync_pg sync_src sync_dst sf_src sf_dst nb3_pg; do
             sudo docker exec devdb-postgres psql -U dev -d uvcat_test -c "CREATE DATABASE $db" || true
           done
-          for db in sync_pg uvcat_pg; do
+          for db in sync_pg uvcat_pg nb3_pg; do
+            [ -f "tests/fixtures/pg_${db}.sql" ] || continue
             sudo docker exec -i devdb-postgres psql -U dev -d "$db" -q < "tests/fixtures/pg_${db}.sql"
           done
 
@@ -152,6 +158,7 @@ jobs:
         env:
           # verify_restore 用 root 建临时库；脚本默认口令是本机的，CI 的 root 口令是 root
           UVDB_MYSQL_ROOT_PASS: root
+          UV_MYSQL_SSL_CA: /tmp/mysql-ca.pem
         run: ./scripts/run-ci-tests.sh
 
       - name: 失败时贴服务日志
