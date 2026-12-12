@@ -14,11 +14,18 @@ OUT = str(ROOT / "data" / "test.uvb")
 LEGACY = str(ROOT / "tests" / "fixtures" / "compat" / "legacy_mysql.nb3")
 PASS, FAIL = [], []
 
+def _open(req, timeout=180):
+    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        return e
+
 def post(path, payload, timeout=120):
     req = urllib.request.Request(
         API + path, data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _open(req, timeout=timeout) as r:
         return json.loads(r.read())
 
 def check(name, cond, detail=""):

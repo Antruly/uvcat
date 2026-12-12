@@ -27,7 +27,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake g++ ninja-build pkg-config zlib1g-dev libuv1-dev \
-            libmariadb-dev libpq-dev libsqlite3-dev unixodbc-dev nlohmann-json3-dev
+            libmariadb-dev libpq-dev libsqlite3-dev unixodbc-dev nlohmann-json3-dev \
+            mariadb-client postgresql-client
 
       - name: 构建并安装 libuvcpp
         run: |
@@ -75,6 +76,9 @@ jobs:
       - name: 建验收库并导入 fixtures
         run: |
           # MySQL：套件要的库 + 授权 + 内容（本机导出，见 tests/fixtures/*.sql）
+          # dev 需要建库权限：恢复类套件会自己建临时库
+          sudo docker exec devdb-mysql mysql -uroot -proot \
+            -e "GRANT ALL ON *.* TO 'dev'@'%' WITH GRANT OPTION; FLUSH PRIVILEGES;"
           for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst; do
             sudo docker exec devdb-mysql mysql -uroot -proot \
               -e "CREATE DATABASE IF NOT EXISTS \`$db\`; GRANT ALL ON \`$db\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
@@ -124,6 +128,20 @@ jobs:
           echo
           echo "--- 服务日志尾"
           tail -20 /tmp/uvcat.log || true
+
+      - name: 准备 SSL 证书与 .uvb 样本
+        run: |
+          mkdir -p /tmp/uvcat-ssl && cd /tmp/uvcat-ssl
+          openssl req -x509 -newkey rsa:2048 -days 1 -nodes \
+            -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" \
+            -keyout server.key -out server.crt >/dev/null 2>&1
+          ls -l server.crt server.key
+          # 现造一个 .uvb 备份样本：verify_uvb / verify_restore 都要读它
+          curl -s -X POST http://127.0.0.1:8730/api/backup/uvb/write \
+            -H 'Content-Type: application/json' \
+            -d '{"connection_id":"c1","schema":"uvcat_test","output_path":"/tmp/sample.uvb"}'
+          echo
+          ls -l /tmp/sample.uvb || true
 
       - name: 跑 CI 套件
         run: ./scripts/run-ci-tests.sh
