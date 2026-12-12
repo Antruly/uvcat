@@ -12,7 +12,7 @@
 import gzip, json, os, subprocess, sys, tarfile, urllib.request
 
 API = "http://127.0.0.1:8730"
-MYP = 'DaVOb3GzWzVcoSGowiTpdXZXMS43UyW'
+MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
 PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
 OUT = "/tmp/uvb-multi"
 PASS, FAIL = [], []

@@ -76,10 +76,13 @@ jobs:
       - name: 建验收库并导入 fixtures
         run: |
           # MySQL：套件要的库 + 授权 + 内容（本机导出，见 tests/fixtures/*.sql）
-          # dev 需要建库权限：恢复类套件会自己建临时库
+          # dev 需要建库权限（恢复类套件自建临时库），但**也要有库级授权**：
+          # /api/meta/privileges 读的是 SCHEMA_PRIVILEGES / TABLE_PRIVILEGES，
+          # 只给全局 ALL 的话库级视图是空的，权限列表就报 0 条。
           sudo docker exec devdb-mysql mysql -uroot -proot \
-            -e "GRANT ALL ON *.* TO 'dev'@'%' WITH GRANT OPTION; FLUSH PRIVILEGES;"
-          for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst nb3_routines nb3_complex nb3_encodings; do
+            -e "GRANT ALL ON *.* TO 'dev'@'%' WITH GRANT OPTION; \
+                GRANT ALL ON \`uvcat_test\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
+          for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst nb3_routines nb3_complex nb3_encodings devdb; do
             sudo docker exec devdb-mysql mysql -uroot -proot \
               -e "CREATE DATABASE IF NOT EXISTS \`$db\`; GRANT ALL ON \`$db\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
           done
@@ -92,6 +95,10 @@ jobs:
               sudo docker exec -i devdb-mysql mysql -uroot -proot < tests/fixtures/$f.sql
             fi
           done
+          # 定时任务套件的备份对象库 / 表
+          sudo docker exec devdb-mysql mysql -uroot -proot -e "
+            CREATE TABLE IF NOT EXISTS \`devdb\`.sched_probe (id INT PRIMARY KEY, v VARCHAR(32));
+            INSERT IGNORE INTO \`devdb\`.sched_probe VALUES (1, 'ci');" || true
           # verify_ssl 的 verify-ca 要可信 CA：拿容器自签的那份
           sudo docker cp devdb-mysql:/var/lib/mysql/ca.pem /tmp/mysql-ca.pem || true
           ls -l /tmp/mysql-ca.pem || true

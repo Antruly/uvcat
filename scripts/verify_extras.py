@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """附加功能验收：执行计划 / 序列 / 权限 / GRANT / 字符集"""
-import json, os, sys, urllib.request
+import json
+import os, os, sys, urllib.request
 
 API = "http://127.0.0.1:8730"
-MYP = 'DaVOb3GzWzVcoSGowiTpdXZXMS43UyW'
+MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
 PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
 PASS, FAIL = [], []
 

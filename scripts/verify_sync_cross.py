@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """跨数据库同步验收：MySQL ↔ PostgreSQL / SQLite"""
-import json, sys, urllib.request, subprocess
+import json
+import os, sys, urllib.request, subprocess
 
 API = "http://127.0.0.1:8730"
 PASS, FAIL = [], []
 PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
-MYP = 'DaVOb3GzWzVcoSGowiTpdXZXMS43UyW'
+MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
 
 def _open(req, timeout=180):
     """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
