@@ -7,15 +7,26 @@ MYP = 'DaVOb3GzWzVcoSGowiTpdXZXMS43UyW'
 PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
 PASS, FAIL = [], []
 
+def _open(req, timeout=180):
+    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
+    try:
+        return _open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            body = "<无响应体>"
+        raise SystemExit("HTTP %s %s -> %s" % (e.code, req.full_url, body[:500]))
+
 def post(path, payload):
     req = urllib.request.Request(API + path,
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         headers={"Content-Type":"application/json; charset=utf-8"}, method="POST")
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with _open(req, timeout=120) as r:
         return json.loads(r.read().decode('utf-8'))
 
 def get(path):
-    with urllib.request.urlopen(API + path, timeout=120) as r:
+    with _open(API + path, timeout=120) as r:
         return json.loads(r.read().decode('utf-8'))
 
 def check(name, cond, detail=""):
