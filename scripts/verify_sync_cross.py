@@ -10,7 +10,7 @@ MYP = 'DaVOb3GzWzVcoSGowiTpdXZXMS43UyW'
 def _open(req, timeout=180):
     """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
     try:
-        return _open(req, timeout=timeout)
+        return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         try:
             body = e.read().decode("utf-8", "replace")
