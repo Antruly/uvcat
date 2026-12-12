@@ -36,7 +36,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | 本地服务，默认只监听 `127.0.0.1` | 不是带账号体系的 Web 应用 |
 | 一套统一的 JSON API，前端可任意替换 | 不绑定某个 UI 框架（自带页面只是参考实现） |
 | 同步/导入导出/备份的**引擎** | 不做云同步、不做团队协作、不做审计合规 |
-| 纯 C++（C++20），零 Python/Node 运行时依赖 | 不依赖 JVM |
+| 纯 C++**（C++11 标准，静态链接 libstdc++/libgcc）**，零 Python/Node 运行时依赖 | 不依赖 JVM |
 
 ## 特性
 
@@ -70,7 +70,23 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 
 ## 快速开始
 
-依赖：CMake ≥ 3.20、C++20 编译器、libuvcpp（DB + Web 模块）、zlib；各数据库的客户端库按需装。
+依赖：CMake ≥ 3.20、**支持 C++11 的编译器**（GCC 4.8+ / Clang 3.4+ / MSVC 2015+）、libuvcpp（DB + Web 模块）、zlib；各数据库的客户端库按需装。
+
+### 为什么是 C++11
+
+这是要装到老设备上用的数据库工具，标准压到 **C++11**（`CMAKE_CXX_STANDARD 11` + `CMAKE_CXX_EXTENSIONS OFF`，
+得到严格的 `-std=c++11`），并静态链接 `libstdc++` / `libgcc`，目标机不需要新版 C++ 运行时。
+
+写新代码时**不要**用：`std::filesystem`（用 `include/uvcat/fs_compat.h`）、`std::make_unique`（用 `uvcat::make_unique`）、
+`std::string_view` / `optional` / `variant`、结构化绑定、`if constexpr`、`inline` 变量、lambda 捕获初始化器；
+`std::string::data()` 在 C++11 里返回 `const char*`，写路径要 `&s[0]`。
+
+**glibc 才是老系统的真门槛**：本机（较新的发行版）编出来的产物依赖 `GLIBC_2.38`，装不到 CentOS 7 那代机器上。
+要出老系统包必须用老基线镜像构建，别把本机产物直接发出去：
+
+```bash
+python3 tests/tools/check_glibc_symbols.py build/uvcat   # 打印产物依赖的最高 GLIBC_x.y
+```
 
 ```bash
 # 1) 先装 libuvcpp（或用官方 release），记下前缀
