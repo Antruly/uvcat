@@ -79,10 +79,14 @@ jobs:
           # dev 需要建库权限：恢复类套件会自己建临时库
           sudo docker exec devdb-mysql mysql -uroot -proot \
             -e "GRANT ALL ON *.* TO 'dev'@'%' WITH GRANT OPTION; FLUSH PRIVILEGES;"
-          for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst; do
+          for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst nb3_routines; do
             sudo docker exec devdb-mysql mysql -uroot -proot \
               -e "CREATE DATABASE IF NOT EXISTS \`$db\`; GRANT ALL ON \`$db\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
           done
+          # verify_uvb 备份的是带存储过程/函数/触发器的库
+          if [ -f tests/fixtures/mysql_nb3_routines.sql ]; then
+            sudo docker exec -i devdb-mysql mysql -uroot -proot < tests/fixtures/mysql_nb3_routines.sql
+          fi
           for db in sync_src sync_dst xs_src sf_src sf_dst; do
             sudo docker exec -i devdb-mysql mysql -uroot -proot < "tests/fixtures/mysql_${db}.sql"
           done
@@ -134,6 +138,7 @@ jobs:
           mkdir -p /tmp/uvcat-ssl && cd /tmp/uvcat-ssl
           openssl req -x509 -newkey rsa:2048 -days 1 -nodes \
             -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" \
+            -addext "basicConstraints=critical,CA:TRUE" \
             -keyout server.key -out server.crt >/dev/null 2>&1
           ls -l server.crt server.key
           # 现造一个 .uvb 备份样本：verify_uvb / verify_restore 都要读它
@@ -144,6 +149,9 @@ jobs:
           ls -l /tmp/sample.uvb || true
 
       - name: 跑 CI 套件
+        env:
+          # verify_restore 用 root 建临时库；脚本默认口令是本机的，CI 的 root 口令是 root
+          UVDB_MYSQL_ROOT_PASS: root
         run: ./scripts/run-ci-tests.sh
 
       - name: 失败时贴服务日志
