@@ -25,7 +25,16 @@ import urllib.request
 
 API = "http://127.0.0.1:8730"
 ROWS = 1000
-PASS, FAIL = [], []
+PASS, FAIL, SKIP = [], [], []
+
+
+def _reachable(host, port, timeout=1.5):
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def post(path, payload):
@@ -180,8 +189,8 @@ def prepare_mssql():
 
 # ---------- 单个后端的完整验收 ----------
 
-def run_backend(label, connect_payload, prepare, sql_text, param_sql,
-                before_pages=None, before_connect=None):
+def _run_backend_impl(label, connect_payload, prepare, sql_text, param_sql,
+                      before_pages=None, before_connect=None):
     print(f"\n[{label}]")
     if before_connect:
         check(f"{label} 准备 schema", bool(before_connect()))
@@ -293,6 +302,20 @@ MSSQL = {"kind": "sqlserver", "host": "127.0.0.1", "port": 1433,
          "database": "uvcat_sqlsrv"}
 SQLITE = {"kind": "sqlite", "database": "/tmp/uvcat_paging_test.db"}
 
+def run_backend(label, connect_payload, prepare, sql_text, param_sql,
+                before_pages=None, before_connect=None):
+    """可达的后端照常跑；不可达的记 SKIP —— CI 里没有 Oracle/SQL Server
+    容器，判 FAIL 只会把「环境缺件」和「代码坏了」混在一起。"""
+    host = connect_payload.get("host", "127.0.0.1")
+    port = connect_payload.get("port", 0)
+    if port and not _reachable(host, port):
+        SKIP.append("%s：%s:%s 不可达" % (label, host, port))
+        print("  [SKIP] %s  %s:%s 不可达" % (label, host, port))
+        return
+    return _run_backend_impl(label, connect_payload, prepare, sql_text,
+                             param_sql, before_pages, before_connect)
+
+
 run_backend("MySQL", MYSQL, prepare_mysql,
             "SELECT id, v FROM uv_page_t ORDER BY id",
             "SELECT id, v FROM uv_page_t WHERE id > ? ORDER BY id")
@@ -339,7 +362,9 @@ sqlcmd("IF OBJECT_ID('uv_page_t') IS NOT NULL DROP TABLE uv_page_t")
 sqlplus("DROP USER UVPAGE CASCADE")
 
 print("\n" + "=" * 70)
-print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
+if SKIP:
+    for why in SKIP: print("  - " + why)
+print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  SKIP {len(SKIP)}")
 if FAIL:
     print("失败项:")
     for f in FAIL:
