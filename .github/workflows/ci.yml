@@ -114,6 +114,15 @@ jobs:
           sudo docker exec -i devdb-mysql mysql -uroot -proot uvcat_test < tests/fixtures/schema_mysql.sql
           sudo docker exec devdb-mysql mysql -uroot -proot -e "SELECT COUNT(*) FROM uvcat_test.users"
 
+      - name: 修 mariadb 插件目录
+        run: |
+          # 链接的 libmariadb 把 plugin 目录 bake 成了 third_party 的相对路径，
+          # 仓库不带二进制，所以这里指向系统的插件目录。
+          sudo mkdir -p third_party/mysql-client/lib/libmariadb3
+          sudo ln -sfn /usr/lib/x86_64-linux-gnu/libmariadb3/plugin \
+                       third_party/mysql-client/lib/libmariadb3/plugin
+          ls third_party/mysql-client/lib/libmariadb3/plugin | head -3
+
       - name: 启动 uvcat
         run: |
           ./build/uvcat --port 8730 --web-root web --data-dir build/data >/tmp/uvcat.log 2>&1 &
