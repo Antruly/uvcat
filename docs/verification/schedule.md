@@ -6,8 +6,9 @@
 
 ## 环境
 
-- 服务：`build/uvcat`，监听 `127.0.0.1:8730`，`--data-dir` 默认 `./data`
-  （相对 `build/` 即 `build/data`）
+- 服务：`build/uvcat`，监听 `127.0.0.1:8730`；默认数据目录是
+  `~/.local/share/uvcat`，验收时脚本与 `run-all-tests.sh` 都显式传
+  `--data-dir build/data`，断言的文件也在这个目录下
 - 数据库：容器 `devdb-mysql`，`127.0.0.1:3306`，`dev` / `<口令已打码>`，
   测试库 `devdb`
 - 脚本只用标准库 + `urllib`；重启服务沿用当前进程的环境变量，
@@ -16,7 +17,7 @@
 ## 命令
 
 ```sh
-cd /home/zwy/uvcat-workspace/uvcat
+# 在仓库根目录执行
 python3 scripts/verify_schedule.py
 ```
 

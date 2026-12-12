@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""官方格式备份 / 还原验收（mysqldump / pg_dump / mongodump / SQL Server .bak）"""
+"""官方格式备份 / 还原验收（mysqldump / pg_dump / mongodump / SQL Server .bak）
+
+依赖 devdb-mysql、devdb-postgres、uvcat-mongo 三个容器；缺任何一个都打
+SKIP、退出码 0，不计入 PASS。
+"""
 import json, os, subprocess, sys, urllib.request
 
 API = "http://127.0.0.1:8730"
 MYP = 'DaVOb3GzWzVcoSGowiTpdXZXMS43UyW'
 PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
 OUT = "/tmp/native-bak-test"
+CONTAINERS = ["devdb-mysql", "devdb-postgres", "uvcat-mongo"]
 PASS, FAIL = [], []
 
 def post(path, payload):
@@ -27,9 +32,66 @@ def conn(kind, db, port, user, pw):
 def sh(cmd, inp=None):
     return subprocess.run(cmd, input=inp, text=True, capture_output=True)
 
+def one_line(text, limit=240):
+    """把多行报错压成一行，便于汇总行/日志阅读。"""
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+def skip(reason):
+    """能力不足（容器不在 / 连不上）：打印 SKIP，退出码 0，不计入 PASS。"""
+    print(f"SKIP {reason}")
+    print("PASS 0  FAIL 0  SKIP 1")
+    sys.exit(0)
+
+def probe_container(name):
+    """容器不存在或未运行时返回 SKIP 原因（含探测命令与原始报错）。"""
+    cmd = ["docker", "inspect", "-f", "{{.State.Running}}", name]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return (f"容器 {name} 不在（无法探测）；探测：{' '.join(cmd)}；"
+                f"报错：{one_line(e)}")
+    if r.returncode == 0 and r.stdout.strip() == "true":
+        return None
+    raw = one_line((r.stderr or r.stdout).strip() or "状态不是 Running")
+    if "No such object" in raw or "No such container" in raw:
+        return f"容器 {name} 不在；探测：{' '.join(cmd)}；报错：{raw}"
+    return f"容器 {name} 不在（未运行）；探测：{' '.join(cmd)}；报错：{raw}"
+
+def probe_services():
+    """容器在跑不代表库可登录：探一次 MySQL / PostgreSQL / MongoDB。"""
+    checks = [
+        ("MySQL", ["docker", "exec", "devdb-mysql", "mysql", "-uroot",
+                   f"-p{MYP}", "-N", "-e", "SELECT 1"]),
+        ("PostgreSQL", ["docker", "exec", "-e", f"PGPASSWORD={PGP}",
+                        "devdb-postgres", "psql", "-U", "dev", "-d", "devdb",
+                        "-t", "-A", "-c", "SELECT 1"]),
+        ("MongoDB", ["docker", "exec", "uvcat-mongo", "mongosh", "--quiet",
+                     "--eval", "db.runCommand({ping:1}).ok"]),
+    ]
+    for label, cmd in checks:
+        r = sh(cmd)
+        if r.returncode == 0:
+            continue
+        raw = one_line((r.stderr or r.stdout).strip() or f"退出码 {r.returncode}")
+        return (f"{label} 连不上（容器在跑，登录/探测失败）；"
+                f"探测：{one_line(' '.join(cmd), 160)}；报错：{raw}")
+    return None
+
 print("="*70)
 print("官方格式备份 / 还原验收")
 print("="*70)
+
+# 能力探测：本机缺容器 / 服务连不上时这不是代码坏了，
+# 打 SKIP、退出码 0，不计入 PASS。
+for _name in CONTAINERS:
+    _reason = probe_container(_name)
+    if _reason:
+        skip(_reason)
+_reason = probe_services()
+if _reason:
+    skip(_reason)
+
 os.makedirs(OUT, exist_ok=True)
 for f in os.listdir(OUT):
     os.remove(os.path.join(OUT, f))
@@ -109,7 +171,7 @@ except urllib.error.HTTPError as e:
     check("X1 无效连接被拒", e.code == 400 and "unknown connection" in body, f"HTTP {e.code}")
 
 print("\n"+"="*70)
-print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
+print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  SKIP 0")
 if FAIL:
     for f in FAIL: print("  ✗", f)
 print("="*70)

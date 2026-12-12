@@ -265,7 +265,8 @@ class OdbcSession final : public DbSession {
   DbCapability capabilities() const override {
     return DbCapability::Sql | DbCapability::Schemas | DbCapability::Tables |
            DbCapability::Columns | DbCapability::Indexes |
-           DbCapability::Views | DbCapability::Transactions;
+           DbCapability::Views | DbCapability::Transactions |
+           DbCapability::Tablespaces | DbCapability::Partitions;
   }
  private:
   /// ODBC 的事务动作交给 `uvcpp_db_client::begin/commit/rollback`：Oracle 没有

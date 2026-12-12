@@ -90,6 +90,7 @@ class MysqlSession final : public DbSession {
  public:
   bool open(const ConnectionSpec& spec) override {
     db_name_ = spec.database;
+    cancel_spec_ = spec;
     if (spec.kind != DbKind::MySQL && spec.kind != DbKind::MariaDB) {
       error_ = "MysqlSession handles mysql/mariadb";
       return false;
@@ -271,6 +272,38 @@ class MysqlSession final : public DbSession {
 
   uint64_t server_session_id() override { return session_id_; }
 
+  bool supports_cancel() const override { return true; }
+
+  /// 用独立连接执行 `KILL QUERY <CONNECTION_ID()>`。取消只中断当前语句，
+  /// 本连接（`client_`）不动，随后的查询照常可用。
+  bool cancel_running_query(std::string* err,
+                            std::string* sql_used = nullptr) override {
+    const std::string sql = "KILL QUERY " + std::to_string(session_id_);
+    if (sql_used) *sql_used = sql;
+    if (session_id_ == 0) {
+      if (err) *err = "会话没有服务器侧 id";
+      return false;
+    }
+    uvcpp::uvcpp_db_client canceler;
+    ConnectionSpec cs = cancel_spec_;
+    const std::string dsn = cs.to_dsn();
+    auto st = canceler.open(dsn);
+    if (!is_ok_status(st)) {
+      if (err) *err = canceler.last_error().empty() ? "取消连接建立失败"
+                                                    : canceler.last_error();
+      return false;
+    }
+    auto rst = canceler.execute(sql, nullptr);
+    if (!is_ok_status(rst)) {
+      if (err) *err = canceler.last_error().empty() ? "KILL QUERY 失败"
+                                                    : canceler.last_error();
+      canceler.close();
+      return false;
+    }
+    canceler.close();
+    return true;
+  }
+
   bool insert_and_get_id(const std::string& sql,
                          const std::vector<std::string>& params,
                          std::string* id, std::string* err) override {
@@ -308,7 +341,9 @@ class MysqlSession final : public DbSession {
            DbCapability::Columns | DbCapability::Indexes |
            DbCapability::ForeignKeys | DbCapability::Triggers |
            DbCapability::Views | DbCapability::Routines |
-           DbCapability::Ddl | DbCapability::Transactions;
+           DbCapability::Ddl | DbCapability::Transactions |
+           DbCapability::Cancellable | DbCapability::Tablespaces |
+           DbCapability::Partitions;
   }
 
  private:
@@ -353,6 +388,7 @@ class MysqlSession final : public DbSession {
   TxControl tx_;
   bool open_ = false;
   uint64_t session_id_ = 0;
+  ConnectionSpec cancel_spec_;  ///< 取消时用独立连接，需要原连接参数
   std::string db_name_;
   std::string error_;
 };

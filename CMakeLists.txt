@@ -43,12 +43,17 @@ add_library(uvcat_core STATIC
   src/db/paging.cpp
   src/db/import.cpp
   src/db/connection_store.cpp
+  src/db/query_history.cpp
+  src/db/timeout.cpp
+  src/db/ssh_tunnel.cpp
   src/schedule.cpp
   src/server.cpp
 )
 target_include_directories(uvcat_core PUBLIC include PRIVATE ${UVCPP_PC_INCLUDE_DIRS})
 target_link_libraries(uvcat_core PUBLIC ${UVCPP_PC_LDFLAGS} ZLIB::ZLIB)
 target_compile_options(uvcat_core PRIVATE ${UVCPP_PC_CFLAGS_OTHER} -Wall -Wextra)
+# 官方工具备份（mysqldump 等）需要能找到仓库自带的 MySQL 客户端库
+target_compile_definitions(uvcat_core PRIVATE UVCAT_REPO_ROOT="${CMAKE_SOURCE_DIR}")
 
 add_executable(uvcat src/main.cpp)
 target_link_libraries(uvcat PRIVATE uvcat_core)

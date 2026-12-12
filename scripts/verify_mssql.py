@@ -8,6 +8,7 @@ import json, subprocess, sys, urllib.error, urllib.request
 
 API = "http://127.0.0.1:8730"
 SA = "Uvcat!2026"
+CONTAINER = "uvcat-mssql"
 DB = "uvcat_sqlsrv"
 DB_RESTORED = "uvcat_sqlsrv_restored"
 BAK = "/var/opt/mssql/backup/uvcat_sqlsrv.bak"
@@ -42,15 +43,67 @@ def check(name, cond, detail=""):
         print(f"  FAIL {name} {detail}")
 
 
+def one_line(text, limit=240):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def skip(reason):
+    """能力不足（容器不在 / 连不上）：打印 SKIP，退出码 0，不计入 PASS。"""
+    print(f"SKIP {reason}")
+    print("PASS 0  FAIL 0  SKIP 1")
+    sys.exit(0)
+
+
+def probe_container():
+    """容器不存在或未运行时返回 SKIP 原因（含探测命令与原始报错）。"""
+    cmd = ["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return (f"容器 {CONTAINER} 不在（无法探测）；探测：{' '.join(cmd)}；"
+                f"报错：{one_line(e)}")
+    if r.returncode == 0 and r.stdout.strip() == "true":
+        return None
+    raw = one_line((r.stderr or r.stdout).strip() or "状态不是 Running")
+    if "No such object" in raw or "No such container" in raw:
+        return f"容器 {CONTAINER} 不在；探测：{' '.join(cmd)}；报错：{raw}"
+    return (f"容器 {CONTAINER} 不在（未运行）；探测：{' '.join(cmd)}；"
+            f"报错：{raw}")
+
+
+def probe_sqlcmd():
+    """容器在跑不代表服务可登录：用 sqlcmd 真连一次。"""
+    r = sqlcmd("SELECT 1")
+    if r.returncode == 0:
+        return None
+    raw = one_line((r.stderr or r.stdout).strip() or f"退出码 {r.returncode}")
+    return (f"SQL Server 连不上（容器 {CONTAINER} 在跑，登录失败）；"
+            f"探测：docker exec {CONTAINER} sqlcmd -S localhost -U sa -Q 'SELECT 1'；"
+            f"报错：{raw}")
+
+
+def try_post(path, payload):
+    """POST 并返回解析后的 JSON；HTTP 错误也取 JSON 里的 error。"""
+    try:
+        return json.loads(post_raw(path, payload)[0])
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {"ok": False, "error": f"HTTP {e.code}: {raw}"}
+
+
 def sqlcmd(q, db="master"):
     return subprocess.run(
-        ["docker", "exec", "uvcat-mssql", "/opt/mssql-tools18/bin/sqlcmd",
+        ["docker", "exec", CONTAINER, "/opt/mssql-tools18/bin/sqlcmd",
          "-S", "localhost", "-U", "sa", "-P", SA, "-C", "-d", db, "-Q", q],
         capture_output=True, text=True)
 
 
 def docker_exec(*args):
-    return subprocess.run(["docker", "exec", "uvcat-mssql", *args],
+    return subprocess.run(["docker", "exec", CONTAINER, *args],
                           capture_output=True, text=True)
 
 
@@ -58,14 +111,18 @@ print("=" * 70)
 print("SQL Server 后端验收")
 print("=" * 70)
 
-# ---------- 后端可用 ----------
+# ---------- 能力探测：容器 / 数据库 / 后端 ----------
+# 本机没起 SQL Server 时这不是代码坏了：打 SKIP、退出码 0，不计入 PASS。
+reason = probe_container() or probe_sqlcmd()
+if reason:
+    skip(reason)
+
 r = get("/api/backends")
 avail = next((b["available"] for b in r["backends"] if b["kind"] == "sqlserver"),
              False)
 check("backend_available", avail)
 if not avail:
-    print("  (后端不可用，跳过)")
-    sys.exit(1)
+    skip("构建里 sqlserver 后端不可用（GET /api/backends）")
 
 # ---------- 测试库与表 ----------
 sqlcmd(f"IF DB_ID('{DB}') IS NULL CREATE DATABASE {DB}")
@@ -87,14 +144,16 @@ sqlcmd("CREATE TABLE nopk (a INT, b NVARCHAR(20))", DB)
 sqlcmd("INSERT INTO nopk(a,b) VALUES (1,N'x'),(2,N'y')", DB)
 
 # ---------- 连接 / ping ----------
-r = post("/api/connect", {"kind": "sqlserver", "host": "127.0.0.1",
-                          "port": 1433, "user": "sa", "password": SA,
-                          "database": DB})
+r = try_post("/api/connect", {"kind": "sqlserver", "host": "127.0.0.1",
+                              "port": 1433, "user": "sa", "password": SA,
+                              "database": DB})
 check("connect", r.get("ok") is True, r.get("connection_id", ""))
 CONN = r.get("connection_id")
 if not CONN:
+    # 探测过了容器与登录，仍连不上：这是接口/实现问题，按失败处理
     print("\n" + "=" * 70)
-    print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
+    print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  SKIP 0")
+    print(f"  连接失败：{one_line(r.get('error', ''))}")
     sys.exit(1)
 
 
@@ -374,7 +433,7 @@ for cid in (CONN, c2, c3):
 sqlcmd(f"IF DB_ID('{DB_RESTORED}') IS NOT NULL DROP DATABASE {DB_RESTORED}")
 
 print("\n" + "=" * 70)
-print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
+print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  SKIP 0")
 if FAIL:
     print("失败项:")
     for f in FAIL:

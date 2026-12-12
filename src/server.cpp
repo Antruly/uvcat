@@ -1,5 +1,5 @@
 /**
- * UvdbServer 实现 —— 路由 + 异步 DB 调度 + 静态资源
+ * UvcatServer 实现 —— 路由 + 异步 DB 调度 + 静态资源
  */
 #include "uvcat/server.h"
 #include "uvcat/db/session.h"
@@ -17,6 +17,9 @@
 #include "uvcat/db/paging.h"
 #include "uvcat/db/connection_store.h"
 #include "uvcat/db/import.h"
+#include "uvcat/db/query_history.h"
+#include "uvcat/db/timeout.h"
+#include "uvcat/db/ssh_tunnel.h"
 #include "schedule.h"
 
 #include <webapp/uvcpp_web_app.h>
@@ -114,9 +117,30 @@ std::string sanitize_error(const std::string& s) {
   return out;
 }
 
-std::string result_to_json(const ResultSet& rs) {
+/// 记录一条用户发起的查询。`/api/query`、`/api/query/page` 与 SQL 导入
+/// 共用；内部元数据查询不经过这里，历史不会被刷满。
+void record_history(QueryHistory& hist, const std::string& conn_id,
+                    const std::string& conn_name, const std::string& sql,
+                    const ResultSet& rs, const char* source) {
+  QueryHistoryEntry e;
+  e.ts = QueryHistory::now_iso8601_ms();
+  e.connection_id = conn_id;
+  e.connection_name = conn_name;
+  e.sql = sql;
+  e.elapsed_ms = rs.elapsed_ms;
+  e.ok = rs.ok;
+  if (!rs.ok) e.error = sanitize_error(rs.error);
+  e.rows = rs.rows.size();
+  e.source = source;
+  hist.record(std::move(e));
+}
+
+std::string result_to_json(const ResultSet& rs, const char* code = nullptr) {
   std::ostringstream o;
   o << "{\"ok\":" << (rs.ok ? "true" : "false");
+  if (code && *code) {
+    o << ",\"code\":\"" << json_escape(code) << "\"";
+  }
   if (!rs.ok) {
     o << ",\"error\":\"" << json_escape(sanitize_error(rs.error)) << "\"";
   }
@@ -150,22 +174,73 @@ class SessionRegistry {
     DbKind kind;
     ConnectionSpec spec;
     std::string saved_name;  ///< 非空 = 由 /api/connections/open 建，记录名字
+    /// 非空 = 这条会话走 SSH 隧道；析构/断开时随会话一起关闭。
+    /// `spec` 里保存的是原始 host/port（跳板机视角），不是隧道本地端口，
+    /// 这样备份 / 同步等按 spec 工作的路由看到的仍是用户填的地址。
+    std::shared_ptr<SshTunnel> tunnel;
+    /// 连接断开或 ssh 进程退出后，下一次查询直接回这条错误，不再打到
+    /// 一个已经关掉的本地端口上（否则驱动会挂到它自己的超时）。
+    std::string tunnel_error;
   };
 
+  /// 连接失败时抛出 `std::runtime_error`，消息是可直接回给用户的中文文本。
+  /// `timeout_ms` 由调用方决定（请求里的 `connect_timeout_ms` 优先，否则用
+  /// `--connect-timeout`）；0 = 不限。
+  ///
+  /// 走隧道时：先校验参数 → 建隧道 → 用 `127.0.0.1:<本地端口>` 连数据库。
+  /// 隧道失败抛 `kSshErrorPrefix` 开头的错误；数据库失败时也会关掉隧道，
+  /// 不留下没人用的 ssh 进程。
   std::string create(const ConnectionSpec& spec,
-                     const std::string& saved_name = std::string()) {
+                     const std::string& saved_name = std::string(),
+                     int timeout_ms = 10000) {
+    if (spec.has_ssh()) {
+      std::string verr;
+      if (!validate_ssh_spec(spec, &verr)) {
+        throw std::runtime_error(std::string(kSshErrorPrefix) + "：" + verr);
+      }
+    }
+
+    std::shared_ptr<SshTunnel> tunnel;
+    ConnectionSpec effective = spec;
+    if (spec.has_ssh()) {
+      std::string terr;
+      tunnel = SshTunnel::open(spec, &terr);
+      if (!tunnel) {
+        if (terr.rfind(kSshErrorPrefix, 0) == 0) {
+          throw std::runtime_error(terr);
+        }
+        throw std::runtime_error(
+            std::string(kSshErrorPrefix) +
+            "：无法免交互登录（只支持免密钥登录，请配置免密钥登录）；原始报错：" +
+            (terr.empty() ? "无输出" : terr));
+      }
+      effective.host = "127.0.0.1";
+      effective.port = tunnel->local_port();
+    }
+
     auto sess = make_session(spec.kind);
     if (!sess) {
+      if (tunnel) tunnel->close();
       throw std::runtime_error("backend not available: " +
                                std::string(to_string(spec.kind)));
     }
-    if (!sess->open(spec)) {
-      throw std::runtime_error(sess->last_error().empty()
-                               ? "connection failed" : sess->last_error());
+    OpenSessionResult r =
+        open_session_with_timeout(std::move(sess), effective, timeout_ms);
+    if (!r.ok) {
+      if (tunnel) {
+        std::string tail = tunnel->stderr_tail(500);
+        tunnel->close();
+        if (!tail.empty()) {
+          // ssh 自己的报错比驱动的「连接被拒绝」有用，放在前面。
+          throw std::runtime_error(r.error + "（隧道 stderr：" + tail + "）");
+        }
+      }
+      throw std::runtime_error(r.error);
     }
     std::string id = "c" + std::to_string(++next_id_);
     std::lock_guard<std::mutex> lk(mu_);
-    map_[id] = Entry{std::move(sess), spec.kind, spec, saved_name};
+    map_[id] = Entry{std::move(r.session), spec.kind, spec, saved_name,
+                     std::move(tunnel), std::string()};
     return id;
   }
 
@@ -175,10 +250,52 @@ class SessionRegistry {
     return it == map_.end() ? nullptr : it->second.session.get();
   }
 
+  bool has(const std::string& id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return map_.find(id) != map_.end();
+  }
+
+  /// 隧道已失效时返回 true 并写 `*err`；无隧道 / 隧道已退出时返回 false。
+  bool tunnel_broken(const std::string& id, std::string* err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = map_.find(id);
+    if (it == map_.end() || !it->second.tunnel) return false;
+    if (!it->second.tunnel_error.empty()) {
+      if (err) *err = it->second.tunnel_error;
+      return true;
+    }
+    if (!it->second.tunnel->exited()) return false;
+    const std::string tail = it->second.tunnel->stderr_tail(300);
+    it->second.tunnel_error =
+        "SSH 隧道已断开（ssh 进程退出），当前连接不可用，请重新连接";
+    if (!tail.empty()) it->second.tunnel_error += "；stderr：" + tail;
+    it->second.session->close();
+    if (err) *err = it->second.tunnel_error;
+    return true;
+  }
+
+  /// 隧道信息（/api/connect 回包用）。无隧道时 `valid()` 为 false。
+  SshTunnelInfo tunnel_info(const std::string& id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = map_.find(id);
+    if (it == map_.end() || !it->second.tunnel) return SshTunnelInfo{};
+    SshTunnelInfo info;
+    info.local_port = it->second.tunnel->local_port();
+    info.ssh_pid = it->second.tunnel->pid();
+    return info;
+  }
+
   ConnectionSpec spec_of(const std::string& id) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = map_.find(id);
     return it == map_.end() ? ConnectionSpec{} : it->second.spec;
+  }
+
+  /// 会话名（/api/connections/open 建立的连接）：临时连接返回空串。
+  std::string saved_name_of(const std::string& id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = map_.find(id);
+    return it == map_.end() ? std::string() : it->second.saved_name;
   }
 
   DbKind kind_of(const std::string& id) {
@@ -188,36 +305,56 @@ class SessionRegistry {
   }
 
   bool drop(const std::string& id) {
-    std::lock_guard<std::mutex> lk(mu_);
-    auto it = map_.find(id);
-    if (it == map_.end()) return false;
-    it->second.session->close();
-    map_.erase(it);
+    // 隧道关闭要等子进程收尾（SIGTERM → 3s → SIGKILL），不能攥着注册表锁做：
+    // 那段时间里所有查询路由都会被堵住。
+    std::shared_ptr<SshTunnel> tunnel;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = map_.find(id);
+      if (it == map_.end()) return false;
+      it->second.session->close();
+      tunnel = std::move(it->second.tunnel);
+      map_.erase(it);
+    }
+    if (tunnel) tunnel->close();
     return true;
   }
 
   /// 断开所有由已保存连接 `name` 建立的会话；返回断开的个数。
-  /// 同名连接可能被 open 多次，所以是复数。在锁外调用 close() 会拉长
-  /// 临界区，这里保持与其他方法一致的「锁内 close」。
+  /// 同名连接可能被 open 多次，所以是复数。关闭隧道（可能等 3 秒）放到锁外。
   size_t drop_by_name(const std::string& name) {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::shared_ptr<SshTunnel>> tunnels;
     size_t n = 0;
-    for (auto it = map_.begin(); it != map_.end();) {
-      if (it->second.saved_name != name) { ++it; continue; }
-      it->second.session->close();
-      it = map_.erase(it);
-      ++n;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (auto it = map_.begin(); it != map_.end();) {
+        if (it->second.saved_name != name) { ++it; continue; }
+        it->second.session->close();
+        if (it->second.tunnel) tunnels.push_back(std::move(it->second.tunnel));
+        it = map_.erase(it);
+        ++n;
+      }
     }
+    for (auto& t : tunnels) t->close();
     return n;
   }
 
   /// 服务停止时关闭全部会话。`DbSession::~DbSession` 不会自动 `close()`，
   /// 若还有未提交事务，`close()` 里的「先回滚再断开 + 记日志」就会漏掉 ——
   /// 进程退出后数据库虽然也会回滚，但那没有可查的日志。这里显式收尾。
+  /// 走隧道的会话在这里一并回收 ssh 子进程（`uv_walk` 做不到 —— 这些进程
+  /// 不是 libuv 句柄，注册表就是它们的回收表）。
   void close_all() {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (auto& kv : map_) kv.second.session->close();
-    map_.clear();
+    std::vector<std::shared_ptr<SshTunnel>> tunnels;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (auto& kv : map_) {
+        kv.second.session->close();
+        if (kv.second.tunnel) tunnels.push_back(std::move(kv.second.tunnel));
+      }
+      map_.clear();
+    }
+    for (auto& t : tunnels) t->close();
   }
 
  private:
@@ -503,7 +640,7 @@ std::vector<InsertValue> json_get_values(const std::string& body,
 
 }  // namespace
 
-class UvdbServer::Impl {
+class UvcatServer::Impl {
  public:
   explicit Impl(const AppConfig& cfg)
       : cfg_(cfg),
@@ -511,7 +648,8 @@ class UvdbServer::Impl {
                   [this](std::function<void()> fn) {
                     app_.post(std::move(fn));
                   }),
-        connections_(cfg.data_dir) {}
+        connections_(cfg.data_dir),
+        history_(cfg.data_dir, cfg.history_size) {}
 
   bool start() {
     app_.set_port(cfg_.port);
@@ -582,6 +720,43 @@ class UvdbServer::Impl {
       spec.ssl_cert = json_get(body, "ssl_cert");
       spec.ssl_key  = json_get(body, "ssl_key");
 
+      // SSH 隧道：`"ssh": {...}` 子对象。缺省 / 为 null 时走直连，行为不变。
+      // 字段校验（字符白名单、-o 选项白名单）在 ssh_tunnel.cpp 里统一做，
+      // 这里只负责把请求体读成 ConnectionSpec。
+      {
+        const std::string ssh_obj = json_get_object(body, "ssh");
+        if (!ssh_obj.empty()) {
+          spec.ssh_host = json_get(ssh_obj, "host");
+          const long long sp = json_get_num(ssh_obj, "port", 22);
+          spec.ssh_port = (sp > 0 && sp <= 65535) ? (uint16_t)sp : 22;
+          spec.ssh_user = json_get(ssh_obj, "user");
+          spec.ssh_key = json_get(ssh_obj, "key");
+          for (const auto& a : json_get_array(ssh_obj, "extra_args")) {
+            spec.ssh_extra_args.push_back(a);
+          }
+          if (spec.ssh_host.empty()) {
+            resp.status(400).json_str(
+                "{\"ok\":false,\"code\":\"ssh_invalid\",\"error\":"
+                "\"ssh.host 不能为空\"}");
+            resp.end();
+            return;
+          }
+        }
+      }
+
+      // 建连超时秒数：请求里的 connect_timeout（兼容 connect_timeout_ms）
+      // 覆盖 `--connect-timeout`；0 表示不限。
+      int connect_timeout_ms = cfg_.connect_timeout_sec * 1000;
+      if (body.find("\"connect_timeout_ms\"") != std::string::npos) {
+        const long long v = json_get_num(body, "connect_timeout_ms", -1);
+        if (v >= 0) connect_timeout_ms = static_cast<int>(v);
+      } else if (body.find("\"connect_timeout\"") != std::string::npos) {
+        const long long v = json_get_num(body, "connect_timeout", -1);
+        if (v >= 0) connect_timeout_ms = static_cast<int>(v * 1000);
+      }
+      spec.connect_timeout_sec = static_cast<uint32_t>(
+          connect_timeout_ms > 0 ? (connect_timeout_ms + 999) / 1000 : 0);
+
       auto* rp = &resp;
       auto* reg = &sessions_;
       uvcpp_web_next n = next;
@@ -589,14 +764,31 @@ class UvdbServer::Impl {
       w->init();
       w->queue_work(
           app_.loop(),
-          [reg, spec, rp](uvcpp_work*) {
-            // 工作线程：建立连接（阻塞）
+          [reg, spec, rp, connect_timeout_ms](uvcpp_work*) {
+            // 工作线程：建立连接（阻塞，带期限；走隧道时先起 ssh）
             try {
-              std::string id = reg->create(spec);
-              rp->json_str("{\"ok\":true,\"connection_id\":\"" + id + "\"}");
+              std::string id = reg->create(spec, std::string(),
+                                           connect_timeout_ms);
+              std::ostringstream o;
+              o << "{\"ok\":true,\"connection_id\":\"" << id << "\"";
+              const SshTunnelInfo ti = reg->tunnel_info(id);
+              if (ti.valid()) {
+                o << ",\"tunnel\":{\"local_port\":" << ti.local_port
+                  << ",\"ssh_pid\":" << ti.ssh_pid << "}";
+              }
+              o << "}";
+              rp->json_str(o.str());
             } catch (const std::exception& e) {
+              const std::string msg = e.what();
+              const char* code = msg.rfind(kSshErrorPrefix, 0) == 0
+                                     ? "ssh_failed"
+                               : looks_like_auth_failure(msg) ? "auth_failed"
+                               : (msg.find(kConnectTimeoutText) != std::string::npos)
+                                     ? "connect_timeout"
+                                     : "connect_failed";
               rp->status(400).json_str(
-                  "{\"ok\":false,\"error\":\"" + json_escape(e.what()) + "\"}");
+                  "{\"ok\":false,\"code\":\"" + std::string(code) +
+                  "\",\"error\":\"" + json_escape(msg) + "\"}");
             }
             rp->end();
           },
@@ -606,15 +798,33 @@ class UvdbServer::Impl {
           });
     });
 
-    // 断开
+    // 断开（连带关闭 SSH 隧道；隧道关闭会等子进程收尾，因而投到工作线程）
     app_.post("/api/disconnect", [this](uvcpp_web_request& req,
                                         uvcpp_web_response& resp,
-                                        uvcpp_web_next) {
+                                        uvcpp_web_next next) {
       std::string body(req.body_data(), req.body_size());
       auto id = json_get(body, "connection_id");
-      bool ok = sessions_.drop(id);
-      resp.json_str(std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
-      resp.end();
+      if (!sessions_.has(id)) {
+        resp.json_str("{\"ok\":false}");
+        resp.end();
+        return;
+      }
+      auto* rp = &resp;
+      auto* reg = &sessions_;
+      uvcpp_web_next n = next;
+      auto* w = new uvcpp_work();
+      w->init();
+      w->queue_work(
+          app_.loop(),
+          [reg, id, rp](uvcpp_work*) {
+            const bool ok = reg->drop(id);
+            rp->json_str(std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            rp->end();
+          },
+          [n, w](uvcpp_work*, int) {
+            n();
+            delete w;
+          });
     });
 
     // 执行查询
@@ -632,19 +842,41 @@ class UvdbServer::Impl {
         resp.end();
         return;
       }
+      {
+        // ssh 进程已经退出（被 kill / 网络断）时立刻回明确错误：驱动打到
+        // 一个没人监听的本地端口会一直等到它自己的超时，表现为挂死。
+        std::string terr;
+        if (sessions_.tunnel_broken(id, &terr)) {
+          resp.status(400).json_str(
+              "{\"ok\":false,\"code\":\"ssh_tunnel_down\",\"error\":\"" +
+              json_escape(terr) + "\"}");
+          resp.end();
+          return;
+        }
+      }
 
       auto* rp = &resp;
       uvcpp_web_next n = next;
       size_t max_rows = cfg_.max_rows;
+      QueryHistory* hist = &history_;
+      const std::string conn_name = sessions_.saved_name_of(id);
+      // 生效的查询超时（毫秒）：请求里的 `timeout_ms` 覆盖全局默认值。
+      const EffectiveTimeout qt = effective_timeout(body);
       auto* w = new uvcpp_work();
       w->init();
       w->queue_work(
           app_.loop(),
-          [sess, sql, params, rp, max_rows](uvcpp_work*) {
-            ResultSet rs = params.empty() ? sess->query(sql)
-                                          : sess->query(sql, params);
+          [sess, sql, params, rp, max_rows, hist, id, conn_name,
+           qt](uvcpp_work*) {
+            TimedQueryResult tq = run_query_with_timeout(
+                *sess, sql, params, qt.ms, qt.explicit_);
+            ResultSet rs = std::move(tq.rs);
             if (rs.rows.size() > max_rows) rs.rows.resize(max_rows);
-            rp->json_str(result_to_json(rs));
+            record_history(*hist, id, conn_name, sql, rs, "query");
+            const char* code = tq.timed_out    ? "query_timeout"
+                               : tq.unsupported ? "unsupported"
+                                                : nullptr;
+            rp->json_str(result_to_json(rs, code));
             rp->end();
           },
           [n, w](uvcpp_work*, int) {
@@ -680,7 +912,18 @@ class UvdbServer::Impl {
         resp.end();
         return;
       }
+      {
+        std::string terr;
+        if (sessions_.tunnel_broken(id, &terr)) {
+          resp.status(400).json_str(
+              "{\"ok\":false,\"code\":\"ssh_tunnel_down\",\"error\":\"" +
+              json_escape(terr) + "\"}");
+          resp.end();
+          return;
+        }
+      }
       const DbKind kind = sessions_.kind_of(id);
+      const std::string conn_name = sessions_.saved_name_of(id);
       const size_t max_rows = cfg_.max_rows;
       const uint64_t requested = static_cast<uint64_t>(req_limit);
       const uint64_t limit = requested > max_rows ? max_rows : requested;
@@ -688,21 +931,42 @@ class UvdbServer::Impl {
       const uint64_t offset = static_cast<uint64_t>(req_offset);
       // 多取一行判断是否还有下一页；结果里仍然只返回 limit 行。
       const uint64_t fetch = limit + 1;
+      const EffectiveTimeout qt = effective_timeout(body);
 
       run_async(resp, next, [sess, kind, sql, params, offset, fetch, limit,
-                             want_count, truncated](std::string* out) {
+                             want_count, truncated, this, id,
+                             conn_name, qt](std::string* out) {
         PagingSql page;
         std::string err;
-        auto emit_error = [&](const std::string& msg) {
-          *out = "{\"ok\":false,\"error\":\"" + json_escape(sanitize_error(msg)) + "\"}";
+        auto emit_error = [&](const std::string& msg,
+                              const char* code = nullptr) {
+          QueryHistoryEntry he;
+          he.ts = QueryHistory::now_iso8601_ms();
+          he.connection_id = id;
+          he.connection_name = conn_name;
+          he.sql = sql;
+          he.ok = false;
+          he.error = sanitize_error(msg);
+          he.source = "page";
+          history_.record(std::move(he));
+          *out = "{\"ok\":false";
+          if (code && *code) *out += std::string(",\"code\":\"") + code + "\"";
+          *out += ",\"error\":\"" + json_escape(sanitize_error(msg)) + "\"}";
           return true;
         };
         if (!build_page_sql(kind, sql, params, offset, fetch, &page, &err))
           return emit_error(err);
 
-        ResultSet rs = page.params.empty() ? sess->query(page.sql)
-                                           : sess->query(page.sql, page.params);
-        if (!rs.ok) return emit_error(rs.error);
+        TimedQueryResult tq =
+            run_query_with_timeout(*sess, page.sql, page.params,
+                                   qt.ms, qt.explicit_);
+        if (!tq.rs.ok) {
+          const char* code = tq.timed_out    ? "query_timeout"
+                             : tq.unsupported ? "unsupported"
+                                              : nullptr;
+          return emit_error(tq.rs.error, code);
+        }
+        ResultSet rs = std::move(tq.rs);
         if (kind == DbKind::Oracle) strip_oracle_page_helper(&rs);
 
         bool has_more = rs.rows.size() > limit;
@@ -714,8 +978,10 @@ class UvdbServer::Impl {
         if (want_count) {
           PagingSql count;
           if (build_count_sql(kind, sql, params, &count, &err)) {
-            ResultSet crs = count.params.empty() ? sess->query(count.sql)
-                                                 : sess->query(count.sql, count.params);
+            TimedQueryResult ctq =
+                run_query_with_timeout(*sess, count.sql, count.params,
+                                       qt.ms, qt.explicit_);
+            ResultSet& crs = ctq.rs;
             count_ms = crs.elapsed_ms;
             if (crs.ok && !crs.rows.empty() && !crs.rows[0].empty()) {
               try {
@@ -727,6 +993,21 @@ class UvdbServer::Impl {
             }
           }
           // 计数失败不影响分页结果，total 返回 null。
+        }
+
+        // 记录的是用户原始 SQL（不是包了一层 LIMIT/OFFSET 的 page.sql），
+        // 耗时与响应里的 elapsed_ms 一致（含 count 查询）。
+        {
+          QueryHistoryEntry he;
+          he.ts = QueryHistory::now_iso8601_ms();
+          he.connection_id = id;
+          he.connection_name = conn_name;
+          he.sql = sql;
+          he.elapsed_ms = rs.elapsed_ms + count_ms;
+          he.ok = true;
+          he.rows = rs.rows.size();
+          he.source = "page";
+          history_.record(std::move(he));
         }
 
         std::ostringstream o;
@@ -821,7 +1102,9 @@ class UvdbServer::Impl {
         [n, w](uvcpp_work*, int) { n(); delete w; });
     });
 
-    // 取消查询：需要一个独立连接执行 KILL / pg_cancel_backend
+    // 取消查询：走 `DbSession::cancel_running_query()` —— 与查询超时
+    // （`src/db/timeout.cpp` 的看门狗）用的是同一条后端路径：内部另开一条
+    // 连接执行 KILL QUERY / pg_cancel_backend，不打断被取消连接本身。
     app_.post("/api/cancel", [this](uvcpp_web_request& req,
                                     uvcpp_web_response& resp,
                                     uvcpp_web_next) {
@@ -834,41 +1117,14 @@ class UvdbServer::Impl {
         resp.status(400).json_str("{\"ok\":false,\"error\":\"backend does not expose a session id\"}");
         resp.end(); return;
       }
-      // 用同一后端另开一个连接执行取消
-      const DbKind kind = sessions_.kind_of(id);
-      // 我们不知道原连接参数；由调用方在请求体里附带（或复用同一 dsn）
-      auto spec_kind = kind;
-      auto conn = make_session(spec_kind);
-      if (!conn) { resp.status(400).json_str("{\"ok\":false,\"error\":\"cannot open cancel connection\"}"); resp.end(); return; }
-
-      ConnectionSpec cs;
-      cs.kind = kind;
-      cs.host = json_get(body, "host");
-      cs.user = json_get(body, "user");
-      cs.password = json_get(body, "password");
-      cs.database = json_get(body, "database");
-      cs.port = (uint16_t)json_get_num(body, "port",
-                    kind == DbKind::PostgreSQL ? 5432 : 3306);
-
       std::string err;
-      if (!conn->open(cs)) {
-        resp.status(400).json_str("{\"ok\":false,\"error\":\"" +
-                                  json_escape(conn->last_error()) + "\"}");
-        resp.end(); return;
-      }
       std::string sql;
-      if (kind == DbKind::PostgreSQL) {
-        sql = "SELECT pg_cancel_backend(" + std::to_string(sid) + ")";
-      } else {
-        sql = "KILL QUERY " + std::to_string(sid);
-      }
-      ResultSet rs = conn->query(sql);
-      conn->close();
+      const bool ok = sess->cancel_running_query(&err, &sql);
       std::ostringstream o;
-      o << "{\"ok\":" << (rs.ok ? "true" : "false")
+      o << "{\"ok\":" << (ok ? "true" : "false")
         << ",\"session_id\":" << sid
         << ",\"sql\":\"" << json_escape(sql) << "\"";
-      if (!rs.ok) o << ",\"error\":\"" << json_escape(sanitize_error(rs.error)) << "\"";
+      if (!ok) o << ",\"error\":\"" << json_escape(sanitize_error(err)) << "\"";
       o << "}";
       resp.json_str(o.str());
       resp.end();
@@ -1253,6 +1509,10 @@ class UvdbServer::Impl {
       std::string src_schema = json_get(body, "src_schema");
       std::string dst_schema = json_get(body, "dst_schema");
       bool apply = json_get_bool(body, "apply");
+      // `dry_run` 是 `apply` 的反向别名：dry_run=true 只出脚本不落库。
+      // 两个字段都给时以 dry_run 为准（它更不容易被误写）。
+      if (body.find("\"dry_run\"") != std::string::npos)
+        apply = !json_get_bool(body, "dry_run", false);
       bool with_structure = json_get_bool(body, "structure", true);
       bool with_data = json_get_bool(body, "data", true);
       const long long commit_batch2 = json_get_num(body, "commit_batch", 500);
@@ -1614,6 +1874,15 @@ class UvdbServer::Impl {
     register_schedule_routes();
     register_import_routes();
     register_tx_routes();
+    register_history_routes();
+
+    // 历史在读回时只保留最后 capacity 条；坏行只提示，不阻塞启动。
+    std::string hist_warn;
+    if (!history_.load(&hist_warn)) {
+      std::fprintf(stderr, "uvcat: history.jsonl 读取失败\n");
+    } else if (!hist_warn.empty()) {
+      std::fprintf(stderr, "uvcat: %s\n", hist_warn.c_str());
+    }
 
     std::string sched_err;
     if (!schedule_.load(&sched_err)) {
@@ -1810,6 +2079,25 @@ class UvdbServer::Impl {
   static std::string qparam(uvcpp_web_request& req, const char* name) {
     const std::string* v = req.query(name);
     return v ? *v : std::string();
+  }
+
+  /// 本次查询的生效超时（毫秒）与它是否来自请求体：
+  ///   - 请求体里有 `timeout_ms` → 用它（0 = 不限），`explicit = true`；
+  ///   - 否则用 `--query-timeout`（默认 0 = 不限），`explicit = false`。
+  struct EffectiveTimeout {
+    int ms = 0;
+    bool explicit_ = false;
+  };
+  EffectiveTimeout effective_timeout(const std::string& body) const {
+    EffectiveTimeout t;
+    if (body.find("\"timeout_ms\"") != std::string::npos) {
+      const long long v = json_get_num(body, "timeout_ms", -1);
+      if (v >= 0) t.ms = static_cast<int>(std::min<long long>(v, 0x7fffffffLL));
+      t.explicit_ = true;
+      return t;
+    }
+    t.ms = cfg_.query_timeout_sec * 1000;
+    return t;
   }
 
   /// 保存的连接 —— 永不输出口令，只给 has_password
@@ -2051,6 +2339,18 @@ class UvdbServer::Impl {
       if (spec.password.empty()) spec.password = req_password;
       spec.name = name;
 
+      // 建连超时：请求里的 connect_timeout（秒）覆盖 `--connect-timeout`。
+      int connect_timeout_ms = cfg_.connect_timeout_sec * 1000;
+      if (body.find("\"connect_timeout_ms\"") != std::string::npos) {
+        const long long v = json_get_num(body, "connect_timeout_ms", -1);
+        if (v >= 0) connect_timeout_ms = static_cast<int>(v);
+      } else if (body.find("\"connect_timeout\"") != std::string::npos) {
+        const long long v = json_get_num(body, "connect_timeout", -1);
+        if (v >= 0) connect_timeout_ms = static_cast<int>(v * 1000);
+      }
+      spec.connect_timeout_sec = static_cast<uint32_t>(
+          connect_timeout_ms > 0 ? (connect_timeout_ms + 999) / 1000 : 0);
+
       auto* rp = &resp;
       auto* reg = &sessions_;
       uvcpp_web_next n = next;
@@ -2058,15 +2358,20 @@ class UvdbServer::Impl {
       w->init();
       w->queue_work(
           app_.loop(),
-          [reg, spec, name, rp](uvcpp_work*) {
+          [reg, spec, name, rp, connect_timeout_ms](uvcpp_work*) {
             try {
-              std::string id = reg->create(spec, name);
+              std::string id = reg->create(spec, name, connect_timeout_ms);
               rp->json_str("{\"ok\":true,\"connection_id\":\"" + id +
                            "\",\"name\":\"" + json_escape(name) + "\"}");
             } catch (const std::exception& e) {
+              const std::string msg = e.what();
+              const char* code = looks_like_auth_failure(msg) ? "auth_failed"
+                               : (msg.find(kConnectTimeoutText) != std::string::npos)
+                                     ? "connect_timeout"
+                                     : "connect_failed";
               rp->status(400).json_str(
-                  "{\"ok\":false,\"error\":\"" + json_escape(e.what()) +
-                  "\"}");
+                  "{\"ok\":false,\"code\":\"" + std::string(code) +
+                  "\",\"error\":\"" + json_escape(msg) + "\"}");
             }
             rp->end();
           },
@@ -2098,6 +2403,158 @@ class UvdbServer::Impl {
       << ",\"last_status\":\"" << json_escape(t.last_status) << "\""
       << ",\"last_error\":\"" << json_escape(t.last_error) << "\"}";
     return o.str();
+  }
+
+  /// 查询历史路由：列表 / 清空 / 回放（只取 SQL，不执行）。
+  /// 历史文件很小、操作是内存 + 一次追加写，直接在事件循环线程处理即可。
+  void register_history_routes() {
+    app_.get("/api/history", [this](uvcpp_web_request& req,
+                                    uvcpp_web_response& resp,
+                                    uvcpp_web_next) {
+      auto fail = [&resp](const std::string& msg) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"" + json_escape(msg) + "\"}");
+        resp.end();
+      };
+      auto num_param = [&req](const char* name, long long fallback,
+                              bool* bad) -> long long {
+        const std::string* v = req.query(name);
+        if (!v || v->empty()) return fallback;
+        try {
+          size_t used = 0;
+          const long long n = std::stoll(*v, &used);
+          if (used != v->size()) { *bad = true; return fallback; }
+          return n;
+        } catch (...) {
+          *bad = true;
+          return fallback;
+        }
+      };
+      bool bad = false;
+      const long long limit = num_param("limit", 50, &bad);
+      if (bad) { fail("limit 必须是整数"); return; }
+      if (limit < 0) { fail("limit 不能为负数"); return; }
+      const long long offset = num_param("offset", 0, &bad);
+      if (bad) { fail("offset 必须是整数"); return; }
+      if (offset < 0) { fail("offset 不能为负数"); return; }
+      const std::string* ok_only_s = req.query("ok_only");
+      bool ok_only = false;
+      if (ok_only_s && !ok_only_s->empty()) {
+        const std::string& s = *ok_only_s;
+        if (s == "true" || s == "1") ok_only = true;
+        else if (s != "false" && s != "0") {
+          fail("ok_only 必须是 true / false");
+          return;
+        }
+      }
+
+      const size_t max_limit = 1000;
+      size_t lim = static_cast<size_t>(limit);
+      bool limited = false;
+      if (lim > max_limit) { lim = max_limit; limited = true; }
+
+      size_t total = 0;
+      auto items = history_.list(lim, static_cast<size_t>(offset), ok_only,
+                                 &total);
+
+      std::ostringstream o;
+      o << "{\"ok\":true,\"total\":" << total
+        << ",\"limit\":" << lim
+        << ",\"offset\":" << offset
+        << ",\"truncated\":" << (limited ? "true" : "false")
+        << ",\"capacity\":" << history_.capacity()
+        << ",\"count\":" << items.size()
+        << ",\"items\":[";
+      for (size_t i = 0; i < items.size(); ++i) {
+        if (i) o << ',';
+        const QueryHistoryRow& row = items[i];
+        const QueryHistoryEntry& e = row.entry;
+        o << "{\"index\":" << row.index
+          << ",\"ts\":\"" << json_escape(e.ts) << "\""
+          << ",\"connection_id\":\"" << json_escape(e.connection_id) << "\"";
+        if (!e.connection_name.empty()) {
+          o << ",\"connection_name\":\"" << json_escape(e.connection_name) << "\"";
+        }
+        o << ",\"sql\":\"" << json_escape(e.sql) << "\""
+          << ",\"elapsed_ms\":" << e.elapsed_ms
+          << ",\"ok\":" << (e.ok ? "true" : "false");
+        if (!e.error.empty()) {
+          o << ",\"error\":\"" << json_escape(e.error) << "\"";
+        }
+        o << ",\"rows\":" << e.rows
+          << ",\"source\":\"" << json_escape(e.source) << "\""
+          << ",\"truncated\":" << (e.truncated ? "true" : "false")
+          << "}";
+      }
+      o << "]}";
+      resp.json_str(o.str());
+      resp.end();
+    });
+
+    // 清空内存与文件
+    app_.post("/api/history/clear",
+              [this](uvcpp_web_request&, uvcpp_web_response& resp,
+                     uvcpp_web_next) {
+        const size_t removed = history_.clear();
+        resp.json_str("{\"ok\":true,\"removed\":" + std::to_string(removed) +
+                      ",\"count\":0}");
+        resp.end();
+      });
+
+    // 回放：只返回该条的 connection_id / sql，由前端决定是否再发一次
+    app_.post("/api/history/replay", [this](uvcpp_web_request& req,
+                                            uvcpp_web_response& resp,
+                                            uvcpp_web_next) {
+      const std::string body(req.body_data(), req.body_size());
+      auto fail = [&resp](int status, const std::string& msg) {
+        resp.status(status).json_str(
+            "{\"ok\":false,\"error\":\"" + json_escape(msg) + "\"}");
+        resp.end();
+      };
+      long long index = -1;
+      try {
+        const auto doc = nlohmann::json::parse(body);
+        if (!doc.is_object()) { fail(400, "请求体必须是 JSON 对象"); return; }
+        auto it = doc.find("index");
+        if (it == doc.end()) { fail(400, "缺少 index"); return; }
+        if (it->is_number_unsigned()) {
+          index = static_cast<long long>(it->get<unsigned long long>());
+        } else if (it->is_number_integer()) {
+          index = it->get<long long>();
+        } else if (it->is_string()) {
+          const std::string s = it->get<std::string>();
+          size_t used = 0;
+          index = std::stoll(s, &used);
+          if (used != s.size()) { fail(400, "index 必须是整数"); return; }
+        } else {
+          fail(400, "index 必须是整数");
+          return;
+        }
+      } catch (const std::exception& e) {
+        fail(400, std::string("请求体解析失败: ") + e.what());
+        return;
+      }
+      if (index < 0) { fail(400, "index 不能为负数"); return; }
+
+      QueryHistoryEntry e;
+      if (!history_.at(static_cast<size_t>(index), &e)) {
+        fail(404, "index 超出范围（总共 " + std::to_string(history_.size()) +
+                      " 条）");
+        return;
+      }
+      std::ostringstream o;
+      o << "{\"ok\":true"
+        << ",\"index\":" << index
+        << ",\"connection_id\":\"" << json_escape(e.connection_id) << "\"";
+      if (!e.connection_name.empty()) {
+        o << ",\"connection_name\":\"" << json_escape(e.connection_name) << "\"";
+      }
+      o << ",\"sql\":\"" << json_escape(e.sql) << "\""
+        << ",\"truncated\":" << (e.truncated ? "true" : "false")
+        << ",\"executed\":false}";
+      resp.json_str(o.str());
+      resp.end();
+    });
   }
 
   /// 定时备份路由
@@ -2667,6 +3124,8 @@ class UvdbServer::Impl {
       auto* sess = sessions_.get(q.connection_id);
       if (!sess) { fail(resp, 400, "unknown connection"); return; }
       const DbKind kind = sessions_.kind_of(q.connection_id);
+      const std::string conn_name = sessions_.saved_name_of(q.connection_id);
+      QueryHistory* hist = &history_;
 
       // 链收尾前把响应切成流式：头先发、正文等 worker。
       resp.begin_chunked("application/json; charset=utf-8");
@@ -2676,15 +3135,31 @@ class UvdbServer::Impl {
       w->init();
       w->queue_work(
           app_.loop(),
-          [sess, kind, q, is_csv, result](uvcpp_work*) {
+          [sess, kind, q, is_csv, result, hist, conn_name](uvcpp_work*) {
             auto meta = make_metadata_provider(kind, *sess);
             ImportReport rep;
             if (!meta) {
               rep.error = "该后端暂不支持导入（需要表结构与参数化插入）";
             } else {
               ImportService svc(*sess, *meta);
-              rep = is_csv ? svc.import_csv(q.schema, q.table, q.text, q.opt)
-                           : svc.import_sql(q.text, q.opt);
+              ImportOptions opt = q.opt;
+              // SQL 导入逐条记录历史（CSV 导入不经过这里，也不记录）。
+              opt.on_statement = [hist, id = q.connection_id,
+                                  conn_name](const StatementOutcome& so) {
+                QueryHistoryEntry he;
+                he.ts = QueryHistory::now_iso8601_ms();
+                he.connection_id = id;
+                he.connection_name = conn_name;
+                he.sql = so.sql;
+                he.elapsed_ms = so.elapsed_ms;
+                he.ok = so.ok;
+                if (!so.ok) he.error = sanitize_error(so.error);
+                he.rows = 0;
+                he.source = "import";
+                hist->record(std::move(he));
+              };
+              rep = is_csv ? svc.import_csv(q.schema, q.table, q.text, opt)
+                           : svc.import_sql(q.text, opt);
             }
             *result = import_report_json(rep);
           },
@@ -3454,10 +3929,126 @@ class UvdbServer::Impl {
         o << "{\"ok\":true,\"users\":[";
         for (size_t i = 0; i < v.size(); ++i) {
           if (i) o << ',';
-          o << "{\"name\":\"" << json_escape(v[i].name) << "\""
+          // `user` 是这条路由的对外字段名；`name` 保留作兼容别名。
+          o << "{\"user\":\"" << json_escape(v[i].name) << "\""
+            << ",\"name\":\"" << json_escape(v[i].name) << "\""
             << ",\"host\":\"" << json_escape(v[i].host) << "\""
             << ",\"plugin\":\"" << json_escape(v[i].plugin) << "\""
             << ",\"privileges\":\"" << json_escape(v[i].privileges) << "\"}";
+        }
+        o << "]}";
+        *out = o.str();
+        return true;
+      });
+    });
+
+    // 表空间 / 分区
+    //
+    // 两者都遵守「不拿空数组冒充成功」：后端能力位不支持、或厂商视图权限
+    // 不足且没有可用的降级视图时，回 `ok:false` 并写清原因。权限不足而
+    // 降级到 USER_* / 扩展视图时照常回列表，同时带 `source:"user_view"`。
+    app_.get("/api/meta/tablespaces", [this](uvcpp_web_request& req,
+                                             uvcpp_web_response& resp,
+                                             uvcpp_web_next next) {
+      std::string id = qparam(req, "connection_id");
+      auto* sess = sessions_.get(id);
+      if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
+      const DbKind kind = sessions_.kind_of(id);
+      run_async(resp, next, [sess, kind](std::string* out) {
+        auto rd = make_metadata_provider(kind, *sess);
+        if (!rd) {
+          *out = "{\"ok\":false,\"code\":\"unsupported\","
+                 "\"error\":\"该后端不支持表空间浏览（没有元数据提供者）\"}";
+          return true;
+        }
+        if (!has_cap(sess->capabilities(), DbCapability::Tablespaces)) {
+          *out = "{\"ok\":false,\"code\":\"unsupported\","
+                 "\"error\":\"该后端不支持表空间浏览\"}";
+          return true;
+        }
+        std::vector<TablespaceInfo> v;
+        std::string err, source;
+        if (!rd->list_tablespaces(&v, &err, &source)) {
+          std::ostringstream o;
+          o << "{\"ok\":false,\"code\":\"failed\",\"error\":\""
+            << json_escape(sanitize_error(err)) << "\"}";
+          *out = o.str();
+          return true;
+        }
+        std::ostringstream o;
+        o << "{\"ok\":true,\"source\":\"" << json_escape(source)
+          << "\",\"tablespaces\":[";
+        for (size_t i = 0; i < v.size(); ++i) {
+          if (i) o << ',';
+          o << "{\"name\":\"" << json_escape(v[i].name) << "\"";
+          if (!v[i].type.empty())
+            o << ",\"type\":\"" << json_escape(v[i].type) << "\"";
+          o << ",\"size_bytes\":" << v[i].size_bytes;
+          if (v[i].used_known)
+            o << ",\"used_bytes\":" << v[i].used_bytes;
+          o << ",\"autoextend\":" << (v[i].autoextend ? "true" : "false");
+          o << "}";
+        }
+        o << "]}";
+        *out = o.str();
+        return true;
+      });
+    });
+
+    app_.get("/api/meta/partitions", [this](uvcpp_web_request& req,
+                                            uvcpp_web_response& resp,
+                                            uvcpp_web_next next) {
+      std::string id = qparam(req, "connection_id");
+      std::string schema = qparam(req, "schema");
+      std::string table = qparam(req, "table");
+      auto* sess = sessions_.get(id);
+      if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
+      if (table.empty()) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"缺少 table（分区是表对象，必须指定表名）\"}");
+        resp.end();
+        return;
+      }
+      const DbKind kind = sessions_.kind_of(id);
+      run_async(resp, next, [sess, kind, schema, table](std::string* out) {
+        auto rd = make_metadata_provider(kind, *sess);
+        if (!rd) {
+          *out = "{\"ok\":false,\"code\":\"unsupported\","
+                 "\"error\":\"该后端不支持分区浏览（没有元数据提供者）\"}";
+          return true;
+        }
+        if (!has_cap(sess->capabilities(), DbCapability::Partitions)) {
+          *out = "{\"ok\":false,\"code\":\"unsupported\","
+                 "\"error\":\"该后端不支持分区浏览\"}";
+          return true;
+        }
+        std::vector<PartitionInfo> v;
+        std::string err, source;
+        if (!rd->list_partitions(schema, table, &v, &err, &source)) {
+          std::ostringstream o;
+          o << "{\"ok\":false,\"code\":\"failed\",\"error\":\""
+            << json_escape(sanitize_error(err)) << "\"}";
+          *out = o.str();
+          return true;
+        }
+        std::ostringstream o;
+        o << "{\"ok\":true,\"source\":\"" << json_escape(source)
+          << "\",\"partitioned\":" << (v.empty() ? "false" : "true")
+          << ",\"partitions\":[";
+        for (size_t i = 0; i < v.size(); ++i) {
+          if (i) o << ',';
+          o << "{\"partition\":\"" << json_escape(v[i].partition) << "\"";
+          if (!v[i].subpartition.empty())
+            o << ",\"subpartition\":\"" << json_escape(v[i].subpartition) << "\"";
+          o << ",\"rows\":" << v[i].rows
+            << ",\"size_bytes\":" << v[i].size_bytes;
+          if (!v[i].high_value.empty())
+            o << ",\"high_value\":\"" << json_escape(v[i].high_value) << "\"";
+          if (!v[i].tablespace.empty())
+            o << ",\"tablespace\":\"" << json_escape(v[i].tablespace) << "\"";
+          if (!v[i].method.empty())
+            o << ",\"method\":\"" << json_escape(v[i].method) << "\"";
+          o << "}";
         }
         o << "]}";
         *out = o.str();
@@ -3495,15 +4086,16 @@ class UvdbServer::Impl {
   SessionRegistry sessions_;
   ScheduleService schedule_;
   ConnectionStore connections_;
+  QueryHistory history_;
 };
 
-UvdbServer::UvdbServer(AppConfig cfg)
+UvcatServer::UvcatServer(AppConfig cfg)
     : cfg_(std::move(cfg)), impl_(new Impl(cfg_)) {}
 
-UvdbServer::~UvdbServer() { delete impl_; }
+UvcatServer::~UvcatServer() { delete impl_; }
 
-bool UvdbServer::start() { return impl_->start(); }
-void UvdbServer::join() { impl_->join(); }
-void UvdbServer::stop() { impl_->stop(); }
+bool UvcatServer::start() { return impl_->start(); }
+void UvcatServer::join() { impl_->join(); }
+void UvcatServer::stop() { impl_->stop(); }
 
 }  // namespace uvcat

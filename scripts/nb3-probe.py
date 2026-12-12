@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-nb3-probe.py —— .nb3 备份文件格式探测
+nb3-probe.py —— `.nb3` 备份文件格式探测
 
 用途：在拿到一个真实的 .nb3 样本后，用它快速判断格式结构。
 它**不解析内容**，只做取证式分析：魔数、压缩特征、字符串、结构分块。
@@ -88,7 +88,7 @@ def probe(path):
         t = s.decode('latin-1')
         if t in seen: continue
         seen.add(t)
-        if re.search(r'(?i)(backup|参考实现|version|password|table|schema|sql|nb3)', t):
+        if re.search(r'(?i)(backup|version|password|table|schema|sql|nb3)', t):
             print(f"  {t[:100]}")
             count += 1
             if count >= 30: break

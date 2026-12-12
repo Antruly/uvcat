@@ -1,6 +1,6 @@
 #pragma once
 /**
- * 结构同步 / 数据同步 —— 对标同类桌面数据库工具「工具」菜单。
+ * 结构同步 / 数据同步 —— 对标 参考实现「工具」菜单。
  *
  * 两个服务都只依赖 MetadataProvider / DbSession，因此对 MySQL / MariaDB /
  * PostgreSQL / SQLite 通用（Redis / MongoDB 不适用）。

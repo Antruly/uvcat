@@ -17,7 +17,7 @@
 
 ## A. 连接与会话
 
-| # | 功能 | 参考实现 行为 | uvcat | 验证 |
+| # | 功能 | 参考实现行为 | uvcat | 验证 |
 |---|---|---|---|---|
 | A1 | 建立连接 | 主机/端口/用户/密码/库/字符集 | ✅ `POST /api/connect`（`server.cpp:339`）→ `SessionRegistry::create` → `make_session`（`mysql_backend.cpp:270`） | verify_api A1；verify_mssql/verify_oracle `connect` |
 | A2 | 连接保活 ping | 定时 `mysql_ping` | 🚧 `DbSession::ping`（`session.h:70`）各后端均有实现，但**无 `/api/ping` 路由** | verify_mssql 的 `ping` 项实际发 `SELECT 1`（`verify_mssql.py:109`），不覆盖 `ping()` |
@@ -38,7 +38,7 @@
 
 所有项都经 `GET /api/meta/<what>` 路由 → `make_metadata_provider(kind, sess)` → 对应后端的 `MetadataProvider`。
 
-| # | 功能 | 同类桌面工具的查询 | uvcat 路由 → 实现 | 状态 / 验证 |
+| # | 功能 | 参考实现的查询 | uvcat 路由 → 实现 | 状态 / 验证 |
 |---|---|---|---|---|
 | B1 | 数据库列表 | `information_schema.SCHEMATA` | `GET /api/meta/schemas`（`server.cpp:1658`）→ `list_schemas`（`metadata.cpp:64`） | ✅ verify_metadata B1 |
 | B2 | 库的字符集/排序规则 | `SCHEMATA.DEFAULT_CHARACTER_SET_NAME` | 同上 | ✅ verify_metadata B2 |
@@ -51,20 +51,20 @@
 | B9 | 视图 | `information_schema.VIEWS` | `GET /api/meta/views`（`server.cpp:1877`）→ `list_views` | ✅ verify_metadata B9 |
 | B10 | 存储过程/函数 | `ROUTINES` + `PARAMETERS` | `GET /api/meta/routines`（`server.cpp:1910`）→ `list_routines`（`metadata.cpp:209`、`pg_metadata.cpp:232`、`oracle_metadata.cpp:209`） | ✅ verify_pg P*；verify_mariadb D11 |
 | B11 | 建表语句 | `SHOW CREATE TABLE` | `GET /api/meta/ddl`（`server.cpp:2003`）→ `show_create_table` | ✅ verify_metadata B11 |
-| B12 | 事件调度 | `information_schema.EVENTS` | `GET /api/meta/events`（`server.cpp:1941`）→ `list_events`（`metadata.cpp:247`，仅 MySQL） | 🚧 — |
-| B13 | 用户/角色 | `mysql.user` / `pg_roles` / `all_users` | `GET /api/meta/users`（`server.cpp:1972`）→ `list_users` | 🚧 — |
-| B14 | 用户详情 | 用户属性/创建时间 | `GET /api/meta/user_details`（`server.cpp:688`）→ `ExtrasService::list_user_details`（`extras.cpp:389`） | 🚧 — |
-| B15 | 服务器级权限 | `USER_PRIVILEGES` | `GET /api/meta/server_privileges`（`server.cpp:719`）→ `list_server_privileges`（`extras.cpp:442`） | 🚧 — |
+| B12 | 事件调度 | `information_schema.EVENTS` | `GET /api/meta/events` → `list_events`（`src/db/metadata.cpp`，仅 MySQL） | ✅ verify_admin（建 → 见 → 删 → 消失） |
+| B13 | 用户/角色 | `mysql.user` / `pg_roles` / `all_users` | `GET /api/meta/users` → `list_users` | ✅ verify_admin（项含 `user`/`host`，无口令字段） |
+| B14 | 用户详情 | 用户属性/创建时间 | `GET /api/meta/user_details` → `ExtrasService::list_user_details`（`src/db/extras.cpp`） | ✅ verify_admin（字段齐全） |
+| B15 | 服务器级权限 | `USER_PRIVILEGES` | `GET /api/meta/server_privileges` → `list_server_privileges`（`src/db/extras.cpp`） | ✅ verify_admin（数组类型 + 字段） |
 | B16 | 字符集列表 | `SHOW CHARACTER SET` | `GET /api/meta/charsets`（`server.cpp:831`）→ `list_charsets`（`extras.cpp:264`） | ✅ verify_extras E6–E7 |
 | B17 | 序列 | `information_schema.sequences` / `all_sequences` | `GET /api/meta/sequences`（`server.cpp:592`）→ `list_sequences`（`extras.cpp:64`） | ✅ verify_extras E10/E13–E14 |
-| B18 | 表空间/分区 | `information_schema.FILES` | ❌ 无路由；`create_tablespace`（`create.cpp:192`）只能建不能列 | — |
+| B18 | 表空间/分区 | MySQL `INNODB_TABLESPACES` / `information_schema.PARTITIONS`；PG `pg_tablespace` / `pg_partition_tree`；Oracle `DBA_TABLESPACES` / `DBA_TAB_PARTITIONS`（降级 `USER_*`）；SQL Server `sys.filegroups` / `sys.partitions` | `GET /api/meta/tablespaces`、`GET /api/meta/partitions` → `MetadataProvider::list_tablespaces` / `list_partitions`（`src/db/*_metadata.cpp`） | ✅ verify_tablespaces 69 项 |
 | B19 | 对象搜索（跨库按名） | 全局搜索 | ✅ `POST /api/search`（`server.cpp` 的 `register_search_routes()`）→ `MetadataProvider::search_objects`；MySQL / PG 覆写，其余后端默认实现 | ✅ verify_search |
 
 ---
 
 ## C. 查询执行
 
-| # | 功能 | 参考实现 行为 | uvcat | 验证 |
+| # | 功能 | 参考实现行为 | uvcat | 验证 |
 |---|---|---|---|---|
 | C1 | 执行 SELECT | 返回结果集 | ✅ `POST /api/query`（`server.cpp:401`） | verify_api C1 |
 | C2 | 执行 DML | 返回影响行数 | ✅ 同上，`affected_rows`（`server.cpp:79`） | verify_api C2 |
@@ -72,12 +72,12 @@
 | C4 | 多语句 | 选中语句单独执行 | 🚧 只返回首个结果集，见 `verify_mssql.py:145` 的断言 `rows == [["1"]]` | verify_mssql `query_batch_select` |
 | C5 | 结果上限 | 可配置 | 🚧 `--max-rows`（`config.h:22`），`server.cpp:426` 截断；无截断用例 | verify_api C5 只查计数 |
 | C6 | 执行耗时 | 显示 | ✅ `elapsed_ms`（`server.cpp:78`） | verify_api C6 |
-| C7 | 取消查询 | `KILL QUERY <id>` | 🚧 `/api/cancel`（`server.cpp:495`）；`server_session_id()` 只有 MySQL/PG 覆写（`mysql_backend.cpp:213`、`pg_backend.cpp:125`），其余后端返回 0 | — |
+| C7 | 取消查询 | `KILL QUERY <id>` | ✅ `/api/cancel`；`server_session_id()` 只有 MySQL/PG 覆写（`mysql_backend.cpp`、`pg_backend.cpp`），其余后端返回 0 | ✅ verify_admin（MySQL / PG：原请求返回被取消错误、连接仍可用；其余后端按能力位 SKIP） |
 | C8 | 参数化查询 | 内部使用 | ✅ `params`（`server.cpp:407`）→ `query(sql, params)` | verify_api C8；verify_oracle `query_params_*` |
 | C9 | 结果 NULL 区分 | 显示为 NULL | ✅ 序列化为 `\N`（`mysql_backend.cpp:73`） | verify_api C9 |
 | C10 | 结果二进制 | BLOB 显示/下载 | 🚧 BLOB 按文本返回，无下载路由 | verify_api C10（仅函数结果） |
 | C11 | 执行计划 | `EXPLAIN` 可视化 | ✅ `POST /api/explain`（`server.cpp:548`）→ `ExtrasService::explain`（`extras.cpp:14`）；SQL Server 明确不支持（`extras.cpp:32-37`） | verify_extras E1–E3/E11–E20 |
-| C12 | 查询历史 | 本地保存 | ❌ 无路由、无持久化 | — |
+| C12 | 查询历史 | 本地保存 | ✅ `GET /api/history`、`POST /api/history/clear`、`POST /api/history/replay`（`server.cpp` 的 `register_history_routes()`）；内存 200 条（`--history-size`），落盘 `<data-dir>/history.jsonl`（0600，追加写） | verify_history（111 项，含重启恢复与 SQL 截断） |
 | C13 | 结果分页 | 分页浏览 | ✅ `POST /api/query/page`（`server.cpp:625`）→ `build_page_sql` / `build_count_sql`（`paging.cpp:122/180`）；`limit` / `offset` / `count`，SQL Server 无 `ORDER BY` 时拒绝 | verify_paging（MySQL / PG / Oracle / SQL Server / SQLite） |
 | C14 | 结果导出 | CSV / JSON / SQL | 🚧 `POST /api/export`（`server.cpp:437`）→ `ResultExporter`（`export.cpp:68/86/105`）；CSV/JSON 有断言，SQL 分支无 | verify_mssql `export_csv/export_json`；verify_oracle 同名 |
 | C15 | 结果列类型 | 类型着色 | 🚧 `ColumnMeta::type` 恒为空串（`mysql_backend.cpp:67` 注释「libuvcpp 未暴露列类型」） | — |
@@ -86,7 +86,7 @@
 
 ## D. 数据编辑
 
-| # | 功能 | 参考实现 行为 | uvcat | 验证 |
+| # | 功能 | 参考实现行为 | uvcat | 验证 |
 |---|---|---|---|---|
 | D1 | 单元格编辑 | 双击改，失焦提交 | ✅ `POST /api/edit/update_cell`（`server.cpp:1587`）→ `RowEditor::update_cell`（`row_editor.cpp:54`），参数化 | verify_edit D1；verify_pg P17 |
 | D2 | 插入行 | 表格底部加行 | ✅ `POST /api/edit/insert_row`（`src/server.cpp` 的 `register_edit_routes()`）→ `RowEditor::insert_row`（`row_editor.cpp:150`），参数化；`values` 为列名→值对象，支持 `preview`、`insert_id` | verify_edit D2；verify_pg P18；verify_oracle `edit_insert*` |
@@ -101,7 +101,7 @@
 
 | # | 功能 | uvcat | 状态 / 验证 |
 |---|---|---|---|
-| E1 | 创建表/视图/库/过程/函数/用户/事件/表空间 | `POST /api/create/:kind`（`server.cpp:1133`）→ `ObjectCreator`（`create.cpp:45-202`） | 🚧 表/视图有断言（verify_mssql `create_table/create_view`、verify_oracle 同名）；其余 kind 无用例 |
+| E1 | 创建表/视图/库/过程/函数/用户/事件/表空间 | `POST /api/create/:kind` → `ObjectCreator`（`src/db/create.cpp`） | 🚧 表/视图有断言（verify_mssql `create_table/create_view`、verify_oracle 同名）；`user` / `event` 由 verify_admin 覆盖，`database` / `routine` / `tablespace` 仍无用例 |
 | E2 | 删除表/视图 | `POST /api/object/op` op=drop（`server.cpp:789`）→ `ObjectService::drop`（`objects.cpp:83`） | ✅ verify_mssql `object_drop_*`；verify_oracle `object_drop_*` |
 | E3 | 清空表（TRUNCATE） | 同一路由 op=truncate → `truncate`（`objects.cpp:62`）；SQLite/SQL Server 降级为 `DELETE` | ✅ verify_mssql `object_truncate`；verify_oracle 同名 |
 | E4 | 重命名 | 同一路由 op=rename → `rename`（`objects.cpp:14`） | ✅ verify_mssql `object_rename`（`verify_objects.py` 有多后端用例但未纳入 run-all-tests.sh） |
@@ -118,15 +118,15 @@
 | F1 | 自有格式备份 | `POST /api/backup/schema`（`server.cpp:1345`）→ `BackupService::backup_schema`（`backup.cpp:81`） | ✅ verify_backup F1–F2 |
 | F2 | SQL 文本导出 | `POST /api/backup/dump_sql`（`server.cpp:1383`）→ `dump_sql`（`backup.cpp:345`） | ✅ verify_backup F3 |
 | F3 | 自有格式还原 | ❌ `BackupService::restore`（`backup.cpp:246`）已实现但**无路由** | — |
-| F4 | 参考实现 `.nb3` 读取 | `POST /api/backup/nb3/read`、`/data`（`server.cpp:1412/1448`）→ `Nb3Reader`（`nb3.cpp:232/328`） | ✅ verify_nb3 N8–N9 |
-| F5 | 参考实现 `.nb3` 生成 | `POST /api/backup/nb3/write`（`server.cpp:1488`）→ `Nb3Writer::write_schema`（`nb3_writer.cpp:180`） | ✅ verify_nb3 N1–N6；verify_nb3_multi（MySQL/MariaDB/PG/SQLite） |
+| F4 | `.nb3` 读取 | `POST /api/backup/nb3/read`、`/data`（`server.cpp:1412/1448`）→ `Nb3Reader`（`nb3.cpp:232/328`） | ✅ verify_nb3 N8–N9 |
+| F5 | `.nb3` 生成 | `POST /api/backup/nb3/write`（`server.cpp:1488`）→ `Nb3Writer::write_schema`（`nb3_writer.cpp:180`） | ✅ verify_nb3 N1–N6；verify_nb3_multi（MySQL/MariaDB/PG/SQLite） |
 | F6 | `.nb3` SHA1 校验 | `POST /api/backup/nb3/verify`（`server.cpp:1528`）→ `verify_checksums`（`nb3.cpp:365`） | ✅ verify_nb3 N7 |
 | F7 | 官方格式备份 | `POST /api/backup/native`（`server.cpp:862`）→ `NativeBackupService::backup`（`native_backup.cpp:317`） | ✅ verify_native_backup M1–M5/P1–P6/G1–G2；verify_mssql `bak_backup` |
 | F8 | 官方格式还原 | 同一路由 `restore_from` 分支（`server.cpp:891`）→ `NativeBackupService::restore`（`native_backup.cpp:467`） | ✅ verify_native_backup M6/P7–P8；verify_mssql `bak_restore*` |
 | F9 | 结构同步 | `POST /api/sync/structure`（`server.cpp:1000`）→ `StructSyncService::diff/apply`（`sync.cpp:71/487`） | ✅ verify_sync S1–S8；verify_struct_full |
 | F10 | 数据同步 | `POST /api/sync/data`（`server.cpp:1066`）→ `DataSyncService::diff/apply`（`sync.cpp:510/691`），dry-run 默认 | ✅ verify_sync T1–T7 |
 | F11 | 跨后端同步矩阵 | 同上，16 种后端组合 | ✅ verify_transfer_matrix（128 项）；verify_sync_cross |
-| F12 | 一键搬库 `/api/transfer` | `server.cpp:917`，同时跑结构 + 数据同步 | 🚧 无用例 |
+| F12 | 一键搬库 `/api/transfer` | 同时跑结构 + 数据同步，支持 `dry_run` | ✅ verify_admin（dry_run 不落库 / apply 行数一致） |
 | F13 | 定时备份 | ❌ 无调度器 | — |
 
 ---
@@ -137,7 +137,7 @@
 |---|---|---|---|
 | U1 | 授权 / 回收（GRANT/REVOKE） | `POST /api/meta/grant`（`server.cpp:657`）→ `ExtrasService::grant/revoke`（`extras.cpp:184/235`）；支持 MySQL/MariaDB、PostgreSQL、SQL Server | ✅ verify_extras E8–E9 |
 | U2 | 权限查看 | `GET /api/meta/privileges`（`server.cpp:625`）→ `list_privileges`（`extras.cpp:105`） | ✅ verify_extras E4–E5/E15/E20 |
-| U3 | 改密码 / 改属性 / 删用户 | `POST /api/user/alter`（`server.cpp:750`）→ `alter_password/alter_user/drop_user`（`extras.cpp:308/337/364`） | 🚧 — |
+| U3 | 改密码 / 改属性 / 删用户 | `POST /api/user/alter` → `alter_password/alter_user/drop_user`（`src/db/extras.cpp`） | ✅ verify_admin（建用户 → 改密 → 新口令真能连 → 删 → 再连失败；另验 attributes） |
 
 ---
 

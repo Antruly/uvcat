@@ -280,6 +280,9 @@ enum class DbCapability : uint32_t {
   KeyValue   = 1u << 10,  ///< 键值模型（Redis 等）
   Documents  = 1u << 11,  ///< 文档模型（MongoDB 等）
   Transactions = 1u << 12,///< 支持事务
+  Cancellable  = 1u << 13,///< 支持从另一条连接取消正在执行的查询
+  Tablespaces  = 1u << 14,///< 能列出表空间
+  Partitions   = 1u << 15,///< 能列出表/索引的分区
 };
 
 inline DbCapability operator|(DbCapability a, DbCapability b) {
@@ -362,7 +365,7 @@ class DbSession {
   /// 后端标识："mysql" / "postgres" / "sqlite" / "redis" ...
   virtual std::string backend() const = 0;
 
-  /// 当前连接的数据库名（参考实现 nb3 的 Catalog 字段用它）
+  /// 当前连接的数据库名（.nb3 的 Catalog 字段用它）
   virtual std::string database_name() const { return std::string(); }
 
   /// 会话在服务器侧的标识（MySQL: CONNECTION_ID()，PG: pg_backend_pid()）
@@ -373,6 +376,32 @@ class DbSession {
   /// 返回 false 表示不支持或失败。
   virtual bool cancel_query(uint64_t session_id, std::string* err) {
     (void)session_id; (void)err; return false;
+  }
+
+  // ---- 超时钩子 ----
+  //
+  // `--connect-timeout` / `--query-timeout` 与请求里的 `timeout_ms` 都经由
+  // `src/db/timeout.cpp` 落到下面三个钩子上。后端只要覆写它们，超时机制
+  // 对它即生效；能力位见 `DbCapability::Cancellable`。
+  //
+  // 查询中断的语义：到点后用**一条独立连接**执行取消语句
+  // （MySQL `KILL QUERY <id>` / PG `pg_cancel_backend(<pid>)`）。取消只中断
+  // 当前语句，连接本身必须仍然可用。
+  //
+  // 当前只有 MySQL / MariaDB / PostgreSQL 支持；SQLite / ODBC / Redis /
+  // MongoDB 没有可跨连接取消的服务器侧会话标识，`supports_cancel()` 返回
+  // false，显式请求超时时路由会如实回「该后端不支持查询超时」。
+
+  /// 该后端是否支持协作取消（含「有服务器侧会话标识」这一前提）。
+  virtual bool supports_cancel() const { return false; }
+
+  /// 用一条独立连接取消该会话上正在执行的语句。成功后连接仍可继续使用。
+  /// `sql_used` 非空时写回实际执行的取消语句（`/api/cancel` 会回给调用方）。
+  virtual bool cancel_running_query(std::string* err,
+                                    std::string* sql_used = nullptr) {
+    (void)err;
+    (void)sql_used;
+    return false;
   }
 
   /// 执行 INSERT 并取会话侧的自增值。

@@ -1,5 +1,5 @@
 SET FOREIGN_KEY_CHECKS=0;
--- uvdbview SQL dump
+-- uvcat SQL dump
 -- schema: uvcat_test
 -- created: 2026-12-10T22:02:42Z
 

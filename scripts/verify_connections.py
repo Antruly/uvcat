@@ -147,11 +147,15 @@ def _server_env():
 
 
 def start_server(wait=6):
-    """先停再起，保证读的是最新的 connections.json。"""
+    """先停再起，保证读的是最新的 connections.json。
+
+    显式 `--data-dir build/data`：服务默认数据目录是 `~/.local/share/uvcat`，
+    验收用例只断言这个工作目录下的文件，也不该往用户主目录写测试数据。
+    """
     subprocess.run(["pkill", "-x", "uvcat"], check=False)
     time.sleep(0.8)
     subprocess.Popen(
-        [str(BUILD / "uvcat")], cwd=str(BUILD),
+        [str(BUILD / "uvcat"), "--data-dir", str(DATA_DIR)], cwd=str(BUILD),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True, env=_server_env())
     return health_ok(wait)

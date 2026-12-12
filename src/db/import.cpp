@@ -542,12 +542,20 @@ ImportReport ImportService::import_sql(const std::string& sql,
     ResultSet rs = sess_.query(st.sql);
     if (rs.ok) {
       ++rep.executed;
+      if (opt.on_statement) {
+        opt.on_statement(StatementOutcome{st.sql, rs.elapsed_ms, true, "", 0});
+      }
       continue;
     }
     ++rep.failed;
     const std::string reason = rs.error.empty() ? "执行失败" : rs.error;
     if (rep.first_error.empty()) rep.first_error = reason;
     add_error(&rep, st.line, reason);
+    if (opt.on_statement) {
+      opt.on_statement(
+          StatementOutcome{st.sql, rs.elapsed_ms, false, reason,
+                           static_cast<uint64_t>(rs.affected_rows)});
+    }
     if (opt.stop_on_error) break;
   }
 

@@ -1,4 +1,4 @@
-# uvcat 功能规格（对标同类桌面数据库工具）
+# uvcat 功能规格（对标 参考实现）
 
 来源：对 参考实现 Premium 18.0.3 的功能观察（不是复制代码）。
 本文件记录「要做到什么」，实现全部原创。
@@ -25,14 +25,14 @@
 P1 各节下面的 SQL 与交互描述是设计依据；实现状态以 `docs/COVERAGE.md` 为准。
 
 - 对象树：`GET /api/meta/{schemas,tables,columns,indexes,foreign_keys,triggers,views,routines,events,users}` 全部有实现，
-  其中 `events`、`users` 无用例。
+  其中 `events`、`users` 及用户详情 / 服务器级权限由 `scripts/verify_admin.py` 验收。
 - 单元格编辑：`/api/edit/locator`、`update_cell`、`delete_row`、`insert_row` 已实现并验收；
   插入行支持 `values`（列名→值，值可为 `null`）与 `preview`，缺列走数据库默认值。
 - 结构编辑器（`ALTER TABLE` 生成）：❌ 未实现，`ObjectCreator` 只有 `build_create_*`。
 
 ### 1. 对象树（左侧栏）
 
-同类桌面工具的树结构：
+参考实现的树结构：
 
 ```
 连接
@@ -99,7 +99,7 @@ uvcat 的对应路由：`POST /api/query/page`（`src/db/paging.cpp`），入参
 
 ### 3. 单元格编辑
 
-同类桌面工具的做法：双击单元格 → 就地编辑 → 失焦写回。
+参考实现的做法：双击单元格 → 就地编辑 → 失焦写回。
 
 实现要点：
 - 编辑前必须能从结果集反推出**唯一行**：优先主键；
@@ -112,7 +112,7 @@ uvcat 的对应路由：`POST /api/query/page`（`src/db/paging.cpp`），入参
 
 ### 4. 结构编辑器
 
-对应 同类桌面工具的「设计表」：字段名/类型/长度/默认值/是否可空/注释/自增。
+对应 参考实现的「设计表」：字段名/类型/长度/默认值/是否可空/注释/自增。
 生成 `ALTER TABLE` 语句。
 
 优先级低于查询功能，可延后。
@@ -127,7 +127,7 @@ uvcat 的对应路由：`POST /api/query/page`（`src/db/paging.cpp`），入参
 | 导出 CSV/SQL | 结果集流式写出，避免一次性序列化 |
 | EXPLAIN | `EXPLAIN FORMAT=JSON` 后可视化 |
 | 多标签查询页 | 前端状态管理 |
-| 查询历史 | 落 SQLite（libuvcpp 自带 sqlite 后端） |
+| 查询历史 | 内存环形缓冲 + `<data-dir>/history.jsonl` 追加写（已实现，见 `docs/GAPS.md`） |
 | 收藏连接 | 密码用系统密钥环或至少加密存储 |
 
 ---
@@ -145,7 +145,7 @@ uvcat 的对应路由：`POST /api/query/page`（`src/db/paging.cpp`），入参
 
 ---
 
-## 与 同类桌面工具的差异（有意为之）
+## 与 参考实现的差异（有意为之）
 
 1. **Web 优先** —— 不装客户端，浏览器即用。
 2. **无注册/无遥测** —— 开源项目不做授权。

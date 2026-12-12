@@ -87,6 +87,9 @@ class ScheduleService {
 
   std::string snapshot_locked() const;
   void persist_async();
+  /// 同步落盘：改完就写，写完才返回。add/remove/enable 用这个 ——
+  /// 客户端收到 200 之后立刻被 kill 也得能在文件里看到（异步版会输掉这个竞态）。
+  bool persist_sync();
   void dispatch(const ScheduleTask& task);
   void tick();
 

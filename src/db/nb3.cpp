@@ -1,5 +1,5 @@
 /**
- * .nb3 读取实现 —— 纯自研 tar + gzip + JSON 解析，不依赖外部命令。
+ * `.nb3` 读取实现 —— 纯自研 tar + gzip + JSON 解析，不依赖外部命令。
  */
 #include "uvcat/db/nb3.h"
 

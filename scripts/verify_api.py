@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""uvcat API 对齐验证脚本 —— 逐项对照 参考实现 行为"""
+"""uvcat API 对齐验证脚本 —— 逐项对照 参考实现行为"""
 import json, subprocess, sys, urllib.request
 
 API = "http://127.0.0.1:8730"
@@ -112,7 +112,7 @@ check("C10 函数结果", r["ok"] and r["rows"][0][1] == "00FF",
 
 # ---------- C7 多语句 ----------
 r = q("SELECT 1; SELECT 2")
-check("C7 多语句（参考实现 支持分号拆分）", r["ok"] or "error" in r,
+check("C7 多语句（参考实现支持分号拆分）", r["ok"] or "error" in r,
       "当前实现：" + ("成功" if r["ok"] else "拒绝（需拆分）"))
 
 # ---------- C5 大结果 ----------

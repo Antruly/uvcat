@@ -2,6 +2,8 @@
 # CI 子集：只跑不依赖 SQL Server / Oracle / ODBC 驱动的套件。
 # 本地全量用 ./scripts/run-all-tests.sh；这里刻意列白名单，
 # 新增套件要显式加进来（缺容器的套件在 CI 上会被跳过，跳过不是通过）。
+# devdb-mariadb / devdb-mongo 只有本地才有，对应的 verify_mariadb /
+# verify_mongo 只在 run-all-tests.sh 里跑，避免把「跳过」当成通过。
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -12,7 +14,9 @@ fi
 
 total_pass=0
 total_fail=0
+total_skip=0
 failed=()
+skipped=()
 
 for s in \
   scripts/verify_api.py \
@@ -33,6 +37,14 @@ for s in \
   echo "$out" | tail -6
   p=$(echo "$out" | grep -oP 'PASS \K[0-9]+' | tail -1); p=${p:-0}
   f=$(echo "$out" | grep -oP 'FAIL \K[0-9]+' | tail -1); f=${f:-0}
+  k=$(echo "$out" | grep -oP 'SKIP \K[0-9]+' | tail -1); k=${k:-0}
+  # 套件级 SKIP：脚本打了一行「SKIP <原因>」并退出 0，整条不计 PASS
+  if [ "$k" != "0" ]; then
+    reason=$(echo "$out" | grep -m1 '^SKIP ' | sed 's/^SKIP //')
+    skipped+=("$s（${reason:-未给出原因}）")
+    total_skip=$((total_skip + k))
+    continue
+  fi
   # 崩溃/连接不上必须算失败：退出码非 0，或者一条用例都没跑出来（0/0）
   if [ "$rc" != "0" ] || [ "$p" -eq 0 ]; then
     echo "  [SUITE FAIL] $s：退出码 $rc，PASS $p"
@@ -45,7 +57,13 @@ done
 
 echo
 echo "=============================================="
-echo " CI 汇总: PASS $total_pass  FAIL $total_fail"
+echo " CI 汇总: PASS $total_pass  FAIL $total_fail  SKIP $total_skip"
+if [ ${#skipped[@]} -gt 0 ]; then
+  for item in "${skipped[@]}"; do
+    echo " 跳过：$item"
+  done
+  echo " 注意：SKIP 表示本机缺依赖，不代表通过"
+fi
 if [ ${#failed[@]} -gt 0 ]; then echo " 失败套件: ${failed[*]}"; exit 1; fi
 echo " 全部通过"
 echo "=============================================="
