@@ -23,12 +23,19 @@ CONN = None
 PASS, FAIL = [], []
 
 
+def _open(req, timeout=180):
+    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        return e
+
 def post(path, payload):
     req = urllib.request.Request(
         API + path, data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with _open(req, timeout=120) as r:
             return json.loads(r.read()), r.status
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "replace")
