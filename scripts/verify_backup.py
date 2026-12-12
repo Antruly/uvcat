@@ -7,11 +7,22 @@ API = "http://127.0.0.1:8730"
 BASE = str(Path(__file__).resolve().parent.parent / "data" / "test-backup")
 CONN, PASS, FAIL = None, [], []
 
+def _open(req, timeout=180):
+    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
+    try:
+        return _open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            body = "<无响应体>"
+        raise SystemExit("HTTP %s %s -> %s" % (e.code, req.full_url, body[:500]))
+
 def post(path, payload):
     req = urllib.request.Request(
         API + path, data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with _open(req, timeout=60) as r:
         return json.loads(r.read())
 
 def check(name, cond, detail=""):
