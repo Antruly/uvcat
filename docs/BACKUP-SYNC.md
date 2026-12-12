@@ -13,11 +13,12 @@
 
 ---
 
-## 二、备份格式：关于 `.nb3`
+## 二、备份格式：`.uvb` 与兼容协议 `.nb3`
 
-**结论：`.nb3` 是 参考实现 私有二进制格式，无公开文档。**
+我们产出的备份文件是 **`.uvb`**；归档结构与 `.nb3` 完全一致（同构），
+`.nb3` 只是兼容的协议名（类似 war 与 zip）。格式细节见 `docs/uvb-format.md`。
 
-从 `libcc.so` 提取到的线索：
+早期从 `libcc.so` 提取到的线索曾让我们以为 `.nb3` 是加密私有格式：
 ```
 .nb3
 Decompressing backup file...
@@ -27,20 +28,8 @@ Cannot open the backup file, it's password protected.
 Backup file version not supported
 ```
 
-可推断：
-- 是**二进制容器**（不是 SQL 文本）
-- 内部**压缩**（"Decompressing"）
-- 有**版本号**与**密码保护**
-
-**不做的部分**：没有样本文件与格式文档时，我不会写一个「读自己写的、
-但读不了真实 nb3」的解析器。那比不做更糟 —— 用户会以为能恢复，实际打不开。
-
-**需要的输入**才能实现 `nb3` 读取：
-1. 一个真实的 `.nb3` 样本（含简单表结构和少量数据）
-2. 对应数据库的可导出内容（用于对照）
-3. 最好有同版本的 `.nb3` 生成 + 恢复行为记录
-
-有了这些，可以在 `docs/nb3-format.md` 里记录逆向结论，再实现解析。
+后续用真实样本逆向确认：**无密码时就是 tar + gzip + JSON**（见 `docs/uvb-format.md`），
+读写均已实现并验收（`docs/UVB-VERIFICATION.md`）。
 
 ---
 
@@ -77,12 +66,15 @@ backup-2026-12-11T05-30-00/
 - 不绑定某个数据库的私有格式，Postgres/SQLite 用同一套布局
 - 校验和让「备份是否完整」可验证
 
-### 与 nb3 的关系
+### 与 `.nb3`（兼容格式）的关系
+
+`.uvb` 是本工具产出的备份格式，归档结构与 `.nb3` 完全一致（同构）；
+`.nb3` 只是兼容协议名，读取按内容判断，两种扩展名都接受。
 
 | 格式 | 读 | 写 |
 |---|---|---|
 | uvcat 自有格式 | ✅ `BackupService::backup_schema` | ✅ 同左 |
-| `.nb3` | ✅ `Nb3Reader::read_metadata`（`src/db/nb3.cpp:232`） | ✅ `Nb3Writer::write_schema`（`src/db/nb3_writer.cpp:180`） |
+| `.uvb`（与 `.nb3` 同构） | ✅ `Nb3Reader::read_metadata`（`src/db/nb3.cpp:232`） | ✅ `Nb3Writer::write_schema`（`src/db/nb3_writer.cpp:180`） |
 | SQL 转储 | ✅ `BackupService::dump_sql` | ✅ 同左 |
 | CSV | ✅ `POST /api/export` | ✅ 同左 |
 
@@ -146,7 +138,7 @@ class DataSyncService {
 3. `StructSyncService`：基于 `MetadataProvider` 对比表/列/索引/外键
 4. `DataSyncService`：基于主键对比行数据
 5. SQL 转储导入/导出
-6. `.nb3` 读取（**需要样本**）
+6. `.uvb` 读写（与 `.nb3` 同构，兼容读取现成 `.nb3`）
 
 ---
 
@@ -159,5 +151,5 @@ class DataSyncService {
 | 恢复 | 🚧 `BackupService::restore` 已实现，无路由 |
 | 结构同步 | ✅ `verify_sync` S1–S8、`verify_struct_full` 21 项 |
 | 数据同步 | ✅ `verify_sync` T1–T7、`verify_transfer_matrix` 128 项 |
-| nb3 读取 | ✅ `verify_nb3` N8–N9 |
-| nb3 写入 | ✅ `verify_nb3` N1–N6、`verify_nb3_multi`（见 `docs/NB3-VERIFICATION.md`） |
+| uvb 读取（兼容 `.nb3`） | ✅ `verify_uvb` U8–U9 |
+| uvb 写入 | ✅ `verify_uvb` U1–U6、`verify_uvb_multi`（见 `docs/UVB-VERIFICATION.md`） |

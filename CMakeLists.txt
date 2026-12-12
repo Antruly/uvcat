@@ -1,8 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
 project(uvcat VERSION 0.1.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+# C++11 + 关掉 gnu 扩展：这是数据库工具，要能在老发行版（GCC 4.8 级别）上编。
+# 代码里不许再用 std::filesystem / make_unique 这类 14/17 才有的东西，
+# 需要的话用 include/uvcat/{fs_compat,compat}.h 里的兼容层。
+set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(PkgConfig REQUIRED)
@@ -57,6 +61,10 @@ target_compile_definitions(uvcat_core PRIVATE UVCAT_REPO_ROOT="${CMAKE_SOURCE_DI
 
 add_executable(uvcat src/main.cpp)
 target_link_libraries(uvcat PRIVATE uvcat_core)
+# 老设备上没有新版 libstdc++：把 C++ 运行时静态链进来，只依赖 glibc。
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_link_libraries(uvcat PRIVATE -static-libstdc++ -static-libgcc)
+endif()
 
 # libuvcpp 动态依赖 libmariadb，链接期需要能解析
 set(PG_CLIENT_LIB "/home/zwy/.local/opt/pg-client/lib")

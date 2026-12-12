@@ -1,14 +1,17 @@
 #pragma once
 /**
- * `.nb3` 备份读取。
+ * `.uvb` 备份读取（`.uvb` 与 `.nb3` 同构：同一归档结构，`.nb3` 是兼容协议名）。
  *
- * 格式（逆向结论，见 docs/nb3-format.md）：
+ * 文件名保留 `nb3` 是内部实现名；对外可见文案一律用 `uvb`。
+ *
+ * 格式（逆向结论，见 docs/uvb-format.md）：
  *   tar
  *   ├── meta.json                  # 归档级元数据
  *   ├── <uuid>.meta.json.gz        # 对象元数据（DDL + Fields）
  *   └── <uuid>.data.NNNNN.sql.gz   # 数据（VALUES 元组，可多分片）
  *
  * 校验：Checksum = SHA1(压缩字节)，大写十六进制。
+ * 读取按内容判断，不校验扩展名（`.uvb` / `.nb3` 均可）。
  */
 #include <string>
 #include <vector>
@@ -45,7 +48,7 @@ struct Nb3Backup {
 
 class Nb3Reader {
  public:
-  /// 读取整个 .nb3 的元数据（不加载数据）
+  /// 读取整个 `.uvb` 的元数据（不加载数据；兼容 `.nb3`）
   bool read_metadata(const std::string& path, Nb3Backup* out, std::string* err);
 
   /// 读取某个对象的数据行（原始 SQL VALUES 文本，每行一个元组）

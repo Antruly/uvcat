@@ -393,7 +393,9 @@ ImportReport ImportService::import_csv(const std::string& schema,
   const std::string head_sql = head.str();
 
   struct Plan {
-    size_t line = 0;
+    Plan(size_t line_, std::string sql_, std::vector<std::string> params_)
+        : line(line_), sql(std::move(sql_)), params(std::move(params_)) {}
+    size_t line;
     std::string sql;
     std::vector<std::string> params;
   };

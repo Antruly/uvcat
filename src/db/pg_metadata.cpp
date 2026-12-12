@@ -3,6 +3,7 @@
  * 与 MySQL 版返回完全相同的结构，上层无需区分。
  */
 #include "uvcat/db/metadata.h"
+#include "uvcat/compat.h"
 #include <algorithm>
 #include <sstream>
 
@@ -232,7 +233,7 @@ class PgMetadata final : public MetadataProvider {
 
   bool list_routines(const std::string& schema,
                      std::vector<RoutineInfo>* out, std::string* err) override {
-    // 参考实现的 nb3 里，Function/Procedure 的对象名带参数签名
+    // 兼容格式 `.nb3` 里，Function/Procedure 的对象名带参数签名
     // （如 "fn_double(x int4)"），且 DDL 里也要带。这里一并取出。
     std::string sql =
       "SELECT p.proname, "
@@ -483,7 +484,7 @@ class PgMetadata final : public MetadataProvider {
 }  // namespace
 
 std::unique_ptr<MetadataProvider> make_pg_metadata_provider(DbSession& s) {
-  return std::make_unique<PgMetadata>(s);
+  return uvcat::make_unique<PgMetadata>(s);
 }
 
 }  // namespace uvcat

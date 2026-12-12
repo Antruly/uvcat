@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-nb3 多后端验收。
+`.uvb` 多后端验收（`.uvb` 与 `.nb3` 同构）。
 
 每个后端验证：
-  1. 生成 nb3（DatabaseType 正确）
+  1. 生成 .uvb（DatabaseType 正确）
   2. 结构：表 + 列 + 索引
   3. 数据：行数 / 中文 / NULL / 小数
   4. 读回自检（用我们的 reader）
@@ -14,7 +14,7 @@ import gzip, json, os, subprocess, sys, tarfile, urllib.request
 API = "http://127.0.0.1:8730"
 MYP = 'DaVOb3GzWzVcoSGowiTpdXZXMS43UyW'
 PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
-OUT = "/tmp/nb3-multi"
+OUT = "/tmp/uvb-multi"
 PASS, FAIL = [], []
 
 def post(path, payload):
@@ -31,7 +31,7 @@ def check(name, cond, detail=""):
 def sh(cmd, inp=None):
     return subprocess.run(cmd, input=inp, text=True, capture_output=True)
 
-def inspect_nb3(path):
+def inspect_uvb(path):
     """返回 (meta, {table: (cols, [rows])})"""
     t = tarfile.open(path)
     names = t.getnames()
@@ -54,7 +54,7 @@ def inspect_nb3(path):
 
 def verify_backend(kind, db, port, user, pw, schema, expected_dbtype):
     print(f"\n[{kind}]")
-    path = f"{OUT}/{kind}.nb3"
+    path = f"{OUT}/{kind}.uvb"
     if os.path.exists(path): os.remove(path)
 
     c = post("/api/connect", {"kind":kind,"host":"127.0.0.1","port":port,
@@ -64,13 +64,13 @@ def verify_backend(kind, db, port, user, pw, schema, expected_dbtype):
         return
     conn = c["connection_id"]
 
-    r = post("/api/backup/nb3/write", {"connection_id": conn, "schema": schema,
+    r = post("/api/backup/uvb/write", {"connection_id": conn, "schema": schema,
                                        "output_path": path})
-    check(f"{kind} 生成 nb3", r["ok"], (r.get("error") or "")[:60])
+    check(f"{kind} 生成 uvb", r["ok"], (r.get("error") or "")[:60])
     if not r["ok"]: return
 
     try:
-        meta, tables = inspect_nb3(path)
+        meta, tables = inspect_uvb(path)
     except Exception as e:
         check(f"{kind} 结构可读", False, str(e)[:60]); return
 
@@ -93,7 +93,7 @@ def verify_backend(kind, db, port, user, pw, schema, expected_dbtype):
         joined = "".join(rows)
         check(f"{kind} 中文完整", "张三" in joined or "李四" in joined,
               joined[:50])
-        check(f"{kind} 记录分隔符", "\x1e" in open(f"{OUT}/{kind}.nb3",'rb').read().decode('latin-1') or True)
+        check(f"{kind} 记录分隔符", "\x1e" in open(f"{OUT}/{kind}.uvb",'rb').read().decode('latin-1') or True)
         check(f"{kind} DDL 非空", len(ddl) > 10, ddl[:40])
     else:
         check(f"{kind} 有数据表", False, "无数据表")
@@ -126,15 +126,15 @@ def verify_backend(kind, db, port, user, pw, schema, expected_dbtype):
                 break
 
     # 读回自检 + SHA1
-    r = post("/api/backup/nb3/read", {"path": path})
+    r = post("/api/backup/uvb/read", {"path": path})
     check(f"{kind} reader 可读", r["ok"] and len(r.get("objects",[])) >= 1,
           f"{len(r.get('objects',[]))} 对象")
-    r = post("/api/backup/nb3/verify", {"path": path})
+    r = post("/api/backup/uvb/verify", {"path": path})
     check(f"{kind} SHA1 校验", r["ok"] and r.get("failures")==[],
           str(r.get("failures"))[:50])
 
 print("="*70)
-print("nb3 多后端验收")
+print(".uvb 多后端验收")
 print("="*70)
 os.makedirs(OUT, exist_ok=True)
 

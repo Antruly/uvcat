@@ -1,3 +1,4 @@
+#include <utility>
 #pragma once
 /**
  * 导入 —— 把 CSV 文本或 SQL 脚本写进一张表。
@@ -28,17 +29,24 @@
 namespace uvcat {
 
 struct ImportError {
-  size_t line = 0;         ///< 1 起始的行号（CSV 为记录起始行，SQL 为语句起始行）
+  ImportError() : line(0) {}
+  ImportError(size_t line_, std::string reason_) : line(std::move(line_)), reason(std::move(reason_)) {}
+  size_t line;         ///< 1 起始的行号（CSV 为记录起始行，SQL 为语句起始行）
   std::string reason;
 };
 
 /// 一条 SQL 语句的执行结果（`ImportOptions::on_statement` 的参数）。
 struct StatementOutcome {
+  StatementOutcome() : elapsed_ms(0), ok(false), affected_rows(0) {}
+  StatementOutcome(std::string sql_, uint64_t elapsed_ms_, bool ok_,
+                   std::string error_, uint64_t affected_rows_)
+      : sql(std::move(sql_)), elapsed_ms(elapsed_ms_), ok(ok_),
+        error(std::move(error_)), affected_rows(affected_rows_) {}
   std::string sql;
-  uint64_t    elapsed_ms = 0;
-  bool        ok = false;
+  uint64_t    elapsed_ms;
+  bool        ok;
   std::string error;
-  uint64_t    affected_rows = 0;
+  uint64_t    affected_rows;
 };
 
 struct ImportOptions {
@@ -70,13 +78,17 @@ struct ImportReport {
 /// CSV 字段。`quoted` 用于区分「空字段」与显式的 `""`：
 /// 未加引号的空字段按 `null_as_empty` 决定 NULL / 空串，`""` 恒为空串。
 struct CsvField {
+  CsvField() : quoted(false) {}
+  CsvField(std::string value_, bool quoted_) : value(std::move(value_)), quoted(std::move(quoted_)) {}
   std::string value;
-  bool        quoted = false;
+  bool        quoted;
 };
 
 /// 一条 CSV 记录（引号内的换行属于同一记录）。
 struct CsvRecord {
-  size_t line = 0;               ///< 记录起始行号（1 起始）
+  CsvRecord() : line(0) {}
+  CsvRecord(size_t line_, std::vector<CsvField> fields_) : line(std::move(line_)), fields(std::move(fields_)) {}
+  size_t line;               ///< 记录起始行号（1 起始）
   std::vector<CsvField> fields;
 };
 
@@ -88,7 +100,9 @@ bool parse_csv_records(const std::string& text, std::vector<CsvRecord>* out,
 
 /// 一条 SQL 语句。
 struct SqlStatement {
-  size_t line = 0;
+  SqlStatement() : line(0) {}
+  SqlStatement(size_t line_, std::string sql_) : line(std::move(line_)), sql(std::move(sql_)) {}
+  size_t line;
   std::string sql;
 };
 

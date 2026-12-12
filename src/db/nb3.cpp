@@ -1,5 +1,8 @@
 /**
- * `.nb3` 读取实现 —— 纯自研 tar + gzip + JSON 解析，不依赖外部命令。
+ * `.uvb` 读取实现 —— 纯自研 tar + gzip + JSON 解析，不依赖外部命令。
+ *
+ * `.uvb` 与 `.nb3` 同构：归档结构完全一致，`.nb3` 只是兼容的协议名。
+ * 文件名保留 `nb3` 是内部实现名；对外可见文案一律用 `uvb`。
  */
 #include "uvcat/db/nb3.h"
 
@@ -241,7 +244,7 @@ bool Nb3Reader::read_metadata(const std::string& path, Nb3Backup* out,
   for (const auto& e : entries) {
     if (e.name == "meta.json") { root_meta = &e; break; }
   }
-  if (!root_meta) { if (err) *err = "不是 nb3：缺少 meta.json"; return false; }
+  if (!root_meta) { if (err) *err = "不是 uvb 备份：缺少 meta.json"; return false; }
 
   const std::string meta(data.data() + root_meta->offset, root_meta->size);
   out->meta_version = json_str(meta, "MetaVersion");

@@ -6,6 +6,7 @@
  * 绝不能在事件循环线程上直接调用 query()。
  */
 #include "uvcat/db/session.h"
+#include "uvcat/compat.h"
 
 #include <uvcpp/uvcpp_config.h>
 
@@ -415,7 +416,7 @@ std::unique_ptr<DbSession> make_session(DbKind kind) {
 #if UVCPP_DB_ENABLE
     case DbKind::MySQL:
     case DbKind::MariaDB:
-      return std::make_unique<MysqlSession>();
+      return uvcat::make_unique<MysqlSession>();
     case DbKind::PostgreSQL:
       return make_pg_session();
     case DbKind::SQLite:

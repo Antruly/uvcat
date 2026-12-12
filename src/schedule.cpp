@@ -1,4 +1,5 @@
 #include "schedule.h"
+#include "uvcat/fs_compat.h"
 
 #include "uvcat/db/backup.h"
 #include "uvcat/db/metadata.h"
@@ -28,7 +29,6 @@ namespace uvcat {
 
 namespace {
 
-namespace fs = std::filesystem;
 
 std::string json_escape(const std::string& s) {
   std::string out;
@@ -407,16 +407,14 @@ ScheduleService::ScheduleService(
     uvcpp::uvcpp_loop* loop, std::string data_dir,
     std::function<void(std::function<void()>)> post)
     : loop_(loop), data_dir_(std::move(data_dir)), post_(std::move(post)) {
-  std::error_code ec;
-  fs::create_directories(data_dir_, ec);
+  uvcat::fs::create_directories(data_dir_);
   file_path_ = data_dir_ + "/schedules.json";
 }
 
 ScheduleService::~ScheduleService() {}
 
 bool ScheduleService::load(std::string* err) {
-  std::error_code ec;
-  fs::create_directories(data_dir_, ec);
+  uvcat::fs::create_directories(data_dir_);
 
   std::ifstream f(file_path_);
   if (!f) return true;  // 首次启动，没有任务
@@ -648,8 +646,10 @@ void ScheduleService::tick() {
       if (now < e.next_due) continue;
 
       if (e.running) {
-        // 上一次还没跑完：本次跳过，不并发叠加
-        e.task.last_status = "skipped";
+        // 上一次还没跑完：本次跳过，不并发叠加。
+        // 注意**不要**写 last_status —— 那个字段语义是「上一次实际运行的结果」。
+        // 手动 run_now 与定时 tick 会撞上（tick 先记 skipped，finish 又因这条判断
+        // 丢掉真实结果），验收用例 5.2 就是钉这个。跳过只记在 last_error 里。
         e.task.last_error = "上一次运行尚未结束，跳过本次";
         e.next_due = now + e.task.interval_sec;
         continue;
@@ -692,8 +692,8 @@ void ScheduleService::finish(const std::string& id, const std::string& status,
   for (auto& e : entries_) {
     if (e.task.id != id) continue;
     e.running = false;
-    // 本次运行期间如果到过点、被 tick 记成 skipped，保留这条记录
-    if (e.task.last_status != "skipped") e.task.last_status = status;
+    // 实际运行的结果永远覆盖：跳过是「另一个时刻」的事，不该盖住这次的结果
+    e.task.last_status = status;
     e.task.last_error = error;
     e.task.last_run = iso_now();
     break;
@@ -710,7 +710,7 @@ void ScheduleService::execute(ScheduleService* self, const ScheduleTask& task,
       *error = "out_dir 为空";
       return;
     }
-    fs::create_directories(task.out_dir, ec);
+    uvcat::fs::create_directories(task.out_dir);
     if (ec) {
       *error = "创建输出目录失败: " + ec.message();
       return;

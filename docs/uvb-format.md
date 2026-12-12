@@ -1,4 +1,9 @@
-# `.nb3` 备份格式（逆向结论）
+# `.uvb` 备份格式
+
+`.uvb` 是我们产出的备份文件；归档结构与 `.nb3` 完全一致（可被同类工具读取）。
+`.nb3` 只是兼容的协议名 —— 下面为方便对照仍称其为 `.nb3` 结构，
+读写实现（`src/db/nb3.cpp`、`src/db/nb3_writer.cpp`）对两种扩展名一视同仁，
+读取只按内容判断。
 
 分析日期：2026-12-11
 样本：`samples/test.nb3`（9216 字节，来自 参考实现 18.0.3，MySQL 8.4）
@@ -8,7 +13,7 @@ SHA256：`cdbb91cac04ff29c018decdae307e0c05b56a6fdb7d4a421c1734caa33431c40`
 
 ## 结论
 
-`.nb3` **不是加密私有格式**，而是：
+`.uvb` / `.nb3` **不是加密私有格式**，而是：
 
 ```
 tar 归档
@@ -120,19 +125,19 @@ Checksum = SHA1(压缩后的文件字节)  大写十六进制
 参考实现备份格式文件对话框里还出现：
 
 ```
-Backup File v3 (*.nb3)
+Backup File v3 (*.nb3)   # 兼容格式；我们产出的文件后缀是 `.uvb`
 Backup Compressed File (*.psc)
 Backup File v2 (*.psb)
 Backup File v1 (*.pmb)
 ```
 
-`.nb3` 是 v3。`.psc`/`.psb`/`.pmb` 是旧代际，**未分析**（无样本）。
+`.nb3` 是 v3，`.uvb` 与之同构。`.psc`/`.psb`/`.pmb` 是旧代际，**未分析**（无样本）。
 
 ---
 
 ## 实现要点（uvcat）
 
-读取 `.nb3` 只需要：
+读取 `.uvb`（或兼容的 `.nb3`）只需要：
 1. 用 tar 读器遍历成员（不需要外部 tar 命令）
 2. 对 `*.gz` 成员做 gzip 解压
 3. 解析 `meta.json` → 对象清单
@@ -140,9 +145,12 @@ Backup File v1 (*.pmb)
 5. 对每个 `<uuid>.data.*.sql.gz` → 解析 VALUES 元组 → 生成 INSERT
 6. 可选：用 SHA1 校验每个成员
 
-写入 `.nb3`（生成 参考实现 能读的备份）理论上也可以：按相同结构打包
-tar + gzip + SHA1 即可。**未验证** 参考实现是否接受我们生成的文件 ——
-需要生成后再让 参考实现 尝试还原确认。
+写入 `.uvb`：按相同结构打包 tar + gzip + SHA1 即可，产物与 `.nb3` 同构，
+可被按 `.nb3` 解析的同类工具读取。**已验证** 参考实现 能还原我们生成的文件，
+见 `docs/UVB-VERIFICATION.md`。
+
+路由：`POST /api/backup/uvb/{write,read,data,verify}`；旧
+`/api/backup/nb3/*` 保留为别名，转发到同一处理函数（响应带 `"format":"uvb"`）。
 
 ---
 

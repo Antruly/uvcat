@@ -370,7 +370,7 @@ void SshTunnel::monitor_loop() {
       pollfd p{stderr_fd_, POLLIN, 0};
       const int pr = ::poll(&p, 1, 200);
       if (pr > 0) {
-        const ssize_t n = ::read(stderr_fd_, buf.data(), buf.size());
+        const ssize_t n = ::read(stderr_fd_, &buf[0], buf.size());
         if (n > 0) {
           append_stderr(buf.data(), static_cast<size_t>(n));
         } else if (n == 0) {
@@ -399,7 +399,7 @@ void SshTunnel::monitor_loop() {
       while (Clock::now() < drain_deadline) {
         pollfd p{stderr_fd_, POLLIN, 0};
         if (::poll(&p, 1, 50) <= 0) break;
-        const ssize_t n = ::read(stderr_fd_, buf.data(), buf.size());
+        const ssize_t n = ::read(stderr_fd_, &buf[0], buf.size());
         if (n <= 0) break;
         append_stderr(buf.data(), static_cast<size_t>(n));
       }

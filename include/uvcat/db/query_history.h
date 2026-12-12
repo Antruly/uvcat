@@ -1,3 +1,4 @@
+#include <utility>
 #pragma once
 /**
  * 查询历史 —— 记录用户发起的查询，重启后仍可回看。
@@ -41,7 +42,9 @@ struct QueryHistoryEntry {
 /// 列表里的一行：`index` 是该条在**完整倒序列表**里的下标（最新为 0），
 /// 与 `at()` / `replay` 的下标一致；`ok_only` 过滤不会改变它。
 struct QueryHistoryRow {
-  size_t            index = 0;
+  QueryHistoryRow() : index(0) {}
+  QueryHistoryRow(size_t index_, QueryHistoryEntry entry_) : index(std::move(index_)), entry(std::move(entry_)) {}
+  size_t            index;
   QueryHistoryEntry entry;
 };
 

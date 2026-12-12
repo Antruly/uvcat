@@ -77,9 +77,9 @@ $ ./scripts/run-all-tests.sh
 | F01 | 备份 | 自有格式备份（schema + 数据） | ✅ verify_backup F1–F2 | `server.cpp:1345` → `BackupService::backup_schema`（`backup.cpp:81`）。该套件在 F4 中断前 18 项全过 |
 | F02 | 备份 | SQL 文本导出 | ✅ verify_backup F3 | `server.cpp:1383` → `BackupService::dump_sql`（`backup.cpp:345`） |
 | F03 | 备份 | 自有格式还原 | ✅ verify_restore 41 项 | `POST /api/backup/restore`（`server.cpp` 的 `register_backup_routes()`）→ `BackupService::restore`（`backup.cpp:246`）。支持 `target_schema` / `overwrite` / `dry_run`，逐对象返回状态；冲突 409 |
-| F04 | 备份 | `.nb3` 读取 | ✅ verify_nb3 N8–N9 / verify_nb3_multi | `server.cpp:1412`、`1448` → `Nb3Reader::read_metadata/read_object_data`（`nb3.cpp:232/328`） |
-| F05 | 备份 | `.nb3` 生成 | ✅ verify_nb3 N1–N6 / verify_nb3_multi | `server.cpp:1488` → `Nb3Writer::write_schema`（`nb3_writer.cpp:180`）；MySQL/MariaDB/PostgreSQL/SQLite 四后端经 参考实现还原 |
-| F06 | 备份 | `.nb3` SHA1 校验 | ✅ verify_nb3 N7 / verify_nb3_multi | `server.cpp:1528` → `Nb3Reader::verify_checksums`（`nb3.cpp:365`） |
+| F04 | 备份 | `.uvb` 读取（兼容 `.nb3`） | ✅ verify_uvb U8–U9、兼容 `.nb3` / verify_uvb_multi | `register_backup_routes()` 的 `uvb_read`/`uvb_data` → `Nb3Reader::read_metadata/read_object_data`（`nb3.cpp:232/328`） |
+| F05 | 备份 | `.uvb` 生成（与 `.nb3` 同构） | ✅ verify_uvb U1–U6 / verify_uvb_multi | 同上的 `uvb_write` → `Nb3Writer::write_schema`（`nb3_writer.cpp:180`）；MySQL/MariaDB/PostgreSQL/SQLite 四后端经 参考实现还原 |
+| F06 | 备份 | `.uvb` SHA1 校验 | ✅ verify_uvb U7 / verify_uvb_multi | 同上的 `uvb_verify` → `Nb3Reader::verify_checksums`（`nb3.cpp:365`） |
 | F07 | 备份 | 官方格式备份（mysqldump / pg_dump / mongodump / .bak） | ✅ verify_native_backup M1–M5/P1–P6/G1–G2 / verify_mssql bak_* | `server.cpp:862` → `NativeBackupService::backup`（`native_backup.cpp:317`） |
 | F08 | 备份 | 官方格式还原（mysql / pg_restore / mongorestore / .bak） | ✅ verify_native_backup M6/P7–P8 / verify_mssql bak_restore* | 同一路由的 `restore_from` 分支（`server.cpp:891`）→ `NativeBackupService::restore`（`native_backup.cpp:467`） |
 | F09 | 备份 | 定时备份 | ❌ 无 | `src/` 内无 `cron/schedule/timer` 调度代码；唯一 `schedule` 字段是建 MySQL EVENT 的语法串（`create.h:72`） |
@@ -131,7 +131,7 @@ comm -12 \
 
 | 套件 | 中断位置 | 原因 | 影响 |
 |---|---|---|---|
-| `scripts/verify_backup.py` | 第 73 行 | 请求 `/api/backup/probe_nb3`，该路由不存在（只有 `BackupService::probe_nb3`，`backup.cpp:416`），返回 404 | 中断前 18 项通过、0 项失败；不打印汇总 |
+| `scripts/verify_backup.py` | 第 73 行 | 已改为请求 `/api/backup/uvb/read`（读不存在的文件回 `ok:false`），不再 404 | ✅ 套件打印汇总 |
 
 该项不影响 `run-all-tests.sh` 的退出码（脚本只累加打印出的 PASS/FAIL），
 所以「全部通过」并不等于「29 个套件全部跑完」。

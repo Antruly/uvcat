@@ -3,6 +3,7 @@
  * SQLite 无用户/密码，database 就是文件路径。
  */
 #include "uvcat/db/session.h"
+#include "uvcat/compat.h"
 
 #include <uvcpp/uvcpp_config.h>
 #if UVCPP_DB_ENABLE
@@ -221,7 +222,7 @@ class SqliteSession final : public DbSession {
 }  // namespace
 
 std::unique_ptr<DbSession> make_sqlite_session_impl() {
-  return std::make_unique<SqliteSession>();
+  return uvcat::make_unique<SqliteSession>();
 }
 
 #else

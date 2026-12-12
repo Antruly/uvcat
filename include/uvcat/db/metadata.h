@@ -81,7 +81,7 @@ struct RoutineInfo {
   std::string name;
   std::string type;        ///< PROCEDURE / FUNCTION
   std::string ddl;         ///< SHOW CREATE {PROCEDURE|FUNCTION}
-  std::string signature;   ///< 参数签名，如 "(x int4)"；nb3 的对象名要用 name+signature
+  std::string signature;   ///< 参数签名，如 "(x int4)"；`.uvb`/`.nb3` 的对象名要用 name+signature
 };
 
 struct EventInfo {

@@ -1,4 +1,5 @@
 #include "uvcat/db/backup.h"
+#include "uvcat/fs_compat.h"
 
 #include <zlib.h>
 
@@ -14,7 +15,6 @@
 
 namespace uvcat {
 
-namespace fs = std::filesystem;
 
 namespace {
 
@@ -317,11 +317,11 @@ bool BackupService::backup_schema(const std::string& schema,
                                   BackupReport* report, std::string* err) {
   report->output_dir = out_dir;
   report->schema = schema;
-
-  std::error_code ec;
-  fs::create_directories(out_dir + "/schema", ec);
-  fs::create_directories(out_dir + "/data", ec);
-  if (ec) { if (err) *err = "创建目录失败: " + ec.message(); return false; }
+  uvcat::fs::create_directories(out_dir + "/schema");
+  if (!uvcat::fs::create_directories(out_dir + "/data")) {
+    if (err) *err = "创建目录失败: " + out_dir;
+    return false;
+  }
 
   std::vector<TableInfo> tables;
   if (!meta_.list_tables(schema, &tables, err)) return false;
@@ -379,9 +379,8 @@ bool BackupService::backup_table(const std::string& schema,
                                  const std::string& out_dir,
                                  const BackupOptions& opt,
                                  BackupReport* report, std::string* err) {
-  std::error_code ec;
-  fs::create_directories(out_dir + "/schema", ec);
-  fs::create_directories(out_dir + "/data", ec);
+  uvcat::fs::create_directories(out_dir + "/schema");
+  uvcat::fs::create_directories(out_dir + "/data");
   report->output_dir = out_dir;
   report->schema = schema;
 
@@ -471,7 +470,7 @@ bool BackupService::write_table_data(const std::string& schema,
   w.close();          // 必须先关闭 gzip 才会 flush 完，file_size 才准确
   *rows_out = total;
   std::error_code fec;
-  *bytes_out = fs::file_size(path, fec);
+  uvcat::fs::file_size(path, bytes_out);
   if (fec) *bytes_out = 0;
   return true;
 }
@@ -673,7 +672,7 @@ bool BackupService::restore(const std::string& backup_dir,
     // ---- 数据 ----
     if (opt.insert_data) {
       const std::string data_path = backup_dir + "/data/" + t + ".tsv.gz";
-      if (!fs::exists(data_path)) {
+      if (!uvcat::fs::exists(data_path)) {
         report->objects.push_back({t, "data", "skipped", "备份目录缺少数据文件", 0});
         continue;
       }
@@ -861,10 +860,9 @@ bool BackupService::probe_nb3(const std::string& path, std::string* report) {
     std::snprintf(b, sizeof b, "%02x ", static_cast<unsigned char>(head[i]));
     o << b;
   }
-  o << "\n\n结论: .nb3 是 参考实现 私有二进制格式 (压缩 + 版本号 + 可选密码)，"
-       "无公开文档。\n"
-       "要支持读取，需要一个真实的 .nb3 样本用于逆向。\n"
-       "拿到样本后可运行 scripts/nb3-probe.py 分析其结构。\n"
+  o << "\n\n结论: 该文件不是可解析的 .uvb / .nb3 归档（tar + gzip + JSON）。\n"
+       "`.uvb` 与 `.nb3` 同构，读取按内容判断；拿到样本后可用 "
+       "scripts/nb3-probe.py 分析其结构。\n"
        "uvcat 自身的备份格式见 docs/BACKUP-SYNC.md。\n";
   *report = o.str();
   return false;   // 明确表示「未实现」

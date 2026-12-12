@@ -5,6 +5,7 @@
  * owner，表/列等按 owner = schema 过滤。
  */
 #include "uvcat/db/metadata.h"
+#include "uvcat/compat.h"
 #include <sstream>
 
 namespace uvcat {
@@ -437,7 +438,7 @@ class OracleMetadata final : public MetadataProvider {
 }  // namespace
 
 std::unique_ptr<MetadataProvider> make_oracle_metadata_provider(DbSession& s) {
-  return std::make_unique<OracleMetadata>(s);
+  return uvcat::make_unique<OracleMetadata>(s);
 }
 
 }  // namespace uvcat

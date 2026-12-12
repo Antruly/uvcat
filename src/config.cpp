@@ -1,4 +1,5 @@
 #include "uvcat/config.h"
+#include "uvcat/fs_compat.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -10,7 +11,7 @@ namespace uvcat {
 namespace {
 void usage() {
   std::fprintf(stderr,
-    "uvcat（原 uvdbview）— web database viewer\n"
+    "uvcat — web database viewer\n"
     "\n"
     "Usage: uvcat [options]\n"
     "\n"
@@ -39,11 +40,10 @@ const char* kLegacyFiles[] = {"connections.json", "history.jsonl",
 void legacy_data_hint(const std::string& current) {
   const std::string legacy = legacy_data_dir();
   if (legacy.empty() || legacy == current) return;
-  std::error_code ec;
-  if (!std::filesystem::is_directory(legacy, ec)) return;
+  if (!uvcat::fs::is_directory(legacy)) return;
   bool has_data = false;
   for (const char* name : kLegacyFiles) {
-    if (std::filesystem::exists(legacy + "/" + name, ec)) {
+    if (uvcat::fs::exists(legacy + "/" + name)) {
       has_data = true;
       break;
     }

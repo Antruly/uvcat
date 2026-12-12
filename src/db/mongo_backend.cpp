@@ -8,6 +8,7 @@
  *   - 元数据：listDatabases / listCollections
  */
 #include "uvcat/db/session.h"
+#include "uvcat/compat.h"
 
 #include <uvcpp/uvcpp_config.h>
 #if UVCPP_DB_MONGODB_ENABLE
@@ -194,7 +195,7 @@ class MongoSession final : public DbSession {
 }  // namespace
 
 std::unique_ptr<DbSession> make_mongo_session() {
-  return std::make_unique<MongoSession>();
+  return uvcat::make_unique<MongoSession>();
 }
 
 #else

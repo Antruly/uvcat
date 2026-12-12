@@ -364,7 +364,7 @@ class SessionRegistry {
 };
 
 // 后端不支持元数据浏览时的统一响应
-inline const char* const kNoMetaJson =
+constexpr const char* kNoMetaJson =
     "{\"ok\":false,\"error\":\"该后端暂不支持元数据浏览\"}";
 
 /// 提取 JSON 布尔字段（容忍 "k":true 与 "k": true）
@@ -2827,21 +2827,26 @@ class UvcatServer::Impl {
       });
     });
 
-    // 读取 nb3 元数据
-    app_.post("/api/backup/nb3/read", [](uvcpp_web_request& req,
-                                         uvcpp_web_response& resp,
-                                         uvcpp_web_next) {
+    // ---- `.uvb` 备份读写 ----
+    //
+    // `.uvb` 与 `.nb3` 同构：同一套 tar + gzip + JSON 归档，本工具对外产出的
+    // 扩展名是 `.uvb`（类似 war 与 zip 的关系）；`.nb3` 只是兼容的协议名。
+    // `/api/backup/uvb/*` 是正式路由；`/api/backup/nb3/*` 保留为历史别名，
+    // 转发到同一处理函数。读取只按内容判断，不校验扩展名（两种都接受）。
+    auto uvb_read = [](uvcpp_web_request& req, uvcpp_web_response& resp,
+                       uvcpp_web_next) {
       std::string body(req.body_data(), req.body_size());
       std::string path = json_get(body, "path");
       Nb3Reader rd; Nb3Backup bk; std::string err;
       if (!rd.read_metadata(path, &bk, &err)) {
         resp.status(400).json_str(
-            "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+            "{\"ok\":false,\"format\":\"uvb\",\"error\":\"" +
+            json_escape(err) + "\"}");
         resp.end();
         return;
       }
       std::ostringstream o;
-      o << "{\"ok\":true"
+      o << "{\"ok\":true,\"format\":\"uvb\""
         << ",\"meta_version\":\"" << json_escape(bk.meta_version) << "\""
         << ",\"database_type\":\"" << json_escape(bk.database_type) << "\""
         << ",\"schema\":\"" << json_escape(bk.schema) << "\""
@@ -2861,34 +2866,37 @@ class UvcatServer::Impl {
       o << "]}";
       resp.json_str(o.str());
       resp.end();
-    });
+    };
 
-    // 读取 nb3 某个对象的数据
-    app_.post("/api/backup/nb3/data", [](uvcpp_web_request& req,
-                                         uvcpp_web_response& resp,
-                                         uvcpp_web_next) {
+    auto uvb_data = [](uvcpp_web_request& req, uvcpp_web_response& resp,
+                       uvcpp_web_next) {
       std::string body(req.body_data(), req.body_size());
       std::string path = json_get(body, "path");
       std::string name = json_get(body, "name");
       Nb3Reader rd; Nb3Backup bk; std::string err;
       if (!rd.read_metadata(path, &bk, &err)) {
-        resp.status(400).json_str("{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+        resp.status(400).json_str(
+            "{\"ok\":false,\"format\":\"uvb\",\"error\":\"" +
+            json_escape(err) + "\"}");
         resp.end(); return;
       }
       const Nb3Object* target = nullptr;
       for (const auto& ob : bk.objects) if (ob.name == name) target = &ob;
       if (!target) {
-        resp.status(404).json_str("{\"ok\":false,\"error\":\"object not found\"}");
+        resp.status(404).json_str(
+            "{\"ok\":false,\"format\":\"uvb\",\"error\":\"object not found\"}");
         resp.end(); return;
       }
       std::vector<std::string> rows;
       if (!rd.read_object_data(path, *target, &rows, &err)) {
-        resp.status(400).json_str("{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+        resp.status(400).json_str(
+            "{\"ok\":false,\"format\":\"uvb\",\"error\":\"" +
+            json_escape(err) + "\"}");
         resp.end(); return;
       }
       std::ostringstream o;
-      o << "{\"ok\":true,\"name\":\"" << json_escape(name) << "\""
-        << ",\"fields\":[";
+      o << "{\"ok\":true,\"format\":\"uvb\",\"name\":\""
+        << json_escape(name) << "\",\"fields\":[";
       for (size_t i = 0; i < target->fields.size(); ++i) {
         if (i) o << ',';
         o << '"' << json_escape(target->fields[i]) << '"';
@@ -2901,24 +2909,33 @@ class UvcatServer::Impl {
       o << "]}";
       resp.json_str(o.str());
       resp.end();
-    });
+    };
 
-    // 生成 nb3（参考实现 兼容）
-    app_.post("/api/backup/nb3/write", [this](uvcpp_web_request& req,
-                                              uvcpp_web_response& resp,
-                                              uvcpp_web_next next) {
+    // 生成 `.uvb`（与 `.nb3` 同构，可被同类工具读取）。
+    auto uvb_write = [this](uvcpp_web_request& req, uvcpp_web_response& resp,
+                            uvcpp_web_next next) {
       std::string body(req.body_data(), req.body_size());
       std::string id = json_get(body, "connection_id");
       std::string schema = json_get(body, "schema");
       std::string out_path = json_get(body, "output_path");
-      if (out_path.empty()) out_path = cfg_.data_dir + "/" + schema + ".nb3";
+      // 默认产物落到 `<schema>.uvb`；显式给出的 output_path 原样使用。
+      if (out_path.empty()) out_path = cfg_.data_dir + "/" + schema + ".uvb";
       bool no_routines = !json_get_bool(body, "include_routines", true);
       auto* sess = sessions_.get(id);
-      if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
+      if (!sess) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"format\":\"uvb\",\"error\":\"unknown connection\"}");
+        resp.end(); return;
+      }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, schema, out_path, no_routines](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, out_path, no_routines](
+                                std::string* out) {
         auto meta = make_metadata_provider(kind, *sess);
-        if (!meta) { *out = kNoMetaJson; return true; }
+        if (!meta) {
+          *out = "{\"ok\":false,\"format\":\"uvb\","
+                 "\"error\":\"该后端暂不支持元数据浏览\"}";
+          return true;
+        }
         Nb3Writer w(*sess, *meta);
         Nb3WriteOptions opt;
         opt.include_routines = !no_routines;
@@ -2927,7 +2944,9 @@ class UvcatServer::Impl {
         bool ok = w.write_schema(schema, out_path, opt, &rep, &err);
         std::ostringstream o;
         o << "{\"ok\":" << (ok ? "true" : "false")
+          << ",\"format\":\"uvb\""
           << ",\"output_path\":\"" << json_escape(rep.output_path) << "\""
+          << ",\"path\":\"" << json_escape(rep.output_path) << "\""
           << ",\"objects\":" << rep.objects
           << ",\"rows\":" << rep.rows
           << ",\"bytes\":" << rep.bytes;
@@ -2941,12 +2960,10 @@ class UvcatServer::Impl {
         *out = o.str();
         return true;
       });
-    });
+    };
 
-    // 校验 nb3
-    app_.post("/api/backup/nb3/verify", [](uvcpp_web_request& req,
-                                           uvcpp_web_response& resp,
-                                           uvcpp_web_next) {
+    auto uvb_verify = [](uvcpp_web_request& req, uvcpp_web_response& resp,
+                         uvcpp_web_next) {
       std::string body(req.body_data(), req.body_size());
       std::string path = json_get(body, "path");
       Nb3Reader rd;
@@ -2955,7 +2972,8 @@ class UvcatServer::Impl {
       bool ok = rd.verify_checksums(path, &fails, &err);
       std::ostringstream o;
       o << "{\"ok\":" << (ok ? "true" : "false")
-        << ",\"failures\":["; 
+        << ",\"format\":\"uvb\""
+        << ",\"failures\":[";
       for (size_t i = 0; i < fails.size(); ++i) {
         if (i) o << ',';
         o << '"' << json_escape(fails[i]) << '"';
@@ -2965,7 +2983,16 @@ class UvcatServer::Impl {
       o << "}";
       resp.json_str(o.str());
       resp.end();
-    });
+    };
+
+    // 正式路由 + 历史别名（同一处理函数）。
+    for (const char* prefix : {"/api/backup/uvb", "/api/backup/nb3"}) {
+      const std::string base(prefix);
+      app_.post(base + "/read", uvb_read);
+      app_.post(base + "/data", uvb_data);
+      app_.post(base + "/write", uvb_write);
+      app_.post(base + "/verify", uvb_verify);
+    }
   }
 
   /// 会话级事务：BEGIN / COMMIT / ROLLBACK / autocommit / status。
@@ -3144,11 +3171,11 @@ class UvcatServer::Impl {
               ImportService svc(*sess, *meta);
               ImportOptions opt = q.opt;
               // SQL 导入逐条记录历史（CSV 导入不经过这里，也不记录）。
-              opt.on_statement = [hist, id = q.connection_id,
-                                  conn_name](const StatementOutcome& so) {
+              const std::string conn_id = q.connection_id;
+              opt.on_statement = [hist, conn_id, conn_name](const StatementOutcome& so) {
                 QueryHistoryEntry he;
                 he.ts = QueryHistory::now_iso8601_ms();
-                he.connection_id = id;
+                he.connection_id = conn_id;
                 he.connection_name = conn_name;
                 he.sql = so.sql;
                 he.elapsed_ms = so.elapsed_ms;

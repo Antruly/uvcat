@@ -6,6 +6,7 @@
  * 都收紧到 0600。
  */
 #include "uvcat/db/query_history.h"
+#include "uvcat/fs_compat.h"
 
 #include <cerrno>
 #include <chrono>
@@ -27,7 +28,6 @@ namespace uvcat {
 
 namespace {
 
-namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 /// 去掉尾部不完整的 UTF-8 序列：只在字符边界处截断。
@@ -120,8 +120,7 @@ std::string QueryHistory::now_iso8601_ms() {
 
 QueryHistory::QueryHistory(std::string data_dir, size_t capacity)
     : data_dir_(std::move(data_dir)), capacity_(capacity) {
-  std::error_code ec;
-  fs::create_directories(data_dir_, ec);
+  uvcat::fs::create_directories(data_dir_);
   path_ = data_dir_ + "/history.jsonl";
 }
 

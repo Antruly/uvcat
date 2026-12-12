@@ -2,6 +2,7 @@
  * SQL Server 元数据（INFORMATION_SCHEMA + sys 目录视图）。
  */
 #include "uvcat/db/metadata.h"
+#include "uvcat/compat.h"
 #include <sstream>
 
 namespace uvcat {
@@ -320,7 +321,7 @@ class MssqlMetadata final : public MetadataProvider {
 }  // namespace
 
 std::unique_ptr<MetadataProvider> make_mssql_metadata_provider(DbSession& s) {
-  return std::make_unique<MssqlMetadata>(s);
+  return uvcat::make_unique<MssqlMetadata>(s);
 }
 
 }  // namespace uvcat
