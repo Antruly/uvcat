@@ -4,10 +4,11 @@
 依赖 devdb-mysql、devdb-postgres、uvcat-mongo 三个容器；缺任何一个都打
 SKIP、退出码 0，不计入 PASS。
 """
-import json, os, subprocess, sys, urllib.request
+import json
+import os, os, subprocess, sys, urllib.request
 
 API = "http://127.0.0.1:8730"
-MYP = 'DaVOb3GzWzVcoSGowiTpdXZXMS43UyW'
+MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
 PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
 OUT = "/tmp/native-bak-test"
 CONTAINERS = ["devdb-mysql", "devdb-postgres", "uvcat-mongo"]

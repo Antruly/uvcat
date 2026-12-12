@@ -13,10 +13,11 @@
   8. 存储过程 / 函数：新建 / 更新
   9. 外键
 """
-import json, sys, subprocess, urllib.request
+import json
+import os, sys, subprocess, urllib.request
 
 API = "http://127.0.0.1:8730"
-MYP = 'DaVOb3GzWzVcoSGowiTpdXZXMS43UyW'
+MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
 PASS, FAIL = [], []
 
 def _open(req, timeout=180):

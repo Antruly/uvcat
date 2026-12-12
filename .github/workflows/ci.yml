@@ -82,7 +82,7 @@ jobs:
           sudo docker exec devdb-mysql mysql -uroot -proot \
             -e "GRANT ALL ON *.* TO 'dev'@'%' WITH GRANT OPTION; \
                 GRANT ALL ON \`uvcat_test\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
-          for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst nb3_routines nb3_complex nb3_encodings; do
+          for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst nb3_routines nb3_complex nb3_encodings devdb; do
             sudo docker exec devdb-mysql mysql -uroot -proot \
               -e "CREATE DATABASE IF NOT EXISTS \`$db\`; GRANT ALL ON \`$db\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
           done
@@ -95,6 +95,10 @@ jobs:
               sudo docker exec -i devdb-mysql mysql -uroot -proot < tests/fixtures/$f.sql
             fi
           done
+          # 定时任务套件的备份对象库 / 表
+          sudo docker exec devdb-mysql mysql -uroot -proot -e "
+            CREATE TABLE IF NOT EXISTS \`devdb\`.sched_probe (id INT PRIMARY KEY, v VARCHAR(32));
+            INSERT IGNORE INTO \`devdb\`.sched_probe VALUES (1, 'ci');" || true
           # verify_ssl 的 verify-ca 要可信 CA：拿容器自签的那份
           sudo docker cp devdb-mysql:/var/lib/mysql/ca.pem /tmp/mysql-ca.pem || true
           ls -l /tmp/mysql-ca.pem || true

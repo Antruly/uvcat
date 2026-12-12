@@ -26,6 +26,7 @@ Redis / MongoDB / SQLite 只用来确认「取消需要的能力位」缺失时�
 口令一律打印成 ***。
 """
 import json
+import os
 import random
 import string
 import sys
@@ -38,7 +39,7 @@ API = "http://127.0.0.1:8730"
 
 # 与其它套件一致的容器凭据
 MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
-         "user": "root", "password": "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW"}
+         "user": "root", "password": os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")}
 MYSQL_DB = "uvcat_test"
 PG = {"kind": "postgres", "host": "127.0.0.1", "port": 5432,
       "user": "dev", "password": "jS99ax82k69OjzHK0N3xbN547GXhJYt",

@@ -18,7 +18,7 @@ API = "http://127.0.0.1:8730"
 BASE = "/tmp/uv_restore_test"
 BAD = "/tmp/uv_restore_bad"
 DB = "uvcat_restore_test"
-ROOT_PASS = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
+ROOT_PASS = os.environ.get("UVDB_MYSQL_ROOT_PASS", os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW"))
 CONN = None
 PASS, FAIL = [], []
 

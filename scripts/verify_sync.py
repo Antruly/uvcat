@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """uvcat 结构同步 / 数据同步验收"""
-import json, sys, urllib.request
+import json
+import os, sys, urllib.request
 
 API = "http://127.0.0.1:8730"
 SRC, DST, PASS, FAIL = None, None, [], []
@@ -28,7 +29,7 @@ def check(name, cond, detail=""):
 def setup():
     """用容器重建两个测试库（分步执行，避免多语句限制）"""
     import subprocess
-    PW = 'DaVOb3GzWzVcoSGowiTpdXZXMS43UyW'
+    PW = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
     def sql(db, stmt):
         r = subprocess.run(['docker','exec','-i','devdb-mysql','mysql','-uroot',
                         f'-p{PW}','--default-character-set=utf8mb4','-N',db],
