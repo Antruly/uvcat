@@ -8,7 +8,7 @@ unixODBC → `OracleODBC23` 驱动。仓库里**没有**第二套直连 ODBC 的
 ## 环境
 
 - 服务：`build/uvcat`，监听 `127.0.0.1:8730`
-- 数据库：容器 `uvcat-oracle19c`（`registry.cn-hangzhou.aliyuncs.com/zhuyijun/oracle:19c`），
+- 数据库：本机容器 `uvcat-oracle19c`（`registry.cn-hangzhou.aliyuncs.com/zhuyijun/oracle:19c`），
   `127.0.0.1:1521`，SID `ORCLCDB` / PDB `ORCLPDB`，`system` / `OraclePwd123`
 - ODBC 驱动：`OracleODBC23`（`odbcinst.ini` 指向
   `/home/zwy/.local/opt/oracle-client/lib/libsqora.so`）
@@ -51,7 +51,7 @@ true
 ## 命令
 
 ```sh
-cd /home/zwy/uvcat-workspace/uvcat
+# 在仓库根目录执行
 python3 scripts/verify_oracle.py
 ```
 
@@ -60,6 +60,11 @@ python3 scripts/verify_oracle.py
 `NLS_LANG=AMERICAN_AMERICA.AL32UTF8`：容器内没有 `LANG` / `NLS_LANG`，不声明时
 sqlplus 会把经 stdin 送进去的 UTF-8 中文按默认字符集解释，库里落的是 U+FFFD
 替换字符。
+
+> 容器不在时该套件为 SKIP，不代表通过：脚本会先探测 `uvcat-oracle19c` 是否在跑、
+> `system` 能否登录，任一项不满足就打印 `SKIP <原因>`（含探测命令与原始报错）并
+> 以退出码 0 结束，不计入 PASS。`run-all-tests.sh` 的汇总行会把这类套件单独
+> 列在「跳过」里。
 
 ## 逐项输出
 

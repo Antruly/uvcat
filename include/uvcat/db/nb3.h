@@ -1,6 +1,6 @@
 #pragma once
 /**
- * .nb3 备份读取。
+ * `.nb3` 备份读取。
  *
  * 格式（逆向结论，见 docs/nb3-format.md）：
  *   tar

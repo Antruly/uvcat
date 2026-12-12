@@ -238,6 +238,174 @@ class OracleMetadata final : public MetadataProvider {
     return true;
   }
 
+  /// 表空间。优先 DBA_TABLESPACES + DBA_TABLESPACE_USAGE_METRICS（需要
+  /// DBA 权限）；普通用户看不到 DBA_*，降级到 USER_TABLESPACES（只有当前
+  /// 用户能用的表空间，字段也少），并在 `source` 标 "user_view"。
+  /// 两边都失败才返回 false。
+  ///
+  /// 大小单位：DBA 视图里是数据块数，乘以 block_size 换算成字节。
+  /// USER_TABLESPACES 没有占用信息，size/used 留 0。
+  bool list_tablespaces(std::vector<TablespaceInfo>* out, std::string* err,
+                        std::string* source) override {
+    out->clear();
+    {
+      ResultSet rs = sess_.query(
+        "SELECT t.tablespace_name, t.contents, t.block_size, "
+        "  COALESCE(u.tablespace_size, 0), COALESCE(u.used_space, 0), "
+        "  CASE WHEN EXISTS (SELECT 1 FROM dba_data_files f "
+        "         WHERE f.tablespace_name = t.tablespace_name AND f.autoextensible = 'YES') "
+        "       OR EXISTS (SELECT 1 FROM dba_temp_files f "
+        "         WHERE f.tablespace_name = t.tablespace_name AND f.autoextensible = 'YES') "
+        "       THEN 1 ELSE 0 END "
+        "FROM dba_tablespaces t "
+        "LEFT JOIN dba_tablespace_usage_metrics u "
+        "  ON u.tablespace_name = t.tablespace_name "
+        "ORDER BY t.tablespace_name");
+      if (rs.ok) {
+        for (size_t i = 0; i < rs.rows.size(); ++i) {
+          TablespaceInfo t;
+          t.name = cell(rs, i, 0);
+          t.type = cell(rs, i, 1);
+          const uint64_t block = u64(rs, i, 2);
+          t.size_bytes = u64(rs, i, 3) * block;
+          t.used_bytes = u64(rs, i, 4) * block;
+          t.used_known = !cell(rs, i, 4).empty();
+          t.autoextend = cell(rs, i, 5) == "1";
+          out->push_back(std::move(t));
+        }
+        if (source) *source = "catalog";
+        return true;
+      }
+      if (err) *err = rs.error;
+    }
+    // 降级：USER_TABLESPACES（14 列，含 contents/status/block_size）
+    ResultSet r2 = sess_.query(
+      "SELECT tablespace_name, contents, 0, 0, block_size "
+      "FROM user_tablespaces ORDER BY tablespace_name");
+    if (!r2.ok) {
+      if (err)
+        *err = "无法读取表空间列表：需要 DBA_TABLESPACES（DBA 权限）或可用的 "
+               "USER_TABLESPACES 视图；后者报错：" + r2.error;
+      return false;
+    }
+    for (size_t i = 0; i < r2.rows.size(); ++i) {
+      TablespaceInfo t;
+      t.name = cell(r2, i, 0);
+      t.type = cell(r2, i, 1);
+      out->push_back(std::move(t));
+    }
+    if (source) *source = "user_view";
+    if (err) err->clear();
+    return true;
+  }
+
+  /// 分区。优先 DBA_TAB_PARTITIONS / DBA_TAB_SUBPARTITIONS；权限不足时
+  /// 降级到 ALL_TAB_PARTITIONS / ALL_TAB_SUBPARTITIONS（当前用户可见的
+  /// 表）。非分区表两处都查不到行，返回空列表。
+  ///
+  /// 输出顺序：按分区位置，每个一级分区后跟它的子分区（如有）。
+  bool list_partitions(const std::string& schema, const std::string& table,
+                       std::vector<PartitionInfo>* out, std::string* err,
+                       std::string* source) override {
+    out->clear();
+    const std::string sch = quote_literal(schema);
+    const std::string tab = quote_literal(table);
+    // 块大小：普通用户读不到 v$parameter，退回 8192（多数实例的默认值，
+    // 与 DBA_TABLESPACES 的 block_size 一致；查询本身不依赖它成功）。
+    uint64_t block_size = 8192;
+    {
+      ResultSet bs = sess_.query(
+          "SELECT TO_NUMBER(value) FROM v$parameter WHERE name='db_block_size'");
+      if (bs.ok && !bs.rows.empty()) {
+        const uint64_t v = u64(bs, 0, 0);
+        if (v > 0) block_size = v;
+      }
+    }
+    const std::string block_expr = std::to_string(block_size);
+    struct Row { std::string partition, subpartition, high_value, tablespace;
+                 uint64_t rows, size; };
+    auto fetch = [&](const char* part_view, const char* sub_view,
+                     std::vector<Row>* rows, std::string* view_err) -> bool {
+      // 一级分区
+      ResultSet rs = sess_.query(
+        std::string("SELECT partition_name, '', ")
+        + "NVL(num_rows,0), NVL(blocks,0) * " + block_expr + ", "
+        + "high_value, NVL(tablespace_name,''), NVL(partition_position,0) "
+        + "FROM " + std::string(part_view)
+        + " WHERE table_owner = " + sch + " AND table_name = " + tab
+        + " ORDER BY partition_position");
+      if (!rs.ok) { if (view_err) *view_err = rs.error; return false; }
+      // 子分区
+      ResultSet subs = sess_.query(
+        std::string("SELECT partition_name, subpartition_name, ")
+        + "NVL(num_rows,0), NVL(blocks,0) * " + block_expr + ", "
+        + "high_value, NVL(tablespace_name,''), NVL(subpartition_position,0) "
+        + "FROM " + std::string(sub_view)
+        + " WHERE table_owner = " + sch + " AND table_name = " + tab
+        + " ORDER BY partition_position, subpartition_position");
+      if (!subs.ok) { if (view_err) *view_err = subs.error; return false; }
+      std::vector<Row> subrows;
+      for (size_t i = 0; i < subs.rows.size(); ++i) {
+        Row r;
+        r.partition = cell(subs, i, 0);
+        r.subpartition = cell(subs, i, 1);
+        r.rows = u64(subs, i, 2);
+        r.size = u64(subs, i, 3);
+        r.high_value = cell(subs, i, 4);
+        r.tablespace = cell(subs, i, 5);
+        subrows.push_back(std::move(r));
+      }
+      for (size_t i = 0; i < rs.rows.size(); ++i) {
+        Row r;
+        r.partition = cell(rs, i, 0);
+        r.rows = u64(rs, i, 2);
+        r.size = u64(rs, i, 3);
+        r.high_value = cell(rs, i, 4);
+        r.tablespace = cell(rs, i, 5);
+        bool has_subs = false;
+        for (const Row& s : subrows) {
+          if (s.partition == r.partition) { has_subs = true; break; }
+        }
+        if (!has_subs) rows->push_back(std::move(r));
+        for (const Row& s : subrows) {
+          if (s.partition != r.partition) continue;
+          Row c = s;
+          c.high_value = r.high_value;  // 子分区行沿用一级分区的边界
+          rows->push_back(std::move(c));
+        }
+      }
+      return true;
+    };
+
+    std::vector<Row> rows;
+    std::string dba_err, all_err;
+    if (fetch("dba_tab_partitions", "dba_tab_subpartitions", &rows, &dba_err)) {
+      if (source) *source = "catalog";
+    } else {
+      rows.clear();
+      if (!fetch("all_tab_partitions", "all_tab_subpartitions", &rows, &all_err)) {
+        if (err) {
+          *err = "无法读取分区：DBA_TAB_PARTITIONS（" + dba_err +
+                 "）与 ALL_TAB_PARTITIONS（" + all_err +
+                 "）都失败";
+        }
+        return false;
+      }
+      if (source) *source = "user_view";
+    }
+    for (Row& r : rows) {
+      PartitionInfo p;
+      p.partition = std::move(r.partition);
+      p.subpartition = std::move(r.subpartition);
+      p.rows = r.rows;
+      p.size_bytes = r.size;
+      p.high_value = std::move(r.high_value);
+      p.tablespace = std::move(r.tablespace);
+      out->push_back(std::move(p));
+    }
+    return true;
+  }
+
   bool show_create_table(const std::string& schema, const std::string& table,
                          std::string* ddl, std::string* err) override {
     // Oracle 没有 SHOW CREATE TABLE；用 DBMS_METADATA.GET_DDL

@@ -16,13 +16,15 @@ int main(int argc, char** argv) {
   uvcat::AppConfig cfg = uvcat::parse_config(argc, argv);
 
   std::printf(
-    "uvcat %s\n"
+    "uvcat %s（原 uvdbview）\n"
     "  listening : http://%s:%u\n"
     "  web root  : %s\n"
     "  data dir  : %s\n"
-    "  max rows  : %zu\n",
+    "  max rows  : %zu\n"
+    "  history   : %zu\n",
     "0.1.0", cfg.bind.c_str(), cfg.port,
-    cfg.web_root.c_str(), cfg.data_dir.c_str(), cfg.max_rows);
+    cfg.web_root.c_str(), cfg.data_dir.c_str(), cfg.max_rows,
+    cfg.history_size);
 
   if (cfg.bind == "0.0.0.0") {
     std::fprintf(stderr,
@@ -34,7 +36,7 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
 
-  uvcat::UvdbServer server(cfg);
+  uvcat::UvcatServer server(cfg);
   if (!server.start()) {
     return 1;
   }

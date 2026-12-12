@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """uvcat nb3 备份读写验收（参考实现 兼容）"""
 import json, os, sys, urllib.request, tarfile, gzip, io
+from pathlib import Path
 
 API = "http://127.0.0.1:8730"
-OUT = "/home/zwy/uvcat-workspace/uvcat/data/test.nb3"
+OUT = str(Path(__file__).resolve().parent.parent / "data" / "test.nb3")
 PASS, FAIL = [], []
 
 def post(path, payload, timeout=120):
@@ -103,7 +104,7 @@ r = post("/api/connect", {"kind":"mysql","host":"127.0.0.1","port":3306,
                           "user":"dev","password":"devpass",
                           "database":"nb3_encodings"})
 CONN2 = r["connection_id"]
-OUT2 = "/home/zwy/uvcat-workspace/uvcat/data/test_enc.nb3"
+OUT2 = str(Path(__file__).resolve().parent.parent / "data" / "test_enc.nb3")
 if os.path.exists(OUT2): os.remove(OUT2)
 r = post("/api/backup/nb3/write", {
     "connection_id": CONN2, "schema": "nb3_encodings", "output_path": OUT2})

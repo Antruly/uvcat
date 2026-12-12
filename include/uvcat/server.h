@@ -11,10 +11,10 @@
 
 namespace uvcat {
 
-class UvdbServer {
+class UvcatServer {
  public:
-  explicit UvdbServer(AppConfig cfg);
-  ~UvdbServer();
+  explicit UvcatServer(AppConfig cfg);
+  ~UvcatServer();
 
   /// 启动（后台线程跑事件循环）。返回 false 表示启动失败。
   bool start();

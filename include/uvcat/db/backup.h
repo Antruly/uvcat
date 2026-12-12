@@ -12,7 +12,7 @@
  *
  *   SQL 转储（导入/导出）
  *
- * .nb3
+ * `.nb3`
  * -------------
  * 私有二进制格式，无公开文档。需要样本文件才能实现读取；
  * 见 docs/BACKUP-SYNC.md。本接口预留 `nb3` 入口，未实现时返回明确错误，
@@ -111,7 +111,7 @@ class BackupService {
   /// 探测一个文件是否为 uvcat 备份目录
   static bool is_backup_dir(const std::string& path, std::string* schema);
 
-  /// .nb3 —— 未实现，返回明确说明
+  /// `.nb3` —— 未实现，返回明确说明
   static bool probe_nb3(const std::string& path, std::string* report);
 
  private:

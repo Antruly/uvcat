@@ -499,6 +499,26 @@ void ScheduleService::persist_async() {
   if (rc != 0) delete w;
 }
 
+bool ScheduleService::persist_sync() {
+  std::string content;
+  uint64_t gen;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    content = snapshot_locked();
+    std::lock_guard<std::mutex> lk2(persist_mu_);
+    gen = ++gen_;
+  }
+  std::string err;
+  if (!write_atomic(file_path_, content, &err)) {
+    std::fprintf(stderr, "uvcat: schedules.json 写入失败: %s\n", err.c_str());
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(persist_mu_);
+  // 同步写完要压过任何在途的异步写（否则异步那份旧内容可能后落地）
+  if (gen > written_gen_) written_gen_ = gen;
+  return true;
+}
+
 bool ScheduleService::start_timer() {
   if (timer_) return true;
   timer_ = new uvcpp::uvcpp_timer(loop_);
@@ -537,7 +557,7 @@ std::string ScheduleService::add(const ScheduleTask& task, std::string* err) {
     id = e.task.id;
     entries_.push_back(std::move(e));
   }
-  persist_async();
+  (void)persist_sync();  // 先落盘再返回：客户端拿到 200 就 kill 也不丢
   return id;
 }
 
@@ -557,7 +577,7 @@ bool ScheduleService::remove(const std::string& id, std::string* err) {
     if (err) *err = "任务不存在: " + id;
     return false;
   }
-  persist_async();
+  (void)persist_sync();
   return true;
 }
 
@@ -578,7 +598,7 @@ bool ScheduleService::set_enabled(const std::string& id, bool enabled,
     if (err) *err = "任务不存在: " + id;
     return false;
   }
-  persist_async();
+  (void)persist_sync();
   return true;
 }
 

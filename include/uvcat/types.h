@@ -81,6 +81,22 @@ struct ConnectionSpec {
   std::string ssl_cert;
   std::string ssl_key;
 
+  /// SSH 隧道（跳板机）。`ssh_host` 为空表示不走隧道 —— 此时下面的字段
+  /// 全部忽略，连接行为与之前逐字节一致。
+  ///
+  /// 隧道建立后，数据库连接串里的 host/port 会被换成
+  /// `127.0.0.1:<本地随机端口>`；`host`/`port` 仍然表示**从跳板机看到的**
+  /// 数据库地址。列在这里而不是 options 里，是因为它决定的是连接路径，
+  /// 不是驱动参数。
+  std::string ssh_host;
+  uint16_t    ssh_port = 22;   ///< 0 也按 22 处理
+  std::string ssh_user;        ///< 为空时 ssh 用当前进程用户
+  std::string ssh_key;         ///< 可选：私钥路径，等价于 ssh -i
+  /// 额外 ssh 参数，白名单化（只允许 -o/-i/-F/-J）；见 ssh_tunnel.h
+  std::vector<std::string> ssh_extra_args;
+
+  bool has_ssh() const { return !ssh_host.empty(); }
+
   /// 按类型取默认端口
   uint16_t default_port() const {
     switch (kind) {

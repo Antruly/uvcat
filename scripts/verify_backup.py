@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """uvcat 备份 API 验收（F 类）"""
 import json, os, sys, shutil, urllib.request
+from pathlib import Path
 
 API = "http://127.0.0.1:8730"
-BASE = "/home/zwy/uvcat-workspace/uvcat/data/test-backup"
+BASE = str(Path(__file__).resolve().parent.parent / "data" / "test-backup")
 CONN, PASS, FAIL = None, [], []
 
 def post(path, payload):
@@ -60,7 +61,7 @@ ddl = open(f"{BASE}/schema/users.sql", encoding="utf-8").read()
 check("F2 结构完整", "CREATE TABLE" in ddl and "AUTO_INCREMENT" in ddl)
 
 print("\n[F] SQL 导出")
-sql_out = "/home/zwy/uvcat-workspace/uvcat/data/test-dump.sql"
+sql_out = str(Path(__file__).resolve().parent.parent / "data" / "test-dump.sql")
 r = post("/api/backup/dump_sql", {
     "connection_id": CONN, "schema": "uvcat_test", "output_file": sql_out})
 check("F3 SQL 导出", r["ok"] and r["tables"] == 3, f"rows={r['rows']}")

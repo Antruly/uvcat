@@ -18,6 +18,7 @@
  *    不做静默截断。
  */
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,15 @@ struct ImportError {
   std::string reason;
 };
 
+/// 一条 SQL 语句的执行结果（`ImportOptions::on_statement` 的参数）。
+struct StatementOutcome {
+  std::string sql;
+  uint64_t    elapsed_ms = 0;
+  bool        ok = false;
+  std::string error;
+  uint64_t    affected_rows = 0;
+};
+
 struct ImportOptions {
   bool   has_header = true;      ///< CSV 第一行是否列名
   bool   null_as_empty = false;  ///< 未加引号的空字段是否按空串导入（默认 NULL）
@@ -38,6 +48,10 @@ struct ImportOptions {
   bool   dry_run = false;        ///< 只解析/校验，不写库
   size_t max_rows = 100000;      ///< 行数（SQL 为语句数）硬上限；0 = 不限
   bool   stop_on_error = true;   ///< SQL 导入遇错是否停止
+
+  /// SQL 导入时每条语句执行完的回调（用于记录查询历史）。
+  /// 只在实际执行时触发：`dry_run` 不触发；CSV 导入不触发。
+  std::function<void(const StatementOutcome&)> on_statement;
 };
 
 struct ImportReport {

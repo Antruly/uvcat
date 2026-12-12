@@ -68,15 +68,13 @@
   逐对象返回 `{object,kind,status,error?}`，冲突返回 HTTP 409，`dry_run` 不落库。
 - 验收：`python3 scripts/verify_restore.py`（41 项）。
 
-### 1.3 取消查询补齐后端 + 用例
+### 1.3 取消查询补齐后端 + 用例 —— 用例已补
 
-- 现状：`/api/cancel`（`server.cpp:495`）只在 MySQL/PG 可用；ODBC/SQLite/Redis/Mongo 的
-  `server_session_id()` 未覆写，返回 0 → `backend does not expose a session id`。
-- 缺：ODBC 的 `SQLCancelHandle`/会话 id 方案；以及一个真实的取消用例（当前无套件调用 `/api/cancel`）。
-- 验收命令：
-  ```sh
-  grep -rln '/api/cancel' scripts/    # 必须至少有一个文件
-  ```
+- `/api/cancel` 只在 MySQL/PG 可用；ODBC/SQLite/Redis/Mongo 的 `server_session_id()`
+  未覆写，返回 0 → `backend does not expose a session id`（如实拒绝，未做假成功）。
+- 已补真实用例：`scripts/verify_admin.py` 在 MySQL / PG 上异步起 `SLEEP(30)` → 取消 →
+  断言原请求返回被取消的错误、且连接仍可用；其余后端按能力位 SKIP。
+- 仍缺：ODBC 的 `SQLCancelHandle`/会话 id 方案（本单不涉及）。
 
 ### 1.4 结果导出 SQL 格式用例
 
@@ -98,15 +96,16 @@
   # 期望非空，如 "type":"BIGINT"
   ```
 
-### 1.6 用户 / 事件 / 权限类路由补用例
+### 1.6 用户 / 事件 / 权限类路由补用例 —— 已完成
 
-- 无用例的 6 条：`/api/meta/users`、`/api/meta/user_details`、`/api/meta/server_privileges`、
+- 原无用例的 6 条：`/api/meta/users`、`/api/meta/user_details`、`/api/meta/server_privileges`、
   `/api/user/alter`、`/api/meta/events`、`/api/transfer`。
-- 实现依据：`list_users`（`metadata.cpp:274`）、`list_user_details`（`extras.cpp:389`）、
-  `list_server_privileges`（`extras.cpp:442`）、`alter_password/alter_user/drop_user`（`extras.cpp:308/337/364`）、
-  `list_events`（`metadata.cpp:247`）、`/api/transfer`（`server.cpp:917`）。
+- 已由 `scripts/verify_admin.py`（63 项）覆盖，并纳入 `run-all-tests.sh`。
+- 实现依据：`list_users`（`metadata.cpp`）、`list_user_details`（`extras.cpp`）、
+  `list_server_privileges`（`extras.cpp`）、`alter_password/alter_user/drop_user`（`extras.cpp`）、
+  `list_events`（`metadata.cpp`）、`/api/transfer`（`server.cpp`）。
 - 注意：`/api/meta/users` 对低权限 MySQL 用户会报 `SELECT command denied ... mysql.user`，
-  用例需要 root 连接或先授权。
+  用例如实使用 root 连接。
 - 验收命令：
   ```sh
   grep -rn 'meta/users\|user_details\|server_privileges\|user/alter\|meta/events\|/api/transfer' scripts/verify_*.py
@@ -117,14 +116,15 @@
 
 ## 第 2 层：需要新写实现（工作量中）
 
-### 2.1 查询历史
+### 2.1 查询历史 —— 已实现
 
-- 缺：无 `/api/query/history`，无落盘（`grep -rn 'history' src include` 零命中）。
-- 依赖：1.1 不需要，但依赖「配置持久化」（2.4）来放历史文件。
+- `GET /api/history`、`POST /api/history/clear`、`POST /api/history/replay`；
+  内存环形缓冲（`--history-size`，默认 200），落盘 `<data-dir>/history.jsonl`。
+- 验收脚本：`scripts/verify_history.py`。
 - 验收命令：
   ```sh
-  curl -s localhost:8730/api/query/history?connection_id=c1 | jq '.items | length'
-  # 执行过 SQL 后长度 > 0
+  curl -s 'localhost:8730/api/history?limit=5' | jq '.total'
+  # 执行过 SQL 后 > 0
   ```
 
 ### 2.2 对象搜索（跨库按名）—— 已实现
@@ -195,15 +195,18 @@
   curl -s localhost:8730/api/schedule | jq '.tasks | length'
   ```
 
-### 3.3 连接超时 / 查询超时
+### 3.3 连接超时 / 查询超时 —— 已实现
 
-- 缺：`AppConfig::query_timeout_sec`（`config.h:26`）全仓库无引用；`config.cpp:11-21` 的 usage 中无超时参数。
-- 依赖：需要驱动层支持中断（`/api/cancel` 的能力），因此排在 1.3 之后。
-- 验收命令：
+- 实现：`--connect-timeout <s>`（默认 10，0 = 不限）/ `--query-timeout <s>`
+  （默认 0 = 不限）；`/api/query`、`/api/query/page` 接受 `timeout_ms` 覆盖。
+  `include/uvcat/db/timeout.h` + `src/db/timeout.cpp`：建连用看守线程套期限，
+  查询到点用独立连接执行与 `/api/cancel` 相同的取消语句。MySQL / PostgreSQL
+  可用；SQLite / ODBC / Redis / MongoDB 显式请求超时时回 `code:"unsupported"`。
+- 验收：`scripts/verify_timeouts.py`（53 项）。
   ```sh
   curl -s -X POST localhost:8730/api/query -H 'Content-Type: application/json' \
     -d '{"connection_id":"c1","sql":"SELECT SLEEP(60)","timeout_ms":1000}'
-  # 期望 1s 左右返回 ok:false 且 error 含 timeout
+  # 期望 1s 左右返回 ok:false + code:"query_timeout"（「查询超时 1000 ms」）
   ```
 
 ---

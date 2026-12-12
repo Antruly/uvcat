@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 
 namespace uvcat {
@@ -9,7 +10,7 @@ namespace uvcat {
 namespace {
 void usage() {
   std::fprintf(stderr,
-    "uvcat — web database viewer\n"
+    "uvcat（原 uvdbview）— web database viewer\n"
     "\n"
     "Usage: uvcat [options]\n"
     "\n"
@@ -17,12 +18,55 @@ void usage() {
     "  --port <n>          listen port (default 8730)\n"
     "  --bind <addr>       bind address (default 127.0.0.1)\n"
     "  --web-root <dir>    static files (default ./web)\n"
-    "  --data-dir <dir>    runtime data (default ./data)\n"
+    "  --data-dir <dir>    runtime data (default ~/.local/share/uvcat)\n"
     "  --allow-remote      listen on all interfaces (DANGEROUS)\n"
     "  --max-rows <n>      cap rows per result (default 10000)\n"
+    "  --history-size <n>  query history entries kept (default 200, 0 = off)\n"
+    "  --connect-timeout <s>  connection timeout in seconds (default 10, 0 = no limit)\n"
+    "  --query-timeout <s>    query timeout in seconds (default 0 = no limit)\n"
     "  --help              show this help\n");
 }
+
+std::string home_dir() {
+  const char* h = std::getenv("HOME");
+  return h ? h : "";
+}
+
+/// 旧数据目录里的已知文件；只用来判断「有没有可迁移的数据」，不读取内容。
+const char* kLegacyFiles[] = {"connections.json", "history.jsonl",
+                              "schedules.json"};
+
+void legacy_data_hint(const std::string& current) {
+  const std::string legacy = legacy_data_dir();
+  if (legacy.empty() || legacy == current) return;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(legacy, ec)) return;
+  bool has_data = false;
+  for (const char* name : kLegacyFiles) {
+    if (std::filesystem::exists(legacy + "/" + name, ec)) {
+      has_data = true;
+      break;
+    }
+  }
+  if (!has_data) return;
+  std::fprintf(stderr,
+      "uvcat: 检测到旧版本的数据目录 %s（只在启动时提示，不会自动搬迁）。\n"
+      "       当前使用 %s；如需沿用旧数据，请加 --data-dir %s\n",
+      legacy.c_str(), current.c_str(), legacy.c_str());
+}
 }  // namespace
+
+std::string default_data_dir() {
+  const std::string home = home_dir();
+  if (home.empty()) return "./data";
+  return home + "/.local/share/uvcat";
+}
+
+std::string legacy_data_dir() {
+  const std::string home = home_dir();
+  if (home.empty()) return "";
+  return home + "/.local/share/uvdbview";
+}
 
 AppConfig parse_config(int argc, char** argv) {
   AppConfig cfg;
@@ -44,11 +88,23 @@ AppConfig parse_config(int argc, char** argv) {
       cfg.web_root = next("--web-root");
     } else if (a == "--data-dir") {
       cfg.data_dir = next("--data-dir");
+      cfg.data_dir_explicit = true;
     } else if (a == "--allow-remote") {
       cfg.allow_remote = true;
       cfg.bind = "0.0.0.0";
     } else if (a == "--max-rows") {
       cfg.max_rows = static_cast<size_t>(std::strtoull(next("--max-rows").c_str(), nullptr, 10));
+    } else if (a == "--history-size") {
+      cfg.history_size =
+          static_cast<size_t>(std::strtoull(next("--history-size").c_str(), nullptr, 10));
+    } else if (a == "--connect-timeout") {
+      const std::string v = next("--connect-timeout");
+      cfg.connect_timeout_sec = static_cast<int>(std::strtol(v.c_str(), nullptr, 10));
+      if (cfg.connect_timeout_sec < 0) cfg.connect_timeout_sec = 0;
+    } else if (a == "--query-timeout") {
+      const std::string v = next("--query-timeout");
+      cfg.query_timeout_sec = static_cast<int>(std::strtol(v.c_str(), nullptr, 10));
+      if (cfg.query_timeout_sec < 0) cfg.query_timeout_sec = 0;
     } else if (a == "--help" || a == "-h") {
       usage();
       std::exit(0);
@@ -66,6 +122,11 @@ AppConfig parse_config(int argc, char** argv) {
   // 调小后验证「超限返回 ok:false 并提示分片」。
   if (const char* p = std::getenv("UVCAT_MAX_BODY")) {
     cfg.max_body = static_cast<size_t>(std::strtoull(p, nullptr, 10));
+  }
+
+  if (!cfg.data_dir_explicit) {
+    cfg.data_dir = default_data_dir();
+    legacy_data_hint(cfg.data_dir);
   }
   return cfg;
 }

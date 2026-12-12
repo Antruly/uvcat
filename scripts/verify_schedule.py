@@ -176,7 +176,9 @@ def restart_server():
     if not wait_for(lambda: not health_ok(), 15, step=0.3):
         return False
     with open("/tmp/uvcat-test.log", "a") as log:
-        subprocess.Popen(["./uvcat"], cwd=str(ROOT / "build"),
+        # 显式 --data-dir：默认目录是 ~/.local/share/uvcat，断言的是 build/data。
+        subprocess.Popen(["./uvcat", "--data-dir", str(ROOT / "build" / "data")],
+                         cwd=str(ROOT / "build"),
                          stdout=log, stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL, start_new_session=True,
                          env=env)

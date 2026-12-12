@@ -1,15 +1,15 @@
-# 备份 / 同步 / 迁移 设计（对标同类桌面数据库工具）
+# 备份 / 同步 / 迁移 设计（对标 参考实现）
 
-## 一、同类桌面工具的对应功能
+## 一、参考实现的对应功能
 
-| 参考实现 功能 | 说明 | uvcat 现状 |
+| 参考实现功能 | 说明 | uvcat 现状 |
 |---|---|---|
 | 备份（Backup） | 生成可恢复的备份集 | ✅ `POST /api/backup/schema` → `BackupService::backup_schema`（`src/db/backup.cpp:81`） |
 | 还原（Restore） | 从备份集恢复 | ✅ `POST /api/backup/restore` → `BackupService::restore`（`src/db/backup.cpp:246`）；支持 `dry_run` / 冲突检测（409）；`verify_restore.py` 41 项 |
-| 数据传输（Data Transfer） | 库→库搬运数据 | ✅ `POST /api/transfer`（`src/server.cpp:917`，结构与数据一起搬；无专用用例） |
+| 数据传输（Data Transfer） | 库→库搬运数据 | ✅ `POST /api/transfer`（结构与数据一起搬，支持 `dry_run`）；`verify_admin.py` 8 项 |
 | 数据同步（Data Sync） | 比较两库数据差异并同步 | ✅ `POST /api/sync/data` → `DataSyncService`（`src/db/sync.cpp:510/691`） |
 | 结构同步（Structure Sync） | 比较两库结构差异并生成 DDL | ✅ `POST /api/sync/structure` → `StructSyncService`（`src/db/sync.cpp:71/487`） |
-| 定时任务（Schedule） | 定时备份/同步 | ❌ 无调度器 |
+| 定时任务（Schedule） | 定时备份/同步 | ✅ `/api/schedule/*` + `src/schedule.cpp`；`verify_schedule.py` |
 
 ---
 
@@ -82,7 +82,7 @@ backup-2026-12-11T05-30-00/
 | 格式 | 读 | 写 |
 |---|---|---|
 | uvcat 自有格式 | ✅ `BackupService::backup_schema` | ✅ 同左 |
-| 参考实现 `.nb3` | ✅ `Nb3Reader::read_metadata`（`src/db/nb3.cpp:232`） | ✅ `Nb3Writer::write_schema`（`src/db/nb3_writer.cpp:180`） |
+| `.nb3` | ✅ `Nb3Reader::read_metadata`（`src/db/nb3.cpp:232`） | ✅ `Nb3Writer::write_schema`（`src/db/nb3_writer.cpp:180`） |
 | SQL 转储 | ✅ `BackupService::dump_sql` | ✅ 同左 |
 | CSV | ✅ `POST /api/export` | ✅ 同左 |
 
@@ -125,7 +125,7 @@ class DataSyncService {
 
 ## 五、依赖的外部工具
 
-参考实现 内置 mysqldump/pg_dump 同类能力。uvcat 的选择：
+参考实现内置 mysqldump/pg_dump 同类能力。uvcat 的选择：
 
 | 方案 | 优点 | 缺点 |
 |---|---|---|

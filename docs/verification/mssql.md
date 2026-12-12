@@ -6,7 +6,7 @@
 ## 环境
 
 - 服务：`build/uvcat`，监听 `127.0.0.1:8730`
-- 数据库：容器 `uvcat-mssql`，镜像 `mcr.microsoft.com/mssql/server:2022-latest`，
+- 数据库：本机容器 `uvcat-mssql`，镜像 `mcr.microsoft.com/mssql/server:2022-latest`，
   `127.0.0.1:1433`，`sa` / `Uvcat!2026`
 - ODBC 驱动：`FreeTDS`（`odbcinst.ini` 中指向
   `/home/zwy/.local/opt/odbc-client/lib/odbc/libtdsodbc.so`）
@@ -28,12 +28,17 @@ uvcat-mssql	mcr.microsoft.com/mssql/server:2022-latest	Up 2 hours
 ## 命令
 
 ```sh
-cd /home/zwy/uvcat-workspace/uvcat
+# 在仓库根目录执行
 python3 scripts/verify_mssql.py
 ```
 
 单独跑这一个套件会自行准备测试库 `uvcat_sqlsrv`（删除并重建 `users` /
 `nopk` 表，以及测试结束后清掉 `uvcat_sqlsrv_restored`）。
+
+> 容器不在时该套件为 SKIP，不代表通过：脚本会先探测 `uvcat-mssql` 是否在跑、
+> `sa` 能否登录，任一项不满足就打印 `SKIP <原因>`（含探测命令与原始报错）并
+> 以退出码 0 结束，不计入 PASS。`run-all-tests.sh` 的汇总行会把这类套件单独
+> 列在「跳过」里。
 
 ## 逐项输出
 

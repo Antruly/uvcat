@@ -60,6 +60,47 @@ def check(name, cond, detail=""):
         print(f"  FAIL {name} {detail}")
 
 
+def one_line(text, limit=240):
+    """把多行报错压成一行，便于汇总行/日志阅读。"""
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def skip(reason):
+    """能力不足（容器不在 / 连不上）：打印 SKIP，退出码 0，不计入 PASS。"""
+    print(f"SKIP {reason}")
+    print("PASS 0  FAIL 0  SKIP 1")
+    sys.exit(0)
+
+
+def probe_container():
+    """容器不存在或未运行时返回 SKIP 原因（含探测命令与原始报错）。"""
+    cmd = ["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return (f"容器 {CONTAINER} 不在（无法探测）；探测：{' '.join(cmd)}；"
+                f"报错：{one_line(e)}")
+    if r.returncode == 0 and r.stdout.strip() == "true":
+        return None
+    raw = one_line((r.stderr or r.stdout).strip() or "状态不是 Running")
+    if "No such object" in raw or "No such container" in raw:
+        return f"容器 {CONTAINER} 不在；探测：{' '.join(cmd)}；报错：{raw}"
+    return (f"容器 {CONTAINER} 不在（未运行）；探测：{' '.join(cmd)}；"
+            f"报错：{raw}")
+
+
+def probe_sqlplus():
+    """容器在跑不代表数据库可登录：用 sqlplus 真连一次。"""
+    r = sqlplus("SELECT 1 FROM dual")
+    if r.returncode == 0 and "ORA-" not in r.stdout:
+        return None
+    raw = one_line((r.stdout or r.stderr).strip() or f"退出码 {r.returncode}")
+    return (f"Oracle 连不上（容器 {CONTAINER} 在跑，登录失败）；"
+            f"探测：docker exec -i {CONTAINER} sqlplus -S {SYS_USER}/***@"
+            f"//localhost:1521/ORCLPDB；报错：{raw}")
+
+
 def sqlplus(sql, user=SYS_USER, password=SYS_PWD):
     """在容器里以 sqlplus 执行一段 SQL（服务端取证 / 准备 schema）。
 
@@ -102,19 +143,17 @@ print("=" * 70)
 print("Oracle 19c 后端验收")
 print("=" * 70)
 
-r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", CONTAINER],
-                   capture_output=True, text=True)
-if r.stdout.strip() != "true":
-    print(f"BLOCKED 容器 {CONTAINER} 未运行：{r.stderr.strip()}")
-    sys.exit(3)
+# 能力探测：本机没起 Oracle 时这不是代码坏了，打 SKIP、退出码 0，不计入 PASS。
+reason = probe_container() or probe_sqlplus()
+if reason:
+    skip(reason)
 
 backends = get("/api/backends")
 avail = next((b["available"] for b in backends["backends"]
               if b["kind"] == "oracle"), False)
 check("backend_available", avail)
 if not avail:
-    print("BLOCKED 构建里 Oracle 后端不可用")
-    sys.exit(3)
+    skip("构建里 oracle 后端不可用（GET /api/backends）")
 
 # ---------- 准备 schema ----------
 # 每次都重建 UVTEST：先 drop 所有对象再 drop user。
@@ -156,9 +195,10 @@ r = post("/api/connect", {"kind": "oracle", "host": "127.0.0.1",
 check("connect", r.get("ok") is True, r.get("connection_id", ""))
 CONN = r.get("connection_id")
 if not CONN:
+    # 探测过了容器与登录，仍连不上：这是接口/实现问题，按失败处理
     print("  连接失败：" + str(r.get("error", ""))[:300])
     print("\n" + "=" * 70)
-    print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
+    print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  SKIP 0")
     sys.exit(1)
 
 # ---------- 查询 ----------
@@ -418,7 +458,7 @@ check("disconnect", r.get("ok") is True)
 sqlplus(f"DROP USER {SCHEMA} CASCADE")
 
 print("\n" + "=" * 70)
-print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
+print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  SKIP 0")
 if FAIL:
     print("失败项:")
     for f in FAIL:

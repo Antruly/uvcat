@@ -86,17 +86,17 @@ NativeResult NativeBackupService::run_tool(
   // 补全工具所需库路径（服务自身可能没设）
   {
     const char* h = std::getenv("HOME");
-    const std::string home = h ? h : "/home/zwy";
+    const std::string home = h ? h : "";
     std::string extra = home + "/.local/opt/libuvcpp/1.15.1/lib:"
                         + home + "/.local/opt/pg-client/lib:"
                         + home + "/.local/opt/sqlite-client/lib:"
-                        + home + "/uvcat-workspace/uvcat/third_party/mysql-client/lib:"
+                        + UVCAT_REPO_ROOT "/third_party/mysql-client/lib:"
                         + home + "/.local/opt/mongo-client/lib";
     const char* cur = std::getenv("LD_LIBRARY_PATH");
     if (cur && *cur) extra += std::string(":") + cur;
     envs.push_back("LD_LIBRARY_PATH=" + extra);
-    envs.push_back("MARIADB_PLUGIN_DIR=" +
-                   home + "/uvcat-workspace/uvcat/third_party/mysql-client/lib/libmariadb3/plugin");
+    envs.push_back("MARIADB_PLUGIN_DIR=" + std::string(
+                   UVCAT_REPO_ROOT "/third_party/mysql-client/lib/libmariadb3/plugin"));
   }
   for (const auto& [k, v] : env) {
     std::string kv = k + "=" + v;

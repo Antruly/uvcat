@@ -60,6 +60,7 @@ class PgSession final : public DbSession {
  public:
   bool open(const ConnectionSpec& spec) override {
     db_name_ = spec.database;
+    cancel_spec_ = spec;
     if (spec.kind != DbKind::PostgreSQL) {
       error_ = "PgSession only handles postgres"; return false;
     }
@@ -186,6 +187,47 @@ class PgSession final : public DbSession {
 
   uint64_t server_session_id() override { return session_id_; }
 
+  bool supports_cancel() const override { return true; }
+
+  /// 用独立连接执行 `SELECT pg_cancel_backend(<pid>)`。被取消的语句报
+  /// "canceling statement due to user request"，连接本身仍然可用。
+  bool cancel_running_query(std::string* err,
+                            std::string* sql_used = nullptr) override {
+    const std::string sql =
+        "SELECT pg_cancel_backend(" + std::to_string(session_id_) + ")";
+    if (sql_used) *sql_used = sql;
+    if (session_id_ == 0) {
+      if (err) *err = "会话没有服务器侧 pid";
+      return false;
+    }
+    uvcpp::uvcpp_db_client canceler;
+    auto st = canceler.open(cancel_spec_.to_dsn());
+    if (!is_ok_status(st)) {
+      if (err) *err = canceler.last_error().empty() ? "取消连接建立失败"
+                                                    : canceler.last_error();
+      return false;
+    }
+    uvcpp::uvcpp_db_table t;
+    auto rst = canceler.query(sql, &t);
+    if (!is_ok_status(rst)) {
+      if (err) *err = canceler.last_error().empty() ? "pg_cancel_backend 失败"
+                                                    : canceler.last_error();
+      canceler.close();
+      return false;
+    }
+    // 函数返回 false（目标 pid 不存在等）也算失败。
+    if (t.row_count() && t.rows()[0].size()) {
+      const std::string v = t.rows()[0][0].to_text();
+      if (v == "f" || v == "false" || v == "0") {
+        if (err) *err = "pg_cancel_backend 返回 false（pid 不在执行语句）";
+        canceler.close();
+        return false;
+      }
+    }
+    canceler.close();
+    return true;
+  }
+
   bool insert_and_get_id(const std::string& sql,
                          const std::vector<std::string>& params,
                          std::string* id, std::string* err) override {
@@ -220,7 +262,8 @@ class PgSession final : public DbSession {
            DbCapability::Columns | DbCapability::Indexes |
            DbCapability::ForeignKeys | DbCapability::Views |
            DbCapability::Routines | DbCapability::Ddl |
-           DbCapability::Transactions;
+           DbCapability::Transactions | DbCapability::Cancellable |
+           DbCapability::Tablespaces | DbCapability::Partitions;
   }
  private:
   bool exec_tx(TxOp op, std::string* err) {
@@ -242,6 +285,7 @@ class PgSession final : public DbSession {
   TxControl tx_;
   bool open_ = false;
   uint64_t session_id_ = 0;
+  ConnectionSpec cancel_spec_;  ///< 取消时用独立连接，需要原连接参数
   std::string db_name_;
   std::string error_;
 };

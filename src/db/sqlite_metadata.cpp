@@ -180,7 +180,7 @@ class SqliteMetadata final : public MetadataProvider {
     if (rs.rows.empty()) { if (err) *err = "table not found"; return false; }
     *ddl = cell(rs, 0, 0);
 
-    // 同类桌面工具的 SQLite nb3 在表 DDL 末尾追加
+    // 参考实现的 SQLite nb3 在表 DDL 末尾追加
     //   UPDATE "main"."sqlite_sequence" SET seq = N WHERE name = '<table>'
     // 这样还原后 AUTOINCREMENT 的上限与备份时一致。
     if (sess_.backend() == "sqlite") {

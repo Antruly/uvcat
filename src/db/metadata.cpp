@@ -1,7 +1,7 @@
 /**
  * MySQL 元数据实现（information_schema）。
  *
- * 对齐 同类桌面工具的行为：它同样使用 information_schema 系列查询。
+ * 对齐 参考实现的行为：它同样使用 information_schema 系列查询。
  * 具体 SQL 见 docs/API-ALIGNMENT.md 的 B 类。
  */
 #include "uvcat/db/metadata.h"
@@ -406,6 +406,158 @@ class MysqlMetadata final : public MetadataProvider {
       u.privileges = cell(rs, i, 3) == "Y" ? "locked" : "";
       out->push_back(std::move(u));
     }
+    return true;
+  }
+
+  /// 表空间。MySQL 8.0 起 information_schema.TABLESPACES 已被移除，只剩
+  /// INNODB_TABLESPACES（需要 PROCESS 权限）与对所有用户开放的
+  /// TABLESPACES_EXTENSIONS（只有名字）。MariaDB 则保留了 TABLESPACES，
+  /// 其 InnoDB 明细在 INNODB_SYS_TABLESPACES（同样要 PROCESS）。
+  /// 这里逐级降级（前一条失败才走下一级），并在 `source` 标出来源：
+  ///   1. INNODB_TABLESPACES（MySQL 8）→ 名称 / 类型 / 大小 / 自动扩展，catalog；
+  ///   2. INNODB_SYS_TABLESPACES（MariaDB）→ 名称 / 大小，catalog；
+  ///   3. TABLESPACES_EXTENSIONS（MySQL 8.0.21+）→ 只有名字，user_view；
+  ///   4. TABLESPACES（MariaDB 用户自建表空间）→ 名称 / 类型 / 自动扩展。
+  /// 第 4 步拿到空表且前几步都是权限错误时，说明该用户看不到 InnoDB 表空间，
+  /// 返回 false 并说明需要 PROCESS —— 不拿空数组冒充「一个都没有」。
+  bool list_tablespaces(std::vector<TablespaceInfo>* out, std::string* err,
+                        std::string* source) override {
+    out->clear();
+    std::string first_err;
+    bool saw_permission_error = false;
+    auto note_err = [&](const std::string& e) {
+      if (first_err.empty()) first_err = e;
+      if (e.find("denied") != std::string::npos ||
+          e.find("PROCESS") != std::string::npos)
+        saw_permission_error = true;
+    };
+    {
+      ResultSet rs = sess_.query(
+          "SELECT NAME, IFNULL(SPACE_TYPE,''), "
+          "       IFNULL(FILE_SIZE,0), IFNULL(ALLOCATED_SIZE,0), "
+          "       IFNULL(AUTOEXTEND_SIZE,0) "
+          "  FROM information_schema.INNODB_TABLESPACES ORDER BY NAME");
+      if (rs.ok) {
+        for (size_t i = 0; i < rs.rows.size(); ++i) {
+          TablespaceInfo t;
+          t.name = cell(rs, i, 0);
+          t.type = cell(rs, i, 1);
+          const uint64_t file_size = cell_u64(rs, i, 2);
+          const uint64_t allocated = cell_u64(rs, i, 3);
+          // FILE_SIZE 是给数据文件留的空间，ALLOCATED_SIZE 是磁盘实际占用；
+          // 取较大者作为「总大小」，已用取 ALLOCATED_SIZE。
+          t.size_bytes = file_size > allocated ? file_size : allocated;
+          t.used_bytes = allocated;
+          t.used_known = file_size > 0 || allocated > 0;
+          t.autoextend = cell_u64(rs, i, 4) > 0;
+          out->push_back(std::move(t));
+        }
+        if (source) *source = "catalog";
+        return true;
+      }
+      note_err(rs.error);
+    }
+    {
+      // MariaDB 的 InnoDB 明细（MySQL 8 没有这张表，会直接报 1109）
+      ResultSet rs = sess_.query(
+          "SELECT NAME, IFNULL(FILE_SIZE,0), IFNULL(ALLOCATED_SIZE,0) "
+          "  FROM information_schema.INNODB_SYS_TABLESPACES ORDER BY NAME");
+      if (rs.ok) {
+        for (size_t i = 0; i < rs.rows.size(); ++i) {
+          TablespaceInfo t;
+          t.name = cell(rs, i, 0);
+          const uint64_t file_size = cell_u64(rs, i, 1);
+          const uint64_t allocated = cell_u64(rs, i, 2);
+          t.size_bytes = file_size > allocated ? file_size : allocated;
+          t.used_bytes = allocated;
+          t.used_known = file_size > 0 || allocated > 0;
+          out->push_back(std::move(t));
+        }
+        if (source) *source = "catalog";
+        return true;
+      }
+      note_err(rs.error);
+    }
+    {
+      // MySQL 8.0.21+：不要求 PROCESS，但只有名字
+      ResultSet rs = sess_.query(
+          "SELECT TABLESPACE_NAME FROM information_schema.TABLESPACES_EXTENSIONS "
+          " ORDER BY TABLESPACE_NAME");
+      if (rs.ok) {
+        for (size_t i = 0; i < rs.rows.size(); ++i) {
+          TablespaceInfo t;
+          t.name = cell(rs, i, 0);
+          out->push_back(std::move(t));
+        }
+        if (source) *source = "user_view";
+        return true;
+      }
+      note_err(rs.error);
+    }
+    {
+      // MariaDB 的用户自建表空间（列名与 MySQL 5.7 的 TABLESPACES 一致）
+      ResultSet rs = sess_.query(
+          "SELECT TABLESPACE_NAME, IFNULL(TABLESPACE_TYPE,''), "
+          "       IFNULL(AUTOEXTEND_SIZE,0) "
+          "  FROM information_schema.TABLESPACES ORDER BY TABLESPACE_NAME");
+      if (rs.ok && !rs.rows.empty()) {
+        for (size_t i = 0; i < rs.rows.size(); ++i) {
+          TablespaceInfo t;
+          t.name = cell(rs, i, 0);
+          t.type = cell(rs, i, 1);
+          t.autoextend = cell_u64(rs, i, 2) > 0;
+          out->push_back(std::move(t));
+        }
+        if (source) *source = "catalog";
+        return true;
+      }
+      if (!rs.ok) note_err(rs.error);
+    }
+    out->clear();
+    if (err) {
+      *err = saw_permission_error
+          ? "当前账号看不到 InnoDB 表空间（INNODB_TABLESPACES / "
+            "INNODB_SYS_TABLESPACES 需要 PROCESS 权限），且没有可用的降级视图：" +
+                first_err
+          : "无法读取表空间列表：" + first_err;
+    }
+    return false;
+  }
+
+  /// 分区。information_schema.PARTITIONS 对非分区表也会回一行（各字段为
+  /// NULL），所以按 PARTITION_NAME 是否为空过滤：没有分区就回空列表。
+  /// 二级分区按 SUBPARTITION_NAME 展开，每行一条子分区。
+  bool list_partitions(const std::string& schema, const std::string& table,
+                       std::vector<PartitionInfo>* out, std::string* err,
+                       std::string* source) override {
+    std::string sql =
+        "SELECT PARTITION_NAME, SUBPARTITION_NAME, "
+        "       IFNULL(TABLE_ROWS,0), IFNULL(DATA_LENGTH,0) + IFNULL(INDEX_LENGTH,0), "
+        "       IFNULL(PARTITION_DESCRIPTION,''), IFNULL(PARTITION_METHOD,''), "
+        "       IFNULL(TABLESPACE_NAME,'') "
+        "  FROM information_schema.PARTITIONS "
+        " WHERE TABLE_SCHEMA = " + quote_literal(schema) +
+        "   AND TABLE_NAME = " + quote_literal(table) +
+        " ORDER BY PARTITION_ORDINAL_POSITION, SUBPARTITION_ORDINAL_POSITION";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    const std::string method = rs.rows.empty() ? std::string() : cell(rs, 0, 5);
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      const std::string pname = cell(rs, i, 0);
+      const std::string sname = cell(rs, i, 1);
+      if (pname.empty() && sname.empty()) continue;  // 非分区表
+      PartitionInfo p;
+      p.partition = pname.empty() ? sname : pname;
+      p.subpartition = pname.empty() ? std::string() : sname;
+      p.rows = cell_u64(rs, i, 2);
+      p.size_bytes = cell_u64(rs, i, 3);
+      p.high_value = cell(rs, i, 4);
+      p.method = method;
+      p.tablespace = cell(rs, i, 6);
+      out->push_back(std::move(p));
+    }
+    if (source) *source = "catalog";
     return true;
   }
 

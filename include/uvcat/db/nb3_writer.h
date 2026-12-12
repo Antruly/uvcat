@@ -1,6 +1,6 @@
 #pragma once
 /**
- * .nb3 写入。
+ * `.nb3` 写入。
  *
  * 按 docs/nb3-format.md 逆向出的结构生成：
  *   tar
@@ -8,8 +8,8 @@
  *   ├── <uuid>.meta.json.gz
  *   └── <uuid>.data.NNNNN.sql.gz
  *
- * 注意：生成的文件**尚未经 参考实现 实际还原验证**。
- * 结构严格遵循逆向结论；若 参考实现 拒绝，需要对照真实样本逐字段核对。
+ * 注意：生成的文件**尚未经 参考实现实际还原验证**。
+ * 结构严格遵循逆向结论；若 参考实现拒绝，需要对照真实样本逐字段核对。
  */
 #include <string>
 #include <vector>
@@ -20,7 +20,7 @@
 namespace uvcat {
 
 struct Nb3WriteOptions {
-  /// 每个数据分片最多多少行（参考实现 用 5 位序号，如 00000）
+  /// 每个数据分片最多多少行（参考实现用 5 位序号，如 00000）
   size_t rows_per_shard = 1000;
   /// 写入视图（DDL 只有定义）
   bool include_views = true;

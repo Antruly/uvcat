@@ -1,5 +1,5 @@
 /**
- * .nb3 写入实现。
+ * `.nb3` 写入实现。
  *
  * 结构见 docs/nb3-format.md。tar + gzip + JSON，与读取器对称。
  */
@@ -183,12 +183,12 @@ bool Nb3Writer::write_schema(const std::string& schema,
                              Nb3WriteReport* report, std::string* err) {
   report->output_path = out_path;
 
-  // nb3 的 DatabaseType 必须反映真实后端，否则 参考实现 还原时用错方言
+  // nb3 的 DatabaseType 必须反映真实后端，否则 参考实现还原时用错方言
   auto database_type = [this]() -> const char* {
     const std::string be = sess_.backend();
     if (be == "postgres") return "PGSQL";
     if (be == "sqlite")   return "SQLITE";
-    if (be == "mariadb")  return "MYSQL";     // 参考实现 把 MariaDB 归为 MYSQL
+    if (be == "mariadb")  return "MYSQL";     // 参考实现把 MariaDB 归为 MYSQL
     if (be == "sqlserver") return "MSSQL";
     if (be == "oracle")   return "ORACLE";
     return "MYSQL";
@@ -239,7 +239,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
               << "START " << (cellv(1).empty() ? "1" : cellv(1)) << "\n"
               << "CACHE 1";
           o.ddl = ddl.str();
-          // SubDDL：OWNED BY + setval（参考实现 也这么写）
+          // SubDDL：OWNED BY + setval（参考实现也这么写）
           ResultSet owe = sess_.query(
               "SELECT c.relname, a.attname FROM pg_class c "
               "JOIN pg_depend d ON d.objid = (SELECT oid FROM pg_class WHERE relname = " +
@@ -326,7 +326,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
         o.numeric.push_back(num);
         o.binary.push_back(is_binary_type(c.data_type));
       }
-      // 触发器：参考实现 把 TRIGGER DDL 放在所属表的 TriggerDDL 数组里
+      // 触发器：参考实现把 TRIGGER DDL 放在所属表的 TriggerDDL 数组里
       std::vector<TriggerInfo> trgs;
       std::string terr;
       if (meta_.list_triggers(schema, &trgs, &terr)) {
@@ -376,7 +376,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
             const bool bin = (i < o.binary.size() && o.binary[i]);
             const bool num = (i < o.numeric.size() && o.numeric[i]);
             if (bin) {
-              // 二进制：X'hex' —— MySQL 接受，参考实现 还原也能直接执行
+              // 二进制：X'hex' —— MySQL 接受，参考实现还原也能直接执行
               vals << "X'";
               for (unsigned char c : row[i]) {
                 char h2[3];
@@ -412,7 +412,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
 
     objs.push_back(std::move(o));
     ++report->objects;
-        // 索引：同类桌面工具的 nb3 把索引作为独立对象（Type=Index），
+        // 索引：参考实现的 nb3 把索引作为独立对象（Type=Index），
         // 单独的 CREATE INDEX DDL。这里收集起来，表的 DDL 里不含索引。
         std::vector<IndexInfo> idx_list;
         std::string ierr;
@@ -449,7 +449,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
 
   }
 
-  // 存储过程 / 函数 / 事件（参考实现 作为独立对象，Type=Procedure/Function/Event）
+  // 存储过程 / 函数 / 事件（参考实现作为独立对象，Type=Procedure/Function/Event）
   if (opt.include_routines) {
     std::vector<RoutineInfo> routines;
     std::string rerr;
@@ -458,7 +458,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
         Obj o;
         o.uuid = make_uuid();
         o.type = (r.type == "PROCEDURE" || r.type == "Procedure") ? "Procedure" : "Function";
-        // 同类桌面工具的 PG nb3 里对象名带参数签名：fn_double(x int4)
+        // 参考实现的 PG nb3 里对象名带参数签名：fn_double(x int4)
         o.name = r.name + r.signature;
         o.ddl = r.ddl;
         objs.push_back(std::move(o));

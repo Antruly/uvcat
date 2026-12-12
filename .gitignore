@@ -4,8 +4,4 @@ data/
 *.a
 *.so
 compile_commands.json
-.cc/
-build*/
-data/
-*.log
-third_party/
+__pycache__/

@@ -232,7 +232,7 @@ class PgMetadata final : public MetadataProvider {
 
   bool list_routines(const std::string& schema,
                      std::vector<RoutineInfo>* out, std::string* err) override {
-    // 同类桌面工具的 nb3 里，Function/Procedure 的对象名带参数签名
+    // 参考实现的 nb3 里，Function/Procedure 的对象名带参数签名
     // （如 "fn_double(x int4)"），且 DDL 里也要带。这里一并取出。
     std::string sql =
       "SELECT p.proname, "
@@ -274,6 +274,111 @@ class PgMetadata final : public MetadataProvider {
       u.plugin = cell(rs,i,2); u.privileges = cell(rs,i,3);
       out->push_back(std::move(u));
     }
+    return true;
+  }
+
+  /// 表空间。`pg_tablespace` 对所有用户可读；大小 `pg_tablespace_size()`
+  /// 需要该表空间的 CREATE 权限（或超级用户），所以带权限判断取大小，
+  /// 拿不到的留 0。若带大小的查询整体失败，降级为只列名字并标 user_view。
+  bool list_tablespaces(std::vector<TablespaceInfo>* out, std::string* err,
+                        std::string* source) override {
+    out->clear();
+    {
+      ResultSet rs = sess_.query(
+        "SELECT spcname, "
+        "  CASE WHEN has_tablespace_privilege(oid, 'CREATE') "
+        "       THEN pg_tablespace_size(oid) ELSE 0 END "
+        "FROM pg_tablespace ORDER BY spcname");
+      if (rs.ok) {
+        for (size_t i = 0; i < rs.rows.size(); ++i) {
+          TablespaceInfo t;
+          t.name = cell(rs, i, 0);
+          t.size_bytes = u64(rs, i, 1);
+          out->push_back(std::move(t));
+        }
+        if (source) *source = "catalog";
+        return true;
+      }
+      if (err) *err = rs.error;
+    }
+    // 降级：只列名字（pg_tablespace 本身不受权限限制）
+    ResultSet r2 = sess_.query("SELECT spcname FROM pg_tablespace ORDER BY spcname");
+    if (!r2.ok) {
+      if (err) *err = r2.error;
+      return false;
+    }
+    for (size_t i = 0; i < r2.rows.size(); ++i) {
+      TablespaceInfo t;
+      t.name = cell(r2, i, 0);
+      out->push_back(std::move(t));
+    }
+    if (source) *source = "user_view";
+    if (err) err->clear();
+    return true;
+  }
+
+  /// 分区。PG 12+ 用 `pg_partition_tree`；更早的版本（PG 10/11 有声明式
+  /// 分区但没有该函数）用 pg_inherits 递归。两者都只返回根表之下的节点，
+  /// 非分区表得到空列表。
+  ///
+  /// PG 的嵌套分区就是更深层的分区，没有「子分区」这一独立概念，所以
+  /// `subpartition` 留空；每一层节点各自一行。
+  bool list_partitions(const std::string& schema, const std::string& table,
+                       std::vector<PartitionInfo>* out, std::string* err,
+                       std::string* source) override {
+    out->clear();
+    int version = 0;
+    {
+      ResultSet v = sess_.query("SELECT current_setting('server_version_num')");
+      if (v.ok) version = static_cast<int>(u64(v, 0, 0));
+    }
+    const std::string sch = quote_literal(schema);
+    const std::string tab = quote_literal(table);
+    std::string sql;
+    if (version >= 120000) {
+      sql =
+        "SELECT c.relname, GREATEST(c.reltuples::bigint, 0), "
+        "       pg_total_relation_size(c.oid), "
+        "       COALESCE(pg_get_expr(c.relpartbound, c.oid), ''), "
+        "       COALESCE(ts.spcname, '') "
+        "FROM pg_class p "
+        "JOIN pg_namespace n ON n.oid = p.relnamespace "
+        "CROSS JOIN LATERAL pg_partition_tree(p.oid) t "
+        "JOIN pg_class c ON c.oid = t.relid "
+        "LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace "
+        "WHERE n.nspname = " + sch + " AND p.relname = " + tab +
+        " AND t.level > 0 "
+        "ORDER BY t.level, c.relname";
+    } else {
+      sql =
+        "WITH RECURSIVE tree(oid, depth) AS ("
+        "  SELECT p.oid, 0 FROM pg_class p "
+        "  JOIN pg_namespace n ON n.oid = p.relnamespace "
+        "  WHERE n.nspname = " + sch + " AND p.relname = " + tab +
+        "  UNION ALL "
+        "  SELECT i.inhrelid, t.depth + 1 FROM pg_inherits i "
+        "  JOIN tree t ON t.oid = i.inhparent"
+        ") "
+        "SELECT c.relname, GREATEST(c.reltuples::bigint, 0), "
+        "       pg_total_relation_size(c.oid), "
+        "       COALESCE(pg_get_expr(c.relpartbound, c.oid), ''), "
+        "       COALESCE(ts.spcname, '') "
+        "FROM tree t JOIN pg_class c ON c.oid = t.oid "
+        "LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace "
+        "WHERE t.depth > 0 ORDER BY t.depth, c.relname";
+    }
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      PartitionInfo p;
+      p.partition = cell(rs, i, 0);
+      p.rows = u64(rs, i, 1);
+      p.size_bytes = u64(rs, i, 2);
+      p.high_value = cell(rs, i, 3);
+      p.tablespace = cell(rs, i, 4);
+      out->push_back(std::move(p));
+    }
+    if (source) *source = "catalog";
     return true;
   }
 

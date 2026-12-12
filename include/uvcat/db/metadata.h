@@ -103,6 +103,29 @@ struct ViewInfo {
   std::string definition;
 };
 
+// ---- 表空间 / 分区 ----
+
+/// 一个表空间。字段按各后端能拿到的程度填充，拿不到的留空。
+struct TablespaceInfo {
+  std::string name;
+  std::string type;        ///< MySQL: SPACE_TYPE；Oracle: PERMANENT/TEMPORARY/UNDO；PG: 空
+  uint64_t size_bytes = 0; ///< 总大小；0 = 后端报不出
+  uint64_t used_bytes = 0; ///< 已用；0 = 后端报不出
+  bool     used_known = false;  ///< true 时 used_bytes 才是有效值（0 也可能是真实值）
+  bool     autoextend = false;  ///< 自动扩展；拿不到时 false
+};
+
+/// 一个分区。`subpartition` 非空表示这是二级分区。
+struct PartitionInfo {
+  std::string partition;
+  std::string subpartition;   ///< 该行是子分区时非空
+  uint64_t    rows = 0;       ///< 行数估算
+  uint64_t    size_bytes = 0; ///< 分区段大小；0 = 后端报不出
+  std::string high_value;     ///< 边界值原文（MySQL PARTITION_DESCRIPTION / PG 边界 / Oracle HIGH_VALUE）
+  std::string tablespace;     ///< 分区所在表空间（能报出时）
+  std::string method;         ///< RANGE / LIST / HASH / KEY 等，表级属性
+};
+
 // ---- 对象搜索 ----
 
 /// 搜索范围。`columns` 只覆盖基表的列（视图列不参与，避免同一逻辑表
@@ -169,6 +192,35 @@ class MetadataProvider {
   /// 数据库用户 / 角色
   virtual bool list_users(std::vector<UserInfo>* out, std::string* err) {
     (void)out; (void)err; return true;
+  }
+
+  /// 表空间列表。
+  ///
+  /// 默认实现返回 `false` 并写 `err`：表空间不是所有后端都有的概念，调用方
+  /// 需要据此回 `ok:false`，**不能**用空数组冒充「一个都没有」。
+  /// `source` 非空时写回数据来源（`"catalog"` / `"user_view"`），权限不足
+  /// 降级到 USER_* 视图的实现在这里标 `"user_view"`。
+  virtual bool list_tablespaces(std::vector<TablespaceInfo>* out,
+                                std::string* err,
+                                std::string* source = nullptr) {
+    (void)out;
+    (void)source;
+    if (err) *err = "该后端不支持表空间浏览";
+    return false;
+  }
+
+  /// 指定表的分区列表。`source` 语义同 list_tablespaces。
+  ///
+  /// 非分区表返回 `true` + 空列表（这是真实结果，不是「查不到」）；
+  /// 后端没有分区概念时返回 `false`，由路由回 `ok:false` + `unsupported`。
+  virtual bool list_partitions(const std::string& schema,
+                               const std::string& table,
+                               std::vector<PartitionInfo>* out,
+                               std::string* err,
+                               std::string* source = nullptr) {
+    (void)schema; (void)table; (void)out; (void)source;
+    if (err) *err = "该后端不支持分区浏览";
+    return false;
   }
 
   /// 跨 schema 按名搜索表 / 列。

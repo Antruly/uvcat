@@ -213,6 +213,80 @@ class MssqlMetadata final : public MetadataProvider {
     return true;
   }
 
+  /// 表空间 = 文件组。`sys.filegroups` + `sys.database_files` 算出总大小与
+  /// 已用（FILEPROPERTY SpaceUsed，单位页面）。`autogrow` 是该文件组下任一
+  /// 文件配置了增长（growth > 0）。内存优化文件组没有文件，大小记 0。
+  bool list_tablespaces(std::vector<TablespaceInfo>* out, std::string* err,
+                        std::string* source) override {
+    ResultSet rs = sess_.query(
+      "SELECT fg.name, fg.type_desc, "
+      "  ISNULL(SUM(mf.size), 0) * 8192, "
+      "  ISNULL(SUM(CAST(FILEPROPERTY(mf.name, 'SpaceUsed') AS bigint)), 0) * 8192, "
+      "  MAX(CAST(CASE WHEN mf.growth > 0 THEN 1 ELSE 0 END AS int)) "
+      "FROM sys.filegroups fg "
+      "LEFT JOIN sys.database_files mf ON mf.data_space_id = fg.data_space_id "
+      "GROUP BY fg.name, fg.type_desc ORDER BY fg.name");
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      TablespaceInfo t;
+      t.name = cell(rs, i, 0);
+      t.type = cell(rs, i, 1);
+      t.size_bytes = u64(rs, i, 2);
+      t.used_bytes = u64(rs, i, 3);
+      t.used_known = !cell(rs, i, 3).empty();
+      t.autoextend = cell(rs, i, 4) == "1";
+      out->push_back(std::move(t));
+    }
+    if (source) *source = "catalog";
+    return true;
+  }
+
+  /// 分区。SQL Server 的分区是索引/堆属性：`sys.partitions` 每个物理分区
+  /// 一行。没有分区方案时整张表就是一个物理分区（partition_number=1），
+  /// 对外报成「非分区表」：返回空列表，与其他后端语义一致。边界值取
+  /// `sys.partition_range_values`（RANGE LEFT 的边界属于左分区、RANGE RIGHT
+  /// 属于右分区，编号语义由数据库自己维护，这里只报原始边界；首个分区之前
+  /// 没有下界、最后一个分区之上没有上界，对应行 high_value 留空）。
+  bool list_partitions(const std::string& schema, const std::string& table,
+                       std::vector<PartitionInfo>* out, std::string* err,
+                       std::string* source) override {
+    std::string sql =
+      "SELECT p.partition_number, ISNULL(p.rows, 0), "
+      "  ISNULL((SELECT SUM(au.total_pages) FROM sys.allocation_units au "
+      "           WHERE au.container_id = p.partition_id), 0) * 8192, "
+      "  ISNULL(CAST(rv.value AS nvarchar(64)), ''), ISNULL(ds.name, ''), "
+      "  ISNULL(ps.name, '') "
+      "FROM sys.partitions p "
+      "JOIN sys.objects o ON o.object_id = p.object_id "
+      "JOIN sys.schemas s ON s.schema_id = o.schema_id "
+      "LEFT JOIN sys.indexes i ON i.object_id = p.object_id AND i.index_id = p.index_id "
+      "LEFT JOIN sys.data_spaces ds ON ds.data_space_id = i.data_space_id "
+      "LEFT JOIN sys.partition_schemes ps ON ps.data_space_id = i.data_space_id "
+      "LEFT JOIN sys.partition_range_values rv ON rv.function_id = ps.function_id "
+      "  AND rv.boundary_id = p.partition_number "
+      "WHERE s.name = " + quote_literal(schema) +
+      " AND o.name = " + quote_literal(table) +
+      " AND p.index_id IN (0,1) ORDER BY p.partition_number";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    // 没有分区方案的表只有 1 个「分区」（整张表），对外报成非分区：空列表。
+    const bool has_scheme = !rs.rows.empty() && !cell(rs, 0, 5).empty();
+    if (!has_scheme) { if (source) *source = "catalog"; return true; }
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      PartitionInfo p;
+      p.partition = cell(rs, i, 0);
+      p.rows = u64(rs, i, 1);
+      p.size_bytes = u64(rs, i, 2);
+      p.high_value = cell(rs, i, 3);
+      p.tablespace = cell(rs, i, 4);
+      out->push_back(std::move(p));
+    }
+    if (source) *source = "catalog";
+    return true;
+  }
+
   bool show_create_table(const std::string& schema, const std::string& table,
                          std::string* ddl, std::string* err) override {
     // SQL Server 无 SHOW CREATE TABLE；用列信息重建
