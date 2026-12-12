@@ -27,7 +27,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake g++ ninja-build pkg-config zlib1g-dev libuv1-dev \
-            libmariadb-dev libpq-dev libsqlite3-dev unixodbc-dev nlohmann-json3-dev
+            libmariadb-dev libpq-dev libsqlite3-dev unixodbc-dev nlohmann-json3-dev \
+            mariadb-client postgresql-client
 
       - name: 构建并安装 libuvcpp
         run: |
@@ -53,7 +54,7 @@ jobs:
       - name: 起测试库（容器名与脚本一致）
         run: |
           sudo docker run -d --name devdb-mysql -e MYSQL_ROOT_PASSWORD=root \
-            -e MYSQL_DATABASE=uvcat_test -e MYSQL_USER=dev -e MYSQL_PASSWORD=devpass \
+            -e MYSQL_DATABASE=uvcat_test -e MYSQL_USER=dev -e MYSQL_PASSWORD=devpass -e MYSQL_ROOT_HOST=% \
             -p 3306:3306 mysql:8.4 --character-set-server=utf8mb4
           sudo docker run -d --name devdb-postgres \
             -e POSTGRES_USER=dev -e POSTGRES_PASSWORD=jS99ax82k69OjzHK0N3xbN547GXhJYt \
@@ -72,6 +73,27 @@ jobs:
             sleep 2
           done
 
+      - name: 建验收库并导入 fixtures
+        run: |
+          # MySQL：套件要的库 + 授权 + 内容（本机导出，见 tests/fixtures/*.sql）
+          # dev 需要建库权限：恢复类套件会自己建临时库
+          sudo docker exec devdb-mysql mysql -uroot -proot \
+            -e "GRANT ALL ON *.* TO 'dev'@'%' WITH GRANT OPTION; FLUSH PRIVILEGES;"
+          for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst; do
+            sudo docker exec devdb-mysql mysql -uroot -proot \
+              -e "CREATE DATABASE IF NOT EXISTS \`$db\`; GRANT ALL ON \`$db\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
+          done
+          for db in sync_src sync_dst xs_src sf_src sf_dst; do
+            sudo docker exec -i devdb-mysql mysql -uroot -proot < "tests/fixtures/mysql_${db}.sql"
+          done
+          # PG：先建库（含 sync_pg），再灌内容
+          for db in uvcat_pg sync_pg sync_src sync_dst sf_src sf_dst; do
+            sudo docker exec devdb-postgres psql -U dev -d uvcat_test -c "CREATE DATABASE $db" || true
+          done
+          for db in sync_pg uvcat_pg; do
+            sudo docker exec -i devdb-postgres psql -U dev -d "$db" -q < "tests/fixtures/pg_${db}.sql"
+          done
+
       - name: 导入测试数据
         run: |
           sudo docker exec -i devdb-mysql mysql -uroot -proot uvcat_test < tests/fixtures/schema_mysql.sql
@@ -79,7 +101,7 @@ jobs:
 
       - name: 启动 uvcat
         run: |
-          ./build/uvcat --port 8730 --web-root web >/tmp/uvcat.log 2>&1 &
+          ./build/uvcat --port 8730 --web-root web --data-dir build/data >/tmp/uvcat.log 2>&1 &
           for i in $(seq 1 30); do
             curl -sf http://127.0.0.1:8730/api/health && break
             sleep 1
@@ -94,6 +116,32 @@ jobs:
           curl -s -X POST http://127.0.0.1:8730/api/connect -H 'Content-Type: application/json' \
             -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"uvcat_test"}'
           echo
+
+      - name: 诊断 PG 连接
+        if: always()
+        run: |
+          echo "--- 容器内直连"
+          sudo docker exec devdb-postgres psql -U dev -d uvcat_pg -c 'select current_database(), current_user' || true
+          echo "--- 经服务连接"
+          curl -s -X POST http://127.0.0.1:8730/api/connect -H 'Content-Type: application/json' \
+            -d '{"kind":"postgres","host":"127.0.0.1","port":5432,"user":"dev","password":"jS99ax82k69OjzHK0N3xbN547GXhJYt","database":"uvcat_pg"}'
+          echo
+          echo "--- 服务日志尾"
+          tail -20 /tmp/uvcat.log || true
+
+      - name: 准备 SSL 证书与 .uvb 样本
+        run: |
+          mkdir -p /tmp/uvcat-ssl && cd /tmp/uvcat-ssl
+          openssl req -x509 -newkey rsa:2048 -days 1 -nodes \
+            -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" \
+            -keyout server.key -out server.crt >/dev/null 2>&1
+          ls -l server.crt server.key
+          # 现造一个 .uvb 备份样本：verify_uvb / verify_restore 都要读它
+          curl -s -X POST http://127.0.0.1:8730/api/backup/uvb/write \
+            -H 'Content-Type: application/json' \
+            -d '{"connection_id":"c1","schema":"uvcat_test","output_path":"/tmp/sample.uvb"}'
+          echo
+          ls -l /tmp/sample.uvb || true
 
       - name: 跑 CI 套件
         run: ./scripts/run-ci-tests.sh

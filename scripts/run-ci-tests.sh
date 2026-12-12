@@ -4,6 +4,13 @@
 # 新增套件要显式加进来（缺容器的套件在 CI 上会被跳过，跳过不是通过）。
 # devdb-mariadb / devdb-mongo 只有本地才有，对应的 verify_mariadb /
 # verify_mongo 只在 run-all-tests.sh 里跑，避免把「跳过」当成通过。
+# CI 子集：不依赖本机 docker 与超大测试库的套件。
+# 本地全量 ./scripts/run-all-tests.sh 覆盖更多（含跨引擎同步 verify_sync /
+# verify_sync_cross / verify_struct_full 与 SQL Server / Oracle / Mongo 那几套）。
+# 那些套件要用 docker exec 进容器、还依赖本机 268 MB 的 devdb，不适合放进 CI：
+# 把 268 MB 塞进仓库或用 CI 起 docker-in-docker 都得不偿失，所以**在 CI 里不跑，
+# 也不假装跑过** —— 本机全量仍然是准绳。
+
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -23,12 +30,21 @@ for s in \
   scripts/verify_metadata.py \
   scripts/verify_edit.py \
   scripts/verify_backup.py \
+  scripts/verify_restore.py \
+  scripts/verify_uvb.py \
   scripts/verify_pg.py \
   scripts/verify_sqlite.py \
   scripts/verify_redis.py \
-  scripts/verify_sync.py \
-  scripts/verify_sync_cross.py \
-  scripts/verify_struct_full.py \
+  scripts/verify_ssl.py \
+  scripts/verify_schedule.py \
+  scripts/verify_connections.py \
+  scripts/verify_import.py \
+  scripts/verify_tx.py \
+  scripts/verify_admin.py \
+  scripts/verify_history.py \
+  scripts/verify_timeouts.py \
+  scripts/verify_tablespaces.py \
+  scripts/verify_paging.py \
   scripts/verify_extras.py ; do
   [ -f "$s" ] || { echo "跳过（不存在）：$s"; continue; }
   echo
