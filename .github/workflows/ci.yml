@@ -53,7 +53,7 @@ jobs:
       - name: 起测试库（容器名与脚本一致）
         run: |
           sudo docker run -d --name devdb-mysql -e MYSQL_ROOT_PASSWORD=root \
-            -e MYSQL_DATABASE=uvcat_test -e MYSQL_USER=dev -e MYSQL_PASSWORD=devpass \
+            -e MYSQL_DATABASE=uvcat_test -e MYSQL_USER=dev -e MYSQL_PASSWORD=devpass -e MYSQL_ROOT_HOST=% \
             -p 3306:3306 mysql:8.4 --character-set-server=utf8mb4
           sudo docker run -d --name devdb-postgres \
             -e POSTGRES_USER=dev -e POSTGRES_PASSWORD=jS99ax82k69OjzHK0N3xbN547GXhJYt \
@@ -70,6 +70,13 @@ jobs:
             pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1 && break
             sudo docker exec devdb-postgres pg_isready -U dev >/dev/null 2>&1 && break
             sleep 2
+          done
+
+      - name: 建 MySQL 侧验收库
+        run: |
+          for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst; do
+            sudo docker exec devdb-mysql mysql -uroot -proot \
+              -e "CREATE DATABASE IF NOT EXISTS \`$db\`; GRANT ALL ON \`$db\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
           done
 
       - name: 建 PG 侧验收库
