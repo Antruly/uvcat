@@ -72,18 +72,22 @@ jobs:
             sleep 2
           done
 
-      - name: 建 MySQL 侧验收库
+      - name: 建验收库并导入 fixtures
         run: |
+          # MySQL：套件要的库 + 授权 + 内容（本机导出，见 tests/fixtures/*.sql）
           for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst; do
             sudo docker exec devdb-mysql mysql -uroot -proot \
               -e "CREATE DATABASE IF NOT EXISTS \`$db\`; GRANT ALL ON \`$db\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
           done
-
-      - name: 建 PG 侧验收库
-        run: |
-          for db in uvcat_pg sync_src sync_dst sf_src sf_dst; do
-            sudo docker exec devdb-postgres psql -U dev -d uvcat_test \
-              -c "CREATE DATABASE $db" || true
+          for db in sync_src sync_dst xs_src sf_src sf_dst; do
+            sudo docker exec -i devdb-mysql mysql -uroot -proot < "tests/fixtures/mysql_${db}.sql"
+          done
+          # PG：先建库（含 sync_pg），再灌内容
+          for db in uvcat_pg sync_pg sync_src sync_dst sf_src sf_dst; do
+            sudo docker exec devdb-postgres psql -U dev -d uvcat_test -c "CREATE DATABASE $db" || true
+          done
+          for db in sync_pg uvcat_pg; do
+            sudo docker exec -i devdb-postgres psql -U dev -d "$db" -q < "tests/fixtures/pg_${db}.sql"
           done
 
       - name: 导入测试数据
