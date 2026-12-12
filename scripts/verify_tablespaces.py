@@ -176,8 +176,12 @@ def test_mysql(avail):
         check("mysql tablespaces.ok", r.get("ok") is True, preview(r), r)
         check("mysql tablespaces.source",
               r.get("source") in ("catalog", "user_view"), preview(r), r)
-        check("mysql tablespaces 至少含 innodb_system",
-              "innodb_system" in names,
+        # 系统表空间的名字随版本变：MySQL 5.7 / MariaDB 叫 `innodb_system`，
+        # MySQL 8.x 的 INNODB_TABLESPACES 里叫 `mysql`（实测 8.4.13：
+        # 29 项，前几项是 mysql / innodb_temporary / innodb_undo_001…）。
+        # 判据是「系统表空间必须在列表里」，不是死盯某个名字。
+        check("mysql tablespaces 含系统表空间",
+              any(n in names for n in ("innodb_system", "mysql")),
               f"共 {len(names)} 项，前 5: {names[:5]}", r)
         for t in r.get("tablespaces", [])[:40]:
             if not isinstance(t.get("size_bytes"), int):
