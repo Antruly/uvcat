@@ -7,6 +7,7 @@
  * 注意：需要系统安装对应 ODBC 驱动，否则 open() 会报驱动找不到。
  */
 #include "uvcat/db/session.h"
+#include "uvcat/compat.h"
 
 #include <uvcpp/uvcpp_config.h>
 #if UVCPP_DB_ODBC_ENABLE
@@ -303,7 +304,7 @@ class OdbcSession final : public DbSession {
 }  // namespace
 
 std::unique_ptr<DbSession> make_odbc_session() {
-  return std::make_unique<OdbcSession>();
+  return uvcat::make_unique<OdbcSession>();
 }
 
 #else

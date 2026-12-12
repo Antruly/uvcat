@@ -118,9 +118,9 @@
 | F1 | 自有格式备份 | `POST /api/backup/schema`（`server.cpp:1345`）→ `BackupService::backup_schema`（`backup.cpp:81`） | ✅ verify_backup F1–F2 |
 | F2 | SQL 文本导出 | `POST /api/backup/dump_sql`（`server.cpp:1383`）→ `dump_sql`（`backup.cpp:345`） | ✅ verify_backup F3 |
 | F3 | 自有格式还原 | ❌ `BackupService::restore`（`backup.cpp:246`）已实现但**无路由** | — |
-| F4 | `.nb3` 读取 | `POST /api/backup/nb3/read`、`/data`（`server.cpp:1412/1448`）→ `Nb3Reader`（`nb3.cpp:232/328`） | ✅ verify_nb3 N8–N9 |
-| F5 | `.nb3` 生成 | `POST /api/backup/nb3/write`（`server.cpp:1488`）→ `Nb3Writer::write_schema`（`nb3_writer.cpp:180`） | ✅ verify_nb3 N1–N6；verify_nb3_multi（MySQL/MariaDB/PG/SQLite） |
-| F6 | `.nb3` SHA1 校验 | `POST /api/backup/nb3/verify`（`server.cpp:1528`）→ `verify_checksums`（`nb3.cpp:365`） | ✅ verify_nb3 N7 |
+| F4 | `.uvb` 读取（兼容 `.nb3`） | `POST /api/backup/uvb/read`、`/data`（旧 `/nb3/*` 为别名）→ `Nb3Reader`（`nb3.cpp:232/328`） | ✅ verify_uvb U8–U9 |
+| F5 | `.uvb` 生成（与 `.nb3` 同构） | `POST /api/backup/uvb/write`（旧 `/nb3/write` 为别名）→ `Nb3Writer::write_schema`（`nb3_writer.cpp:180`） | ✅ verify_uvb U1–U6；verify_uvb_multi（MySQL/MariaDB/PG/SQLite） |
+| F6 | `.uvb` SHA1 校验 | `POST /api/backup/uvb/verify`（旧 `/nb3/verify` 为别名）→ `verify_checksums`（`nb3.cpp:365`） | ✅ verify_uvb U7 |
 | F7 | 官方格式备份 | `POST /api/backup/native`（`server.cpp:862`）→ `NativeBackupService::backup`（`native_backup.cpp:317`） | ✅ verify_native_backup M1–M5/P1–P6/G1–G2；verify_mssql `bak_backup` |
 | F8 | 官方格式还原 | 同一路由 `restore_from` 分支（`server.cpp:891`）→ `NativeBackupService::restore`（`native_backup.cpp:467`） | ✅ verify_native_backup M6/P7–P8；verify_mssql `bak_restore*` |
 | F9 | 结构同步 | `POST /api/sync/structure`（`server.cpp:1000`）→ `StructSyncService::diff/apply`（`sync.cpp:71/487`） | ✅ verify_sync S1–S8；verify_struct_full |

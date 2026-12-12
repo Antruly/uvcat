@@ -1,8 +1,10 @@
 #pragma once
 /**
- * `.nb3` 写入。
+ * `.uvb` 写入（`.uvb` 与 `.nb3` 同构：产物可被按 `.nb3` 解析的同类工具读取）。
  *
- * 按 docs/nb3-format.md 逆向出的结构生成：
+ * 文件名保留 `nb3` 是内部实现名；对外可见文案一律用 `uvb`。
+ *
+ * 按 docs/uvb-format.md 逆向出的结构生成：
  *   tar
  *   ├── meta.json
  *   ├── <uuid>.meta.json.gz
@@ -43,7 +45,7 @@ class Nb3Writer {
   Nb3Writer(DbSession& sess, MetadataProvider& meta)
       : sess_(sess), meta_(meta) {}
 
-  /// 把整个 schema 写成 .nb3
+  /// 把整个 schema 写成 `.uvb`（与 `.nb3` 同构）
   bool write_schema(const std::string& schema, const std::string& out_path,
                     const Nb3WriteOptions& opt, Nb3WriteReport* report,
                     std::string* err);

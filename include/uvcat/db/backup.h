@@ -1,3 +1,4 @@
+#include <utility>
 #pragma once
 /**
  * 备份与恢复 —— 后端无关。
@@ -12,11 +13,11 @@
  *
  *   SQL 转储（导入/导出）
  *
- * `.nb3`
+ * `.uvb`（兼容 `.nb3`）
  * -------------
- * 私有二进制格式，无公开文档。需要样本文件才能实现读取；
- * 见 docs/BACKUP-SYNC.md。本接口预留 `nb3` 入口，未实现时返回明确错误，
- * 不会假装成功。
+ * `.uvb` 是本工具产出的备份格式，归档结构与 `.nb3` 完全一致（同构，
+ * 可被按 `.nb3` 解析的同类工具读取）。实现见 `nb3.cpp` / `nb3_writer.cpp`
+ * （文件名保留 nb3 是内部实现名）。读取按内容判断，两种扩展名都接受。
  */
 #include <functional>
 #include <string>
@@ -59,11 +60,16 @@ struct RestoreOptions {
 
 /// 单个对象的还原结果
 struct RestoreObjectResult {
+  RestoreObjectResult() : rows(0) {}
+  RestoreObjectResult(std::string o, std::string k, std::string st, std::string e, uint64_t r)
+      : object(std::move(o)), kind(std::move(k)), status(std::move(st)), error(std::move(e)), rows(r) {}
   std::string object;   ///< 表名
   std::string kind;     ///< table / data
   std::string status;   ///< ok / failed / skipped / conflict / planned
   std::string error;
-  uint64_t rows = 0;    ///< kind=data 时实际（或 dry_run 下预计）写入的行数
+  // 注意：C++11 下带默认成员初始化的类**不是**聚合，就不能用 `{a,b,c,d,e}` 初始化。
+  // 这里保持裸字段（所有构造点都显式给值），别加 `= 0`。
+  uint64_t rows;        ///< kind=data 时实际（或 dry_run 下预计）写入的行数
 };
 
 struct RestoreReport {
@@ -111,7 +117,7 @@ class BackupService {
   /// 探测一个文件是否为 uvcat 备份目录
   static bool is_backup_dir(const std::string& path, std::string* schema);
 
-  /// `.nb3` —— 未实现，返回明确说明
+  /// 探测一个 `.uvb` / `.nb3` 文件（兼容格式）
   static bool probe_nb3(const std::string& path, std::string* report);
 
  private:

@@ -11,11 +11,9 @@
 
 ## 第 0 层：修掉验收缺口（不做完，后面所有「已验收」都不可信）
 
-### 0.1 `verify_backup.py` 请求了不存在的路由
+### 0.1 ✅ `verify_backup.py` 的探测用例已改调兼容读取路由
 
-- 现状：`scripts/verify_backup.py:73` POST `/api/backup/probe_nb3` → 404，套件中断。
-- 实现依据：`BackupService::probe_nb3`（`src/db/backup.cpp:416`）在，但 `server.cpp` 无此路由。
-- 二选一：加 `/api/backup/probe_nb3` 路由，或把该用例改成调用 nb3 读取路由。
+- 现状：用例改为 POST `/api/backup/uvb/read`（读不存在的文件回 `ok:false`），不再 404。
 - 验收命令：
   ```sh
   python3 scripts/verify_backup.py | tail -3   # 必须打印 PASS n  FAIL 0

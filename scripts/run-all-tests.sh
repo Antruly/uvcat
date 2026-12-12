@@ -62,7 +62,7 @@ total_skip=0
 failed_suites=()
 skipped_suites=()
 
-for s in scripts/verify_api.py scripts/verify_metadata.py scripts/verify_search.py scripts/verify_edit.py scripts/verify_paging.py scripts/verify_backup.py scripts/verify_restore.py scripts/verify_nb3.py scripts/verify_nb3_multi.py scripts/verify_pg.py scripts/verify_sqlite.py scripts/verify_redis.py scripts/verify_mongo.py scripts/verify_mariadb.py scripts/verify_mssql.py scripts/verify_oracle.py scripts/verify_sync.py scripts/verify_sync_cross.py scripts/verify_transfer_matrix.py scripts/verify_struct_full.py scripts/verify_native_backup.py scripts/verify_extras.py scripts/verify_ssl.py scripts/verify_schedule.py scripts/verify_connections.py scripts/verify_import.py scripts/verify_tx.py scripts/verify_admin.py scripts/verify_history.py scripts/verify_timeouts.py scripts/verify_tablespaces.py; do
+for s in scripts/verify_api.py scripts/verify_metadata.py scripts/verify_search.py scripts/verify_edit.py scripts/verify_paging.py scripts/verify_backup.py scripts/verify_restore.py scripts/verify_uvb.py scripts/verify_uvb_multi.py scripts/verify_pg.py scripts/verify_sqlite.py scripts/verify_redis.py scripts/verify_mongo.py scripts/verify_mariadb.py scripts/verify_mssql.py scripts/verify_oracle.py scripts/verify_sync.py scripts/verify_sync_cross.py scripts/verify_transfer_matrix.py scripts/verify_struct_full.py scripts/verify_native_backup.py scripts/verify_extras.py scripts/verify_ssl.py scripts/verify_schedule.py scripts/verify_connections.py scripts/verify_import.py scripts/verify_tx.py scripts/verify_admin.py scripts/verify_history.py scripts/verify_timeouts.py scripts/verify_tablespaces.py; do
   echo
   echo "########## $s ##########"
   out=$(python3 "$s" 2>&1)

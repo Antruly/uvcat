@@ -1,3 +1,4 @@
+#include <utility>
 #pragma once
 /**
  * 对象操作：重命名 / 清空 / 删除（表、视图、序列）。
@@ -12,7 +13,10 @@ namespace uvcat {
 enum class ObjectKind { Table, View, Sequence, Index, Procedure, Function };
 
 struct ObjectOpResult {
-  bool ok = false;
+  ObjectOpResult() : ok(false) {}
+  ObjectOpResult(bool ok_, std::string sql_, std::string err_)
+      : ok(ok_), sql(std::move(sql_)), error(std::move(err_)) {}
+  bool ok;
   std::string sql;
   std::string error;
 };

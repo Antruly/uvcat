@@ -1,7 +1,10 @@
 /**
- * `.nb3` 写入实现。
+ * `.uvb` 写入实现。
  *
- * 结构见 docs/nb3-format.md。tar + gzip + JSON，与读取器对称。
+ * `.uvb` 与 `.nb3` 同构：归档结构完全一致（可被按 `.nb3` 解析的同类工具读取）。
+ * 文件名保留 `nb3` 是内部实现名；对外可见文案一律用 `uvb`。
+ *
+ * 结构见 docs/uvb-format.md。tar + gzip + JSON，与读取器对称。
  */
 #include "uvcat/db/nb3_writer.h"
 #include "uvcat/db/nb3.h"
@@ -183,7 +186,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
                              Nb3WriteReport* report, std::string* err) {
   report->output_path = out_path;
 
-  // nb3 的 DatabaseType 必须反映真实后端，否则 参考实现还原时用错方言
+  // `.uvb`/`.nb3` 的 DatabaseType 必须反映真实后端，否则参考实现还原时用错方言
   auto database_type = [this]() -> const char* {
     const std::string be = sess_.backend();
     if (be == "postgres") return "PGSQL";
@@ -412,7 +415,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
 
     objs.push_back(std::move(o));
     ++report->objects;
-        // 索引：参考实现的 nb3 把索引作为独立对象（Type=Index），
+        // 索引：兼容格式 `.nb3` 把索引作为独立对象（Type=Index），
         // 单独的 CREATE INDEX DDL。这里收集起来，表的 DDL 里不含索引。
         std::vector<IndexInfo> idx_list;
         std::string ierr;
@@ -426,7 +429,9 @@ bool Nb3Writer::write_schema(const std::string& schema,
             by_idx[x.name].push_back({x.seq, x.column});
             uniq[x.name] = x.unique;
           }
-          for (auto& [iname, icols] : by_idx) {
+          for (auto& kv : by_idx) {
+            const std::string& iname = kv.first;
+            auto& icols = kv.second;
             std::sort(icols.begin(), icols.end());
             Obj ix;
             ix.uuid = make_uuid();
@@ -458,7 +463,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
         Obj o;
         o.uuid = make_uuid();
         o.type = (r.type == "PROCEDURE" || r.type == "Procedure") ? "Procedure" : "Function";
-        // 参考实现的 PG nb3 里对象名带参数签名：fn_double(x int4)
+        // 兼容格式 `.nb3` 的 PG 里对象名带参数签名：fn_double(x int4)
         o.name = r.name + r.signature;
         o.ddl = r.ddl;
         objs.push_back(std::move(o));

@@ -365,7 +365,7 @@ class DbSession {
   /// 后端标识："mysql" / "postgres" / "sqlite" / "redis" ...
   virtual std::string backend() const = 0;
 
-  /// 当前连接的数据库名（.nb3 的 Catalog 字段用它）
+  /// 当前连接的数据库名（`.uvb`/`.nb3` 的 Catalog 字段用它）
   virtual std::string database_name() const { return std::string(); }
 
   /// 会话在服务器侧的标识（MySQL: CONNECTION_ID()，PG: pg_backend_pid()）

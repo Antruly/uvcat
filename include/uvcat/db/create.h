@@ -1,3 +1,4 @@
+#include <utility>
 #pragma once
 /**
  * 对象创建 —— 对标 参考实现的「新建数据库/表/视图/函数/用户/事件/表空间」。
@@ -75,7 +76,12 @@ struct CreateEventRequest {
 };
 
 struct CreateResult {
-  bool ok = false;
+  // C++11：带默认成员初始化的类不是聚合，`{false, "", ""}` 这种写法会编不过，
+  // 所以显式给一个默认构造 + 一个全参构造（调用点两种写法都有）。
+  CreateResult() : ok(false) {}
+  CreateResult(bool ok_, std::string sql_, std::string err_)
+      : ok(ok_), sql(std::move(sql_)), error(std::move(err_)) {}
+  bool ok;
   std::string sql;                  ///< 实际执行的 DDL（便于审计）
   std::string error;
 };

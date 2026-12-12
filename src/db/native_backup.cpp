@@ -1,4 +1,5 @@
 #include "uvcat/db/native_backup.h"
+#include "uvcat/fs_compat.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -18,7 +19,6 @@ extern char** environ;
 
 namespace uvcat {
 
-namespace fs = std::filesystem;
 
 namespace {
 std::string g_tool_dir;
@@ -44,21 +44,15 @@ std::string redact(const std::vector<std::string>& argv) {
 }
 
 bool file_size(const std::string& p, uint64_t* out) {
-  std::error_code ec;
-  if (fs::is_directory(p, ec)) {
-    uint64_t total = 0;
-    for (auto it = fs::recursive_directory_iterator(p, ec);
-         it != fs::recursive_directory_iterator(); it.increment(ec)) {
-      if (ec) break;
-      if (it->is_regular_file(ec)) total += it->file_size(ec);
-    }
-    *out = total;
+  if (uvcat::fs::is_directory(p)) {
+    *out = uvcat::fs::directory_size(p);
     return true;
   }
-  if (fs::exists(p, ec)) { *out = fs::file_size(p, ec); return !ec; }
+  if (uvcat::fs::file_size(p, out)) return true;
   *out = 0;
   return false;
 }
+
 }  // namespace
 
 void NativeBackupService::set_tool_dir(const std::string& dir) { g_tool_dir = dir; }
@@ -98,7 +92,9 @@ NativeResult NativeBackupService::run_tool(
     envs.push_back("MARIADB_PLUGIN_DIR=" + std::string(
                    UVCAT_REPO_ROOT "/third_party/mysql-client/lib/libmariadb3/plugin"));
   }
-  for (const auto& [k, v] : env) {
+  for (const auto& pair : env) {
+    const std::string& k = pair.first;
+    const std::string& v = pair.second;
     std::string kv = k + "=" + v;
     // 移除同名旧值
     for (auto it = envs.begin(); it != envs.end();) {
@@ -206,7 +202,9 @@ NativeResult NativeBackupService::run_tool_with_stdin(
     if (cur && *cur) extra += std::string(":") + cur;
     envs.push_back("LD_LIBRARY_PATH=" + extra);
   }
-  for (const auto& [k, v] : env) {
+  for (const auto& kv : env) {
+    const std::string& k = kv.first;
+    const std::string& v = kv.second;
     for (auto it = envs.begin(); it != envs.end();) {
       if (it->rfind(k + "=", 0) == 0) it = envs.erase(it);
       else ++it;
@@ -378,7 +376,7 @@ NativeResult NativeBackupService::backup(const std::string& schema,
   if (backend == "sqlite") {
     NativeResult r;
     std::error_code ec;
-    fs::copy_file(spec_.database, opt.output, fs::copy_options::overwrite_existing, ec);
+    uvcat::fs::copy_file(spec_.database, opt.output);
     if (ec) { r.error = "复制失败: " + ec.message(); return r; }
     r.ok = true; r.output = opt.output;
     file_size(opt.output, &r.bytes);
@@ -531,7 +529,7 @@ NativeResult NativeBackupService::restore(const std::string& schema,
   if (backend == "sqlite") {
     NativeResult r;
     std::error_code ec;
-    fs::copy_file(input, spec_.database, fs::copy_options::overwrite_existing, ec);
+    uvcat::fs::copy_file(input, spec_.database);
     if (ec) { r.error = ec.message(); return r; }
     r.ok = true; r.output = spec_.database;
     return r;

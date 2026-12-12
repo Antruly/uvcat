@@ -5,6 +5,7 @@
  * 具体 SQL 见 docs/API-ALIGNMENT.md 的 B 类。
  */
 #include "uvcat/db/metadata.h"
+#include "uvcat/compat.h"
 
 #include <algorithm>
 #include <cctype>
@@ -339,7 +340,7 @@ class MysqlMetadata final : public MetadataProvider {
       RoutineInfo ri;
       ri.name = cell(rs, i, 0);
       ri.type = cell(rs, i, 1);
-      // MySQL 的 nb3 里例程名不带参数签名
+      // 兼容格式 `.nb3` 里 MySQL 例程名不带参数签名
       // 取完整定义
       std::string ddl_sql = "SHOW CREATE " + ri.type + " " +
                             quote_ident(schema) + "." + quote_ident(ri.name);
@@ -683,7 +684,7 @@ std::unique_ptr<MetadataProvider> make_metadata_provider(DbKind kind,
   switch (kind) {
     case DbKind::MySQL:
     case DbKind::MariaDB:          // 协议与 information_schema 与 MySQL 一致
-      return std::make_unique<MysqlMetadata>(session);
+      return uvcat::make_unique<MysqlMetadata>(session);
     case DbKind::PostgreSQL:
       return make_pg_metadata_provider(session);
     case DbKind::SQLite:

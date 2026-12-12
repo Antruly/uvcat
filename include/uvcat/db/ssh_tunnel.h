@@ -42,12 +42,12 @@
 namespace uvcat {
 
 /// 隧道本地端口范围（含两端）。验收脚本按同一区间断言。
-inline constexpr uint16_t kSshLocalPortMin = 20000;
-inline constexpr uint16_t kSshLocalPortMax = 30000;
+constexpr uint16_t kSshLocalPortMin = 20000;
+constexpr uint16_t kSshLocalPortMax = 30000;
 
 /// 建立失败时错误文本的前缀；路由层据此把 `code` 标成 `ssh_failed`
 /// （而不是误判成数据库认证失败）。
-inline constexpr const char* kSshErrorPrefix = "SSH 隧道建立失败";
+constexpr const char* kSshErrorPrefix = "SSH 隧道建立失败";
 
 /// 校验 `ConnectionSpec` 里的 ssh_* 字段与数据库目标地址。
 ///

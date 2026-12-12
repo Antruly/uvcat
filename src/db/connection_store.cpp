@@ -5,6 +5,7 @@
  * 字段，未知字段自然被忽略。写盘走 0600 + fsync + chmod + rename。
  */
 #include "uvcat/db/connection_store.h"
+#include "uvcat/fs_compat.h"
 
 #include <cctype>
 #include <cerrno>
@@ -25,7 +26,6 @@ namespace uvcat {
 
 namespace {
 
-namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 /// 与 schedule.cpp 的写盘策略一致：先写 .tmp（0600），fsync 后 rename。
@@ -109,8 +109,7 @@ ConnectionStore::ConnectionStore(std::string data_dir)
 }
 
 bool ConnectionStore::load(std::string* err) {
-  std::error_code ec;
-  fs::create_directories(data_dir_, ec);
+  uvcat::fs::create_directories(data_dir_);
 
   std::ifstream f(path_);
   if (!f) return true;  // 首次启动，没有保存过连接
@@ -151,8 +150,8 @@ bool ConnectionStore::load(std::string* err) {
           c.port = port_field(item, "port");
           c.user = str_field(item, "user");
           c.database = str_field(item, "database");
-          if (auto oit = item.find("options");
-              oit != item.end() && oit->is_object()) {
+          const auto oit = item.find("options");
+          if (oit != item.end() && oit->is_object()) {
             const std::string charset = str_field(*oit, "charset");
             if (!charset.empty()) c.charset = charset;
             c.ssl_mode = str_field(*oit, "ssl_mode");
@@ -184,12 +183,11 @@ bool ConnectionStore::load(std::string* err) {
                         std::chrono::system_clock::now().time_since_epoch())
                         .count();
     const std::string backup = path_ + ".bad-" + std::to_string(ts);
-    std::error_code rn_ec;
-    fs::rename(path_, backup, rn_ec);
+    const bool moved_aside = uvcat::fs::rename(path_, backup);
     if (err) {
       *err = path_ + ": " + parse_err +
-             (rn_ec ? "；备份为 " + backup + " 失败: " + rn_ec.message()
-                    : "；已备份为 " + backup);
+             (moved_aside ? "；已备份为 " + backup
+                          : "；改名备份失败，原文件将被覆盖");
     }
     std::lock_guard<std::mutex> lk(mu_);
     items_ = std::move(parsed);

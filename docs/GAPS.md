@@ -93,23 +93,18 @@ MySQL / PostgreSQL 可用；SQLite / ODBC / Redis / MongoDB 显式请求超时�
 | `/api/transfer` | 两个 MySQL 库之间搬表；`dry_run=true` 目标表不存在，`dry_run=false` 目标行数与内容一致 |
 | `/api/cancel` | 异步 `SLEEP(30)` → 取消 → 原请求返回「Query execution was interrupted」→ 后续 `SELECT 1` 成功（MySQL / PG 各一遍；其余后端按能力位 SKIP） |
 
-### 13. 备份扩展名对外改 `.uvb` —— 📋 计划中
+### 13. 备份扩展名对外统一 `.uvb` —— ✅ 已完成
 
 | 项 | 内容 |
 |---|---|
-| 影响 | 当前产出物默认后缀是 `.nb3`；对外应叫 `.uvb`（协议同构） |
-| 现状 | 路由 `/api/backup/nb3/{read,data,verify,write}`，默认文件名 `<schema>.nb3`（`src/server.cpp` 的 `register_backup_routes()`） |
-| 需要改 | 新路由 `/api/backup/uvb/*`（旧路径保留别名）、默认后缀 `.uvb`、读写都接受两种扩展名、文档改口 |
-| 工作量 | 小 |
+| 结果 | 产物默认后缀 `.uvb`；路由 `/api/backup/uvb/{read,data,verify,write}`，旧 `/api/backup/nb3/*` 保留为别名（响应带 `"format":"uvb"`）；读取按内容判断，两种扩展名都接受 |
+| 验收 | `scripts/verify_uvb.py`（含 `PASS 兼容读取 .nb3`）、`scripts/verify_uvb_multi.py` |
 
-### 14. `verify_backup.py` 的 `probe_nb3` 用例指向不存在的路由
+### 14. `verify_backup.py` 的探测用例指向不存在的路由 —— ✅ 已修
 
 | 项 | 内容 |
 |---|---|
-| 影响 | 该套件在打印汇总前 404 中断，`run-all-tests.sh` 因此拿不到它的 PASS/FAIL（不计入总数） |
-| 判据 | `grep -n 'backup/probe_nb3' scripts/verify_backup.py` 命中；`grep -n 'backup/probe_nb3' src/server.cpp` 零命中 |
-| 需要改 | 加 `/api/backup/probe_nb3` 路由（`BackupService::probe_nb3` 已在 `src/db/backup.cpp`），或把用例改调 nb3 读取路由 |
-| 工作量 | 小 |
+| 结果 | 该用例改为调 `/api/backup/uvb/read`（读不存在的文件回 `ok:false`），套件不再 404 中断 |
 
 ---
 
@@ -155,7 +150,7 @@ MySQL / PostgreSQL 可用；SQLite / ODBC / Redis / MongoDB 显式请求超时�
 
 | 说法 | 事实 | 判据 |
 |---|---|---|
-| 「`.nb3` 解析待样本/逆向中」 | ✅ 读写均已实现并验收 | `src/db/nb3.cpp`、`nb3_writer.cpp`；`verify_nb3`、`verify_nb3_multi` |
+| 「`.nb3` 解析待样本/逆向中」 | ✅ 读写均已实现并验收（对外格式名 `.uvb`，与 `.nb3` 同构） | `src/db/nb3.cpp`、`nb3_writer.cpp`；`verify_uvb`、`verify_uvb_multi` |
 | 「出问题是因为 libuvcpp 不支持参数化」 | 事实相反：参数化是 uvcat 在 `DbSession` 上自己实现的 | `include/uvcat/db/session.h:75-78` 的纯虚 `query(sql, params)` |
 | 「`verify_objects.py` 没跑 = 对象操作没实现」 | 该脚本存在且能跑，只是**没被 `run-all-tests.sh` 收录** | `grep -n verify_objects scripts/run-all-tests.sh` 无输出；`verify_mssql`/`verify_oracle` 已覆盖 rename/truncate/drop |
 | 「取消查询对 Oracle/SQL Server 可用」 | ❌ 不可用：`OdbcSession` 未覆写 `server_session_id()`，`/api/cancel` 返回 `backend does not expose a session id` | `grep -n server_session_id src/db/odbc_backend.cpp` 无输出 |

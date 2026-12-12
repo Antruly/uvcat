@@ -16,7 +16,7 @@ int main(int argc, char** argv) {
   uvcat::AppConfig cfg = uvcat::parse_config(argc, argv);
 
   std::printf(
-    "uvcat %s（原 uvdbview）\n"
+    "uvcat %s\n"
     "  listening : http://%s:%u\n"
     "  web root  : %s\n"
     "  data dir  : %s\n"

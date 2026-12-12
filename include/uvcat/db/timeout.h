@@ -36,7 +36,7 @@ namespace uvcat {
 
 /// 连接超时错误的统一前缀。与认证失败区分：超时是 `ok:false` +
 /// `code:"connect_timeout"`，认证类是 `code:"auth_failed"`。
-inline const char* const kConnectTimeoutText = "连接超时";
+constexpr const char* kConnectTimeoutText = "连接超时";
 
 /// 建立连接的结果。
 struct OpenSessionResult {

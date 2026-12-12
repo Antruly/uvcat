@@ -2,6 +2,7 @@
  * PostgreSQL 后端 —— 与 MySQL 后端共用同一套 DbSession 接口。
  */
 #include "uvcat/db/session.h"
+#include "uvcat/compat.h"
 
 #include <uvcpp/uvcpp_config.h>
 
@@ -293,7 +294,7 @@ class PgSession final : public DbSession {
 }  // namespace
 
 std::unique_ptr<DbSession> make_pg_session() {
-  return std::make_unique<PgSession>();
+  return uvcat::make_unique<PgSession>();
 }
 
 #else

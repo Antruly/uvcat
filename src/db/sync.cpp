@@ -83,7 +83,9 @@ bool StructSyncService::diff(const std::string& src_schema,
   std::ostringstream script;
 
   // 1. 表级差异
-  for (const auto& [name, st] : src_map) {
+  for (const auto& kv : src_map) {
+    const std::string& name = kv.first;
+    const auto& st = kv.second;
     auto it = dst_map.find(name);
     if (it == dst_map.end()) {
       // 目标缺表 → 生成 CREATE TABLE
@@ -136,7 +138,9 @@ bool StructSyncService::diff(const std::string& src_schema,
               by_idx[x.name].push_back({x.seq, x.column});
               uniq[x.name] = x.unique;
             }
-            for (auto& [iname, icols] : by_idx) {
+            for (auto& kv : by_idx) {
+            const std::string& iname = kv.first;
+            auto& icols = kv.second;
               std::sort(icols.begin(), icols.end());
               const bool dst_sqlite2 = (dst_sess_.backend() == "sqlite");
               script << "CREATE " << (uniq[iname] ? "UNIQUE " : "") << "INDEX "
@@ -171,7 +175,9 @@ bool StructSyncService::diff(const std::string& src_schema,
     for (const auto& c : sc) scm[c.name] = c;
     for (const auto& c : dc) dcm[c.name] = c;
 
-    for (const auto& [cn, col] : scm) {
+    for (const auto& kv : scm) {
+      const std::string& cn = kv.first;
+      const auto& col = kv.second;
       auto cit = dcm.find(cn);
       if (cit == dcm.end()) {
         report->diffs.push_back({StructDiffKind::ColumnMissing, name, cn,
@@ -217,7 +223,9 @@ bool StructSyncService::diff(const std::string& src_schema,
       }
     }
     if (opt.include_drops) {
-      for (const auto& [cn, col] : dcm) {
+      for (const auto& kv : dcm) {
+      const std::string& cn = kv.first;
+      const auto& col = kv.second;
         if (scm.find(cn) == scm.end()) {
           report->diffs.push_back({StructDiffKind::ColumnExtra, name, cn,
                                    "", col.column_type, "目标多列"});
@@ -231,7 +239,9 @@ bool StructSyncService::diff(const std::string& src_schema,
   }
 
   if (opt.include_drops) {
-    for (const auto& [name, dt] : dst_map) {
+    for (const auto& kv : dst_map) {
+    const std::string& name = kv.first;
+    const auto& dt = kv.second;
       if (src_map.find(name) == src_map.end()) {
         report->diffs.push_back({StructDiffKind::TableExtra, name, "", "",
                                  dt.type, "目标多出此表"});
@@ -244,7 +254,9 @@ bool StructSyncService::diff(const std::string& src_schema,
 
   // 2. 索引
   if (opt.include_indexes) {
-    for (const auto& [name, st] : src_map) {
+    for (const auto& kv : src_map) {
+    const std::string& name = kv.first;
+    const auto& st = kv.second;
       if (dst_map.find(name) == dst_map.end()) continue;
       std::vector<IndexInfo> si, di;
       if (!src_meta_.list_indexes(src_schema, name, &si, err)) continue;
@@ -302,7 +314,9 @@ bool StructSyncService::diff(const std::string& src_schema,
 
   // 3. 外键
   if (opt.include_foreign_keys) {
-    for (const auto& [name, st] : src_map) {
+    for (const auto& kv : src_map) {
+    const std::string& name = kv.first;
+    const auto& st = kv.second;
       if (dst_map.find(name) == dst_map.end()) continue;
       std::vector<ForeignKeyInfo> sf, df;
       if (!src_meta_.list_foreign_keys(src_schema, name, &sf, err)) continue;
@@ -665,7 +679,9 @@ bool DataSyncService::diff(const std::string& src_schema,
     }
 
     if (opt.include_deletes) {
-      for (const auto& [k, r] : dst_rows) {
+      for (const auto& kv : dst_rows) {
+      const auto& k = kv.first;
+      const auto& r = kv.second;
         if (seen.find(k) == seen.end()) {
           report->diffs.push_back({RowDiffKind::ExtraInTarget, t.name, k, {}, r});
           ++report->deletes;

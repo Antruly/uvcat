@@ -2,6 +2,7 @@
  * SQLite 元数据（PRAGMA）。
  */
 #include "uvcat/db/metadata.h"
+#include "uvcat/compat.h"
 #include <sstream>
 
 namespace uvcat {
@@ -180,7 +181,7 @@ class SqliteMetadata final : public MetadataProvider {
     if (rs.rows.empty()) { if (err) *err = "table not found"; return false; }
     *ddl = cell(rs, 0, 0);
 
-    // 参考实现的 SQLite nb3 在表 DDL 末尾追加
+    // 参考实现的 SQLite `.nb3`（兼容格式）在表 DDL 末尾追加
     //   UPDATE "main"."sqlite_sequence" SET seq = N WHERE name = '<table>'
     // 这样还原后 AUTOINCREMENT 的上限与备份时一致。
     if (sess_.backend() == "sqlite") {
@@ -204,7 +205,7 @@ class SqliteMetadata final : public MetadataProvider {
 }  // namespace
 
 std::unique_ptr<MetadataProvider> make_sqlite_metadata_provider(DbSession& s) {
-  return std::make_unique<SqliteMetadata>(s);
+  return uvcat::make_unique<SqliteMetadata>(s);
 }
 
 }  // namespace uvcat

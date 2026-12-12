@@ -70,9 +70,10 @@ check("F3 含 CREATE TABLE", txt.count("CREATE TABLE") == 3)
 check("F3 含 INSERT", txt.count("INSERT INTO") >= 6)
 check("F3 中文正确", "张三" in txt)
 
-print("\n[F] nb3")
-r = post("/api/backup/probe_nb3", {"path": "/tmp/nonexistent.nb3"})
-check("F4 nb3 明确标记不支持", r["supported"] is False, "不会假装成功")
+print("\n[F] uvb 兼容读取")
+r = post("/api/backup/uvb/read", {"path": "/tmp/nonexistent.nb3"})
+check("F4 uvb 明确标记读取失败", r.get("ok") is False and "error" in r,
+      "不存在的文件不会假装成功")
 
 print("\n" + "=" * 66)
 print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")

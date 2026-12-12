@@ -279,6 +279,10 @@ try:
         30)
     after = files_state(OUT)
     _ = after
+    # 文件先落、状态后写：这里必须等「跑完」（last_status 不再是 running），
+    # 否则读到的是运行中的中间态。原来直接断言，等于在赌文件写完与 finish() 的先后。
+    wait_for(lambda: (find_task(main_id) or {}).get("last_status") != "running", 30,
+             step=0.2)
     check("5.2 run_now 完成后 last_status=ok",
           (find_task(main_id) or {}).get("last_status") == "ok",
           mask((find_task(main_id) or {}).get("last_error", "")))

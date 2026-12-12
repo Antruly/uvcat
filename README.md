@@ -52,7 +52,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | 数据编辑：改单元格 / 删行 / 插入行（主键定位、无主键拒绝） | ✅ |
 | 备份：自有格式、SQL 导出、`mysqldump`/`pg_dump`/`mongodump`、SQL Server `.bak` | ✅ |
 | 还原：自有格式（dry-run、冲突检测）、官方工具还原 | ✅ |
-| 备份格式 `.nb3`：写、读、SHA1 校验（归档结构可被同类工具直接读取） | ✅ |
+| 备份格式 `.uvb`：写、读、SHA1 校验（与 `.nb3` 同构，可被同类工具直接读取） | ✅ |
 | 导入：CSV / SQL（分批提交、坏行跳过并报行号） | ✅ |
 | 导出：CSV / JSON / SQL INSERT | ✅ |
 | 结构同步 / 数据同步 / 跨库传输（16 种后端组合） | ✅ |
@@ -64,7 +64,6 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | 连接/查询超时（`--connect-timeout` / `--query-timeout`，`timeout_ms` 覆盖） | ✅ |
 | 表空间 / 分区浏览（MySQL / PG / Oracle / SQL Server，其余按能力位返回 `unsupported`） | ✅ |
 | SSH 隧道（复用系统 `ssh` 子进程，免密钥登录） | 🚧 已实现，缺验收脚本 |
-| 备份格式对外改名 `.uvb`（协议与 `.nb3` 相同） | 📋 |
 | Snowflake | ❌ 不做（云端，`make_session` 返回 nullptr） |
 
 完整清单与每条的实现位置、验收脚本见 [`docs/GAPS.md`](docs/GAPS.md) 与 [`docs/COVERAGE.md`](docs/COVERAGE.md)。
@@ -114,9 +113,9 @@ curl -s -X POST http://127.0.0.1:8730/api/query \
 
 ## 备份格式
 
-备份产物是 **`.nb3`** 文件：tar + gzip + JSON 归档，带 SHA1 校验，可被同类桌面工具直接读取；
-还原既支持本工具产出的文件，也支持现成的 `.nb3`。
-对外扩展名计划改为 `.uvb`（协议不变，读写两种扩展名都接受），见 `docs/GAPS.md` 的待办项。
+备份产物是 **`.uvb`** 文件：tar + gzip + JSON 归档，带 SHA1 校验，可被同类桌面工具直接读取。
+`.uvb` 与 `.nb3` 同构（类似 war 与 zip），`.nb3` 只是兼容的协议名；
+读取只按内容判断，两种扩展名都接受，还原既支持本工具产出的文件，也支持现成的 `.nb3`。
 
 ## 后端
 
@@ -143,7 +142,7 @@ OCI 后端在运行时 `dlopen` 本机的 `libclntsh`，没装时该后端返回
 - 编辑：`/api/edit/{locator,update_cell,delete_row,insert_row}`
 - 事务：`/api/tx/{begin,commit,rollback,autocommit,status}`
 - 导入导出：`/api/export`、`/api/import/{csv,sql}`
-- 备份还原：`/api/backup/{schema,dump_sql,native}`、`/api/backup/restore`、`/api/backup/nb3/*`
+- 备份还原：`/api/backup/{schema,dump_sql,native}`、`/api/backup/restore`、`/api/backup/uvb/*`（`/nb3/*` 为兼容别名）
 - 同步：`/api/sync/{structure,data}`、`/api/transfer`
 - 对象与用户：`/api/create/:kind`、`/api/object/op`、`/api/user/alter`
 - 运维：`/api/schedule/*`、`/api/search`、`/api/health`、`/api/history*`
