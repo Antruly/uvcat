@@ -26,6 +26,10 @@ def check(name, cond, detail=""):
 def connect(mode=None):
     p = {"kind":"mysql","host":"127.0.0.1","port":3306,
          "user":"dev","password":"devpass","database":"uvcat_test"}
+    # verify-ca 要一个可信 CA：CI 里 MySQL 的证书是容器自签的，把它的 ca.pem
+    # 通过环境变量递进来。本机不设这个变量，行为与以前一致。
+    ca = os.environ.get("UV_MYSQL_SSL_CA", "")
+    if ca: p["ssl_ca"] = ca
     if mode: p["ssl_mode"] = mode
     return post("/api/connect", p)
 

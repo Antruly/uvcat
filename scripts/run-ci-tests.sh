@@ -50,7 +50,7 @@ for s in \
   echo
   echo "########## $s ##########"
   out=$(python3 "$s" 2>&1); rc=$?
-  echo "$out" | tail -6
+  echo "$out" | tail -25
   p=$(echo "$out" | grep -oP 'PASS \K[0-9]+' | tail -1); p=${p:-0}
   f=$(echo "$out" | grep -oP 'FAIL \K[0-9]+' | tail -1); f=${f:-0}
   k=$(echo "$out" | grep -oP 'SKIP \K[0-9]+' | tail -1); k=${k:-0}
