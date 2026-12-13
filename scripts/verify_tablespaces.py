@@ -331,8 +331,10 @@ def test_pg(avail):
 # ======================================================================
 def test_oracle(avail):
     print("\n[Oracle]")
-    if not avail.get("oracle") or not _reachable(ORACLE["host"], ORACLE["port"]):
-        skip("oracle", "后端不可用或 %s:%s 不可达" % (ORACLE["host"], ORACLE["port"]))
+    # 本套件没有 ORACLE 连接字典（Oracle 那段用 ssh 进容器跑），所以这里直接探端口：
+    # CI 上没有 Oracle 容器，连不上就 SKIP，别让 NameError 把整个套件打崩。
+    if not avail.get("oracle") or not _reachable("127.0.0.1", 1521):
+        skip("oracle", "后端不可用或 127.0.0.1:1521 不可达")
         return
     if not oracle_container_running():
         skip("oracle", "容器 uvcat-oracle19c 未运行")
