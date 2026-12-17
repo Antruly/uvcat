@@ -1079,6 +1079,11 @@ table.grid tr.pending.err td{box-shadow:inset 0 0 0 1px var(--danger)}
 .row-menu .rm-chip.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft);font-weight:600}
 
 table.grid.editable-grid td.cell.cell-allsel{background:color-mix(in srgb,var(--accent) 9%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 40%,transparent)}
+
+table.grid.editable-grid thead th.rowno.corner-all{cursor:pointer;user-select:none}
+table.grid.editable-grid thead th.rowno.corner-all:hover{background:var(--accent-soft);color:var(--accent)}
+table.grid.editable-grid thead th.corner-all::after{content:"全选";font-size:9px;position:absolute;right:3px;top:1px;opacity:.65}
+table.grid.editable-grid thead th.rowno{position:relative}
 </style>
 </head>
 <body>
@@ -10668,9 +10673,15 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     if(allChk){
       allChk.checked = rows.length > 0 && rows.every(function(r){ return sm.has(r); });
       allChk.addEventListener("change", function(){
-        rows.forEach(function(r){ if(!dm.has(r)){ if(allChk.checked) sm.add(r); else sm.delete(r); } });
-        renderEnhanced(t, pane, ds);
+        if(allChk.checked){ selectAllRows(t, pane, ds); return; }
+        sm.clear(); renderEnhanced(t, pane, ds);
       });
+      var corner = gh.querySelector("thead th.rowno");
+      if(corner){
+        corner.classList.add("corner-all");
+        corner.title = "点击全选当前查询结果的全部行和全部列（不选中网页文字）";
+        corner.addEventListener("click", function(e){ e.preventDefault(); e.stopPropagation(); selectAllRows(t, pane, ds); });
+      }
     }
     gh.querySelectorAll("tr.pending .cell-inp").forEach(function(inp){
       inp.addEventListener("input", function(){ var p = (t.pending || [])[+inp.closest("tr").dataset.pi]; if(p) p.values[+inp.dataset.ci] = inp.value; });
