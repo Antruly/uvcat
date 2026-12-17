@@ -211,7 +211,10 @@ table.grid td.key{color:var(--warn)}
 .badge.n{background:var(--muted);color:var(--fg-muted);border-color:var(--border)}
 
 /* Data browser pane */
-.toolbar{height:38px;flex:none;display:flex;align-items:center;gap:6px;padding:0 10px;background:var(--card);border-bottom:1px solid var(--border)}
+.toolbar{min-height:38px;height:auto;flex:none;display:flex;align-items:center;flex-wrap:wrap;gap:6px;row-gap:5px;padding:5px 10px;background:var(--card);border-bottom:1px solid var(--border)}
+.toolbar .btn{flex:none}
+.toolbar .spacer{flex:1 1 12px;min-width:8px}
+.toolbar .pager{flex-wrap:wrap;row-gap:2px}
 .pager{display:flex;align-items:center;gap:6px;margin-left:auto;color:var(--fg-muted);font-size:12px}
 .pager .pg{width:24px;height:24px;display:grid;place-items:center;border:1px solid var(--border);background:transparent;border-radius:var(--r-sm);color:var(--fg-muted)}
 .pager .pg:hover:not(:disabled){background:var(--muted);color:var(--fg)}
@@ -1722,6 +1725,7 @@ function renderTree(filter=""){
     });
     row.addEventListener("contextmenu",e=>{
       e.preventDefault();
+      window.__uvCtxDb = { connId: conn && conn.id, name: dbName || "" };
       showTreeMenu(e.clientX, e.clientY, n, conn);
     });
     root.appendChild(row);
@@ -4233,13 +4237,32 @@ function duplicateTable(node, conn){
   setTimeout(function(){ try{ if(typeof openTableTab === "function") openTableTab(nn); }catch(e){} }, 30);
 }
 
+  function dbOfNode(node){
+    var found = null;
+    try{
+      (TREE.connections || []).forEach(function(c){
+        if(found) return;
+        (function walk(arr, db){
+          if(!arr || found) return;
+          arr.forEach(function(k){
+            if(found) return;
+            if(k === node && db){ found = db; return; }
+            if(k.type === "db") walk(k.children, k.name);
+            else if(k.children) walk(k.children, db);
+          });
+        })(c.children, null);
+      });
+    }catch(e){}
+    return found || (window.__treeCurDb && window.__treeCurDb.name) || "";
+  }
 function objectMenuItems(node, conn){
   const c = capsOf(conn), tb = node.name, items = [];
   const dbref = conn && conn.children && conn.children[0] ? conn.children[0].name : "devdb";
   if(node.type === "table"){
     const _noun = (conn && conn.db === "mongo") ? "集合" : "表";
-    items.push(act("打开" + _noun + "（前 1000 行）", "i-tb", ()=>openTableTab(tb, {connId: conn && conn.id, engine: conn && conn.db})));
-    if(!(conn && conn.db === "redis")) items.push(act("编辑" + _noun + "（解锁编辑）", "i-edit", ()=>openTableTab(tb, {edit:true, connId: conn && conn.id, engine: conn && conn.db})));
+    var _dbn = (window.__uvCtxDb && window.__uvCtxDb.connId === (conn && conn.id) && window.__uvCtxDb.name) || dbOfNode(node);
+    items.push(act("打开" + _noun + "（前 1000 行）", "i-tb", ()=>openTableTab(tb, {connId: conn && conn.id, engine: conn && conn.db, dbName: _dbn})));
+    if(!(conn && conn.db === "redis")) items.push(act("编辑" + _noun + "（解锁编辑）", "i-edit", ()=>openTableTab(tb, {edit:true, connId: conn && conn.id, engine: conn && conn.db, dbName: _dbn})));
     items.push(act("在查询页打开", "i-play", ()=>newQueryTab("SELECT * FROM `"+dbref+"`.`"+tb+"`\nLIMIT 0, 1000;")));
     items.push(act("设计表…", "i-edit", ()=>openDesignTab(tb)));
     items.push(act("查看 DDL", "i-copy", ()=>toast("SHOW CREATE TABLE `"+tb+"`")));
