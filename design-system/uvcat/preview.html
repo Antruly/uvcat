@@ -2180,7 +2180,17 @@ function renderTablePane(t){
   }
   function updateSQL(){
     sqlEl.textContent = fullSQL();
+    t._sqlStale = true;
     pane.querySelector("#fpCnt").textContent = "(" + countEnabled(t.filter) + ")";
+  }
+  function generatedSQL(){
+    var q = fullSQL();
+    if(t._sortJ !== undefined && t._sortJ !== null && ds.columns[t._sortJ]){
+      var ob = "\nORDER BY `" + ds.columns[t._sortJ].name + "` " + (t._sortDir || "ASC");
+      if(/\nLIMIT/i.test(q)) q = q.replace(/\nLIMIT/i, ob + "\nLIMIT");
+      else q = q.replace(/;?\s*$/, "") + ob + ";";
+    }
+    return q;
   }
 
   function tableHTML(rows){
@@ -2457,7 +2467,10 @@ function renderTablePane(t){
     mFilter.classList.toggle("on", m === "filter");
     mSql.classList.toggle("on", m === "sql");
     if(m === "sql"){
-      if(!t.sql) t.sql = fullSQL();
+      if(!t.sql || t._sqlStale){
+        t.sql = generatedSQL();
+        t._sqlStale = false;
+      }
       smInput.value = t.sql;
       syncHL();
       updateSelInfo();
@@ -2465,7 +2478,7 @@ function renderTablePane(t){
     }
     if(ann) toast(m === "sql" ? "已切换到 SQL 模式（可编辑 / 选中执行）" : m === "filter" ? "已切换到筛选构建器" : "已收起筛选/SQL 面板");
   }
-  smInput.addEventListener("input",()=>{ t.sql = smInput.value; updateSelInfo(); syncHL(); });
+  smInput.addEventListener("input",()=>{ t.sql = smInput.value; t._sqlStale = false; updateSelInfo(); syncHL(); });
   smInput.addEventListener("scroll",()=>{ if(smHL){ smHL.scrollTop = smInput.scrollTop; smHL.scrollLeft = smInput.scrollLeft; } });
   smInput.addEventListener("keyup", updateSelInfo);
   smInput.addEventListener("click", updateSelInfo);
