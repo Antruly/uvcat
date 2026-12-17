@@ -997,6 +997,53 @@ body.pop-mode.pop-conn #connTabs{display:none!important}
 #popHeader .pop-sep{color:var(--fg-dim)}
 #popHeader .pop-title{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:48vw}
 #popHeader .pop-kind{font-size:11px;margin-right:6px}
+
+/* ======== 主题：护眼 / 高对比度 ======== */
+[data-theme="eye"]{
+  --bg:#f2ecd9; --bg-soft:#eae3cd; --card:#fbf7ea; --muted:#e9e1c9; --muted-2:#f4efdf;
+  --border:rgba(92,84,56,.36); --border-soft:rgba(92,84,56,.18);
+  --fg:#2f3327; --fg-muted:#5b5f4c; --fg-dim:#7d7f69;
+  --accent:#3f7d58; --accent-fg:#ffffff; --accent-soft:rgba(63,125,88,.14);
+  --primary:#d9e3cf; --secondary:#c8d6bd;
+  --danger:#b23a3a; --warn:#9a6a12; --info:#1f7f76; --purple:#6a55a8;
+  --grad:linear-gradient(110deg,#4b8a62 8%,#7f9b55 55%,#3aa39a 100%);
+  --ring:#3f7d58; --sel:rgba(63,125,88,.18);
+  --kw:#2f6d4a; --str:#7a5b12; --num:#a85a12; --com:#8a8a72; --fn:#4b5ea3; --op:#3f4436;
+  --shadow:0 16px 42px rgba(72,62,32,.16);
+  --row-hover:rgba(63,125,88,.07);
+}
+[data-theme="eye"] .brand-svg path[fill="#E9EBF5"]{fill:#2f3327}
+[data-theme="contrast"]{
+  --bg:#000000; --bg-soft:#000000; --card:#000000; --muted:#161616; --muted-2:#0a0a0a;
+  --border:#ffffff; --border-soft:rgba(255,255,255,.78);
+  --fg:#ffffff; --fg-muted:#f4f4f4; --fg-dim:#dcdcdc;
+  --accent:#ffe600; --accent-fg:#000000; --accent-soft:rgba(255,230,0,.24);
+  --primary:#1f1f1f; --secondary:#333333;
+  --danger:#ff6b6b; --warn:#ffd43b; --info:#4dd8ff; --purple:#e09cff;
+  --grad:linear-gradient(110deg,#ffe600 8%,#4dd8ff 55%,#ffffff 100%);
+  --ring:#00e5ff; --sel:#ffe600;
+  --kw:#ffe600; --str:#6dff8f; --num:#ffb44d; --com:#c9c9c9; --fn:#4dd8ff; --op:#ffffff;
+  --shadow:0 0 0 2px #ffffff;
+  --row-hover:#1c1c1c;
+}
+[data-theme="contrast"] .topbar,[data-theme="contrast"] .card,[data-theme="contrast"] .panel,[data-theme="contrast"] .dock-menu{border-width:1.5px}
+[data-theme="contrast"] .tb-btn.primary{background:#ffe600;color:#000000}
+[data-theme="contrast"] .badge{border:1px solid currentColor}
+[data-theme="contrast"] :focus-visible{outline:3px solid #00e5ff;outline-offset:1px}
+[data-theme="contrast"] .tree-row.sel{outline:2px solid #ffe600}
+/* ======== 主题选择菜单 ======== */
+.theme-menu{min-width:310px;max-width:330px;padding:6px!important}
+.theme-menu .theme-hd{padding:4px 8px 6px;font:600 10.5px var(--font-mono);color:var(--fg-dim);letter-spacing:.04em}
+.theme-menu .theme-opt{display:flex;align-items:center;gap:9px;width:100%;padding:7px 8px;border:0;background:transparent;border-radius:var(--r-sm);text-align:left;color:var(--fg);height:auto!important}
+.theme-menu .theme-opt:hover{background:var(--muted)}
+.theme-menu .theme-opt.on{background:var(--accent-soft)}
+.theme-menu .theme-sw{display:inline-flex;border:1px solid var(--border);border-radius:7px;overflow:hidden;flex:none;width:42px;height:26px}
+.theme-menu .theme-sw i{flex:1;display:block}
+.theme-menu .theme-tx{display:flex;flex-direction:column;gap:1px;flex:1;min-width:0}
+.theme-menu .theme-tx b{font-size:12px;font-weight:600}
+.theme-menu .theme-tx em{font-style:normal;font-size:10.5px;color:var(--fg-dim);white-space:normal;line-height:1.35}
+.theme-menu .to-chk{font:600 10.5px var(--font-mono);color:var(--accent);white-space:nowrap;flex:none}
+.theme-menu .theme-ft{padding:6px 8px 3px;border-top:1px dashed var(--border-soft);margin-top:4px;font-size:10.5px;color:var(--fg-dim)}
 </style>
 </head>
 <body>
@@ -10336,6 +10383,106 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     }, true);
     setTimeout(refreshBars, 500);
   }
+})();
+</script>
+
+<script>
+/* ===== 主题：亮色 / 暗色 / 护眼 / 高对比度 / 自动（跟随系统） ===== */
+(function(){
+  var ALLOWED = ["light", "dark", "eye", "contrast", "auto"];
+  var LABEL = { light:"亮色", dark:"暗色", eye:"护眼", contrast:"高对比度", auto:"自动（跟随系统）" };
+  var DESC = { light:"明亮清爽，适合白天与演示", dark:"深色工作台（默认）", eye:"暖色低蓝光，长时间阅读更舒适", contrast:"纯黑底 + 高对比文字与边框（WCAG 高对比）", auto:"随系统 / 设备外观自动切换亮色与暗色" };
+  var SW = { light:["#f5f7ff","#ffffff","#5b6ff0"], dark:["#070b18","#101a2f","#7e91ff"], eye:["#f2ecd9","#fbf7ea","#3f7d58"], contrast:["#000000","#000000","#ffe600"], auto:["#f5f7ff","#101a2f","#7e91ff"] };
+  var pref = "dark";
+  try{ pref = localStorage.getItem("uvcat.theme") || "dark"; }catch(e){}
+  if(ALLOWED.indexOf(pref) < 0) pref = "dark";
+  if(typeof state !== "undefined") state.theme = pref;
+  var mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  function resolved(){ return pref === "auto" ? (mq && mq.matches ? "dark" : "light") : pref; }
+  function apply(){
+    var r = resolved();
+    var html = document.documentElement;
+    html.dataset.theme = r;
+    html.dataset.themePref = pref;
+    html.dataset.themeEffective = r;
+    try{ localStorage.setItem("uvcat.theme", pref); }catch(e){}
+    if(typeof state !== "undefined") state.theme = pref;
+    var ic = document.getElementById("themeIcon");
+    if(ic) ic.innerHTML = '<use href="#' + (r === "dark" ? "i-sun" : "i-moon") + '"/>';
+    var b = document.getElementById("btnTheme");
+    if(b){
+      b.title = "界面主题：" + LABEL[pref] + (pref === "auto" ? " · 当前 " + LABEL[r] : "") + "（点击切换）";
+      b.setAttribute("data-theme-pref", pref);
+    }
+    var lg = document.getElementById("lgTheme");
+    if(lg) lg.innerHTML = '<svg class="ic"><use href="#' + (r === "dark" ? "i-moon" : "i-sun") + '"/></svg>';
+    var m = document.getElementById("themeMenu"); if(m) renderMenu(m);
+  }
+  window.uvApplyTheme = apply;
+  try{ window.applyTheme = apply; }catch(e){}
+  window.uvThemePref = function(){ return pref; };
+  window.uvSetTheme = function(p, silent){
+    if(ALLOWED.indexOf(p) < 0) return;
+    pref = p; apply();
+    if(!silent && typeof toast === "function") toast("已切换主题：" + LABEL[p] + (p === "auto" ? "（跟随系统 · 当前 " + LABEL[resolved()] + "）" : ""));
+  };
+
+  var MENU = null;
+  function closeMenu(){ if(MENU){ MENU.remove(); MENU = null; } }
+  function renderMenu(m){
+    var active = pref;
+    m.querySelectorAll(".theme-opt").forEach(function(b){
+      var p = b.dataset.t;
+      b.classList.toggle("on", p === active);
+      var chk = b.querySelector(".to-chk");
+      if(chk) chk.textContent = p === active ? "✓" : (p === "auto" ? "当前 " + LABEL[resolved()] : "");
+    });
+  }
+  function openMenu(anchor){
+    closeMenu();
+    var m = document.createElement("div");
+    m.id = "themeMenu"; m.className = "dock-menu theme-menu"; m.setAttribute("role", "menu");
+    m.innerHTML = '<div class="theme-hd">界面主题</div>' + ALLOWED.map(function(p){
+      var sw = SW[p];
+      return '<button class="theme-opt" role="menuitemradio" data-t="' + p + '">' +
+        '<span class="theme-sw">' + sw.map(function(c){ return '<i style="background:' + c + '"></i>'; }).join("") + '</span>' +
+        '<span class="theme-tx"><b>' + LABEL[p] + '</b><em>' + DESC[p] + '</em></span>' +
+        '<span class="to-chk"></span></button>';
+    }).join("") +
+      '<div class="theme-ft">主题偏好保存在本地 · 自动模式跟随系统暗色设置</div>';
+    document.body.appendChild(m);
+    MENU = m;
+    var r = anchor.getBoundingClientRect();
+    m.style.position = "fixed";
+    m.style.zIndex = 90;
+    var mw = 318;
+    m.style.left = Math.max(8, Math.min(r.right - mw, innerWidth - mw - 8)) + "px";
+    m.style.top = Math.min(r.bottom + 6, innerHeight - 330) + "px";
+    renderMenu(m);
+    m.querySelectorAll(".theme-opt").forEach(function(b){
+      b.addEventListener("click", function(e){
+        e.stopPropagation();
+        window.uvSetTheme(b.dataset.t);
+        closeMenu();
+      });
+    });
+  }
+  document.addEventListener("click", function(e){
+    var anchor = e.target.closest ? e.target.closest("#btnTheme, #lgTheme") : null;
+    if(anchor){
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      openMenu(anchor);
+      return;
+    }
+    if(e.target.closest && e.target.closest("#themeMenu")) return;
+    closeMenu();
+  }, true);
+  document.addEventListener("keydown", function(e){ if(e.key === "Escape") closeMenu(); }, true);
+  if(mq){
+    var onCh = function(){ if(pref === "auto"){ apply(); if(typeof toast === "function") toast("系统外观变化，主题自动切换为：" + LABEL[resolved()]); } };
+    try{ if(mq.addEventListener) mq.addEventListener("change", onCh); else if(mq.addListener) mq.addListener(onCh); }catch(e){}
+  }
+  apply();
 })();
 </script>
 
