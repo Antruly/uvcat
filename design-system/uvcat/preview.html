@@ -1329,6 +1329,24 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
 #results table.grid th .tname,#tbGrid table.grid th .tname{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #tbGrid table.grid th.rowno,#tbGrid table.grid td.rowno{overflow:visible}
 #results table.grid colgroup.fit-cg col{min-width:0}
+
+/* ===== 移动端：单元格长按菜单（显示编辑） ===== */
+.mob-cell-menu{display:none}
+@media (max-width: 820px){
+  #tbGrid td.cell{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  #tbGrid td.cell.lp-press{box-shadow:inset 0 0 0 2px var(--accent)!important;background:var(--accent-soft)!important}
+  .mob-cell-menu.on{display:flex;flex-direction:column;position:fixed;left:8px;right:8px;bottom:calc(66px + env(safe-area-inset-bottom));z-index:240;
+    background:var(--card);border:1px solid var(--border);border-radius:14px;box-shadow:0 14px 40px rgba(0,0,0,.35);padding:8px;gap:4px}
+  .mob-cell-menu .cm-hd{padding:6px 8px 8px;font-size:12px;color:var(--fg-muted);display:flex;align-items:center;gap:6px;border-bottom:1px solid var(--border-soft)}
+  .mob-cell-menu .cm-hd b{color:var(--fg);font-size:13px}
+  .mob-cell-menu .cm-val{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono);font-size:11.5px;color:var(--fg-dim)}
+  .mob-cell-menu button.cm-item{width:100%;min-height:48px;border:0;background:transparent;border-radius:10px;color:var(--fg);font-size:14px;display:flex;align-items:center;gap:10px;padding:0 12px;text-align:left;touch-action:manipulation}
+  .mob-cell-menu button.cm-item:active,.mob-cell-menu button.cm-item:hover{background:var(--muted)}
+  .mob-cell-menu button.cm-item .ic{width:18px;height:18px;color:var(--accent);flex:none}
+  .mob-cell-menu button.cm-item.primary{color:var(--accent);font-weight:600}
+  .mob-cell-menu button.cm-item.cancel{justify-content:center;color:var(--fg-muted);border-top:1px solid var(--border-soft);border-radius:0}
+  .mob-cell-menu .cm-tip{font-size:11.5px;color:var(--fg-dim);padding:0 8px 4px}
+}
 </style>
 </head>
 <body>
@@ -12932,6 +12950,130 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   setInterval(ensureMobEditBtn, 450);
   document.addEventListener("click", function(){ setTimeout(ensureMobEditBtn, 40); }, false);
   window.addEventListener("resize", function(){ setTimeout(ensureMobEditBtn, 80); });
+
+  /* ================= 移动端单元格长按菜单：显示「编辑单元格」 ================= */
+  var cmMenu = document.createElement("div");
+  cmMenu.className = "mob-cell-menu"; cmMenu.id = "mobCellMenu"; cmMenu.setAttribute("role", "menu");
+  document.body.appendChild(cmMenu);
+  var lpTimer = null, lpPressTd = null, lpStart = null;
+  function closeCellMenu(){ cmMenu.classList.remove("on"); cmMenu.innerHTML = ""; }
+  function copyCellText(txt){
+    var t = String(txt == null ? "" : txt);
+    var done = function(){ safeToast("已复制单元格内容"); };
+    try{
+      if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(done, function(){ fallbackCopy(t, done); });
+      else fallbackCopy(t, done);
+    }catch(e){ fallbackCopy(t, done); }
+  }
+  function editCellNow(td){
+    var pane = td.closest && td.closest("#panes .pane.active"); if(!pane) return;
+    var tr0 = td.closest("tr[data-i]");
+    var ii = tr0 ? tr0.dataset.i : "", jj = td.dataset.j;
+    var st = null; try{ st = window.__uvTableState && window.__uvTableState(); }catch(e){}
+    if(!st || !st.editUnlocked){
+      var lock = pane.querySelector("#tbEditLock"); if(lock) lock.click();
+    }
+    setTimeout(function(){
+      var cur = null;
+      if(ii !== "") cur = pane.querySelector('#tbGrid tr[data-i="' + ii + '"] td.cell[data-j="' + jj + '"]');
+      if(!cur) cur = pane.querySelector("#tbGrid td.cell.cell-sel");
+      if(!cur){ safeToast("请先点击要编辑的单元格", "i-x"); return; }
+      cur.dispatchEvent(new MouseEvent("click", { bubbles:true, cancelable:true }));
+      cur.dispatchEvent(new MouseEvent("dblclick", { bubbles:true, cancelable:true }));
+      setTimeout(ensureMobEditBtn, 60);
+    }, st && st.editUnlocked ? 20 : 110);
+  }
+  function openCellMenu(td){
+    var pane = td.closest && td.closest("#panes .pane.active"); if(!pane) return;
+    var tt = activeQueryTab(); // not table; use state
+    var tab = null; try{ tab = state.tabs.find(function(x){ return x.id === state.activeTab; }); }catch(e){}
+    var tr = td.closest("tr[data-i]");
+    var ii = tr ? tr.dataset.i : "", jj = td.dataset.j;
+    var ds = (tab && window.TABLES && TABLES[tab.name]) || (typeof TABLES !== "undefined" ? TABLES.users : null);
+    var colName = (ds && ds.columns && ds.columns[+jj]) ? ds.columns[+jj].name : ("列 " + (Number(jj) + 1));
+    var cellText = (td.textContent || "").trim();
+    var st = null; try{ st = window.__uvTableState && window.__uvTableState(); }catch(e){}
+    var unlocked = !!(st && st.editUnlocked);
+    // 先选中被长按的单元格（保持与点击一致）
+    td.dispatchEvent(new MouseEvent("click", { bubbles:true, cancelable:true }));
+    cmMenu.innerHTML =
+      '<div class="cm-hd"><b>' + esc2(colName) + '</b><span class="cm-val">' + esc2(cellText) + '</span>' +
+      '<button class="icon-btn" id="cmClose" aria-label="关闭">' + svgIcon("i-x") + '</button></div>' +
+      '<button class="cm-item primary" id="cmEdit">' + svgIcon("i-edit") + (unlocked ? '编辑单元格' : '解锁并编辑单元格') + '</button>' +
+      '<button class="cm-item" id="cmCopy">' + svgIcon("i-copy") + '复制单元格内容</button>' +
+      '<button class="cm-item" id="cmInsert">' + svgIcon("i-play") + '复制为 INSERT / 对应命令</button>' +
+      '<div class="cm-tip">解锁后可修改单元格；修改需点击「提交更改」生效，可回滚。</div>' +
+      '<button class="cm-item cancel" id="cmCancel">取消</button>';
+    cmMenu.classList.add("on");
+    cmMenu.querySelector("#cmClose").onclick = closeCellMenu;
+    cmMenu.querySelector("#cmCancel").onclick = closeCellMenu;
+    cmMenu.querySelector("#cmCopy").onclick = function(){ closeCellMenu(); copyCellText(cellText); };
+    cmMenu.querySelector("#cmEdit").onclick = function(){ closeCellMenu(); editCellNow(td); };
+    cmMenu.querySelector("#cmInsert").onclick = function(){ closeCellMenu(); copyCellText(cellText); };
+    ensureMobEditBtn();
+  }
+  var lpJustOpened = 0;
+  function startCellPress(td, x, y){
+    if(!td || !isMob()) return;
+    closeCellMenu();
+    if(lpPressTd && lpPressTd !== td) lpPressTd.classList.remove("lp-press");
+    lpPressTd = td; lpStart = { x:x, y:y };
+    td.classList.add("lp-press");
+    clearTimeout(lpTimer);
+    lpTimer = setTimeout(function(){
+      lpTimer = null;
+      if(lpPressTd){
+        var target = lpPressTd;
+        target.classList.remove("lp-press");
+        openCellMenu(target);
+        lpPressTd = null;
+        lpJustOpened = Date.now();
+      }
+    }, 480);
+  }
+  function cancelLongPress(){
+    if(lpTimer){ clearTimeout(lpTimer); lpTimer = null; }
+    if(lpPressTd){ lpPressTd.classList.remove("lp-press"); lpPressTd = null; }
+  }
+  document.addEventListener("pointerdown", function(e){
+    if(!isMob() || (e.pointerType && e.pointerType === "mouse")) return;
+    if(e.target.closest && e.target.closest("input,textarea,select,.cell-editor")) return;
+    var td = e.target.closest && e.target.closest("#tbGrid td.cell");
+    if(td) startCellPress(td, e.clientX, e.clientY);
+  }, true);
+  document.addEventListener("pointermove", function(e){
+    if(!lpTimer || !lpStart) return;
+    if(Math.abs(e.clientX - lpStart.x) > 10 || Math.abs(e.clientY - lpStart.y) > 10) cancelLongPress();
+  }, true);
+  document.addEventListener("pointerup", cancelLongPress, true);
+  document.addEventListener("pointercancel", cancelLongPress, true);
+  /* 触摸事件兜底（部分移动浏览器/CDP 测试环境不派发 pointer 事件） */
+  document.addEventListener("touchstart", function(e){
+    if(!isMob() || e.touches.length !== 1) return;
+    if(e.target.closest && e.target.closest("input,textarea,select,.cell-editor")) return;
+    var td = e.target.closest && e.target.closest("#tbGrid td.cell");
+    if(td) startCellPress(td, e.touches[0].clientX, e.touches[0].clientY);
+  }, { capture:true, passive:true });
+  document.addEventListener("touchmove", function(e){
+    if(!lpTimer || !lpStart || !e.touches || e.touches.length !== 1) return;
+    if(Math.abs(e.touches[0].clientX - lpStart.x) > 10 || Math.abs(e.touches[0].clientY - lpStart.y) > 10) cancelLongPress();
+  }, { capture:true, passive:true });
+  document.addEventListener("touchend", cancelLongPress, true);
+  document.addEventListener("touchcancel", cancelLongPress, true);
+  document.addEventListener("scroll", cancelLongPress, true);
+  document.addEventListener("contextmenu", function(e){
+    if(isMob() && e.target.closest && e.target.closest("#tbGrid td.cell")){ e.preventDefault(); }
+  }, true);
+  /* 长按触发后，抑制紧随其后的合成 click，避免菜单被立即关闭 */
+  document.addEventListener("click", function(e){
+    if(isMob() && lpJustOpened && Date.now() - lpJustOpened < 650 && e.target.closest && e.target.closest("#tbGrid td.cell")){
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      lpJustOpened = 0;
+    }
+  }, true);
+  document.addEventListener("click", function(e){
+    if(cmMenu.classList.contains("on") && (!e.target.closest || !e.target.closest("#mobCellMenu"))) closeCellMenu();
+  }, false);
   window.__uvSnippets = {
     list: loadSnips, save: saveSnips, run: runSnippet, fill: fillSnippet, editor: openSnippetEditor,
     openSheet: openSnippetsSheet, openTabs: openTabsSheet, openMenu: openMenuSheet, openPanel: openPanel,
