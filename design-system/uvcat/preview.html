@@ -456,6 +456,7 @@ table.grid tr.pending.staged td.rowact{background:color-mix(in srgb,var(--accent
 table.grid tr.pending td{background:rgba(255,184,107,.09)}
 table.grid tr.pending.err td{outline:1px solid var(--danger);outline-offset:-1px}
 table.grid th.actcol,table.grid td.rowact{width:60px;min-width:60px;text-align:center;white-space:nowrap;position:sticky;right:0;z-index:2;background:var(--card);border-left:1px solid var(--border-soft)}
+table.grid.editable-grid th.actcol,table.grid.editable-grid td.rowact{position:static;width:52px;min-width:52px;padding:2px 4px;overflow:visible;text-overflow:clip;border-left:1px solid var(--border-soft);background:transparent}
 table.grid th.actcol{background:var(--muted);z-index:3}
 table.grid tr.pending td.rowact{background:color-mix(in srgb,var(--warn) 16%,var(--card))}
 table.grid tr.pending:hover td.rowact{background:color-mix(in srgb,var(--warn) 22%,var(--card))}
@@ -1281,7 +1282,6 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
   .formula-bar{padding:7px 10px;font-size:11.5px;display:flex;flex-wrap:wrap;gap:4px 8px;height:auto;min-height:32px}
   .grid-scroll{overflow:auto;-webkit-overflow-scrolling:touch}
   table.grid{font-size:12.5px}
-  table.grid.editable-grid{min-width:max-content}
   table.grid th,table.grid td{padding:8px 10px;white-space:nowrap}
   .results .grid-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
   table.grid.editable-grid td.rowno{min-width:34px}
@@ -1324,9 +1324,10 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
 
 
 /* ===== 查询结果网格：自适应列宽（最小/最大列宽 + 内容测量） ===== */
-#results table.grid{table-layout:fixed}
-#results table.grid th,#results table.grid td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#results table.grid th .tname{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#results table.grid.grid, #results table.grid, #tbGrid table.grid{table-layout:fixed}
+#results table.grid th,#results table.grid td,#tbGrid table.grid th,#tbGrid table.grid td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#results table.grid th .tname,#tbGrid table.grid th .tname{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#tbGrid table.grid th.rowno,#tbGrid table.grid td.rowno{overflow:visible}
 #results table.grid colgroup.fit-cg col{min-width:0}
 </style>
 </head>
@@ -11419,7 +11420,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           esc(c.name) + '<span class="tname">' + esc(c.type) + '</span>' +
           '<span class="sort-badge' + (sdir ? " on" : "") + '" data-sort="' + j + '" title="点击全表排序（相当于改 SQL ORDER BY 重新查询）">' + arrow + '</span></th>';
       }).join("") +
-      '</tr></thead><tbody>';
+      '<th class="actcol" title="操作列"></th></tr></thead><tbody>';
     (t.pending || []).forEach(function(p, pi){
       h += '<tr class="pending ' + (p.err ? "err" : "") + '" data-pi="' + pi + '"><td class="rowno">+</td>' +
         cols.map(function(c, j){
@@ -11438,7 +11439,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           var dirty = edited && String(em.get(r)[j]) !== String(v);
           var ci = cellInner(c, v);
           return '<td class="cell ' + ci.cls + ' ' + (locked ? "" : "editable ") + (dirty ? "cell-dirty " : "") + (colSelHas(t, j) ? "col-sel " : "") + (cellHas(t, r, j) ? "cell-sel " : "") + '" data-j="' + j + '">' + ci.html + '</td>';
-        }).join("") + '</tr>';
+        }).join("") + '<td class="rowact"></td></tr>';
     });
     h += '</tbody></table>';
     gh.innerHTML = h;
@@ -12958,7 +12959,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   }
   function fitTable(table){
     if(!table || !table.classList.contains("grid")) return;
-    if(table.classList.contains("editable-grid")) return; // 编辑网格由表格编辑模块自行控制
+    if(!table.tHead || !table.tHead.rows[0]) return;
     var sc = table.closest(".grid-scroll"); if(!sc) return;
     var ths = table.tHead && table.tHead.rows[0] ? Array.prototype.slice.call(table.tHead.rows[0].cells) : [];
     if(!ths.length) return;
@@ -12967,6 +12968,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var maxW = isMob() ? COL_MAX_MOB : COL_MAX_PC;
     var widths = ths.map(function(th, i){
       if(i === 0 && th.classList.contains("rowno")) return isMob() ? 42 : 38;
+      if(th.classList.contains("actcol")) return 52;
       var clone = th.cloneNode(true);
       clone.querySelectorAll(".tname,.sort-badge").forEach(function(n){ n.remove(); });
       var name = (clone.textContent || "").trim();
@@ -12993,6 +12995,18 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     }
     widths = widths.map(function(w){ return Math.max(1, Math.round(w)); });
     var wsum = widths.reduce(function(a, b){ return a + b; }, 0);
+    if(avail > 0 && wsum > avail && wsum - avail <= 2){
+      var guard = 0;
+      while(wsum > avail && guard++ < 20){
+        var best = -1, bw = -1;
+        for(var bi = dataStart; bi < widths.length; bi++){
+          if(!ths[bi] || ths[bi].classList.contains("actcol")) continue;
+          if(widths[bi] > COL_MIN && widths[bi] > bw){ bw = widths[bi]; best = bi; }
+        }
+        if(best < 0) break;
+        widths[best]--; wsum--;
+      }
+    }
     var key = widths.join(",") + "|" + table.rows.length + "|" + avail;
     if(table.dataset.fitKey === key) return;
     table.dataset.fitKey = key;
@@ -13004,7 +13018,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     cg.innerHTML = widths.map(function(w){ return '<col style="width:' + w + 'px">'; }).join("");
   }
   function fitAll(){
-    document.querySelectorAll("#results table.grid, .pane table.grid[data-grid='res']").forEach(fitTable);
+    document.querySelectorAll("#results table.grid, #tbGrid table.grid, .pane table.grid[data-grid='res'], .pane table.grid[data-grid='tbl']").forEach(fitTable);
   }
   var timer = null;
   function schedule(){ if(timer) return; timer = setTimeout(function(){ timer = null; fitAll(); }, 60); }
