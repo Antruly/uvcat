@@ -1588,6 +1588,9 @@ body.col-resizing,body.col-resizing *{cursor:col-resize!important;user-select:no
   .sqld-actions .btn.run{width:100%;justify-content:center;min-height:42px}
 }
 
+
+.sql-exp-note{font-size:11px;color:var(--fg-dim);background:var(--muted-2);border:1px dashed var(--border);border-radius:8px;padding:6px 9px;margin-top:10px;line-height:1.55}
+
 </style>
 </head>
 <body>
@@ -14624,6 +14627,12 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 /* ===== 导出 SQL 文件：对象树右键表导出 + 功能视图「导出 SQL 文件」模块 ===== */
 (function(){
   var ENG_NAME = { mysql:"MySQL", mariadb:"MariaDB", postgres:"PostgreSQL", oracle:"Oracle", sqlserver:"SQL Server", sqlite:"SQLite", mongo:"MongoDB" };
+  var PREVIEW_MAX_ROWS = 12, PREVIEW_MAX_CHARS = 16000, PREVIEW_MAX_LINES = 160;
+  function fmtDateTime(d){
+    d = d || new Date();
+    var p = function(n){ return String(n).padStart(2, "0"); };
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
   function escS(v){ return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){ return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]; }); }
   function escName(v){ return String(v == null ? "" : v).replace(/'/g, "''"); }
   function q(eng, name){
@@ -14749,7 +14758,9 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var eng = opts.engine || "mysql";
     var ds = dsOverride || (typeof TABLES !== "undefined" && TABLES[name]) || (typeof TABLES !== "undefined" ? TABLES.users : { columns:[], data:[] });
     var schema = schemaOf(opts.conn, opts.schema, ds);
-    var cols = ds.columns || [], rows = ds.data || [];
+    var cols = ds.columns || [], rowsAll = ds.data || [];
+    var preview = !!opts.preview;
+    var rows = preview ? rowsAll.slice(0, PREVIEW_MAX_ROWS) : rowsAll;
     var cm = function(s){ return headerComment(eng, s); };
     var out = [];
     if(opts.mode !== "data"){
@@ -14791,6 +14802,9 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           out.push("INSERT INTO " + qt(eng, schema, name) + " (" + colList + ") VALUES (" + vals + ");");
         });
       }
+      if(preview && rowsAll.length > rows.length){
+        out.push(cm(" … 预览已截断：该表共 " + rowsAll.length + " 行，仅展示前 " + rows.length + " 行；下载文件包含完整数据"));
+      }
     }
     return out.join("\n");
   }
@@ -14804,7 +14818,9 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     lines.push(pre + "Engine: " + (ENG_NAME[eng] || eng) + " / Database: " + schema);
     lines.push(pre + "Mode: " + ({ structure:"结构 (schema only)", both:"结构 + 数据", data:"仅数据" }[opts.mode] || opts.mode));
     lines.push(pre + "Tables: " + tables.join(", "));
-    lines.push(pre + "Generated: " + new Date().toLocaleString());
+    lines.push(pre + "Generator: uvcat v0.14");
+    lines.push(pre + "Export time: " + (opts.exportTime || fmtDateTime(new Date())));
+    if(opts.preview) lines.push(pre + "Preview: first " + PREVIEW_MAX_ROWS + " rows per table, max " + PREVIEW_MAX_LINES + " lines / " + Math.round(PREVIEW_MAX_CHARS / 1000) + " KB");
     lines.push("");
     if(eng === "mysql" || eng === "mariadb"){
       lines.push("SET NAMES utf8mb4;");
@@ -14814,10 +14830,22 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       lines.push("SET client_encoding = 'UTF8';");
       lines.push("");
     }
-    var parts = tables.map(function(tb){ return exportTableSQL(tb, { engine:eng, schema:schema, mode:opts.mode, drop:opts.drop, conn:opts.conn, dbName:opts.dbName }); });
+    var parts = tables.map(function(tb){ return exportTableSQL(tb, { engine:eng, schema:schema, mode:opts.mode, drop:opts.drop, conn:opts.conn, dbName:opts.dbName, preview:opts.preview }); });
     lines.push(parts.join("\n\n"));
     if(eng === "mysql" || eng === "mariadb") lines.push("\nSET FOREIGN_KEY_CHECKS = 1;");
-    return lines.join("\n");
+    var text = lines.join("\n");
+    if(opts.preview){
+      var truncated = false;
+      var all = text.split("\n");
+      if(all.length > PREVIEW_MAX_LINES){ all = all.slice(0, PREVIEW_MAX_LINES); text = all.join("\n"); truncated = true; }
+      if(text.length > PREVIEW_MAX_CHARS){
+        text = text.slice(0, PREVIEW_MAX_CHARS);
+        var cut = text.lastIndexOf("\n"); if(cut > 2000) text = text.slice(0, cut);
+        truncated = true;
+      }
+      if(truncated) text += "\n" + pre + " … 预览已截断（最多显示 " + PREVIEW_MAX_LINES + " 行 / 约 " + Math.round(PREVIEW_MAX_CHARS / 1000) + " KB），完整 SQL 请点击「下载 .sql 文件」";
+    }
+    return text;
   }
   function downloadText(filename, text){
     var blob = new Blob([text], { type:"text/sql;charset=utf-8" });
@@ -14826,7 +14854,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     a.href = url; a.download = filename; a.style.display = "none";
     document.body.appendChild(a); a.click();
     setTimeout(function(){ try{ URL.revokeObjectURL(url); }catch(e){} if(a.parentNode) a.parentNode.removeChild(a); }, 400);
-    window.__uvLastSqlExport = { filename: filename, bytes: blob.size, text: text };
+    window.__uvLastSqlExport = { filename: filename, bytes: blob.size, text: text, exportedAt: fmtDateTime(new Date()) };
   }
   function stamp(){
     var d = new Date(), p = function(n){ return String(n).padStart(2, "0"); };
@@ -14871,6 +14899,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           '<div class="sql-exp-label">导出内容</div>' +
           '<div class="sql-exp-opts" id="sqlExpModes">' + modeOptionsHTML("sqlExpOne", "both") + '</div>' +
           '<label class="sw" style="margin-top:10px;font-size:12px"><input type="checkbox" id="sqlExpDrop" checked><span>包含 DROP TABLE IF EXISTS（重建表前先删除）</span></label>' +
+          '<div class="sql-exp-note">预览仅生成前 12 行/表，最多 160 行 / 约 16 KB；下载文件包含完整结构与数据。</div>' +
           '<div class="sql-exp-meta" id="sqlExpMeta"></div>' +
           '<div class="sql-exp-preview"><pre id="sqlExpPreview"></pre></div>' +
         '</div>' +
@@ -14882,25 +14911,28 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       '</div>';
     document.body.appendChild(modal);
     function currentMode(){ var r = modal.querySelector('input[name="sqlExpOneMode"]:checked'); return r ? r.value : "both"; }
-    function currentText(){
-      return buildExport({ engine:eng, schema:schema, tables:[opts.table], mode:currentMode(), drop:modal.querySelector("#sqlExpDrop").checked, conn:conn, dbName:schema });
+    function currentText(preview, time){
+      return buildExport({ engine:eng, schema:schema, tables:[opts.table], mode:currentMode(), drop:modal.querySelector("#sqlExpDrop").checked, conn:conn, dbName:schema, preview:!!preview, exportTime:time });
     }
     function refresh(){
-      var txt = currentText();
+      var now = fmtDateTime(new Date());
+      var txt = currentText(true, now);
       var bytes = new Blob([txt]).size;
-      modal.querySelector("#sqlExpMeta").textContent = "文件：" + fileNameFor(schema, [opts.table], currentMode()) + " · " + bytes.toLocaleString() + " 字节 · " + txt.split("\n").length + " 行";
+      var lines = txt.split("\n").length;
+      modal.querySelector("#sqlExpMeta").textContent = "导出时间：" + now + " · 文件：" + fileNameFor(schema, [opts.table], currentMode()) + " · 预览 " + lines + " 行 / " + bytes.toLocaleString() + " 字节（下载为完整文件）";
       var prev = modal.querySelector("#sqlExpPreview");
-      prev.textContent = txt.length > 30000 ? txt.slice(0, 30000) + "\n-- …（预览已截断，下载文件包含完整内容）" : txt;
+      prev.textContent = txt;
       modal.querySelectorAll(".sql-exp-opt").forEach(function(l){ l.classList.toggle("on", l.getAttribute("data-mode") === currentMode()); });
     }
     modal.addEventListener("click", function(e){
       if(e.target === modal){ modal.remove(); return; }
       if(e.target.closest && (e.target.closest("#sqlExpClose") || e.target.closest("#sqlExpCancel"))){ modal.remove(); return; }
       if(e.target.closest && e.target.closest("#sqlExpDownload")){
-        var txt = currentText();
+        var now = fmtDateTime(new Date());
+        var txt = currentText(false, now);
         var fn = fileNameFor(schema, [opts.table], currentMode());
         downloadText(fn, txt);
-        toast("已导出 SQL 文件：" + fn, "i-down");
+        toast("已导出 SQL 文件：" + fn + "（" + now + "）", "i-down");
       }
     });
     modal.addEventListener("change", function(){ refresh(); });
@@ -14930,6 +14962,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           '<div class="sqld-sec-h" style="margin-top:12px"><span>导出内容</span></div>' +
           '<div class="sql-exp-opts" id="sqldModes">' + modeOptionsHTML("sqld", "both") + '</div>' +
           '<label class="sw" style="margin-top:9px;font-size:12px"><input type="checkbox" id="sqldDrop" checked><span>包含 DROP TABLE IF EXISTS（结构 / 结构+数据时生效）</span></label>' +
+          '<div class="sql-exp-note">预览只生成前 12 行/表且最多 160 行 / 约 16 KB，避免大数据量卡顿；下载文件包含完整的结构 + 数据。</div>' +
           '<div class="sqld-actions"><button class="btn ghost" type="button" id="sqldRefresh">' + ico("i-refresh") + '刷新预览</button><span class="sqld-meta" id="sqldMeta"></span><span class="spacer"></span><button class="btn run" type="button" id="sqldDownload">' + ico("i-down") + '下载 .sql 文件</button></div>' +
           '<div class="sql-exp-preview" style="margin-top:10px"><pre id="sqldPreview"></pre></div>' +
         '</div>' +
@@ -14979,12 +15012,14 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     }
     function refresh(){
       var o = exportOpts();
-      var txt = buildExport(o);
+      var now = fmtDateTime(new Date());
+      var txt = buildExport(Object.assign({}, o, { preview:true, exportTime:now }));
       var bytes = new Blob([txt]).size;
+      var lines = txt.split("\n").length;
       var fn = fileNameFor(o.schema, o.tables, o.mode);
-      $("sqldMeta").textContent = o.tables.length + " 张表 · " + bytes.toLocaleString() + " 字节 · " + fn;
+      $("sqldMeta").textContent = "导出时间：" + now + " · " + o.tables.length + " 张表 · 预览 " + lines + " 行 / " + bytes.toLocaleString() + " 字节 · " + fn;
       var prev = $("sqldPreview");
-      prev.textContent = txt.length > 50000 ? txt.slice(0, 50000) + "\n-- …（预览已截断，下载文件包含完整内容）" : txt;
+      prev.textContent = txt;
       pane.querySelectorAll(".sql-exp-opt").forEach(function(l){ l.classList.toggle("on", l.getAttribute("data-mode") === o.mode); });
       $("sqldDownload").disabled = !(o.tables.length);
     }
@@ -15017,10 +15052,11 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     $("sqldDownload").addEventListener("click", function(){
       var o = exportOpts();
       if(!o.tables.length){ toast("请至少选择一张表", "i-x"); return; }
-      var txt = buildExport(o);
+      var now = fmtDateTime(new Date());
+      var txt = buildExport(Object.assign({}, o, { exportTime:now }));
       var fn = fileNameFor(o.schema, o.tables, o.mode);
       downloadText(fn, txt);
-      toast("已导出 SQL 文件：" + o.tables.length + " 张表 → " + fn, "i-down");
+      toast("已导出 SQL 文件：" + o.tables.length + " 张表 → " + fn + "（" + now + "）", "i-down");
     });
     return pane;
   }
