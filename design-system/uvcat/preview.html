@@ -1135,6 +1135,12 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
 .res-bar .fail{color:var(--red);display:inline-flex;align-items:center;gap:4px}
 .res-bar .run-tag{color:var(--accent);display:inline-flex;align-items:center;gap:4px}
 .res-bar .last-run{color:var(--fg-muted)}
+
+/* 表/筛选执行中：加载态与忙碌态 */
+.tb-exec-loading{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:46px 16px;color:var(--fg-muted);font-size:12.5px}
+.tb-exec-loading b{color:var(--fg);font-size:13px;display:flex;align-items:center;gap:6px}
+.tb-exec-loading .spin{width:14px;height:14px;border-width:2px}
+.dimmed-busy{pointer-events:none;opacity:.5}
 </style>
 </head>
 <body>
@@ -2414,6 +2420,8 @@ function renderTablePane(t){
         <button class="btn ${t.mode==='sql'?'':'on'}" id="modeFilter">${ico("i-filt")}筛选 <span class="cnt" id="fpCnt"></span></button>
         <button class="btn ${t.mode==='sql'?'on':''}" id="modeSql">${ico("i-edit")}SQL</button>
       </div>
+      <button class="btn ghost stop-btn" id="tbStop" title="停止当前执行（Esc）" disabled>■ 停止</button>
+      <span class="exec-stat" id="tbExecStat"></span>
       <span class="spacer"></span>
       <div class="pager">
         <button class="pg" disabled>${ico("i-chev")}</button>
@@ -2586,6 +2594,7 @@ function renderTablePane(t){
   }
 
   function drawGrid(rows){
+    t._drawnRows = rows.slice();
     t._rows = rows;
     gridHost.innerHTML = tableHTML(rows);
     bindGridRows(gridHost, rows.length);
@@ -2607,13 +2616,106 @@ function renderTablePane(t){
       badge.textContent = n ? ("未提交 " + n + " 行") : "";
     }
   }
-  function applyFilter(announce){
+  function computeFilterRows(){
     let rows = ds.data.filter(r=>evalTree(t.filter, ds.columns, r));
     const lim = Number(t.limit);
     if(!isNaN(lim) && lim > 0) rows = rows.slice(0, lim);
+    return rows;
+  }
+  function applyFilter(announce){
+    const rows = computeFilterRows();
+    const lim = Number(t.limit);
     drawGrid(rows);
     if(announce) toast("筛选完成：" + rows.length + " / " + ds.data.length + " 行（LIMIT " + (lim>0?lim:"不限") + "）");
   }
+  /* ---------- 表/筛选执行：实时耗时、停止、最后执行时间 ---------- */
+  const fpRunBtn = pane.querySelector("#fpRun");
+  const tbStop = pane.querySelector("#tbStop");
+  const tbExecStat = pane.querySelector("#tbExecStat");
+  let tbRunning = false, tbKind = "", tbStart = 0, tbTimer = null, tbTick = null, tbPrevRows = null;
+  function tbFmtElapsed(ms){ ms = Math.max(0, Math.round(ms || 0)); return ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(2) + " s"; }
+  function tbFmtClock(ts){
+    var d = new Date(ts || Date.now()), p = function(n){ return String(n).padStart(2, "0"); };
+    return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  function tbFmtFull(ts){
+    var d = new Date(ts || Date.now()), p = function(n){ return String(n).padStart(2, "0"); };
+    return d.getFullYear() + "-" + p(d.getMonth()+1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  function paintTbExecStat(){
+    if(!tbExecStat) return;
+    if(tbRunning){
+      tbExecStat.className = "exec-stat running";
+      tbExecStat.innerHTML = '<span class="live-dot"></span>执行中 <b id="tbExecT">' + tbFmtElapsed(Date.now() - tbStart) + '</b>';
+      tbExecStat.title = "正在执行，可点击「■ 停止」或按 Esc 取消";
+      return;
+    }
+    if(t.tbLastRun){
+      var lr = t.tbLastRun;
+      tbExecStat.className = "exec-stat" + (lr.canceled ? " stopped" : "");
+      tbExecStat.innerHTML = '最后执行 ' + tbFmtClock(lr.at) + ' · 用时 ' + tbFmtElapsed(lr.ms) + (lr.canceled ? '<span class="cancel-tag">已停止</span>' : '');
+      tbExecStat.title = '最后执行（' + (lr.kind === "sql" ? "SQL" : "筛选") + '）：' + tbFmtFull(lr.at) + '（用时 ' + tbFmtElapsed(lr.ms) + '）';
+      return;
+    }
+    tbExecStat.className = "exec-stat"; tbExecStat.textContent = ""; tbExecStat.title = "";
+  }
+  function tickTbExec(){
+    if(!tbRunning) return;
+    var txt = tbFmtElapsed(Date.now() - tbStart);
+    var e1 = pane.querySelector("#tbExecT"); if(e1) e1.textContent = txt;
+    var e2 = pane.querySelector("#tbResElapsed"); if(e2) e2.textContent = txt;
+    if(tbKind === "sql" && smInfo) smInfo.textContent = "执行中 " + txt;
+  }
+  function clearTbBusy(){
+    fpRunBtn.classList.remove("is-running", "dimmed-busy");
+    smRun.classList.remove("is-running", "dimmed-busy");
+    if(fpRunBtn._idleHtml){ fpRunBtn.innerHTML = fpRunBtn._idleHtml; fpRunBtn._idleHtml = ""; }
+    if(smRun._idleHtml){ smRun.innerHTML = smRun._idleHtml; smRun._idleHtml = ""; }
+    updateSelInfo();
+  }
+  function stopTbExec(){
+    if(!tbRunning) return;
+    if(tbTimer){ clearTimeout(tbTimer); tbTimer = null; }
+    if(tbTick){ clearInterval(tbTick); tbTick = null; }
+    var ms = Date.now() - tbStart;
+    tbRunning = false; t._running = false;
+    t.tbLastRun = { at: Date.now(), ms: ms, ok: false, canceled: true, kind: tbKind };
+    clearTbBusy(); tbStop.disabled = true; paintTbExecStat();
+    drawGrid(tbPrevRows && tbPrevRows.length ? tbPrevRows : ds.data);
+    if(tbKind === "sql" && smInfo) smInfo.textContent = "已停止 · 用时 " + tbFmtElapsed(ms) + " · 最后执行 " + tbFmtClock(t.tbLastRun.at);
+    toast((tbKind === "sql" ? "已停止 SQL 执行" : "已停止筛选执行") + " · 用时 " + tbFmtElapsed(ms));
+  }
+  function startTbExec(kind, finish){
+    if(tbRunning){ toast("正在执行中，请先停止当前执行", "i-x"); return; }
+    tbRunning = true; tbKind = kind; tbStart = Date.now(); t._running = true;
+    tbPrevRows = (t._drawnRows && t._drawnRows.length ? t._drawnRows : ds.data).slice();
+    var btn = kind === "sql" ? smRun : fpRunBtn;
+    btn._idleHtml = btn.innerHTML;
+    btn.innerHTML = '<span class="spin"></span>执行中…';
+    btn.classList.add("is-running");
+    (kind === "sql" ? fpRunBtn : smRun).classList.add("dimmed-busy");
+    tbStop.disabled = false;
+    paintTbExecStat();
+    var prevHtml = gridHost.innerHTML;
+    t._tbPrevGridHtml = prevHtml;
+    gridHost.innerHTML = '<div class="tb-exec-loading"><b><span class="spin"></span>正在执行' + (kind === "sql" ? " SQL" : "筛选") + '…</b><span>已用时 <b id="tbResElapsed">0 ms</b> · 点击工具栏「■ 停止」或按 Esc 取消</span></div>';
+    tickTbExec();
+    tbTick = setInterval(tickTbExec, 100);
+    var dur = 650 + Math.floor(Math.random() * 750);
+    tbTimer = setTimeout(function(){
+      tbTimer = null; if(tbTick){ clearInterval(tbTick); tbTick = null; }
+      if(!tbRunning) return;
+      var ms = Date.now() - tbStart;
+      tbRunning = false; t._running = false;
+      clearTbBusy(); tbStop.disabled = true;
+      finish(ms);
+    }, dur);
+  }
+  tbStop.addEventListener("click", stopTbExec);
+  pane.addEventListener("keydown", function(e){
+    if(e.key === "Escape" && tbRunning){ e.preventDefault(); stopTbExec(); }
+  });
+  paintTbExecStat();
 
   /* ---------- 条件树渲染 ---------- */
   function connSelect(it, show){
@@ -2743,6 +2845,7 @@ function renderTablePane(t){
 
   const smRun = pane.querySelector("#smRun");
   function updateSelInfo(){
+    if(tbRunning && tbKind === "sql") return;
     const ss = smInput.selectionStart, se = smInput.selectionEnd;
     const n = Math.max(0, se - ss);
     smSel.textContent = n > 0 ? ("已选中 " + n + " 字符") : "未选中（将执行全部）";
@@ -2865,6 +2968,7 @@ function renderTablePane(t){
     try{ const n = parseExpr(false); return n.items.length ? n : null; }catch(e){ return null; }
   }
   function runSqlMode(){
+    if(tbRunning){ toast("正在执行中，请先停止当前执行", "i-x"); return; }
     const ta = smInput;
     const all = (t.sql !== undefined && t.sql !== null) ? String(t.sql) : ta.value;
     const ss = ta.selectionStart, se = ta.selectionEnd;
@@ -2880,13 +2984,19 @@ function renderTablePane(t){
     const whM = /\bWHERE\b([\s\S]*)$/i.exec(body);
     let tree = null;
     if(whM) tree = parseWhereSql(whM[1]);
-    let rows = ds.data.filter(r=> tree ? evalTree(tree, ds.columns, r) : true);
-    if(limit > 0) rows = rows.slice(0, limit);
-    drawGrid(rows);
-    smInfo.textContent = (sel.trim()? "已执行选中片段" : "已执行全部") + " · " + rows.length + " 行" + (limit>0? " · LIMIT " + limit : "");
-    HISTORY.unshift({sql: exec.replace(/\s+/g," ").slice(0,120), ok:true, ms:6+Math.floor(Math.random()*20), rows:rows.length, ago:"刚刚"});
-    renderHistory();
-    toast((sel.trim()? "已执行选中片段" : "已执行全部") + " · " + rows.length + " 行");
+    startTbExec("sql", function(ms){
+      let rows = ds.data.filter(r=> tree ? evalTree(tree, ds.columns, r) : true);
+      if(limit > 0) rows = rows.slice(0, limit);
+      drawGrid(rows);
+      t.tbLastRun = { at: Date.now(), ms: ms, ok: true, canceled: false, kind: "sql" };
+      const atTxt = tbFmtClock(t.tbLastRun.at);
+      const info = (sel.trim()? "已执行选中片段" : "已执行全部") + " · " + rows.length + " 行" + (limit>0? " · LIMIT " + limit : "") + " · 用时 " + tbFmtElapsed(ms) + " · 最后执行 " + atTxt;
+      if(smInfo) smInfo.textContent = info;
+      paintTbExecStat();
+      HISTORY.unshift({sql: exec.replace(/\s+/g," ").slice(0,120), ok:true, ms:ms, rows:rows.length, ago:"刚刚"});
+      renderHistory();
+      toast((sel.trim()? "已执行选中片段" : "已执行全部") + " · " + rows.length + " 行 · 用时 " + tbFmtElapsed(ms));
+    });
   }
   pane.querySelector("#fpCopy").addEventListener("click",()=>{
     const txt = fullSQL();
@@ -2898,7 +3008,17 @@ function renderTablePane(t){
     });
     else { const ta=document.createElement("textarea"); ta.value=txt; document.body.appendChild(ta); ta.select(); try{ document.execCommand("copy"); done(); }catch(e){} ta.remove(); }
   });
-  pane.querySelector("#fpRun").addEventListener("click",()=>applyFilter(true));
+  fpRunBtn.addEventListener("click", function(){
+    if(tbRunning){ toast("正在执行中，请先停止当前执行", "i-x"); return; }
+    startTbExec("filter", function(ms){
+      const rows = computeFilterRows();
+      drawGrid(rows);
+      t.tbLastRun = { at: Date.now(), ms: ms, ok: true, canceled: false, kind: "filter" };
+      paintTbExecStat();
+      const lim = Number(t.limit);
+      toast("筛选完成：" + rows.length + " / " + ds.data.length + " 行（LIMIT " + (lim>0?lim:"不限") + "） · 用时 " + tbFmtElapsed(ms) + " · 最后执行 " + tbFmtClock(t.tbLastRun.at));
+    });
+  });
   const limitInput = pane.querySelector("#fpLimit");
   limitInput.addEventListener("input",()=>{ t.limit = Number(limitInput.value); updateSQL(); });
   pane.querySelector("#fpLimitApply").addEventListener("click",()=>{ t.limit = Number(limitInput.value)||0; updateSQL(); applyFilter(true); });
@@ -2913,7 +3033,7 @@ function renderTablePane(t){
     toast("已新增一行：填写后按 Enter 或点 ✓ 提交");
   });
   pane.querySelector("#tbDel").addEventListener("click",()=>toast("请先选中一行","i-x"));
-  pane.querySelector("#tbRef").addEventListener("click",()=>{ applyFilter(false); toast("已刷新"); });
+  pane.querySelector("#tbRef").addEventListener("click",()=>{ if(tbRunning){ toast("正在执行中，请先停止当前执行","i-x"); return; } applyFilter(false); toast("已刷新"); });
   pane.querySelector("#tbExport").addEventListener("click",()=>toast("导出中：CSV"));
 
   renderTree();
