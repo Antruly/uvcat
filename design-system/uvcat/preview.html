@@ -1598,11 +1598,25 @@ function renderTree(filter=""){
       if(dbName && conn && n.type!=="db") window.__treeCurDb = { connId: conn.id, name: dbName };
       if(n.type==="db" && conn) window.__treeCurDb = { connId: conn.id, name: n.name };
       if((n.type==="table"||n.type==="view") && !(conn && conn.db === "redis")){
+        const _nowT = Date.now();
+        if(window.__treeSel === _key){
+          if(window.__treeLastKey === _key && _nowT - (window.__treeLastT||0) < 350){
+            // 快速双击：交给 dblclick 打开表/集合
+            window.__treeLastKey = null; window.__treeLastT = 0;
+            _cancelTreeRenameArm();
+            return;
+          }
+          // 已选中后再次单击：停留 1 秒进入行内重命名（保持原有交互）
+          window.__treeLastKey = _key; window.__treeLastT = _nowT;
+          _armTreeRename(row, n, conn);
+          return;
+        }
         window.__treeSel = _key;
+        window.__treeLastKey = _key; window.__treeLastT = _nowT;
         document.querySelectorAll("#tree .tree-row.sel").forEach(r=>r.classList.remove("sel"));
         row.classList.add("sel");
         _cancelTreeRenameArm();
-        row.title = "单击选中；双击打开" + (n.type === "table" ? ((conn && conn.db === "mongo") ? "集合" : "表") : "视图");
+        row.title = "单击选中并预览；双击打开" + (n.type === "table" ? ((conn && conn.db === "mongo") ? "集合" : "表") : "视图") + "；再次单击停留 1 秒可重命名";
         return;
       }
       const REN_TYPES=["fn","tr","ev"];
@@ -1649,6 +1663,8 @@ function renderTree(filter=""){
     row.addEventListener("dblclick", function(e){
       if(e.target.closest(".row-act")) return;
       if(n.type!=="table" && n.type!=="view") return;
+      if(typeof _cancelTreeRenameArm === "function") _cancelTreeRenameArm();
+      window.__treeLastKey = null; window.__treeLastT = 0;
       if(n.type==="table" && conn && conn.db === "redis"){
         if(typeof window.__uvOpenRedisKey === "function") window.__uvOpenRedisKey(n.name, dbName || "");
         return;
