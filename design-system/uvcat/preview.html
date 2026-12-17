@@ -3775,7 +3775,7 @@ function objectMenuItems(node, conn){
     items.push(act("导入数据到表…", "i-plus", ()=>{ openModule("import"); }));
     items.push(act("备份表…", "i-down", ()=>toast("备份表 " + tb + " → .uvb")));
     items.push(sepItem());
-    items.push(act("重命名…", "i-edit", ()=>toast("RENAME TABLE `"+tb+"` TO `"+tb+"_new`")));
+    items.push(act("重命名…", "i-edit", ()=>{ if(window.__uvTreeRename) window.__uvTreeRename(node, conn); }));
     items.push(act("清空表 TRUNCATE", "i-tr", ()=>toast("TRUNCATE TABLE `"+tb+"`（模拟）","i-x")));
     items.push(act("删除表 DROP", "i-x", ()=>toast("DROP TABLE `"+tb+"`（模拟）","i-x")));
     items.push(sepItem());
@@ -11323,6 +11323,100 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   }catch(e){}
   setInterval(enhance, 700);
   setTimeout(enhance, 300);
+})();
+</script>
+
+<script>
+/* ===== 对象树右键「重命名…」：弹窗输入新名称，改名并同步对象树 / 数据 / 已打开标签页 ===== */
+(function(){
+  function findNode(conn, type, name){
+    var found = null;
+    (function walk(arr){
+      (arr || []).forEach(function(n){
+        if(!found && n.type === type && n.name === name) found = n;
+        if(!found && n.children) walk(n.children);
+      });
+    })(conn ? conn.children : []);
+    return found;
+  }
+  function findParent(conn, type, name){
+    var parent = null;
+    (function walk(arr){
+      (arr || []).forEach(function(n){
+        if(!parent && (n.children || []).some(function(k){ return k.type === type && k.name === name; })) parent = n;
+        if(!parent && n.children) walk(n.children);
+      });
+    })(conn ? conn.children : []);
+    return parent;
+  }
+  window.__uvTreeRename = function(node, conn){
+    if(!node || !conn) return;
+    var oldName = node.name, type = node.type;
+    var noun = ({ table: (conn.db === "mongo" ? "集合" : "表"), view:"视图", fn:"存储过程", tr:"触发器", ev:"事件" })[type] || "对象";
+    var orig = findNode(conn, type, oldName);
+    var parent = findParent(conn, type, oldName);
+    var sqlMap = { table:"RENAME TABLE / ALTER TABLE ... RENAME TO", view:"RENAME VIEW / 重建视图", fn:"ALTER ... RENAME", tr:"DROP + 重建触发器", ev:"ALTER EVENT ... RENAME" };
+    var back = document.createElement("div");
+    back.className = "modal-backdrop"; back.id = "renModal"; back.style.zIndex = 260;
+    back.innerHTML = '<div class="modal" style="width:450px" role="dialog" aria-modal="true" aria-label="重命名">' +
+      '<div class="modal-h"><span class="cf-ico">' + ico("i-edit") + '</span><span>重命名' + noun + '？</span><span class="spacer"></span><button class="icon-btn" id="renX" title="关闭">' + ico("i-x") + '</button></div>' +
+      '<div class="modal-b"><div class="cf-target">' + esc(conn.name + " · " + oldName + "  →  ") + '<span id="renNewShow">' + esc(oldName) + '</span></div>' +
+      '<label class="field">新名称<input class="inp mono" id="renInp" value="' + esc(oldName) + '" autocomplete="off" spellcheck="false"></label>' +
+      '<div class="cf-msg" style="margin-top:8px">重命名会立即修改数据库对象名（' + esc(sqlMap[type] || "ALTER ... RENAME") + '），依赖旧名称的 SQL、视图或程序需要同步修改。此处为前端原型模拟。</div></div>' +
+      '<div class="modal-f"><button class="btn ghost" id="renCancel">取消</button><span class="spacer"></span><button class="btn run" id="renOk" disabled>' + ico("i-check") + '确认重命名</button></div></div>';
+    document.body.appendChild(back);
+    var inp = back.querySelector("#renInp"), ok = back.querySelector("#renOk"), show = back.querySelector("#renNewShow");
+    function close(){ back.remove(); }
+    function upd(){
+      var nv = inp.value.trim();
+      show.textContent = nv || oldName;
+      ok.disabled = !nv || nv === oldName;
+    }
+    inp.addEventListener("input", upd);
+    back.querySelector("#renX").onclick = close;
+    back.querySelector("#renCancel").onclick = close;
+    back.addEventListener("click", function(e){ if(e.target === back) close(); });
+    inp.addEventListener("keydown", function(e){
+      if(e.key === "Enter"){ e.preventDefault(); if(!ok.disabled) ok.click(); }
+      else if(e.key === "Escape"){ e.preventDefault(); close(); }
+    });
+    ok.onclick = function(){
+      var nv = inp.value.trim();
+      if(!nv){ toast("名称不能为空", "i-x"); return; }
+      if(nv === oldName){ close(); return; }
+      if(parent && (parent.children || []).some(function(k){ return k !== orig && k.type === type && k.name === nv; })){
+        toast("同级已存在同名" + noun + "：" + nv, "i-x"); return;
+      }
+      if(orig) orig.name = nv;
+      if(type === "table"){
+        try{
+          if(TABLES[nv] && TABLES[nv] !== TABLES[oldName]){ toast("已存在同名数据表：" + nv, "i-x"); return; }
+          if(TABLES[oldName]){ TABLES[nv] = TABLES[oldName]; delete TABLES[oldName]; }
+        }catch(e){}
+      }
+      try{
+        if(state && state.tabs){
+          state.tabs.forEach(function(tb){
+            if((tb.type === "table" || tb.type === "design") && tb.name === oldName){
+              var oldId = tb.id;
+              tb.name = nv;
+              tb.title = (tb.type === "design" ? "设计 · " : "") + nv;
+              if(tb.type === "table") tb.id = "tbl-" + nv;
+              if(state.activeTab === oldId) state.activeTab = tb.id;
+            }
+          });
+        }
+      }catch(e){}
+      window.__treeSel = (conn ? conn.id : "") + "|" + type + "|" + nv;
+      if(window.__uvPreviewObj && window.__uvPreviewObj.name === oldName){ window.__uvPreviewObj.name = nv; }
+      try{ if(typeof renderTree === "function") renderTree(document.getElementById("treeFilter") ? document.getElementById("treeFilter").value : ""); }catch(e){}
+      try{ if(typeof renderTabs === "function") renderTabs(); if(typeof renderPanes === "function") renderPanes(); }catch(e){}
+      try{ if(typeof renderDet === "function") renderDet(); else if(typeof window.__uvRenderDetails === "function") window.__uvRenderDetails(); }catch(e){}
+      close();
+      toast("已重命名" + noun + "：" + oldName + " → " + nv + "（模拟）");
+    };
+    setTimeout(function(){ try{ inp.focus(); inp.select(); }catch(e){} }, 30);
+  };
 })();
 </script>
 
