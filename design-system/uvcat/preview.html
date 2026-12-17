@@ -2095,9 +2095,9 @@ function evalTree(node, cols, row){
 function renderTablePane(t){
   const ds = TABLES[t.name] || {columns:TABLES.users.columns, data:TABLES.users.data, rows:TABLES.users.data.length};
   if(!t.filter) t.filter = defaultFilter();
-  if(t.filterOpen === undefined) t.filterOpen = true;
+  if(t.filterOpen === undefined) t.filterOpen = false;
   if(t.limit === undefined || t.limit === null) t.limit = 1000;
-  if(t.mode === undefined) t.mode = "filter";
+  if(t.mode === undefined) t.mode = null;
   if(!t.pending) t.pending = [];
 
   const pane = el(`<div class="pane active" role="tabpanel">
@@ -10578,6 +10578,9 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 /* ===== 表 / 集合数据网格：解锁编辑、单元格编辑、行右键复制/删除/INSERT/UPDATE、粘贴新增、提交/回滚（前端处理） ===== */
 (function(){
   function colSelHas(t, j){ return !!(t._colSels && t._colSels.has ? t._colSels.has(j) : t._colSel === j); }
+  function cellHas(t, r, j){ var m = t._cellMap; if(!m) return false; var st = m.get(r); return !!(st && st.has(j)); }
+  function cellCount(t){ var n = 0; if(t._cellMap) t._cellMap.forEach(function(st){ n += st.size; }); return n; }
+  function clearCells(t){ t._cellMap = new Map(); t._cellAnchor = null; }
   function editsMap(t){ return t._edits || (t._edits = new Map()); }
   function delSet(t){ return t._delSet || (t._delSet = new Set()); }
   function selSet(t){ return t._selSet || (t._selSet = new Set()); }
@@ -10713,7 +10716,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           var v = r[j];
           var dirty = edited && String(em.get(r)[j]) !== String(v);
           var ci = cellInner(c, v);
-          return '<td class="cell ' + ci.cls + ' ' + (locked ? "" : "editable ") + (dirty ? "cell-dirty " : "") + (colSelHas(t, j) ? "col-sel " : "") + '" data-j="' + j + '">' + ci.html + '</td>';
+          return '<td class="cell ' + ci.cls + ' ' + (locked ? "" : "editable ") + (dirty ? "cell-dirty " : "") + (colSelHas(t, j) ? "col-sel " : "") + (cellHas(t, r, j) ? "cell-sel " : "") + '" data-j="' + j + '">' + ci.html + '</td>';
         }).join("") + '</tr>';
     });
     h += '</tbody></table>';
@@ -10759,6 +10762,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         if(e.target.closest(".sort-badge")) return;
         if(e.ctrlKey || e.metaKey){
           e.preventDefault(); e.stopPropagation();
+          clearCells(t);
           if(!t._colSels) t._colSels = new Set();
           if(t._colSels.has(cj)) t._colSels.delete(cj); else t._colSels.add(cj);
           t._colSel = t._colSels.size ? cj : null; t._colAnchorCol = cj;
@@ -10766,6 +10770,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           toast(t._colSels.size ? ("已选 " + t._colSels.size + " 列（Ctrl 多选，Ctrl+C 复制）") : "已取消列选择");
         } else if(e.shiftKey && t._colAnchorCol !== undefined && t._colAnchorCol !== null){
           e.preventDefault(); e.stopPropagation();
+          clearCells(t);
           var lo = Math.min(t._colAnchorCol, cj), hi = Math.max(t._colAnchorCol, cj);
           t._colSels = new Set(); for(var k = lo; k <= hi; k++) t._colSels.add(k);
           t._colSel = cj; renderEnhanced(t, pane, ds);
@@ -10783,6 +10788,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       tr.querySelector(".row-chk").addEventListener("change", function(e){
         var cb = e.target;
         t._rowAnchor = r;
+        clearCells(t);
         if(cb.checked) sm.add(r); else sm.delete(r);
         tr.classList.toggle("row-sel", cb.checked);
         var hdr = gh.querySelector("#tbSelAll"); if(hdr) hdr.checked = rows.length > 0 && rows.every(function(x){ return sm.has(x); });
@@ -10791,8 +10797,52 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       tr.addEventListener("click", function(e){
         if(e.target.closest(".row-chk")) return;
         var _ri = +tr.dataset.i;
+        var td = e.target.closest("td.cell");
+        if(td){
+          var j = +td.dataset.j;
+          if((t._colSel !== undefined && t._colSel !== null) || (t._colSels && t._colSels.size)){
+            t._colSel = null; t._colSels = new Set();
+            gh.querySelectorAll(".col-sel").forEach(function(x){ x.classList.remove("col-sel"); });
+          }
+          var cm = t._cellMap || (t._cellMap = new Map());
+          if(e.ctrlKey || e.metaKey){
+            e.preventDefault(); e.stopPropagation();
+            var set = cm.get(r) || new Set();
+            if(set.has(j)) set.delete(j); else set.add(j);
+            if(set.size) cm.set(r, set); else cm.delete(r);
+            t._cellAnchor = { r:r, j:j };
+            renderEnhanced(t, pane, ds);
+            var nc = cellCount(t);
+            toast(nc ? ("已选 " + nc + " 个单元格（Ctrl 多选，Ctrl+C 复制，再选位置 Ctrl+V 粘贴）") : "已取消单元格选择");
+            return;
+          }
+          if(e.shiftKey && t._cellAnchor){
+            e.preventDefault(); e.stopPropagation();
+            var ar = rows.indexOf(t._cellAnchor.r); if(ar < 0) ar = _ri;
+            var ac = t._cellAnchor.j;
+            var rlo = Math.min(ar, _ri), rhi = Math.max(ar, _ri), clo = Math.min(ac, j), chi = Math.max(ac, j);
+            t._cellMap = new Map();
+            for(var rr = rlo; rr <= rhi; rr++){
+              if(dm.has(rows[rr])) continue;
+              var st2 = new Set(); for(var cc = clo; cc <= chi; cc++) st2.add(cc);
+              t._cellMap.set(rows[rr], st2);
+            }
+            renderEnhanced(t, pane, ds);
+            toast("已连选单元格 " + (rhi - rlo + 1) + " 行 × " + (chi - clo + 1) + " 列（Shift 连选，Ctrl+C 复制）");
+            return;
+          }
+          // 普通单击：单选一个单元格
+          t._cellMap = new Map(); t._cellMap.set(r, new Set([j]));
+          t._cellAnchor = { r:r, j:j };
+          t._rowAnchor = r;
+          renderEnhanced(t, pane, ds);
+          var fv0 = pane.querySelector("#formulaVal");
+          if(fv0) fv0.textContent = cols.map(function(c, cj){ return c.name + "=" + JSON.stringify(r[cj]); }).join("  ");
+          return;
+        }
         if(e.shiftKey && t._rowAnchor && rows.indexOf(t._rowAnchor) >= 0){
           e.preventDefault(); e.stopPropagation();
+          clearCells(t);
           var _a = rows.indexOf(t._rowAnchor), _b = _ri;
           var _lo = Math.min(_a, _b), _hi = Math.max(_a, _b);
           sm.clear(); for(var _k = _lo; _k <= _hi; _k++){ if(!dm.has(rows[_k])) sm.add(rows[_k]); }
@@ -10802,6 +10852,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         }
         if(e.ctrlKey || e.metaKey){
           e.preventDefault(); e.stopPropagation();
+          clearCells(t);
           if(sm.has(r)) sm.delete(r); else sm.add(r);
           t._rowAnchor = r;
           renderEnhanced(t, pane, ds);
@@ -10809,9 +10860,8 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           return;
         }
         t._rowAnchor = r;
-        gh.querySelectorAll(".cell.cell-sel").forEach(function(x){ x.classList.remove("cell-sel"); });
+        clearCells(t);
         if((t._colSel !== undefined && t._colSel !== null) || (t._colSels && t._colSels.size)){ t._colSel = null; t._colSels = new Set(); gh.querySelectorAll(".col-sel").forEach(function(x){ x.classList.remove("col-sel"); }); }
-        var td = e.target.closest("td.cell"); if(td) td.classList.add("cell-sel");
         var fv = pane.querySelector("#formulaVal");
         if(fv) fv.textContent = cols.map(function(c, j){ return c.name + "=" + JSON.stringify(r[j]); }).join("  ");
       });
@@ -10901,7 +10951,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var nEdit = em.size, nDel = dm.size, nAdd = rowsToAdd.length;
     if(nDel){ ds.data = ds.data.filter(function(r){ return !dm.has(r); }); }
     if(nAdd){ ds.data = rowsToAdd.concat(ds.data); }
-    t._edits = new Map(); t._delSet = new Set(); t._selSet = new Set(); t.pending = [];
+    t._edits = new Map(); t._delSet = new Set(); t._selSet = new Set(); t.pending = []; clearCells(t);
     t._rows = ds.data.slice();
     try{ var _rf = pane.querySelector('#tbRef'); if(_rf) _rf.click(); }catch(e){}
     renderEnhanced(t, pane, ds);
@@ -10913,7 +10963,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       row.length = 0; for(var j = 0; j < orig.length; j++) row[j] = orig[j];
     });
     var ne = em.size, nd = dm.size;
-    t._edits = new Map(); t._delSet = new Set(); t._selSet = new Set(); t.pending = [];
+    t._edits = new Map(); t._delSet = new Set(); t._selSet = new Set(); t.pending = []; clearCells(t);
     t._rows = ds.data.slice();
     try{ var _rf2 = pane.querySelector('#tbRef'); if(_rf2) _rf2.click(); }catch(e){}
     renderEnhanced(t, pane, ds);
@@ -11004,6 +11054,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     m.className = "row-menu"; m.id = "rowMenu";
     m.innerHTML =
       '<div class="rm-hd">' + (nSel > 1 ? ("已选 " + nSel + " 行 · 批量操作") : ("行 #" + (rows.indexOf(row) + 1) + " · " + esc(t.name))) + '</div>' +
+      (cellCount(t) ? '<button class="rm-item rm-strong" data-a="copy-cells">' + ico("i-copy") + '<span>复制所选单元格（' + cellCount(t) + ' 个）</span><span class="rm-tip">Ctrl+C</span></button>' : '') +
       '<button class="rm-item rm-strong" data-a="copy-default">' + ico("i-copy") + '<span>复制行（数据 + 标题）</span><span class="rm-tip">默认 · ' + esc(delimLabel(t)) + '</span></button>' +
       '<button class="rm-item" data-a="copy-data">' + ico("i-copy") + '<span>复制数据（不带标题）</span></button>' +
       '<button class="rm-item" data-a="copy-header">' + ico("i-copy") + '<span>复制标题</span></button>' +
@@ -11033,7 +11084,8 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       }
       var b = e.target.closest("[data-a]"); if(!b) return;
       var a = b.dataset.a;
-      if(a === "copy-default") doCopyAction(t, pane, ds, rows, row, "data", true);
+      if(a === "copy-cells") copyCells(t, ds);
+      else if(a === "copy-default") doCopyAction(t, pane, ds, rows, row, "data", true);
       else if(a === "copy-data") doCopyAction(t, pane, ds, rows, row, "data", false);
       else if(a === "copy-header") doCopyAction(t, pane, ds, rows, row, "header", false);
       else if(a === "copy-insert") doCopyAction(t, pane, ds, rows, row, "insert", false);
@@ -11095,6 +11147,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     if(!text.trim()) return;
     e.preventDefault();
     if(selectedCols(t, dsOf(t)).length) columnPaste(t, pane, dsOf(t), text);
+    else if(cellCount(t) > 0) cellPaste(t, pane, dsOf(t), text);
     else addPastedRows(t, pane, dsOf(t), text);
   }, true);
   window.__uvTablePaste = function(text){
@@ -11102,6 +11155,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var pane = document.querySelector("#panes .pane.active"); if(!pane) return 0;
     var ds = dsOf(t);
     if(selectedCols(t, ds).length) return columnPaste(t, pane, ds, text);
+    if(cellCount(t) > 0) return cellPaste(t, pane, ds, text);
     return addPastedRows(t, pane, ds, text);
   };
   window.__uvTableState = function(){
@@ -11157,8 +11211,79 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     toast("已清除排序（去掉 ORDER BY，恢复原查询顺序）");
   }
 
+  /* ---------- 单元格多选复制 / 矩阵粘贴 ---------- */
+  function copyCells(t, ds){
+    var rows = (t._rows || ds.data || []).slice();
+    var cm = t._cellMap || new Map();
+    var items = [], minR = Infinity, maxR = -1, minC = Infinity, maxC = -1;
+    rows.forEach(function(r, ri){
+      var st = cm.get(r); if(!st || !st.size) return;
+      st.forEach(function(j){ items.push({ ri:ri, j:j }); minR = Math.min(minR, ri); maxR = Math.max(maxR, ri); minC = Math.min(minC, j); maxC = Math.max(maxC, j); });
+    });
+    if(!items.length) return 0;
+    var d = delimChar(t), lines = [];
+    var isRect = items.length === (maxR - minR + 1) * (maxC - minC + 1);
+    if(isRect){
+      for(var ri = minR; ri <= maxR; ri++){
+        var r = rows[ri], cells = [];
+        for(var j = minC; j <= maxC; j++) cells.push(String(r[j] == null ? "" : r[j]));
+        lines.push(cells.join(d));
+      }
+    } else {
+      var byRow = new Map();
+      items.forEach(function(it){ if(!byRow.has(it.ri)) byRow.set(it.ri, []); byRow.get(it.ri).push(it.j); });
+      Array.from(byRow.keys()).sort(function(a, b){ return a - b; }).forEach(function(ri){
+        var r = rows[ri]; var js = byRow.get(ri).sort(function(a, b){ return a - b; });
+        lines.push(js.map(function(j){ return String(r[j] == null ? "" : r[j]); }).join(d));
+      });
+    }
+    doCopy(lines.join("\n"), "已复制 " + items.length + " 个单元格（" + (isRect ? ((maxR - minR + 1) + " 行 × " + (maxC - minC + 1) + " 列") : "多个单元格") + " · 分隔符 " + delimLabel(t) + "）");
+    return items.length;
+  }
+  function cellPaste(t, pane, ds, text){
+    if(!t._editUnlocked){ toast("编辑已锁定：请先解锁编辑后再粘贴单元格", "i-x"); return 0; }
+    var rows = (t._rows || ds.data).slice();
+    var anchor = t._cellAnchor;
+    if(!anchor || rows.indexOf(anchor.r) < 0){
+      var minRi = Infinity, minJ = Infinity;
+      rows.forEach(function(r, ri){ var st = t._cellMap && t._cellMap.get(r); if(st) st.forEach(function(j){ if(ri < minRi) minRi = ri; if(j < minJ) minJ = j; }); });
+      if(minRi === Infinity) return -1;
+      anchor = { r:rows[minRi], j:minJ };
+    }
+    var startRi = rows.indexOf(anchor.r); if(startRi < 0) startRi = 0;
+    var lines = String(text || "").replace(/\r/g, "").split("\n");
+    while(lines.length && lines[lines.length - 1] === "") lines.pop();
+    if(!lines.length){ toast("剪贴板为空", "i-x"); return 0; }
+    var d = text.indexOf("\t") >= 0 ? "\t" : (text.indexOf(",") >= 0 ? "," : (text.indexOf(";") >= 0 ? ";" : delimChar(t)));
+    var em = editsMap(t), filled = 0;
+    lines.forEach(function(line, ri){
+      var tr = rows[startRi + ri]; if(!tr) return;
+      var parts = line.split(d);
+      parts.forEach(function(v, ci){
+        var j = anchor.j + ci; if(j >= ds.columns.length) return;
+        var col = ds.columns[j];
+        v = v.trim(); if(/^".*"$/.test(v)) v = v.slice(1, -1).replace(/""/g, '"');
+        if(isNumCol(col) && v !== "" && !isNaN(Number(v))) v = Number(v);
+        if(!em.has(tr)) em.set(tr, Array.prototype.slice.call(tr));
+        tr[j] = v; filled++;
+      });
+    });
+    // 更新选区为粘贴覆盖范围
+    t._cellMap = new Map(); t._cellAnchor = { r:anchor.r, j:anchor.j };
+    lines.forEach(function(line, ri){
+      var tr = rows[startRi + ri]; if(!tr) return;
+      var cnt = Math.min(line.split(d).length, ds.columns.length - anchor.j);
+      var st2 = new Set(); for(var ci = 0; ci < cnt; ci++) st2.add(anchor.j + ci);
+      if(st2.size) t._cellMap.set(tr, st2);
+    });
+    renderEnhanced(t, pane, ds);
+    toast("已粘贴 " + filled + " 个单元格到 第 " + (startRi + 1) + " 行 / " + ds.columns[anchor.j].name + " 起（待提交）");
+    return filled;
+  }
+
   /* ---------- 列选择 / 复制列 / 列粘贴（按顺序向下填写） ---------- */
   function selectColumn(t, pane, ds, j){
+    clearCells(t);
     t._colSel = j; t._colSels = new Set([j]); t._colAnchorCol = j;
     try{ var sel = window.getSelection ? window.getSelection() : null; if(sel && sel.removeAllRanges) sel.removeAllRanges(); }catch(e){}
     renderEnhanced(t, pane, ds);
@@ -11261,12 +11386,14 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var ae = document.activeElement || {};
     if(ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable) return;
     var ds = dsOf(t);
+    if(cellCount(t) > 0){ e.preventDefault(); e.stopPropagation(); copyCells(t, ds); return; }
     var colsSel = selectedCols(t, ds);
     if(colsSel.length){ e.preventDefault(); e.stopPropagation(); copyColumns(t, ds, colsSel, false); }
   }, true);
 
   /* ---------- Ctrl/Cmd+A：全选当前表全部行与列（不选中网页文字） ---------- */
   function selectAllRows(t, pane, ds){
+    clearCells(t);
     t._colSel = null; t._colSels = new Set();
     var sm = selSet(t), dm = delSet(t);
     var rows = (t._rows || ds.data).slice();
