@@ -1044,6 +1044,41 @@ body.pop-mode.pop-conn #connTabs{display:none!important}
 .theme-menu .theme-tx em{font-style:normal;font-size:10.5px;color:var(--fg-dim);white-space:normal;line-height:1.35}
 .theme-menu .to-chk{font:600 10.5px var(--font-mono);color:var(--accent);white-space:nowrap;flex:none}
 .theme-menu .theme-ft{padding:6px 8px 3px;border-top:1px dashed var(--border-soft);margin-top:4px;font-size:10.5px;color:var(--fg-dim)}
+
+/* ===== 表/集合数据编辑（解锁编辑 / 待提交 UI / 行右键菜单） ===== */
+.btn.lockbtn{gap:5px;border-color:var(--border)}
+.btn.lockbtn .ic{color:var(--warn)}
+.btn.lockbtn.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.btn.lockbtn.on .ic{color:var(--accent)}
+.btn.locked-disabled{opacity:.45;cursor:not-allowed}
+table.grid.editable-grid th.selcol,table.grid.editable-grid td.selcol{width:1%;padding:0 4px;text-align:center}
+table.grid.editable-grid td.cell.editable{cursor:cell}
+table.grid.editable-grid td.cell.cell-sel{box-shadow:inset 0 0 0 1.5px var(--accent)}
+table.grid.editable-grid tr.row-sel td{background:color-mix(in srgb,var(--accent) 10%,transparent)}
+table.grid.editable-grid tr.row-edited td{background:rgba(126,145,255,.10)}
+table.grid.editable-grid tr.row-edited td.rowno{border-left:3px solid var(--accent)}
+table.grid.editable-grid td.cell-dirty{background:color-mix(in srgb,var(--accent) 20%,transparent)!important;font-weight:600}
+table.grid.editable-grid tr.row-del td{background:rgba(248,113,113,.12)!important;color:var(--fg-dim);text-decoration:line-through}
+table.grid.editable-grid tr.row-del td.selcol{text-decoration:none}
+table.grid.editable-grid input.cell-editor{width:100%;height:24px;border:1px solid var(--accent);border-radius:4px;background:var(--card);color:var(--fg);padding:0 4px;font:12px var(--font-mono);outline:0}
+table.grid tr.pending.err td{box-shadow:inset 0 0 0 1px var(--danger)}
+.row-menu{position:fixed;z-index:160;min-width:262px;max-width:300px;background:var(--card);border:1px solid var(--border);border-radius:10px;box-shadow:0 12px 36px rgba(0,0,0,.28);padding:5px;font-size:12px}
+.row-menu .rm-hd{padding:4px 7px 6px;font:600 10.5px var(--font-mono);color:var(--fg-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:280px}
+.row-menu .rm-item{display:flex;align-items:center;gap:7px;width:100%;height:28px;padding:0 7px;border:0;background:transparent;border-radius:6px;color:var(--fg);text-align:left;cursor:pointer;white-space:nowrap}
+.row-menu .rm-item:hover{background:var(--muted)}
+.row-menu .rm-item .ic{width:13px;height:13px;color:var(--fg-dim);flex:none}
+.row-menu .rm-item .rm-tip{margin-left:auto;font:500 10px var(--font-mono);color:var(--accent);padding-left:8px}
+.row-menu .rm-item.rm-strong{font-weight:600}
+.row-menu .rm-item.rm-del{color:var(--danger)}
+.row-menu .rm-item.rm-del .ic{color:var(--danger)}
+.row-menu .rm-item.dis{opacity:.45;cursor:not-allowed}
+.row-menu .rm-sep{height:1px;background:var(--border-soft);margin:4px 3px}
+.row-menu .rm-lbl{padding:4px 7px 3px;font-size:10.5px;color:var(--fg-dim)}
+.row-menu .rm-delims{display:flex;flex-wrap:wrap;gap:4px;padding:0 6px 4px}
+.row-menu .rm-chip{font:11px var(--font-mono);padding:2px 7px;border:1px solid var(--border);border-radius:99px;background:var(--card);color:var(--fg-muted);cursor:pointer}
+.row-menu .rm-chip.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft);font-weight:600}
+
+table.grid.editable-grid td.cell.cell-allsel{background:color-mix(in srgb,var(--accent) 9%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 40%,transparent)}
 </style>
 </head>
 <body>
@@ -1670,9 +1705,10 @@ function newQueryTab(sql=""){
   state.activeTab=id; renderTabs(); renderPanes();
   const ta=$("#sqlInput"); if(ta) ta.focus();
 }
-function openTableTab(name){
+function openTableTab(name, opts){
   let t=state.tabs.find(x=>x.type==="table"&&x.name===name);
   if(!t){ t={id:"tbl-"+name,type:"table",name,title:name,closable:true}; state.tabs.push(t); }
+  if(opts && opts.edit) t._editUnlocked = true;
   state.activeTab=t.id; renderTabs(); renderPanes(); renderTree($("#treeFilter").value);
 }
 function openDesignTab(name){
@@ -3679,7 +3715,9 @@ function objectMenuItems(node, conn){
   const c = capsOf(conn), tb = node.name, items = [];
   const dbref = conn && conn.children && conn.children[0] ? conn.children[0].name : "devdb";
   if(node.type === "table"){
-    items.push(act("打开表（前 1000 行）", "i-tb", ()=>openTableTab(tb)));
+    const _noun = (conn && conn.db === "mongo") ? "集合" : "表";
+    items.push(act("打开" + _noun + "（前 1000 行）", "i-tb", ()=>openTableTab(tb)));
+    if(!(conn && conn.db === "redis")) items.push(act("编辑" + _noun + "（解锁编辑）", "i-edit", ()=>openTableTab(tb, {edit:true})));
     items.push(act("在查询页打开", "i-play", ()=>newQueryTab("SELECT * FROM `"+dbref+"`.`"+tb+"`\nLIMIT 0, 1000;")));
     items.push(act("设计表…", "i-edit", ()=>openDesignTab(tb)));
     items.push(act("查看 DDL", "i-copy", ()=>toast("SHOW CREATE TABLE `"+tb+"`")));
@@ -7176,6 +7214,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     if(/^复制表名/.test(txt)) return null;
     if(/复制表（结构|复制集合（结构/.test(txt)) return "ddl:create";
     if(/新建查询|SQL 命令窗口|Redis 命令窗口|MongoDB 命令窗口/.test(txt)) return "query.execute";
+    if(/^编辑表|^编辑集合/.test(txt)) return "data.edit";
     if(/运行 SQL 文件|导入/.test(txt)) return "import";
     if(/导出/.test(txt)) return "export";
     if(/备份/.test(txt)) return "backup";
@@ -7506,6 +7545,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var btn = e.target.closest && e.target.closest("button");
     if(!btn || btn.disabled) return;
     if(btn.closest("#confirmModal")) return;
+    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu")) return;
     if(btn.dataset.confirmed === "1"){ delete btn.dataset.confirmed; return; }
     var label = (btn.textContent || "").replace(/无权限/g, "").replace(/\s+/g, " ").trim();
     if(!label || !SENS.test(label)) return;
@@ -10483,6 +10523,539 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     try{ if(mq.addEventListener) mq.addEventListener("change", onCh); else if(mq.addListener) mq.addListener(onCh); }catch(e){}
   }
   apply();
+})();
+</script>
+
+<script>
+/* ===== 表 / 集合数据网格：解锁编辑、单元格编辑、行右键复制/删除/INSERT/UPDATE、粘贴新增、提交/回滚（前端处理） ===== */
+(function(){
+  function editsMap(t){ return t._edits || (t._edits = new Map()); }
+  function delSet(t){ return t._delSet || (t._delSet = new Set()); }
+  function selSet(t){ return t._selSet || (t._selSet = new Set()); }
+  function activeTab(){
+    try{ return state.tabs.find(function(x){ return x.id === state.activeTab; }); }catch(e){ return null; }
+  }
+  function isTableTab(t){ return !!(t && t.type === "table"); }
+  function dsOf(t){ return (TABLES[t.name] || TABLES.users); }
+  function autoIncIdx(ds){
+    return (ds.columns || []).findIndex(function(c){ return c.pk && /INT|SERIAL|NUMBER/i.test(String(c.type || "")); });
+  }
+  function delimChar(t){
+    var k = t._copyDelim || localStorage.getItem("uvcat.copyDelim") || "tab";
+    return ({ tab:"\t", comma:",", pipe:"|", semi:";" })[k] || "\t";
+  }
+  function delimLabel(t){
+    var k = t._copyDelim || localStorage.getItem("uvcat.copyDelim") || "tab";
+    return ({ tab:"Tab", comma:"逗号 ,", pipe:"竖线 |", semi:"分号 ;" })[k] || "Tab";
+  }
+  function doCopy(txt, msg){
+    var done = function(){ if(window.toast) toast(msg || "已复制"); };
+    try{
+      if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done, function(){ fallback(txt, done); });
+      else fallback(txt, done);
+    }catch(e){ fallback(txt, done); }
+    function fallback(t2, cb){
+      var ta = document.createElement("textarea"); ta.value = t2; ta.style.position = "fixed"; ta.style.left = "-9999px";
+      document.body.appendChild(ta); ta.select();
+      try{ document.execCommand("copy"); cb(); }catch(_e){ if(window.toast) toast("复制失败", "i-x"); }
+      ta.remove();
+    }
+  }
+  function cellInner(c, v){
+    if(v === null || v === undefined) return { cls:"nul", html:"NULL" };
+    if(typeof v === "number") return { cls:"num", html: Number.isInteger(v) ? String(v) : v.toFixed(2) };
+    if(c.name === "status"){ var cl = (v === "active" || v === "paid") ? "g" : (v === "pending" ? "y" : "n"); return { cls:"", html:'<span class="badge ' + cl + '">' + esc(v) + '</span>' }; }
+    return { cls:"", html:esc(String(v)) };
+  }
+  function pendingSummary(t){
+    var parts = [];
+    var np = (t.pending || []).length, ne = editsMap(t).size, nd = delSet(t).size;
+    if(np) parts.push("新增 " + np);
+    if(ne) parts.push("修改 " + ne);
+    if(nd) parts.push("删除 " + nd);
+    return { np:np, ne:ne, nd:nd, total: np + ne + nd, text: parts.join(" · ") };
+  }
+  function updateToolbar(t, pane, ds){
+    var s = pendingSummary(t);
+    var btn = pane.querySelector("#tbEditLock");
+    if(btn){
+      btn.classList.toggle("on", !!t._editUnlocked);
+      btn.innerHTML = ico(t._editUnlocked ? "i-edit" : "i-lock") + '<span>' + (t._editUnlocked ? "编辑已解锁" : "编辑已锁定") + '</span>';
+      btn.title = t._editUnlocked ? "点击锁定编辑（禁止修改 / 新增 / 删除）" : "点击解锁编辑（单元格双击修改、新增/删除行、粘贴）";
+    }
+    var add = pane.querySelector("#tbAdd"), del = pane.querySelector("#tbDel");
+    [add, del].forEach(function(b){
+      if(!b) return;
+      b.classList.toggle("locked-disabled", !t._editUnlocked);
+      b.title = t._editUnlocked ? "" : "编辑已锁定：请先点击工具栏「编辑已锁定」解锁";
+    });
+    var c = pane.querySelector("#tbCommit"), r = pane.querySelector("#tbRollback");
+    if(c){ c.style.display = s.total ? "" : "none"; c.innerHTML = ico("i-check") + '提交更改' + (s.total ? '（' + s.text + '）' : ''); }
+    if(r){ r.style.display = s.total ? "" : "none"; r.innerHTML = ico("i-x") + '回滚'; }
+    var badge = pane.querySelector("#tbPending");
+    if(badge){ badge.style.display = s.total ? "inline-flex" : "none"; badge.textContent = s.total ? ("未提交：" + s.text) : ""; }
+    var cnt = pane.querySelector("#tbCount");
+    if(cnt){ var base = ((t._rows || ds.data).length) + s.np; cnt.textContent = "共 " + base + " 行" + (s.total ? "（含待提交）" : ""); }
+  }
+  function ensureToolbar(t, pane){
+    var tb = pane.querySelector(".toolbar"); if(!tb) return;
+    if(!tb.querySelector("#tbEditLock")){
+      var lock = document.createElement("button"); lock.id = "tbEditLock"; lock.className = "btn lockbtn"; lock.type = "button";
+      tb.insertBefore(lock, tb.firstChild);
+      var commit = document.createElement("button"); commit.id = "tbCommit"; commit.className = "btn run"; commit.type = "button"; commit.style.display = "none";
+      var roll = document.createElement("button"); roll.id = "tbRollback"; roll.className = "btn ghost"; roll.type = "button"; roll.style.display = "none";
+      tb.insertBefore(commit, tb.querySelector("#tbRef"));
+      tb.insertBefore(roll, tb.querySelector("#tbRef"));
+    }
+    var lockBtn = tb.querySelector("#tbEditLock");
+    if(!lockBtn.__bound){
+      lockBtn.__bound = true;
+      lockBtn.addEventListener("click", function(e){
+        e.preventDefault(); e.stopPropagation();
+        if(!t._editUnlocked){
+          try{ if(window.UVPerm && !UVPerm.can("data.edit")){ toast("无权限：需要 数据编辑（data.edit）", "i-x"); return; } }catch(_e){}
+          t._editUnlocked = true; toast("已解锁编辑：可双击单元格修改、新增/删除行、粘贴新增");
+        } else {
+          t._editUnlocked = false; toast("已锁定编辑：禁止修改、新增行和删除行");
+        }
+        var p = pane, d = dsOf(t); renderEnhanced(t, p, d);
+      });
+    }
+    var cb = tb.querySelector("#tbCommit");
+    if(cb && !cb.__bound){ cb.__bound = true; cb.addEventListener("click", function(e){ e.preventDefault(); e.stopPropagation(); commitAll(t, pane, dsOf(t)); }); }
+    var rb = tb.querySelector("#tbRollback");
+    if(rb && !rb.__bound){ rb.__bound = true; rb.addEventListener("click", function(e){ e.preventDefault(); e.stopPropagation(); rollbackAll(t, pane, dsOf(t)); }); }
+  }
+
+  function renderEnhanced(t, pane, ds){
+    var gh = pane.querySelector("#tbGrid"); if(!gh) return;
+    var rows = (t._rows || ds.data).slice();
+    var cols = ds.columns;
+    var em = editsMap(t), dm = delSet(t), sm = selSet(t);
+    var ai = autoIncIdx(ds);
+    var locked = !t._editUnlocked;
+    var st = gh.scrollTop, sl = gh.scrollLeft;
+    var h = '<table class="grid editable-grid" data-grid="tbl" data-enhanced="1"><thead><tr>' +
+      '<th class="selcol"><input type="checkbox" id="tbSelAll" title="全选当前页" aria-label="全选当前页"></th>' +
+      '<th style="width:1%" class="rowno">#</th>' +
+      cols.map(function(c){ return '<th class="' + (c.pk ? "pl" : "") + '">' + esc(c.name) + '<span class="tname">' + esc(c.type) + '</span></th>'; }).join("") +
+      '</tr></thead><tbody>';
+    (t.pending || []).forEach(function(p, pi){
+      h += '<tr class="pending ' + (p.err ? "err" : "") + '" data-pi="' + pi + '"><td class="selcol"></td><td class="rowno">+</td>' +
+        cols.map(function(c, j){
+          var v = p.values[j] === undefined ? "" : p.values[j];
+          var ph = (j === ai) ? "自增" : c.name;
+          return '<td class="pendcell"><input class="cell-inp" data-ci="' + j + '" value="' + esc(v) + '" placeholder="' + esc(ph) + '"' + (locked ? " disabled" : "") + ' aria-label="' + esc(c.name) + '"></td>';
+        }).join("") +
+        '<td class="rowact"><span class="badge y" style="font-size:10px;padding:0 5px;margin-right:4px">待提交</span><button class="icon-btn act-del" title="移除未提交行" aria-label="移除未提交行">' + ico("i-x") + '</button></td></tr>';
+    });
+    rows.forEach(function(r, i){
+      var edited = em.has(r), deleted = dm.has(r), selected = sm.has(r);
+      h += '<tr data-i="' + i + '" class="' + (selected ? "row-sel " : "") + (edited ? "row-edited " : "") + (deleted ? "row-del" : "") + '">' +
+        '<td class="selcol"><input type="checkbox" class="row-chk" aria-label="选择行"' + (selected ? " checked" : "") + (deleted ? " disabled" : "") + '></td>' +
+        '<td class="rowno">' + (i + 1) + '</td>' +
+        cols.map(function(c, j){
+          var v = r[j];
+          var dirty = edited && String(em.get(r)[j]) !== String(v);
+          var ci = cellInner(c, v);
+          return '<td class="cell ' + ci.cls + ' ' + (locked ? "" : "editable ") + (dirty ? "cell-dirty " : "") + '" data-j="' + j + '">' + ci.html + '</td>';
+        }).join("") + '</tr>';
+    });
+    h += '</tbody></table>';
+    gh.innerHTML = h;
+    gh.scrollTop = st; gh.scrollLeft = sl;
+    var allChk = gh.querySelector("#tbSelAll");
+    if(allChk){
+      allChk.checked = rows.length > 0 && rows.every(function(r){ return sm.has(r); });
+      allChk.addEventListener("change", function(){
+        rows.forEach(function(r){ if(!dm.has(r)){ if(allChk.checked) sm.add(r); else sm.delete(r); } });
+        renderEnhanced(t, pane, ds);
+      });
+    }
+    gh.querySelectorAll("tr.pending .cell-inp").forEach(function(inp){
+      inp.addEventListener("input", function(){ var p = (t.pending || [])[+inp.closest("tr").dataset.pi]; if(p) p.values[+inp.dataset.ci] = inp.value; });
+      inp.addEventListener("keydown", function(e){ if(e.key === "Escape"){ e.preventDefault(); var i = +inp.closest("tr").dataset.pi; (t.pending || []).splice(i, 1); renderEnhanced(t, pane, ds); } });
+    });
+    gh.querySelectorAll("tr.pending .act-del").forEach(function(b){
+      b.addEventListener("click", function(e){ e.stopPropagation(); var i = +b.closest("tr").dataset.pi; (t.pending || []).splice(i, 1); renderEnhanced(t, pane, ds); });
+    });
+    gh.querySelectorAll("tr.pending").forEach(function(tr){
+      tr.addEventListener("contextmenu", function(e){
+        e.preventDefault(); e.stopPropagation();
+        var pi = +tr.dataset.pi;
+        closeRowMenu();
+        var m = document.createElement("div"); m.className = "row-menu"; m.id = "rowMenu";
+        m.innerHTML = '<div class="rm-hd">未提交新增行</div><button data-a="rm-pend" class="rm-item rm-del">' + ico("i-x") + '移除未提交行</button>';
+        document.body.appendChild(m);
+        m.style.left = Math.min(e.clientX, innerWidth - 230) + "px";
+        m.style.top = Math.min(e.clientY, innerHeight - 80) + "px";
+        m.querySelector("[data-a=rm-pend]").onclick = function(){ closeRowMenu(); (t.pending || []).splice(pi, 1); renderEnhanced(t, pane, ds); };
+      });
+    });
+    gh.querySelectorAll("tr[data-i]").forEach(function(tr){
+      var r = rows[+tr.dataset.i];
+      tr.querySelector(".row-chk").addEventListener("click", function(e){ e.stopPropagation(); });
+      tr.querySelector(".row-chk").addEventListener("change", function(e){
+        var cb = e.target;
+        if(cb.checked) sm.add(r); else sm.delete(r);
+        tr.classList.toggle("row-sel", cb.checked);
+        var hdr = gh.querySelector("#tbSelAll"); if(hdr) hdr.checked = rows.length > 0 && rows.every(function(x){ return sm.has(x); });
+        updateToolbar(t, pane, ds);
+      });
+      tr.addEventListener("click", function(e){
+        if(e.target.closest(".row-chk")) return;
+        gh.querySelectorAll(".cell.cell-sel").forEach(function(x){ x.classList.remove("cell-sel"); });
+        var td = e.target.closest("td.cell"); if(td) td.classList.add("cell-sel");
+        var fv = pane.querySelector("#formulaVal");
+        if(fv) fv.textContent = cols.map(function(c, j){ return c.name + "=" + JSON.stringify(r[j]); }).join("  ");
+      });
+      tr.addEventListener("dblclick", function(e){
+        var td = e.target.closest("td.cell"); if(!td) return;
+        e.preventDefault(); e.stopPropagation();
+        if(!t._editUnlocked){ toast("编辑已锁定：请点击工具栏「编辑已锁定」图标解锁后再编辑", "i-x"); return; }
+        if(dm.has(r)){ toast("该行已标记删除，请回滚后再编辑", "i-x"); return; }
+        startEditCell(t, pane, ds, td, r, +td.dataset.j);
+      });
+      tr.addEventListener("contextmenu", function(e){
+        e.preventDefault(); e.stopPropagation();
+        openRowMenu(t, pane, ds, e.clientX, e.clientY, r, -1);
+      });
+    });
+    updateToolbar(t, pane, ds);
+  }
+
+  function startEditCell(t, pane, ds, td, row, j){
+    if(td.querySelector("input.cell-editor")) return;
+    var c = ds.columns[j];
+    var oldVal = row[j] === undefined ? "" : row[j];
+    var origHtml = td.innerHTML;
+    var inp = document.createElement("input");
+    inp.className = "cell-editor"; inp.value = oldVal; inp.setAttribute("aria-label", "编辑 " + c.name);
+    td.innerHTML = ""; td.appendChild(inp);
+    inp.focus(); try{ inp.select(); }catch(e){}
+    var done = false;
+    function finish(save){
+      if(done) return; done = true;
+      if(!save){ td.innerHTML = origHtml; return; }
+      var nv = inp.value;
+      if(isNumCol(c) && nv !== "" && !isNaN(Number(nv))) nv = Number(nv);
+      if(String(nv) === String(oldVal)){ td.innerHTML = origHtml; return; }
+      var em = editsMap(t);
+      if(!em.has(row)) em.set(row, Array.prototype.slice.call(row));
+      row[j] = nv;
+      renderEnhanced(t, pane, ds);
+      toast("已修改单元格（未提交）：" + c.name + " → " + nv);
+    }
+    inp.addEventListener("keydown", function(e){
+      e.stopPropagation();
+      if(e.key === "Enter"){ e.preventDefault(); finish(true); }
+      else if(e.key === "Escape"){ e.preventDefault(); finish(false); }
+    });
+    inp.addEventListener("blur", function(){ finish(true); });
+  }
+
+  function commitAll(t, pane, ds){
+    var em = editsMap(t), dm = delSet(t), pend = (t.pending || []).slice();
+    var cols = ds.columns, ai = autoIncIdx(ds);
+    var maxId = 0, seen = {};
+    ds.data.forEach(function(r){
+      if(dm.has(r)) return;
+      seen[String(r[0])] = 1;
+      var n = Number(r[ai >= 0 ? ai : 0]); if(!isNaN(n) && n > maxId) maxId = n;
+    });
+    var nextId = maxId, rowsToAdd = [], errMsg = "";
+    pend.forEach(function(p){
+      p.err = false; p.errMsg = "";
+      var vals = (p.values || []).slice();
+      if(ai >= 0){
+        var av = String(vals[ai] === undefined ? "" : vals[ai]).trim();
+        if(!av){ nextId++; vals[ai] = nextId; }
+        else if(seen[String(vals[ai])]){ p.err = true; p.errMsg = "Duplicate entry '" + vals[ai] + "' for key 'PRIMARY'"; }
+      } else if(!String(vals[0] === undefined ? "" : vals[0]).trim()){
+        p.err = true; p.errMsg = "列 " + cols[0].name + " 不能为空";
+      }
+      cols.forEach(function(c, j){
+        if(j === ai || p.err) return;
+        if(/^(name|email)$/i.test(c.name) && !String(vals[j] === undefined ? "" : vals[j]).trim()){ p.err = true; p.errMsg = "列 " + c.name + " 不能为空"; }
+      });
+      if(!p.err){
+        var pk = String(vals[0] === undefined ? "" : vals[0]);
+        if(seen[pk]){ p.err = true; p.errMsg = "Duplicate entry '" + pk + "' for key 'PRIMARY'"; }
+      }
+      if(p.err){ if(!errMsg) errMsg = p.errMsg; return; }
+      seen[String(vals[0])] = 1;
+      var row = cols.map(function(c, j){
+        var v = vals[j] === undefined ? "" : vals[j];
+        return (isNumCol(c) && /^-?\d+(\.\d+)?$/.test(String(v).trim())) ? Number(v) : String(v);
+      });
+      rowsToAdd.push(row);
+    });
+    if(errMsg){ renderEnhanced(t, pane, ds); toast("提交失败：" + errMsg, "i-x"); return; }
+    var nEdit = em.size, nDel = dm.size, nAdd = rowsToAdd.length;
+    if(nDel){ ds.data = ds.data.filter(function(r){ return !dm.has(r); }); }
+    if(nAdd){ ds.data = rowsToAdd.concat(ds.data); }
+    t._edits = new Map(); t._delSet = new Set(); t._selSet = new Set(); t.pending = [];
+    t._rows = ds.data.slice();
+    try{ var _rf = pane.querySelector('#tbRef'); if(_rf) _rf.click(); }catch(e){}
+    renderEnhanced(t, pane, ds);
+    toast("提交成功：新增 " + nAdd + " 行 · 修改 " + nEdit + " 行 · 删除 " + nDel + " 行（前端处理）");
+  }
+  function rollbackAll(t, pane, ds){
+    var em = editsMap(t), dm = delSet(t), np = (t.pending || []).length;
+    em.forEach(function(orig, row){
+      row.length = 0; for(var j = 0; j < orig.length; j++) row[j] = orig[j];
+    });
+    var ne = em.size, nd = dm.size;
+    t._edits = new Map(); t._delSet = new Set(); t._selSet = new Set(); t.pending = [];
+    t._rows = ds.data.slice();
+    try{ var _rf2 = pane.querySelector('#tbRef'); if(_rf2) _rf2.click(); }catch(e){}
+    renderEnhanced(t, pane, ds);
+    toast("已回滚：移除 " + np + " 行新增，还原 " + ne + " 行修改 / " + nd + " 行删除");
+  }
+  function addPendingRow(t, pane, ds){
+    if(!t._editUnlocked){ toast("编辑已锁定：请先点击工具栏「编辑已锁定」解锁编辑", "i-x"); return; }
+    t.pending = t.pending || [];
+    t.pending.push({ values: new Array(ds.columns.length).fill(""), err:false });
+    renderEnhanced(t, pane, ds);
+    var inp = pane.querySelector("#tbGrid tr.pending:last-of-type .cell-inp");
+    if(inp) inp.focus();
+    toast("已新增未提交行：填写后点击「提交更改」生效");
+  }
+  function deleteSelected(t, pane, ds, row){
+    if(!t._editUnlocked){ toast("编辑已锁定：不允许删除行，请先解锁编辑", "i-x"); return; }
+    var sm = selSet(t), dm = delSet(t), rows = (t._rows || ds.data);
+    var targets = [];
+    if(row){ targets = sm.has(row) ? rows.filter(function(r){ return sm.has(r); }) : [row]; }
+    else { targets = rows.filter(function(r){ return sm.has(r); }); }
+    targets = targets.filter(function(r){ return !dm.has(r); });
+    if(!targets.length){ toast("请先勾选要删除的行（或右键行选择删除）", "i-x"); return; }
+    targets.forEach(function(r){ dm.add(r); });
+    renderEnhanced(t, pane, ds);
+    toast("已标记删除 " + targets.length + " 行（待提交，点击「提交更改」生效）");
+  }
+
+  /* ---------- 剪贴板格式/复制 ---------- */
+  function targetRows(t, rows, row){
+    var sm = selSet(t), dm = delSet(t);
+    var out = [];
+    if(row){ out = sm.has(row) ? rows.filter(function(r){ return sm.has(r) && !dm.has(r); }) : [row]; }
+    else out = rows.filter(function(r){ return sm.has(r) && !dm.has(r); });
+    if(!out.length && row) out = [row];
+    return out;
+  }
+  function rowsText(t, ds, rows, mode, withHeader){
+    var d = delimChar(t), cols = ds.columns;
+    function clean(v){ return String(v == null ? "" : v).replace(/\t/g, " ").replace(/\r?\n/g, " "); }
+    if(mode === "header") return cols.map(function(c){ return c.name; }).join(d);
+    if(mode === "data"){
+      var lines = [];
+      if(withHeader) lines.push(cols.map(function(c){ return c.name; }).join(d));
+      rows.forEach(function(r){ lines.push(cols.map(function(c, j){ return clean(r[j]); }).join(d)); });
+      return lines.join("\n");
+    }
+    var schema = ds.schema || "devdb", tb = t.name;
+    var pkIdx = cols.findIndex(function(c){ return c.pk; }); if(pkIdx < 0) pkIdx = 0;
+    if(mode === "insert"){
+      return rows.map(function(r){
+        return "INSERT INTO `" + schema + "`.`" + tb + "` (" + cols.map(function(c){ return "`" + c.name + "`"; }).join(", ") + ") VALUES (" + cols.map(function(c, j){ return quoteSqlVal(r[j], c); }).join(", ") + ");";
+      }).join("\n");
+    }
+    if(mode === "update"){
+      return rows.map(function(r){
+        var sets = cols.map(function(c, j){ return j === pkIdx ? null : "`" + c.name + "` = " + quoteSqlVal(r[j], c); }).filter(Boolean).join(", ");
+        return "UPDATE `" + schema + "`.`" + tb + "` SET " + sets + " WHERE `" + cols[pkIdx].name + "` = " + quoteSqlVal(r[pkIdx], cols[pkIdx]) + ";";
+      }).join("\n");
+    }
+    return "";
+  }
+  function doCopyAction(t, pane, ds, rows, row, mode, withHeader){
+    var targets = targetRows(t, rows, row);
+    if(!targets.length){ toast("没有可复制的行", "i-x"); return; }
+    var txt = rowsText(t, ds, targets, mode, withHeader !== false);
+    var labels = { data:(withHeader === false ? "数据（不带标题）" : "数据 + 标题"), header:"标题", insert:"INSERT 语句", update:"UPDATE 语句" };
+    doCopy(txt, "已复制 " + targets.length + " 行（" + (labels[mode] || mode) + " · 分隔符 " + delimLabel(t) + "）");
+  }
+  function openInNewQuery(t, pane, ds, rows, row, mode){
+    var targets = targetRows(t, rows, row);
+    if(!targets.length){ toast("没有可复制的行", "i-x"); return; }
+    var txt = rowsText(t, ds, targets, mode, true);
+    if(typeof window.newQueryTab === "function"){ window.newQueryTab(txt); toast("已复制 " + targets.length + " 行 " + mode.toUpperCase() + " 到新建查询窗口"); }
+    else doCopy(txt, "已复制 " + mode.toUpperCase());
+  }
+
+  /* ---------- 行右键菜单 ---------- */
+  var RM = null;
+  function closeRowMenu(){ if(RM){ RM.remove(); RM = null; } }
+  function openRowMenu(t, pane, ds, x, y, row, pi){
+    closeRowMenu();
+    var rows = (t._rows || ds.data);
+    var sm = selSet(t);
+    var nSel = row && sm.has(row) ? rows.filter(function(r){ return sm.has(r); }).length : 1;
+    var locked = !t._editUnlocked;
+    var curKey = t._copyDelim || localStorage.getItem("uvcat.copyDelim") || "tab";
+    var m = document.createElement("div");
+    m.className = "row-menu"; m.id = "rowMenu";
+    m.innerHTML =
+      '<div class="rm-hd">' + (nSel > 1 ? ("已选 " + nSel + " 行 · 批量操作") : ("行 #" + (rows.indexOf(row) + 1) + " · " + esc(t.name))) + '</div>' +
+      '<button class="rm-item rm-strong" data-a="copy-default">' + ico("i-copy") + '<span>复制行（数据 + 标题）</span><span class="rm-tip">默认 · ' + esc(delimLabel(t)) + '</span></button>' +
+      '<button class="rm-item" data-a="copy-data">' + ico("i-copy") + '<span>复制数据（不带标题）</span></button>' +
+      '<button class="rm-item" data-a="copy-header">' + ico("i-copy") + '<span>复制标题</span></button>' +
+      '<div class="rm-sep"></div>' +
+      '<button class="rm-item" data-a="copy-insert">' + ico("i-edit") + '<span>复制为 INSERT 语句</span></button>' +
+      '<button class="rm-item" data-a="copy-update">' + ico("i-edit") + '<span>复制为 UPDATE 语句</span></button>' +
+      '<button class="rm-item" data-a="new-insert">' + ico("i-play") + '<span>复制 INSERT 到新建查询窗口</span></button>' +
+      '<button class="rm-item" data-a="new-update">' + ico("i-play") + '<span>复制 UPDATE 到新建查询窗口</span></button>' +
+      '<div class="rm-sep"></div>' +
+      '<div class="rm-lbl">复制分隔符 <span class="muted">（当前 ' + esc(delimLabel(t)) + '）</span></div>' +
+      '<div class="rm-delims">' + [["tab","Tab"],["comma","逗号 ,"],["pipe","竖线 |"],["semi","分号 ;"]].map(function(d){
+        return '<button class="rm-chip' + (curKey === d[0] ? " on" : "") + '" data-delim="' + d[0] + '">' + d[1] + '</button>';
+      }).join("") + '</div>' +
+      '<div class="rm-sep"></div>' +
+      '<button class="rm-item rm-del' + (locked ? " dis" : "") + '" data-a="delete-row">' + ico("i-tr") + '<span>删除行' + (locked ? '（需先解锁编辑）' : '（待提交）') + '</span></button>';
+    document.body.appendChild(m); RM = m;
+    var mw = 272, mh = m.offsetHeight || 360;
+    m.style.left = Math.max(6, Math.min(x, innerWidth - mw - 8)) + "px";
+    m.style.top = Math.max(6, Math.min(y, innerHeight - mh - 8)) + "px";
+    m.addEventListener("click", function(e){
+      var chip = e.target.closest("[data-delim]");
+      if(chip){
+        t._copyDelim = chip.dataset.delim; try{ localStorage.setItem("uvcat.copyDelim", t._copyDelim); }catch(_e){}
+        m.querySelectorAll(".rm-chip").forEach(function(c){ c.classList.toggle("on", c.dataset.delim === t._copyDelim); });
+        toast("复制分隔符已切换为：" + delimLabel(t));
+        return;
+      }
+      var b = e.target.closest("[data-a]"); if(!b) return;
+      var a = b.dataset.a;
+      if(a === "copy-default") doCopyAction(t, pane, ds, rows, row, "data", true);
+      else if(a === "copy-data") doCopyAction(t, pane, ds, rows, row, "data", false);
+      else if(a === "copy-header") doCopyAction(t, pane, ds, rows, row, "header", false);
+      else if(a === "copy-insert") doCopyAction(t, pane, ds, rows, row, "insert", false);
+      else if(a === "copy-update") doCopyAction(t, pane, ds, rows, row, "update", false);
+      else if(a === "new-insert") openInNewQuery(t, pane, ds, rows, row, "insert");
+      else if(a === "new-update") openInNewQuery(t, pane, ds, rows, row, "update");
+      else if(a === "delete-row") deleteSelected(t, pane, ds, row);
+      closeRowMenu();
+    });
+  }
+  document.addEventListener("click", function(e){ if(RM && !e.target.closest("#rowMenu")) closeRowMenu(); }, true);
+  document.addEventListener("keydown", function(e){ if(e.key === "Escape") closeRowMenu(); });
+
+  /* ---------- 粘贴新增行 ---------- */
+  function parseClipboard(t, ds, text){
+    var lines = String(text || "").replace(/\r/g, "").split("\n").filter(function(l){ return l.length > 0; });
+    if(!lines.length) return [];
+    var delim = "\t";
+    if(text.indexOf("\t") >= 0) delim = "\t";
+    else if(text.indexOf(",") >= 0) delim = ",";
+    else if(text.indexOf(";") >= 0) delim = ";";
+    else if(text.indexOf("|") >= 0) delim = "|";
+    var raw = lines.map(function(l){ return l.split(delim).map(function(s){ s = s.trim(); if(/^".*"$/.test(s)) s = s.slice(1, -1).replace(/""/g, '"'); return s; }); });
+    var cols = ds.columns;
+    var nameToIdx = {}; cols.forEach(function(c, i){ nameToIdx[c.name.toLowerCase()] = i; });
+    var head = raw[0].map(function(s){ return s.toLowerCase(); });
+    var matched = head.filter(function(h){ return nameToIdx[h] !== undefined; }).length;
+    var hasHeader = matched >= Math.max(1, Math.ceil(head.length / 2));
+    var start = hasHeader ? 1 : 0;
+    var ai = autoIncIdx(ds);
+    var out = [];
+    for(var r = start; r < raw.length; r++){
+      var values = new Array(cols.length).fill("");
+      if(hasHeader){ raw[r].forEach(function(v, ci){ var col = nameToIdx[head[ci]]; if(col !== undefined) values[col] = v; }); }
+      else raw[r].forEach(function(v, ci){ if(ci < values.length) values[ci] = v; });
+      if(ai >= 0) values[ai] = ""; // 自增列留空，提交时按自增填
+      out.push(values);
+    }
+    return out;
+  }
+  function addPastedRows(t, pane, ds, text){
+    if(!t._editUnlocked){ toast("编辑已锁定：请先解锁编辑后再粘贴新增行", "i-x"); return 0; }
+    var parsed = parseClipboard(t, ds, text);
+    if(!parsed.length){ toast("剪贴板为空或格式无法识别", "i-x"); return 0; }
+    t.pending = t.pending || [];
+    parsed.forEach(function(vals){ t.pending.push({ values: vals, err:false }); });
+    renderEnhanced(t, pane, ds);
+    var ai = autoIncIdx(ds);
+    toast("已粘贴 " + parsed.length + " 行到新增行（待提交" + (ai >= 0 ? "，自增列将自动填入" : "") + "）");
+    return parsed.length;
+  }
+  document.addEventListener("paste", function(e){
+    var t = activeTab(); if(!isTableTab(t)) return;
+    var pane = document.querySelector("#panes .pane.active"); if(!pane || !pane.querySelector("#tbGrid table.editable-grid")) return;
+    var ae = document.activeElement;
+    if(ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable)) return;
+    var text = "";
+    try{ text = (e.clipboardData || window.clipboardData).getData("text/plain") || ""; }catch(_e){}
+    if(!text.trim()) return;
+    e.preventDefault();
+    addPastedRows(t, pane, dsOf(t), text);
+  }, true);
+  window.__uvTablePaste = function(text){
+    var t = activeTab(); if(!isTableTab(t)) return 0;
+    var pane = document.querySelector("#panes .pane.active"); if(!pane) return 0;
+    return addPastedRows(t, pane, dsOf(t), text);
+  };
+  window.__uvTableState = function(){
+    var t = activeTab(); if(!isTableTab(t)) return null;
+    return { editUnlocked: !!t._editUnlocked, pending:(t.pending || []).length, edits: editsMap(t).size, deleted: delSet(t).size, rows: ((t._rows || dsOf(t).data).length) };
+  };
+
+  /* ---------- Ctrl/Cmd+A：全选当前表全部行与列（不选中网页文字） ---------- */
+  function selectAllRows(t, pane, ds){
+    var sm = selSet(t), dm = delSet(t);
+    var rows = (t._rows || ds.data).slice();
+    var n = 0;
+    rows.forEach(function(r){ if(!dm.has(r)){ sm.add(r); n++; } });
+    try{ var sel = window.getSelection ? window.getSelection() : null; if(sel && sel.removeAllRanges) sel.removeAllRanges(); }catch(e){}
+    renderEnhanced(t, pane, ds);
+    pane.querySelectorAll("#tbGrid td.cell").forEach(function(td){ td.classList.add("cell-sel", "cell-allsel"); });
+    window.__uvTableState && null;
+    toast("已全选当前表 " + n + " 行 × " + ds.columns.length + " 列（仅选中表格，不选中网页文字；右键可复制 / 生成 SQL）");
+  }
+  document.addEventListener("keydown", function(e){
+    if(!(e.ctrlKey || e.metaKey) || String(e.key || "").toLowerCase() !== "a") return;
+    var t = activeTab(); if(!isTableTab(t)) return;
+    var pane = document.querySelector("#panes .pane.active"); if(!pane) return;
+    if(!pane.querySelector("#tbGrid table.editable-grid")) return;
+    var ae = document.activeElement || {};
+    if(ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable) return;
+    if(document.getElementById("confirmModal") || document.getElementById("foModal") || document.getElementById("kickedModal")) return;
+    e.preventDefault(); e.stopPropagation();
+    selectAllRows(t, pane, dsOf(t));
+  }, true);
+
+  /* ---------- 工具栏按钮拦截 + 观察器 ---------- */
+  document.addEventListener("click", function(e){
+    var pane = e.target.closest("#panes .pane.active"); if(!pane || !pane.querySelector("#tbAdd")) return;
+    var t = activeTab(); if(!isTableTab(t)) return;
+    var ds = dsOf(t);
+    if(e.target.closest("#tbAdd")){
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      addPendingRow(t, pane, ds); return;
+    }
+    if(e.target.closest("#tbDel")){
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      deleteSelected(t, pane, ds, null); return;
+    }
+  }, true);
+
+  var scheduled = null;
+  function schedule(){ if(scheduled) return; scheduled = setTimeout(function(){ scheduled = null; enhance(); }, 35); }
+  function enhance(){
+    var t = activeTab(); if(!isTableTab(t)) return;
+    var pane = document.querySelector("#panes .pane.active"); if(!pane || !pane.querySelector("#tbAdd")) return;
+    var ds = dsOf(t);
+    ensureToolbar(t, pane);
+    var gh = pane.querySelector("#tbGrid"); if(!gh) return;
+    if(gh.querySelector("table.grid[data-enhanced='1']")){ updateToolbar(t, pane, ds); return; }
+    renderEnhanced(t, pane, ds);
+  }
+  try{
+    var obs = new MutationObserver(schedule);
+    var panes = document.getElementById("panes");
+    if(panes) obs.observe(panes, { childList:true, subtree:true });
+  }catch(e){}
+  setInterval(enhance, 700);
+  setTimeout(enhance, 300);
 })();
 </script>
 
