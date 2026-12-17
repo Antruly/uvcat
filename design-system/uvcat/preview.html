@@ -225,6 +225,7 @@ table.grid td.key{color:var(--warn)}
 
 /* Design pane */
 .pane-body{flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:14px;background:var(--bg)}
+.pane-body > .card{flex:0 0 auto}
 .card{background:var(--card);border:1px solid var(--border);border-radius:var(--r-lg);overflow:hidden}
 .card-h{display:flex;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid var(--border-soft);font-weight:600;font-size:12.5px}
 .card-h .muted{color:var(--fg-muted);font-weight:400;font-size:11.5px}
@@ -1493,6 +1494,49 @@ body.col-resizing,body.col-resizing *{cursor:col-resize!important;user-select:no
   .idx-form label.fld input.inp,.idx-form label.fld select.inp{min-width:0;width:100%}
   .idx-form label.fld{flex:1 1 140px}
   .idx-col-chk{min-height:36px}
+}
+
+
+/* ===== 设计表：添加/编辑索引弹窗（保证字段与保存按钮始终可见） ===== */
+.idx-modal{position:fixed;inset:0;z-index:320;background:rgba(0,0,0,.48);display:flex;align-items:center;justify-content:center;padding:18px}
+.idx-modal-card{width:min(600px,100%);max-height:88vh;display:flex;flex-direction:column;background:var(--card);border:1px solid var(--border);border-radius:16px;box-shadow:0 22px 64px rgba(0,0,0,.55);overflow:hidden}
+.idx-modal-hd{display:flex;align-items:center;gap:8px;padding:13px 15px;border-bottom:1px solid var(--border-soft);font-weight:600;font-size:14px;flex:none}
+.idx-modal-hd .ic{width:16px;height:16px;color:var(--accent)}
+.idx-modal-hd .dm-close{margin-left:auto;border:0;background:transparent;color:var(--fg-muted);width:30px;height:30px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+.idx-modal-hd .dm-close:hover{background:var(--muted)}
+.idx-modal-b{padding:14px 15px;overflow:auto;flex:1 1 auto;min-height:0;-webkit-overflow-scrolling:touch}
+.idx-modal-ft{display:flex;align-items:center;gap:8px;padding:11px 15px;border-top:1px solid var(--border-soft);background:var(--card);flex:none;flex-wrap:wrap}
+.idx-modal-ft .idx-err{margin:0;flex:1 1 100%;color:var(--danger);font-size:12px}
+.idx-modal-ft .btn{min-height:34px}
+.idx-modal-ft .idx-modal-tip{font-size:11px;color:var(--fg-dim);margin-right:auto}
+@media (max-width:820px){
+  .idx-modal{align-items:flex-end;padding:0}
+  .idx-modal-card{width:100%;max-height:90vh;border-radius:18px 18px 0 0;border-bottom:0;padding-bottom:env(safe-area-inset-bottom)}
+  .idx-modal-hd{padding:14px 15px;font-size:15px}
+  .idx-modal-b{padding:13px 14px}
+  .idx-modal-ft{padding:10px 14px 12px}
+  .idx-modal-ft .btn{flex:1;min-height:44px;justify-content:center}
+  .idx-modal-ft .idx-modal-tip{display:none}
+}
+
+
+/* ===== 设计表：字段行内编辑 / 添加 / 删除 ===== */
+.col-defs-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.col-defs{grid-template-columns:minmax(92px,1.15fr) minmax(96px,1.1fr) 74px minmax(86px,.95fr) minmax(110px,1.25fr) 118px;min-width:720px}
+.col-defs .h.ops{text-align:right}
+.col-defs .col-ops{display:flex;gap:4px;justify-content:flex-end;align-items:center}
+.col-defs .col-ops .btn{height:24px;padding:0 6px;font-size:10.5px;gap:3px;white-space:nowrap}
+.col-defs .col-ops .btn .ic{width:12px;height:12px}
+.col-defs .col-inp{width:100%;height:26px;border:1px solid var(--border);border-radius:5px;background:var(--card);color:var(--fg);font:11.5px var(--font-mono);padding:0 5px;outline:0;min-width:0}
+.col-defs .col-inp:focus{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
+.col-defs .col-editing > div{background:color-mix(in srgb,var(--accent) 5%,transparent)}
+.col-defs .col-err{color:var(--danger);font-size:11.5px;padding:6px 10px;border-bottom:1px solid var(--border-soft)}
+#dsgAddCol{height:28px;padding:0 10px;font-size:12px;gap:4px;border-color:color-mix(in srgb,var(--accent) 45%,var(--border));color:var(--accent);flex:none}
+#dsgAddCol:hover{background:var(--accent-soft)}
+@media (max-width:820px){
+  #dsgAddCol{min-height:36px}
+  .col-defs{min-width:780px}
+  .col-defs .col-ops .btn{height:32px;padding:0 8px}
 }
 
 </style>
@@ -3557,6 +3601,182 @@ function designColumnAlterSQL(eng, schema, table){
   }
   return "";
 }
+function designDefaultFor(eng, c, idx){
+  if(c.pk || idx === 0){
+    if(eng === "postgres") return "SERIAL";
+    if(eng === "sqlite") return "AUTOINCREMENT";
+    if(eng === "sqlserver") return "IDENTITY(1,1)";
+    if(eng === "oracle") return "IDENTITY";
+    if(eng === "mongo") return "";
+    return "AUTO_INCREMENT";
+  }
+  if(c.name === "status") return "'pending'";
+  return "";
+}
+function designSqlStr(v){ return "'" + String(v == null ? "" : v).replace(/'/g, "''") + "'"; }
+function designColTypeFor(eng, t){
+  var s = String(t == null ? "" : t).trim();
+  if(eng === "oracle") s = s.replace(/^VARCHAR\b/i, "VARCHAR2");
+  if(eng === "sqlserver") s = s.replace(/^VARCHAR\b/i, "NVARCHAR");
+  return s;
+}
+function designColNorm(eng, c){
+  return { name:String(c.name||"").trim(), type:designColTypeFor(eng, c.type), notNull:!!c.notNull,
+    def:String(c.def||"").trim(), comment:String(c.comment||"").trim(), pk:!!c.pk };
+}
+function designColDefParts(eng, c){
+  var parts = [], isAuto = /AUTO_INCREMENT|SERIAL|IDENTITY|AUTOINCREMENT/i.test(c.def || "");
+  if(c.notNull && !isAuto) parts.push("NOT NULL");
+  if(c.def && !isAuto) parts.push("DEFAULT " + c.def);
+  if(eng === "mysql" || eng === "mariadb"){
+    if(/AUTO_INCREMENT/i.test(c.def || "")) parts.push("AUTO_INCREMENT");
+    if(c.comment) parts.push("COMMENT " + designSqlStr(c.comment));
+  }
+  return parts.join(" ");
+}
+function designColumnDiffSQL(eng, schema, table, oldCols, newCols){
+  var oldN = oldCols.map(function(c){ return designColNorm(eng, c); });
+  var newN = newCols.map(function(c){ return designColNorm(eng, c); });
+  var oldMap = {}, newMap = {};
+  oldN.forEach(function(c){ oldMap[c.name] = c; });
+  newN.forEach(function(c){ newMap[c.name] = c; });
+  // 识别重命名（同一位置、旧名消失、新名新增）
+  var renames = {}; // oldName -> newName
+  for(var i = 0; i < Math.max(oldN.length, newN.length); i++){
+    var o = oldN[i], n = newN[i];
+    if(o && n && o.name !== n.name && !newMap[o.name] && !oldMap[n.name]) renames[o.name] = n.name;
+  }
+  var renamedTo = {}, renamedFrom = {};
+  Object.keys(renames).forEach(function(o){ renamedFrom[o] = true; renamedTo[renames[o]] = o; });
+  var T = designQTable(eng, schema, table);
+  if(eng === "mongo"){
+    var lines = [];
+    if(!oldN.length && !newN.length) return "";
+    oldN.forEach(function(o){ if(!newMap[o.name] && !renamedFrom[o.name]) lines.push(designQTable(eng, schema, table) + ".updateMany({}, { $unset: { " + JSON.stringify(o.name) + ": \"\" } });"); });
+    newN.forEach(function(n){
+      if(oldMap[n.name]){
+        var o2 = oldMap[n.name];
+        if(o2.name !== n.name) lines.push(designQTable(eng, schema, table) + ".updateMany({}, { $rename: { " + JSON.stringify(o2.name) + ": " + JSON.stringify(n.name) + " } });");
+        if(JSON.stringify(o2) !== JSON.stringify(n) && !renamedTo[n.name]) lines.push("// 字段 " + n.name + " 元数据变更：" + n.type + (n.comment ? "（" + n.comment + "）" : ""));
+      } else if(!renamedTo[n.name]){
+        lines.push(designQTable(eng, schema, table) + ".updateMany({}, { $set: { " + JSON.stringify(n.name) + ": null } }); // 新增字段");
+      }
+    });
+    return lines.join("\n");
+  }
+  if(eng === "mysql" || eng === "mariadb"){
+    var clauses = [];
+    oldN.forEach(function(o){ if(!newMap[o.name] && !renamedFrom[o.name]) clauses.push("DROP COLUMN " + designQIdent(eng, o.name)); });
+    newN.forEach(function(n){
+      var o = oldMap[n.name];
+      var defstr = designColDefParts(eng, n);
+      if(o){
+        if(JSON.stringify(o) !== JSON.stringify(n)){
+          clauses.push("MODIFY COLUMN " + designQIdent(eng, n.name) + " " + n.type + (defstr ? " " + defstr : ""));
+        }
+      } else if(renamedTo[n.name]){
+        clauses.push("CHANGE COLUMN " + designQIdent(eng, renamedTo[n.name]) + " " + designQIdent(eng, n.name) + " " + n.type + (defstr ? " " + defstr : ""));
+      } else {
+        clauses.push("ADD COLUMN " + designQIdent(eng, n.name) + " " + n.type + (defstr ? " " + defstr : ""));
+      }
+    });
+    if(!clauses.length) return "";
+    return "ALTER TABLE " + T + "\n  " + clauses.join(",\n  ") + ";";
+  }
+  if(eng === "postgres"){
+    var out = [];
+    oldN.forEach(function(o){ if(!newMap[o.name] && !renamedFrom[o.name]) out.push("ALTER TABLE " + T + " DROP COLUMN " + designQIdent(eng, o.name) + ";"); });
+    newN.forEach(function(n){
+      var o = oldMap[n.name];
+      if(o){
+        if(o.name !== n.name) out.push("ALTER TABLE " + T + " RENAME COLUMN " + designQIdent(eng, o.name) + " TO " + designQIdent(eng, n.name) + ";");
+        var cur = o.name !== n.name ? n : o;
+        if(o.type !== n.type) out.push("ALTER TABLE " + T + " ALTER COLUMN " + designQIdent(eng, n.name) + " TYPE " + n.type + ";");
+        if(o.notNull !== n.notNull) out.push("ALTER TABLE " + T + " ALTER COLUMN " + designQIdent(eng, n.name) + (n.notNull ? " SET NOT NULL;" : " DROP NOT NULL;"));
+        if(o.def !== n.def) out.push("ALTER TABLE " + T + " ALTER COLUMN " + designQIdent(eng, n.name) + (n.def ? " SET DEFAULT " + n.def + ";" : " DROP DEFAULT;"));
+        if(o.comment !== n.comment) out.push("COMMENT ON COLUMN " + T + "." + designQIdent(eng, n.name) + " IS " + designSqlStr(n.comment) + ";");
+      } else if(renamedTo[n.name]){
+        out.push("ALTER TABLE " + T + " RENAME COLUMN " + designQIdent(eng, renamedTo[n.name]) + " TO " + designQIdent(eng, n.name) + ";");
+        // 重命名同时改动类型/可空/默认
+        out.push("ALTER TABLE " + T + " ALTER COLUMN " + designQIdent(eng, n.name) + " TYPE " + n.type + ";");
+        if(n.notNull) out.push("ALTER TABLE " + T + " ALTER COLUMN " + designQIdent(eng, n.name) + " SET NOT NULL;");
+        if(n.def) out.push("ALTER TABLE " + T + " ALTER COLUMN " + designQIdent(eng, n.name) + " SET DEFAULT " + n.def + ";");
+        if(n.comment) out.push("COMMENT ON COLUMN " + T + "." + designQIdent(eng, n.name) + " IS " + designSqlStr(n.comment) + ";");
+      } else {
+        var parts = [n.type];
+        if(n.notNull) parts.push("NOT NULL");
+        if(n.def) parts.push("DEFAULT " + n.def);
+        out.push("ALTER TABLE " + T + " ADD COLUMN " + designQIdent(eng, n.name) + " " + parts.join(" ") + ";");
+        if(n.comment) out.push("COMMENT ON COLUMN " + T + "." + designQIdent(eng, n.name) + " IS " + designSqlStr(n.comment) + ";");
+      }
+    });
+    return out.join("\n");
+  }
+  if(eng === "oracle"){
+    var out2 = [];
+    oldN.forEach(function(o){ if(!newMap[o.name] && !renamedFrom[o.name]) out2.push("ALTER TABLE " + T + " DROP COLUMN " + designQIdent(eng, o.name) + ";"); });
+    newN.forEach(function(n){
+      var o = oldMap[n.name];
+      var defstr = designColDefParts(eng, n);
+      if(o){
+        if(o.name !== n.name){
+          out2.push("ALTER TABLE " + T + " RENAME COLUMN " + designQIdent(eng, o.name) + " TO " + designQIdent(eng, n.name) + ";");
+          out2.push("ALTER TABLE " + T + " MODIFY (" + designQIdent(eng, n.name) + " " + n.type + (defstr ? " " + defstr : "") + " " + (n.notNull ? "NOT NULL" : "NULL") + ");");
+        } else if(JSON.stringify(o) !== JSON.stringify(n)){
+          out2.push("ALTER TABLE " + T + " MODIFY (" + designQIdent(eng, n.name) + " " + n.type + (defstr ? " " + defstr : "") + " " + (n.notNull ? "NOT NULL" : "NULL") + ");");
+        }
+        if(o.comment !== n.comment) out2.push("COMMENT ON COLUMN " + T + "." + designQIdent(eng, n.name) + " IS " + designSqlStr(n.comment) + ";");
+      } else if(renamedTo[n.name]){
+        out2.push("ALTER TABLE " + T + " RENAME COLUMN " + designQIdent(eng, renamedTo[n.name]) + " TO " + designQIdent(eng, n.name) + ";");
+        out2.push("ALTER TABLE " + T + " MODIFY (" + designQIdent(eng, n.name) + " " + n.type + (defstr ? " " + defstr : "") + " " + (n.notNull ? "NOT NULL" : "NULL") + ");");
+        if(n.comment) out2.push("COMMENT ON COLUMN " + T + "." + designQIdent(eng, n.name) + " IS " + designSqlStr(n.comment) + ";");
+      } else {
+        out2.push("ALTER TABLE " + T + " ADD (" + designQIdent(eng, n.name) + " " + n.type + (defstr ? " " + defstr : "") + " " + (n.notNull ? "NOT NULL" : "NULL") + ");");
+        if(n.comment) out2.push("COMMENT ON COLUMN " + T + "." + designQIdent(eng, n.name) + " IS " + designSqlStr(n.comment) + ";");
+      }
+    });
+    return out2.join("\n");
+  }
+  if(eng === "sqlserver"){
+    var out3 = [];
+    oldN.forEach(function(o){ if(!newMap[o.name] && !renamedFrom[o.name]) out3.push("ALTER TABLE " + T + " DROP COLUMN " + designQIdent(eng, o.name) + ";"); });
+    newN.forEach(function(n){
+      var o = oldMap[n.name];
+      if(o){
+        if(o.name !== n.name) out3.push("EXEC sp_rename '" + table + "." + o.name + "', '" + n.name + "', 'COLUMN';");
+        if(o.type !== n.type || o.notNull !== n.notNull) out3.push("ALTER TABLE " + T + " ALTER COLUMN " + designQIdent(eng, n.name) + " " + n.type + " " + (n.notNull ? "NOT NULL" : "NULL") + ";");
+        if(o.def !== n.def) out3.push("-- 默认值变更：" + designQIdent(eng, n.name) + (n.def ? " DEFAULT " + n.def : " DROP DEFAULT"));
+      } else if(renamedTo[n.name]){
+        out3.push("EXEC sp_rename '" + table + "." + renamedTo[n.name] + "', '" + n.name + "', 'COLUMN';");
+        out3.push("ALTER TABLE " + T + " ALTER COLUMN " + designQIdent(eng, n.name) + " " + n.type + " " + (n.notNull ? "NOT NULL" : "NULL") + ";");
+      } else {
+        var parts3 = [n.type];
+        if(n.notNull) parts3.push("NOT NULL");
+        if(n.def) parts3.push("DEFAULT " + n.def);
+        out3.push("ALTER TABLE " + T + " ADD " + designQIdent(eng, n.name) + " " + parts3.join(" ") + ";");
+      }
+    });
+    return out3.join("\n");
+  }
+  // sqlite
+  var out4 = [];
+  oldN.forEach(function(o){ if(!newMap[o.name] && !renamedFrom[o.name]) out4.push("ALTER TABLE " + T + " DROP COLUMN " + designQIdent(eng, o.name) + ";"); });
+  newN.forEach(function(n){
+    var o = oldMap[n.name];
+    if(o){
+      if(o.name !== n.name) out4.push("ALTER TABLE " + T + " RENAME COLUMN " + designQIdent(eng, o.name) + " TO " + designQIdent(eng, n.name) + ";");
+      if(o.name === n.name && JSON.stringify(o) !== JSON.stringify(n)) out4.push("-- SQLite 修改字段 " + n.name + " 的类型/默认值/注释需重建表（新建表 → 拷贝数据 → 替换）");
+    } else if(renamedTo[n.name]){
+      out4.push("ALTER TABLE " + T + " RENAME COLUMN " + designQIdent(eng, renamedTo[n.name]) + " TO " + designQIdent(eng, n.name) + ";");
+    } else {
+      var parts4 = [n.type];
+      if(n.notNull) parts4.push("NOT NULL");
+      if(n.def) parts4.push("DEFAULT " + n.def);
+      out4.push("ALTER TABLE " + T + " ADD COLUMN " + designQIdent(eng, n.name) + " " + parts4.join(" ") + ";");
+    }
+  });
+  return out4.join("\n");
+}
 function designDeepCopy(o){ return JSON.parse(JSON.stringify(o)); }
 function designIdxEqual(a, b){
   return !!(a && b) && a.name === b.name && !!a.unique === !!b.unique &&
@@ -3597,15 +3817,104 @@ function renderDesignPane(t){
   const engName=DESIGN_ENGINE_NAMES[eng]||eng;
   const schema=designSchemaOf(t, ds);
   const methods=DESIGN_INDEX_METHODS[eng]||["BTREE"];
+  const stateKey=eng+"|"+schema+"|"+t.name;
   const st=designIdxState(t, ds, eng, schema);
-  let form=null, formErr="";
-  const defs=ds.columns.map((c,idx)=>`
-    <div class="mono">${esc(c.name)} ${c.pk?`<span class="badge n" style="font-size:10px;padding:0 5px">PK</span>`:""}</div>
-    <div class="mono">${esc(c.type)}</div>
-    <div class="mono ${idx<2?"nn":""}">${idx===0?"NOT NULL":"NULL"}</div>
-    <div class="mono">${idx===0?(eng==="postgres"||eng==="sqlite"?"SERIAL":"AUTO_INCREMENT"):(c.name==="status"?"'pending'":"")}</div>
-    <div style="color:var(--fg-muted)">${esc(c.comment || (idx===0?"主键 ID":(idx===1?"显示名称":"")))}</div>`).join("");
+  if(!window.__uvDesignCols) window.__uvDesignCols = {};
+  if(!window.__uvDesignCols[stateKey]){
+    var initCols = (ds.columns || []).map(function(c, idx){
+      return { name:c.name, type:c.type, pk:!!c.pk, notNull: !!c.pk || idx < 2, def: designDefaultFor(eng, c, idx), comment: c.comment || "" };
+    });
+    window.__uvDesignCols[stateKey] = { initial: designDeepCopy(initCols), current: designDeepCopy(initCols) };
+  }
+  const cst = window.__uvDesignCols[stateKey];
+  let form=null, formErr="", editingCol=null, editDraft=null, colErr="";
 
+  function renderColDefs(){
+    if(!pane) return;
+    var host=pane.querySelector("#dsgColDefs"); if(!host) return;
+    var html='<div class="h">列名</div><div class="h">类型</div><div class="h">可空</div><div class="h">默认</div><div class="h">注释</div><div class="h ops">操作</div>';
+    cst.current.forEach(function(c, idx){
+      if(editingCol === idx){
+        var d = editDraft || c;
+        html += '<div class="col-editing"><input class="col-inp" data-cf="name" value="' + esc(d.name) + '" placeholder="字段名" autocomplete="off" spellcheck="false"></div>' +
+          '<div class="col-editing"><input class="col-inp" data-cf="type" value="' + esc(d.type) + '" placeholder="类型，如 VARCHAR(64)" autocomplete="off" spellcheck="false"></div>' +
+          '<div class="col-editing"><select class="col-inp" data-cf="notNull"><option value="NULL"' + (d.notNull ? '' : ' selected') + '>NULL</option><option value="NOT NULL"' + (d.notNull ? ' selected' : '') + '>NOT NULL</option></select></div>' +
+          '<div class="col-editing"><input class="col-inp" data-cf="def" value="' + esc(d.def || '') + '" placeholder="默认值" autocomplete="off" spellcheck="false"></div>' +
+          '<div class="col-editing"><input class="col-inp" data-cf="comment" value="' + esc(d.comment || '') + '" placeholder="字段注释" autocomplete="off"></div>' +
+          '<div class="col-ops"><button class="btn run" type="button" data-cact="save" data-ci="' + idx + '" title="保存字段">' + ico("i-check") + '</button>' +
+          '<button class="btn ghost" type="button" data-cact="cancel" data-ci="' + idx + '" title="取消">' + ico("i-x") + '</button></div>';
+      } else {
+        html += '<div class="mono">' + esc(c.name) + (c.pk ? ' <span class="badge n" style="font-size:10px;padding:0 5px">PK</span>' : '') + '</div>' +
+          '<div class="mono">' + esc(c.type) + '</div>' +
+          '<div class="mono ' + (c.notNull ? 'nn' : '') + '">' + (c.notNull ? 'NOT NULL' : 'NULL') + '</div>' +
+          '<div class="mono">' + esc(c.def || '') + '</div>' +
+          '<div style="color:var(--fg-muted)">' + esc(c.comment || '') + '</div>' +
+          '<div class="col-ops"><button class="btn ghost" type="button" data-cact="edit" data-ci="' + idx + '">' + ico("i-edit") + '编辑</button>' +
+          '<button class="btn ghost" type="button" data-cact="del" data-ci="' + idx + '"' + (c.pk ? ' disabled title="主键字段不可删除"' : '') + '>' + ico("i-x") + '删除</button></div>';
+      }
+    });
+    if(editingCol === "new"){
+      var nd = editDraft || { name:"", type:"VARCHAR(64)", notNull:false, def:"", comment:"" };
+      html += '<div class="col-editing"><input class="col-inp" data-cf="name" value="' + esc(nd.name || '') + '" placeholder="新字段名，如 remark" autocomplete="off" spellcheck="false"></div>' +
+        '<div class="col-editing"><input class="col-inp" data-cf="type" value="' + esc(nd.type || 'VARCHAR(64)') + '" placeholder="VARCHAR(64)" autocomplete="off" spellcheck="false"></div>' +
+        '<div class="col-editing"><select class="col-inp" data-cf="notNull"><option value="NULL"' + (nd.notNull ? '' : ' selected') + '>NULL</option><option value="NOT NULL"' + (nd.notNull ? ' selected' : '') + '>NOT NULL</option></select></div>' +
+        '<div class="col-editing"><input class="col-inp" data-cf="def" value="' + esc(nd.def || '') + '" placeholder="默认值" autocomplete="off" spellcheck="false"></div>' +
+        '<div class="col-editing"><input class="col-inp" data-cf="comment" value="' + esc(nd.comment || '') + '" placeholder="字段注释" autocomplete="off"></div>' +
+        '<div class="col-ops"><button class="btn run" type="button" data-cact="save" data-ci="new" title="保存字段">' + ico("i-check") + '</button>' +
+        '<button class="btn ghost" type="button" data-cact="cancel" data-ci="new" title="取消">' + ico("i-x") + '</button></div>';
+    }
+    if(colErr) html += '<div class="col-err">' + esc(colErr) + '</div>';
+    host.innerHTML = html;
+  }
+  function colDraftValid(){
+    colErr = "";
+    if(!editDraft) return false;
+    var nm = String(editDraft.name || "").trim();
+    if(!nm){ colErr = "请输入字段名"; return false; }
+    if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(nm)){ colErr = "字段名需以字母或下划线开头，只能包含字母、数字、下划线"; return false; }
+    if(!String(editDraft.type || "").trim()){ colErr = "请输入字段类型，如 VARCHAR(64)"; return false; }
+    var meName = (editingCol === "new") ? null : cst.current[editingCol].name;
+    var dup = cst.current.filter(function(c, i){ return c.name.toLowerCase() === nm.toLowerCase() && c.name !== meName; })[0];
+    if(dup){ colErr = "已存在同名字段：" + dup.name; return false; }
+    return true;
+  }
+  function saveCol(){
+    if(editingCol === null || editingCol === undefined) return;
+    if(!colDraftValid()){ renderColDefs(); return; }
+    var nm = String(editDraft.name).trim();
+    var tp = String(editDraft.type).trim();
+    var obj = { name:nm, type:tp, pk: editingCol === "new" ? false : !!cst.current[editingCol].pk, notNull: !!editDraft.notNull, def: String(editDraft.def || "").trim(), comment: String(editDraft.comment || "").trim() };
+    if(editingCol === "new"){
+      cst.current.push(obj);
+      toast("已添加字段 " + nm + "（应用更改后生效）", "i-plus");
+    } else {
+      var old = cst.current[editingCol];
+      var renamed = old.name !== nm;
+      cst.current[editingCol] = obj;
+      if(renamed && !old.pk){
+        st.current.forEach(function(ix){ ix.cols = (ix.cols || []).map(function(x){ return x === old.name ? nm : x; }); });
+      }
+      if(renamed && old.pk){
+        // 主键列改名时同步主键索引列名
+        st.current.forEach(function(ix){ if(ix.primary) ix.cols = (ix.cols || []).map(function(x){ return x === old.name ? nm : x; }); });
+      }
+      toast("已更新字段 " + old.name + (renamed ? " → " + nm : "") + "（应用更改后生效）", "i-check");
+    }
+    editingCol = null; editDraft = null; colErr = "";
+    renderColDefs(); paint();
+  }
+  function colDiffCount(){
+    if(JSON.stringify(cst.initial) === JSON.stringify(cst.current)) return 0;
+    var cnt = 0;
+    var oldMap = {}; cst.initial.forEach(function(c){ oldMap[c.name] = designColNorm(eng, c); });
+    var newMap = {}; cst.current.forEach(function(c){ newMap[c.name] = designColNorm(eng, c); });
+    Object.keys(oldMap).forEach(function(k){ if(!newMap[k]) cnt++; });
+    Object.keys(newMap).forEach(function(k){
+      if(!oldMap[k]) cnt++;
+      else if(JSON.stringify(oldMap[k]) !== JSON.stringify(newMap[k])) cnt++;
+    });
+    return cnt || 1;
+  }
   function currentDiff(){
     var ops=[], init=st.initial, cur=st.current;
     var initMap={}, curMap={};
@@ -3627,7 +3936,9 @@ function renderDesignPane(t){
     var ops=currentDiff();
     var lines=[];
     lines.push("-- " + engName + " · 表 " + designQTable(eng, schema, t.name) + (eng === "mongo" ? "（函数调用）" : ""));
-    lines.push(designColumnAlterSQL(eng, schema, t.name));
+    var colSql = designColumnDiffSQL(eng, schema, t.name, cst.initial, cst.current);
+    lines.push("-- 字段变更");
+    lines.push(colSql || "-- 列无变更");
     lines.push("");
     if(!ops.length){
       lines.push("-- 索引无变更");
@@ -3642,12 +3953,9 @@ function renderDesignPane(t){
   const pane=el(`<div class="pane active" role="tabpanel">
     <div class="pane-body">
       <div class="card">
-        <div class="card-h"><svg class="ic" style="color:var(--warn)"><use href="#i-edit"/></svg>设计表 <span class="muted dsg-sum">${esc(t.name)} · ${ds.columns.length} 列 · ${st.current.length} 索引 · 1 外键</span><span class="spacer"></span><span class="idx-engine">${esc(engName)}</span></div>
+        <div class="card-h idx-head"><svg class="ic" style="color:var(--warn)"><use href="#i-edit"/></svg>设计表 <span class="muted dsg-sum">${esc(t.name)} · ${cst.current.length} 列 · ${st.current.length} 索引 · 1 外键</span><span class="spacer"></span><button class="btn ghost" id="dsgAddCol" type="button" data-cact="add">${ico("i-plus")}添加字段</button><span class="idx-engine">${esc(engName)}</span></div>
         <div class="card-b" style="padding:0">
-          <div class="col-defs">
-            <div class="h">列名</div><div class="h">类型</div><div class="h">可空</div><div class="h">默认</div><div class="h">注释</div>
-            ${defs}
-          </div>
+          <div class="col-defs-wrap"><div class="col-defs" id="dsgColDefs"></div></div>
         </div>
       </div>
       <div class="card" id="dsgIdxCard">
@@ -3672,35 +3980,31 @@ function renderDesignPane(t){
   function methodOptions(sel){
     return methods.map(function(m){ return '<option value="' + esc(m) + '"' + (String(sel||"").toUpperCase() === m.toUpperCase() ? " selected" : "") + '>' + esc(m) + '</option>'; }).join("");
   }
-  function renderForm(){
+  function formFieldsHTML(){
     if(!form) return "";
-    var orderedCols = ds.columns.filter(function(c){ return form.cols.indexOf(c.name) >= 0; }).map(function(c){ return c.name; });
+    var orderedCols = cst.current.filter(function(c){ return form.cols.indexOf(c.name) >= 0; }).map(function(c){ return c.name; });
     var previewIdx = { name: form.name || "idx_name", cols: orderedCols.length ? orderedCols : ["col"], unique: !!form.unique, method: form.method };
     var hint = designIndexCreateSQL(eng, schema, t.name, previewIdx);
-    return '<div class="idx-form" id="dsgIdxForm">' +
-      '<div class="idx-form-title">' + ico(form.mode === "add" ? "i-plus" : "i-edit") + (form.mode === "add" ? "添加索引" : '编辑索引：' + esc(form.origName)) + '<span class="spacer"></span><span class="muted" style="font-weight:400;font-size:11px">' + esc(engName) + ' · ' + (eng === "mongo" ? "字段方向" : "索引方式") + '</span></div>' +
-      '<div class="idx-form-row">' +
-        '<label class="fld">索引名称<input class="inp mono" id="dsgIdxName" value="' + esc(form.name) + '" placeholder="idx_' + esc((orderedCols[0] || ds.columns[1] && ds.columns[1].name || "col")) + '" autocomplete="off" spellcheck="false"></label>' +
+    return '<div class="idx-form-row">' +
+        '<label class="fld">索引名称<input class="inp mono" id="dsgIdxName" value="' + esc(form.name) + '" placeholder="idx_' + esc((orderedCols[0] || (cst.current[1] && cst.current[1].name) || "col")) + '" autocomplete="off" spellcheck="false"></label>' +
         '<label class="fld">' + (eng === "mongo" ? "方向 / 类型" : "索引方式") + '<select class="inp" id="dsgIdxMethod">' + methodOptions(form.method) + '</select></label>' +
         '<label class="sw"><input type="checkbox" id="dsgIdxUnique"' + (form.unique ? " checked" : "") + '><span>' + (eng === "mongo" ? "唯一索引 unique" : "唯一索引 UNIQUE") + '</span></label>' +
       '</div>' +
-      '<div class="idx-col-pick"><span>索引列（可多选，按表字段顺序生成）</span><div class="idx-col-chks">' +
-        ds.columns.map(function(c){
+      '<div class="idx-col-pick"><span>索引列（表字段可多选，按表字段顺序生成）</span><div class="idx-col-chks">' +
+        cst.current.map(function(c){
           var on = form.cols.indexOf(c.name) >= 0;
           return '<label class="idx-col-chk' + (on ? " on" : "") + '"><input type="checkbox" class="idx-col-box" value="' + esc(c.name) + '"' + (on ? " checked" : "") + '><span>' + esc(c.name) + '</span></label>';
         }).join("") +
       '</div></div>' +
-      (formErr ? '<div class="idx-err">' + esc(formErr) + '</div>' : '') +
-      '<div class="idx-sql-hint">' + esc(hint) + '</div>' +
-      '<div class="idx-form-actions"><button class="btn ghost" type="button" data-iact="cancel" id="dsgIdxCancel">取消</button><button class="btn run" type="button" data-iact="save" id="dsgIdxSave">' + ico("i-check") + '保存索引</button></div>' +
-    '</div>';
+      '<div class="idx-sql-hint">' + esc(hint) + '</div>';
   }
   function paint(){
     var cur = st.current;
-    pane.querySelector(".dsg-sum").textContent = t.name + " · " + ds.columns.length + " 列 · " + cur.length + " 索引 · 1 外键";
+    pane.querySelector(".dsg-sum").textContent = t.name + " · " + cst.current.length + " 列 · " + cur.length + " 索引 · 1 外键";
+    renderColDefs();
     pane.querySelector(".dsg-idxsum").textContent = cur.map(function(ix){ return ix.name + " (" + ix.cols.join(", ") + ")"; }).join(" · ");
     if(!cur.length){
-      idxBody.innerHTML = '<div class="idx-empty">暂无索引，点击右上角「添加索引」创建。</div>' + renderForm();
+      idxBody.innerHTML = '<div class="idx-empty">暂无索引，点击右上角「添加索引」创建。</div>';
     } else {
       idxBody.innerHTML = '<div class="idx-list">' + cur.map(function(ix){
         var isP = !!ix.primary;
@@ -3715,12 +4019,13 @@ function renderDesignPane(t){
             '<button class="btn ghost" type="button" data-iact="edit" data-idx="' + esc(ix.name) + '">' + ico("i-edit") + '编辑</button>' +
             '<button class="btn ghost" type="button" data-iact="del" data-idx="' + esc(ix.name) + '">' + ico("i-x") + '删除</button>') + '</div>' +
         '</div>';
-      }).join("") + '</div>' + renderForm();
+      }).join("") + '</div>';
     }
-    addBtn.style.display = form ? "none" : "";
-    var ops = currentDiff();
+    addBtn.style.display = "";
+    var ops = currentDiff(), nCol = colDiffCount();
     sqlEl.innerHTML = highlightSQL(buildSql());
-    applyBtn.innerHTML = ico("i-check") + '应用更改' + (ops.length ? '（' + ops.length + ' 项）' : '');
+    var totalOps = ops.length + nCol;
+    applyBtn.innerHTML = ico("i-check") + '应用更改' + (totalOps ? '（' + totalOps + ' 项）' : '');
     applyBtn.disabled = false;
   }
   function findIdx(name){ return st.current.filter(function(x){ return x.name === name; })[0] || null; }
@@ -3733,72 +4038,171 @@ function renderDesignPane(t){
     if(nm.toUpperCase() === reserved.toUpperCase() && form.mode === "add"){ formErr = reserved + " 为主键索引保留名称，请换一个名称"; return false; }
     var dup = st.current.filter(function(x){ return x.name.toLowerCase() === nm.toLowerCase() && x.name !== form.origName; })[0];
     if(dup){ formErr = "已存在同名索引：" + dup.name; return false; }
-    var cols = ds.columns.filter(function(c){ return form.cols.indexOf(c.name) >= 0; }).map(function(c){ return c.name; });
+    var cols = cst.current.filter(function(c){ return form.cols.indexOf(c.name) >= 0; }).map(function(c){ return c.name; });
     if(!cols.length){ formErr = "请至少勾选一个索引列"; return false; }
     return true;
+  }
+  pane.addEventListener("click", function(e){
+    var b = e.target.closest && e.target.closest("[data-cact]");
+    if(!b) return;
+    var act = b.getAttribute("data-cact"), ci = b.getAttribute("data-ci");
+    if(act === "add"){
+      if(editingCol !== null && editingCol !== undefined){ editingCol = null; editDraft = null; }
+      editingCol = "new"; editDraft = { name:"", type:"VARCHAR(64)", notNull:false, def:"", comment:"" }; colErr = "";
+      renderColDefs();
+      var ni = pane.querySelector('#dsgColDefs input[data-cf="name"]'); if(ni) try{ ni.focus(); }catch(_){ }
+    } else if(act === "edit"){
+      var i = parseInt(ci, 10); if(isNaN(i) || !cst.current[i]) return;
+      editingCol = i; editDraft = Object.assign({}, cst.current[i]); colErr = "";
+      renderColDefs();
+      var ne = pane.querySelector('#dsgColDefs input[data-cf="name"]'); if(ne) try{ ne.focus(); }catch(_){ }
+    } else if(act === "cancel"){
+      editingCol = null; editDraft = null; colErr = ""; renderColDefs();
+    } else if(act === "save"){
+      saveCol();
+    } else if(act === "del"){
+      var di = parseInt(ci, 10); var dc = cst.current[di]; if(!dc) return;
+      if(dc.pk){ toast("主键字段不可删除", "i-x"); return; }
+      cst.current.splice(di, 1);
+      // 删除字段后同步索引列，空索引移除
+      st.current = st.current.filter(function(ix){ if(ix.primary) return true; ix.cols = (ix.cols || []).filter(function(x){ return x !== dc.name; }); return (ix.cols || []).length > 0; });
+      if(editingCol !== null && editingCol !== undefined){ editingCol = null; editDraft = null; }
+      colErr = ""; renderColDefs(); paint();
+      toast("已删除字段 " + dc.name + "（应用更改后生效）", "i-x");
+    }
+  });
+  pane.addEventListener("input", function(e){
+    if(editingCol === null || editingCol === undefined || !editDraft || !e.target) return;
+    var f = e.target.getAttribute && e.target.getAttribute("data-cf");
+    if(f === "name" || f === "type" || f === "def" || f === "comment"){ editDraft[f] = e.target.value; if(colErr){ colErr = ""; } }
+  });
+  pane.addEventListener("change", function(e){
+    if(editingCol === null || editingCol === undefined || !editDraft || !e.target) return;
+    var f = e.target.getAttribute && e.target.getAttribute("data-cf");
+    if(f === "notNull"){ editDraft.notNull = e.target.value === "NOT NULL"; }
+  });
+  pane.addEventListener("keydown", function(e){
+    if(editingCol === null || editingCol === undefined) return;
+    var tgt = e.target;
+    if(!tgt || !tgt.closest || !tgt.closest("#dsgColDefs")) return;
+    if(e.key === "Enter"){ e.preventDefault(); e.stopPropagation(); saveCol(); }
+    else if(e.key === "Escape"){ e.preventDefault(); editingCol = null; editDraft = null; colErr = ""; renderColDefs(); }
+  });
+  var idxModal = null;
+  function closeIdxModal(){
+    if(idxModal && idxModal.parentNode) idxModal.parentNode.removeChild(idxModal);
+    idxModal = null;
+  }
+  function refreshModalHint(){
+    if(!idxModal || !form) return;
+    var cs = cst.current.filter(function(c){ return form.cols.indexOf(c.name) >= 0; }).map(function(c){ return c.name; });
+    var he = idxModal.querySelector(".idx-sql-hint");
+    if(he) he.textContent = designIndexCreateSQL(eng, schema, t.name, { name: form.name || "idx_name", cols: cs.length ? cs : ["col"], unique: !!form.unique, method: form.method });
+    var ee = idxModal.querySelector("#dsgIdxErr");
+    if(ee && formErr){ ee.textContent = formErr; ee.style.display = ""; }
+  }
+  function openIdxModal(){
+    closeIdxModal();
+    var m = document.createElement("div");
+    m.className = "idx-modal"; m.id = "dsgIdxModal";
+    m.innerHTML =
+      '<div class="idx-modal-card" role="dialog" aria-modal="true" aria-label="' + (form.mode === "add" ? "添加索引" : "编辑索引") + '">' +
+        '<div class="idx-modal-hd">' + ico(form.mode === "add" ? "i-plus" : "i-edit") +
+          '<span>' + (form.mode === "add" ? "添加索引" : '编辑索引：' + esc(form.origName)) + '</span>' +
+          '<span class="muted" style="font-weight:400;font-size:11.5px">' + esc(engName) + ' · ' + (eng === "mongo" ? "字段方向" : "索引方式") + '</span>' +
+          '<button class="dm-close" type="button" id="dsgIdxModalClose" aria-label="关闭">' + ico("i-x") + '</button>' +
+        '</div>' +
+        '<div class="idx-modal-b" id="dsgIdxForm">' + formFieldsHTML() + '</div>' +
+        '<div class="idx-modal-ft">' +
+          '<span class="idx-modal-tip">' + esc(engName) + ' 语法；保存后加入待应用变更</span>' +
+          '<div class="idx-err" id="dsgIdxErr" style="' + (formErr ? "" : "display:none") + '">' + esc(formErr || "") + '</div>' +
+          '<button class="btn ghost" type="button" data-iact="cancel" id="dsgIdxCancel">取消</button>' +
+          '<button class="btn run" type="button" data-iact="save" id="dsgIdxSave">' + ico("i-check") + '保存索引</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(m);
+    idxModal = m;
+    var ni = m.querySelector("#dsgIdxName"); if(ni){ try{ ni.focus(); }catch(e){} }
+    m.addEventListener("click", function(e){
+      if(e.target === m){ closeIdxModal(); form = null; formErr = ""; paint(); return; }
+      var b = e.target.closest && e.target.closest("[data-iact]");
+      if(!b) return;
+      var act = b.getAttribute("data-iact");
+      if(act === "cancel"){ closeIdxModal(); form = null; formErr = ""; paint(); }
+      else if(act === "save"){ saveForm(); }
+    });
+    m.addEventListener("input", function(e){
+      if(!form) return;
+      if(e.target && e.target.id === "dsgIdxName"){
+        form.name = e.target.value;
+        var ee = m.querySelector("#dsgIdxErr"); if(ee){ ee.textContent = ""; ee.style.display = "none"; formErr = ""; }
+        refreshModalHint();
+      }
+    });
+    m.addEventListener("change", function(e){
+      if(!form || !e.target) return;
+      var elx = e.target;
+      if(elx.id === "dsgIdxUnique"){ form.unique = !!elx.checked; }
+      else if(elx.id === "dsgIdxMethod"){ form.method = elx.value; }
+      else if(elx.classList && elx.classList.contains("idx-col-box")){
+        var nm = elx.value;
+        if(elx.checked){ if(form.cols.indexOf(nm) < 0) form.cols.push(nm); }
+        else { form.cols = form.cols.filter(function(x){ return x !== nm; }); }
+        var lb = elx.closest ? elx.closest(".idx-col-chk") : null;
+        if(lb) lb.classList.toggle("on", !!elx.checked);
+      }
+      var ee2 = m.querySelector("#dsgIdxErr"); if(ee2){ ee2.textContent = ""; ee2.style.display = "none"; formErr = ""; }
+      refreshModalHint();
+    });
+    m.addEventListener("keydown", function(e){
+      if(e.key === "Escape"){ e.preventDefault(); closeIdxModal(); form = null; formErr = ""; paint(); }
+      else if(e.key === "Enter" && e.target && e.target.id === "dsgIdxName"){ e.preventDefault(); saveForm(); }
+    });
+  }
+  function saveForm(){
+    if(!form) return;
+    if(!validateForm()){
+      var ee = idxModal && idxModal.querySelector("#dsgIdxErr");
+      if(ee){ ee.textContent = formErr; ee.style.display = ""; }
+      return;
+    }
+    var nm = String(form.name).trim();
+    var cols = cst.current.filter(function(c){ return form.cols.indexOf(c.name) >= 0; }).map(function(c){ return c.name; });
+    var obj = { name:nm, cols:cols, unique:!!form.unique, primary:false, method:form.method || methods[0] || "" };
+    if(form.mode === "add"){ st.current.push(obj); toast("已添加索引 " + nm + "（应用更改后生效）", "i-check"); }
+    else {
+      var oldName = form.origName;
+      st.current = st.current.map(function(x){ return x.name === oldName ? obj : x; });
+      toast("已更新索引 " + oldName + (nm !== oldName ? " → " + nm : "") + "（应用更改后生效）", "i-check");
+    }
+    closeIdxModal();
+    form = null; formErr = ""; paint();
   }
   pane.addEventListener("click", function(e){
     var b = e.target.closest && e.target.closest("[data-iact]");
     if(!b) return;
     var act = b.getAttribute("data-iact");
-    if(act === "add"){ form = { mode:"add", origName:null, name:"", cols:[], unique:false, method:methods[0] || "" }; formErr=""; paint(); var ni=idxBody.querySelector("#dsgIdxName"); if(ni) ni.focus(); }
-    else if(act === "edit"){
+    if(act === "add"){
+      form = { mode:"add", origName:null, name:"", cols:[], unique:false, method:methods[0] || "" };
+      formErr = ""; openIdxModal();
+    } else if(act === "edit"){
       var ix = findIdx(b.getAttribute("data-idx")); if(!ix || ix.primary) return;
       form = { mode:"edit", origName:ix.name, name:ix.name, cols:(ix.cols||[]).slice(), unique:!!ix.unique, method:ix.method || methods[0] || "" };
-      formErr=""; paint();
-      var ne=idxBody.querySelector("#dsgIdxForm"); if(ne && ne.scrollIntoView) try{ ne.scrollIntoView({block:"nearest",behavior:"smooth"}); }catch(_){ }
-    }
-    else if(act === "del"){
+      formErr = ""; openIdxModal();
+    } else if(act === "del"){
       var dx = findIdx(b.getAttribute("data-idx")); if(!dx || dx.primary) return;
       st.current = st.current.filter(function(x){ return x.name !== dx.name; });
-      if(form && form.origName === dx.name) form = null;
+      if(form && form.origName === dx.name){ form = null; closeIdxModal(); }
       paint(); toast("已删除索引 " + dx.name + "（应用更改后生效）", "i-x");
     }
-    else if(act === "cancel"){ form = null; formErr=""; paint(); }
-    else if(act === "save"){
-      if(!form) return;
-      if(!validateForm()){ paint(); return; }
-      var nm = String(form.name).trim();
-      var cols = ds.columns.filter(function(c){ return form.cols.indexOf(c.name) >= 0; }).map(function(c){ return c.name; });
-      var obj = { name:nm, cols:cols, unique:!!form.unique, primary:false, method:form.method || methods[0] || "" };
-      if(form.mode === "add"){ st.current.push(obj); toast("已添加索引 " + nm + "（应用更改后生效）", "i-check"); }
-      else {
-        var oldName = form.origName;
-        st.current = st.current.map(function(x){ return x.name === oldName ? obj : x; });
-        toast("已更新索引 " + oldName + (nm !== oldName ? " → " + nm : "") + "（应用更改后生效）", "i-check");
-      }
-      form = null; formErr=""; paint();
-    }
-  });
-  idxBody.addEventListener("input", function(e){
-    if(!form) return;
-    if(e.target && e.target.id === "dsgIdxName"){ form.name = e.target.value; }
-  });
-  idxBody.addEventListener("change", function(e){
-    if(!form || !e.target) return;
-    var elx = e.target;
-    if(elx.id === "dsgIdxUnique"){ form.unique = !!elx.checked; }
-    else if(elx.id === "dsgIdxMethod"){ form.method = elx.value; }
-    else if(elx.classList && elx.classList.contains("idx-col-box")){
-      var nm = elx.value;
-      if(elx.checked){ if(form.cols.indexOf(nm) < 0) form.cols.push(nm); }
-      else { form.cols = form.cols.filter(function(x){ return x !== nm; }); }
-      var lb = elx.closest ? elx.closest(".idx-col-chk") : null;
-      if(lb) lb.classList.toggle("on", !!elx.checked);
-      var hintEl = idxBody.querySelector(".idx-sql-hint");
-      if(hintEl){
-        var cs = ds.columns.filter(function(c){ return form.cols.indexOf(c.name) >= 0; }).map(function(c){ return c.name; });
-        hintEl.textContent = designIndexCreateSQL(eng, schema, t.name, { name: form.name || "idx_name", cols: cs.length ? cs : ["col"], unique: !!form.unique, method: form.method });
-      }
-    }
-    else if(elx.id === "dsgIdxName" || elx.id === "dsgIdxMethod"){ /* change fires for select */ if(elx.id === "dsgIdxMethod") form.method = elx.value; var he=idxBody.querySelector(".idx-sql-hint"); if(he){ var cs2=ds.columns.filter(function(c){ return form.cols.indexOf(c.name)>=0; }).map(function(c){ return c.name; }); he.textContent = designIndexCreateSQL(eng, schema, t.name, { name: form.name || "idx_name", cols: cs2.length ? cs2 : ["col"], unique: !!form.unique, method: form.method }); } }
   });
   pane.querySelector("#dsgApply").addEventListener("click", function(){
-    var ops = currentDiff();
-    if(!ops.length){ toast("没有需要应用的索引变更", "i-info"); return; }
+    var ops = currentDiff(), nCol = colDiffCount();
+    if(!ops.length && !nCol){ toast("没有需要应用的变更", "i-info"); return; }
     st.initial = designDeepCopy(st.current);
+    cst.initial = designDeepCopy(cst.current);
     paint();
-    toast("已应用 " + ops.length + " 项索引变更（" + engName + " · 模拟执行）", "i-check");
+    toast("已应用 " + (ops.length + nCol) + " 项变更（字段 " + nCol + " · 索引 " + ops.length + "，" + engName + " · 模拟执行）", "i-check");
   });
   pane.querySelector("#dsgCopy").addEventListener("click", function(){
     var txt = buildSql();
