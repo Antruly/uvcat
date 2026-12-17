@@ -2102,7 +2102,7 @@ class UvcatServer::Impl {
       };
       if (path == "/api/health" || path == "/api/auth/login") { next(); return; }
       if (a.auth_required && !a.authenticated) {
-        if (path == "/api/security/status" &&
+        if ((path == "/api/security/status" || path == "/api/auth/me") &&
             (req.method() == uvcpp::http_method::HTTP_GET ||
              req.method() == uvcpp::http_method::HTTP_HEAD)) {
           next(); return;
@@ -2110,7 +2110,7 @@ class UvcatServer::Impl {
         deny(401, "unauthorized", "需要认证令牌（Authorization: Bearer <token>）");
         return;
       }
-      if (path == "/api/security/status") { next(); return; }
+      if (path == "/api/security/status" || path == "/api/auth/me") { next(); return; }
       if (a.invalid_token) {
         deny(401, "unauthorized", "无效的令牌 / API Key");
         return;
@@ -5528,6 +5528,7 @@ class UvcatServer::Impl {
     register_profile_routes();
     register_security_routes();
     register_auth_routes();
+    register_meta_extra_routes();
     register_mask_template_routes();
     register_governance_routes();
     register_mcp_route();
@@ -11177,6 +11178,101 @@ class UvcatServer::Impl {
       nlohmann::json r;
       r["ok"] = true;
       r["token_rotated"] = true;
+      resp.json_str(r.dump());
+      resp.end();
+    });
+  }
+
+  /// 当前登录身份：GET /api/auth/me
+  /// 与 /api/security/status 同源，但把 username/role/permissions 也放在顶层，
+  /// 方便前端直接判断是否已登录以及展开权限。
+  void register_meta_extra_routes() {
+    app_.get("/api/meta/datatypes", [this](uvcpp_web_request& req,
+                                           uvcpp_web_response& resp,
+                                           uvcpp_web_next) {
+      std::string eng = lower_str(qparam(req, "engine"));
+      if (eng == "mongodb") eng = "mongo";
+      if (eng.empty()) eng = "mysql";
+      nlohmann::json cols = nlohmann::json::array();
+      nlohmann::json idxs = nlohmann::json::array();
+      if (eng == "mysql" || eng == "mariadb") {
+        cols = {"INT","BIGINT","SMALLINT","TINYINT","MEDIUMINT",
+                "DECIMAL(12,2)","DECIMAL(10,2)","FLOAT","DOUBLE",
+                "CHAR(12)","VARCHAR(32)","VARCHAR(64)","VARCHAR(128)",
+                "VARCHAR(255)","TEXT","MEDIUMTEXT","LONGTEXT","DATE",
+                "DATETIME","TIMESTAMP","TIME","YEAR","BOOLEAN","JSON",
+                "ENUM('a','b')","BINARY(16)","VARBINARY(255)","BLOB","BIT(1)"};
+        idxs = {"BTREE","HASH","FULLTEXT"};
+      } else if (eng == "postgres" || eng == "postgresql") {
+        eng = "postgres";
+        cols = {"SMALLINT","INTEGER","BIGINT","SERIAL","BIGSERIAL",
+                "NUMERIC(12,2)","REAL","DOUBLE PRECISION","CHAR(12)",
+                "VARCHAR(32)","VARCHAR(64)","VARCHAR(128)","VARCHAR(255)",
+                "TEXT","BOOLEAN","DATE","TIME","TIMESTAMP","TIMESTAMPTZ",
+                "UUID","JSON","JSONB","BYTEA","INET","CIDR"};
+        idxs = {"BTREE","HASH","GIN","GiST","BRIN","SP-GiST"};
+      } else if (eng == "oracle") {
+        cols = {"NUMBER(10)","NUMBER(12,2)","FLOAT","BINARY_FLOAT",
+                "BINARY_DOUBLE","CHAR(12)","VARCHAR2(32)","VARCHAR2(64)",
+                "VARCHAR2(128)","VARCHAR2(255)","VARCHAR2(4000)","CLOB",
+                "NCLOB","BLOB","RAW(16)","DATE","TIMESTAMP",
+                "TIMESTAMP WITH TIME ZONE","INTERVAL DAY TO SECOND","ROWID"};
+        idxs = {"BTREE","BITMAP"};
+      } else if (eng == "sqlserver" || eng == "mssql") {
+        eng = "sqlserver";
+        cols = {"BIT","TINYINT","SMALLINT","INT","BIGINT","DECIMAL(12,2)",
+                "NUMERIC(12,2)","MONEY","FLOAT","REAL","CHAR(12)","VARCHAR(32)",
+                "VARCHAR(64)","VARCHAR(128)","VARCHAR(255)","NVARCHAR(64)",
+                "NVARCHAR(128)","NVARCHAR(255)","NVARCHAR(MAX)","TEXT","NTEXT",
+                "DATE","TIME","DATETIME","DATETIME2","DATETIMEOFFSET",
+                "UNIQUEIDENTIFIER","VARBINARY(MAX)","XML"};
+        idxs = {"NONCLUSTERED","CLUSTERED","COLUMNSTORE"};
+      } else if (eng == "sqlite") {
+        cols = {"INTEGER","BIGINT","SMALLINT","REAL","DOUBLE","NUMERIC",
+                "DECIMAL(12,2)","TEXT","VARCHAR(32)","VARCHAR(64)","VARCHAR(128)",
+                "VARCHAR(255)","CHAR(12)","BLOB","BOOLEAN","DATE","DATETIME",
+                "TIMESTAMP","JSON"};
+        idxs = {"BTREE"};
+      } else if (eng == "mongo" || eng == "mongodb") {
+        eng = "mongo";
+        cols = {"String","Int32","Int64","Double","Decimal128","Boolean","Date",
+                "ObjectId","Array","Object","Binary","Regex","Timestamp","Null"};
+        idxs = {"ASC","DESC","HASHED","TEXT","2DSPHERE"};
+      } else if (eng == "redis") {
+        cols = {"STRING","HASH","LIST","SET","ZSET","STREAM","BITMAP","HLL","GEO"};
+        idxs = nlohmann::json::array();
+      } else {
+        resp.status(400).json_str(std::string("{\"ok\":false,\"code\":\"unknown_engine\",\"error\":\"不支持的引擎: ") +
+                                  json_escape(eng) + "\"}");
+        resp.end();
+        return;
+      }
+      nlohmann::json r;
+      r["ok"] = true;
+      r["engine"] = eng;
+      r["column_types"] = cols;
+      r["index_types"] = idxs;
+      r["source"] = "backend";
+      resp.json_str(r.dump());
+      resp.end();
+    });
+
+    app_.get("/api/auth/me", [this](uvcpp_web_request& req,
+                                    uvcpp_web_response& resp,
+                                    uvcpp_web_next) {
+      const SecurityConfig cfg = security_.config();
+      const AuthInfo a = auth_for(req);
+      nlohmann::json r;
+      r["ok"] = true;
+      r["auth_enabled"] = cfg.auth_enabled;
+      r["authenticated"] = a.authenticated;
+      if (a.authenticated) {
+        r["username"] = a.username;
+        r["role"] = a.role;
+        r["permissions"] = a.permissions;
+        r["user"] = {{"username", a.username}, {"role", a.role},
+                     {"permissions", a.permissions}};
+      }
       resp.json_str(r.dump());
       resp.end();
     });

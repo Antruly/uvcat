@@ -8877,6 +8877,26 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     if(p["ddl:drop"]) add(["ddl:drop"]);
     return out;
   }
+  function expandBackendPerms(perms, user, role){
+    if(!Array.isArray(perms)) return [];
+    var coarse = perms.some(function(p){ return /^(data:|ddl:|mask:|security:|approval:|admin:|sync\.|backup$|restore$)/.test(String(p)); });
+    if(!coarse) return perms.slice();
+    if(/^(local|admin)$/i.test(String(user || "")) || /^(dba|admin)$/i.test(String(role || ""))) return ALL.slice();
+    var out = {};
+    function add(a){ a.forEach(function(k){ out[k] = true; }); }
+    if(perms.indexOf("data:real") >= 0) add(["data.read","meta.read","meta.ddl","search","complete","query.execute","query.explain","query.cancel","query.build","query.history","query.favorites","query.snippets","dictionary","profile","bi.read","mcp.connect","mcp.query","mcp.resources"]);
+    if(perms.indexOf("data:edit") >= 0) add(["data.edit","export","import","backup","restore","mask","generate","sync.structure","sync.data","transfer","tasks.runs","approvals","mcp.approval","ddl:maintenance"]);
+    if(perms.indexOf("ddl:create") >= 0) add(["ddl:create"]);
+    if(perms.indexOf("ddl:alter") >= 0) add(["ddl:alter"]);
+    if(perms.indexOf("ddl:drop") >= 0) add(["ddl:drop"]);
+    if(perms.indexOf("ddl:maintenance") >= 0) add(["ddl:maintenance","tablespace"]);
+    if(perms.indexOf("mask:manage") >= 0) add(["mask","privacy"]);
+    if(perms.indexOf("security:manage") >= 0) add(["security.users","security.roles","audit.read","audit.clear","api-keys.manage","skills.manage"]);
+    if(perms.indexOf("approval:request") >= 0) add(["approvals","mcp.approval"]);
+    perms.forEach(function(p){ var s = String(p); if(s.indexOf(":") < 0 || /^[a-z]+\./.test(s)) out[s] = true; });
+    return Object.keys(out);
+  }
+  function authToken(){ try{ return localStorage.getItem("uvcat.token") || sessionStorage.getItem("uvcat.token") || ""; }catch(e){ return ""; } }
   function mockMe(){
     var sim = "admin";
     try{ sim = localStorage.getItem(SIM_KEY) || "admin"; }catch(e){}
@@ -8904,20 +8924,22 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         function finish(me, src){
           if(done) return; done = true;
           P.user = me.user || "admin"; P.role = me.role || ""; P.source = src || me.source || "";
-          P.perms = {}; (me.perms || []).forEach(function(k){ P.perms[k] = true; });
+          P.perms = {};
+          var _plist = (me.perms || []).slice();
+          if(_plist.some(function(p){ return /^(data:|ddl:|mask:|security:|approval:|admin:|sync\.)/.test(String(p)); })) _plist = expandBackendPerms(_plist, me.user, me.role);
+          _plist.forEach(function(k){ P.perms[k] = true; });
           P.ready = true;
           try{ if(typeof window.renderModuleList === "function") window.renderModuleList(); }catch(e){}
           P.apply();
           resolve(P);
         }
         var mock = mockMe();
-        if(location.pathname.indexOf("prototype.html") >= 0){
-          finish(mock, "mock（原型演示身份，无需 /api/auth/me）");
-          return;
-        }
         try{
           if(typeof fetch === "function" && window.AbortController) ctl = new AbortController();
-          fetch("/api/auth/me", { headers:{ "Accept":"application/json" }, signal: ctl ? ctl.signal : undefined, credentials:"same-origin" })
+          var _hd = { "Accept":"application/json" };
+          var _tk = authToken();
+          if(_tk) _hd["Authorization"] = "Bearer " + _tk;
+          fetch("/api/auth/me", { headers:_hd, signal: ctl ? ctl.signal : undefined, credentials:"same-origin" })
             .then(function(r){ if(!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
             .then(function(j){
               var perms = j && (j.permissions || j.perms || (j.user && j.user.permissions));
@@ -9162,18 +9184,27 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     try{
       var raw = sessionStorage.getItem(SKEY) || localStorage.getItem(SKEY);
       if(!raw) return null;
-      var s = JSON.parse(raw); if(s && s.user && ACC[s.user]) return s;
+      var s = JSON.parse(raw); if(s && s.user && (s.real || ACC[s.user])) return s;
     }catch(e){}
     return null;
   }
-  function saveSession(user){
-    var s = { user:user, role:ACC[user].role, ts:Date.now() };
+  function saveSession(sess){
+    var s = { user:sess.user, role:sess.role, name:sess.name || sess.user, real:!!sess.real, ts:Date.now() };
     try{
       if(document.getElementById("lgRemember") && document.getElementById("lgRemember").checked){ localStorage.setItem(SKEY, JSON.stringify(s)); sessionStorage.removeItem(SKEY); }
       else { sessionStorage.setItem(SKEY, JSON.stringify(s)); localStorage.removeItem(SKEY); }
     }catch(e){}
   }
-  function clearSession(){ try{ localStorage.removeItem(SKEY); sessionStorage.removeItem(SKEY); }catch(e){} }
+  function clearSession(){ try{ localStorage.removeItem(SKEY); sessionStorage.removeItem(SKEY); localStorage.removeItem("uvcat.token"); sessionStorage.removeItem("uvcat.token"); }catch(e){} }
+  function getToken(){ try{ return localStorage.getItem("uvcat.token") || sessionStorage.getItem("uvcat.token") || ""; }catch(e){ return ""; } }
+  function setToken(tk){
+    try{
+      var rem = document.getElementById("lgRemember") ? document.getElementById("lgRemember").checked : true;
+      if(rem){ localStorage.setItem("uvcat.token", tk || ""); sessionStorage.removeItem("uvcat.token"); }
+      else { sessionStorage.setItem("uvcat.token", tk || ""); localStorage.removeItem("uvcat.token"); }
+    }catch(e){}
+  }
+  function authHeaders(){ var h = { "Accept":"application/json" }; var tk = getToken(); if(tk) h["Authorization"] = "Bearer " + tk; return h; }
 
   var page = el('<div id="loginPage">' +
     '<div class="lg-left">' +
@@ -9188,7 +9219,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           '<div class="lg-feat">' + ico("i-key") + '<div><b>本地 RBAC 与审计</b><span>角色权限精确到每个功能，API Keys 治理</span></div></div>' +
         '</div>' +
       '</div>' +
-      '<div class="lg-foot"><span>uvcat v0.14</span><span>C++20 · libuvcpp</span><span>MIT License</span><span>127.0.0.1:8730</span></div>' +
+      '<div class="lg-foot"><span>uvcat v0.14</span><span>C++11 · libuvcpp</span><span>MIT License</span><span>127.0.0.1:8730</span></div>' +
     '</div>' +
     '<div class="lg-right">' +
       '<button class="lg-theme" id="lgTheme" title="切换深浅色">' + ico("i-moon") + '</button>' +
@@ -9241,17 +9272,34 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     hideErr();
     if(!u){ showErr("请输入用户名"); userEl.focus(); return; }
     if(!p){ showErr("请输入口令"); passEl.focus(); return; }
+    var btn = document.getElementById("lgGo");
+    btn.disabled = true; btn.querySelector("span").textContent = "登录中…";
+    // 真实后台认证：POST /api/auth/login {username,password}，令牌存 Authorization
+    if(window.__uvBackend){
+      fetch("/api/auth/login", { method:"POST", headers:{ "Content-Type":"application/json", "Accept":"application/json" }, credentials:"same-origin", body: JSON.stringify({ username:u, password:p }) })
+        .then(function(r){ return r.json().catch(function(){ return { ok:false, error:"HTTP " + r.status }; }).then(function(j){ j.__status = r.status; return j; }); })
+        .then(function(j){
+          btn.disabled = false; btn.querySelector("span").textContent = "登录";
+          if(!j || !j.ok){ showErr((j && (j.error || j.message)) || "登录失败"); passEl.focus(); passEl.select && passEl.select(); return; }
+          setToken(j.token || "");
+          var sess = { user:(j.user && j.user.username) || u, role:(j.user && j.user.role) || "admin", name:(j.user && j.user.username) || u, real:true };
+          saveSession(sess);
+          passEl.value = "";
+          window.__uvAuthInfo = { auth_enabled:!!j.auth_enabled, user:j.user };
+          enterApp(sess);
+        })
+        .catch(function(e){ btn.disabled = false; btn.querySelector("span").textContent = "登录"; showErr("无法连接后台服务：" + (e && e.message || e)); });
+      return;
+    }
     var acc = ACC[u];
     if(!acc || acc.pass !== p){
       showErr("用户名或口令不正确。演示账号：admin / admin123，analyst / analyst123，ci-deploy / deploy123");
       passEl.focus(); passEl.select && passEl.select();
       return;
     }
-    var btn = document.getElementById("lgGo");
-    btn.disabled = true; btn.querySelector("span").textContent = "登录中…";
     setTimeout(function(){
       btn.disabled = false; btn.querySelector("span").textContent = "登录";
-      saveSession(u);
+      saveSession({ user:u, role:acc.role, name:acc.name });
       passEl.value = "";
       enterApp({ user:u, role:acc.role, name:acc.name });
     }, 260);
@@ -9277,8 +9325,17 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   };
   window.uvShowLogin = showLogin;
   window.uvLogout = function(){
+    var tk = getToken();
+    if(window.__uvBackend && tk){
+      try{ fetch("/api/auth/logout", { method:"POST", headers: authHeaders(), credentials:"same-origin" }).catch(function(){}); }catch(e){}
+    }
     clearSession();
     if(typeof window.closeMyAccount === "function") window.closeMyAccount();
+    if(window.__uvAuthInfo && window.__uvAuthInfo.auth_enabled === false){
+      toast("当前为本地无认证模式，退出后将以本地管理员身份继续");
+      setTimeout(function(){ location.reload(); }, 300);
+      return;
+    }
     showLogin();
   };
 
@@ -9295,10 +9352,38 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   });
   mo.observe(document.body, { childList:true, subtree:true });
 
-  /* 启动：已有会话直接进入，否则显示登录页 */
-  var sess = loadSession();
-  if(sess){ enterApp(sess, true); }
-  else { showLogin(); }
+  /* 启动：先询问后台认证状态；后台不可用（纯静态原型）时回退演示账号 */
+  page.classList.add("hidden");
+  var _bootDone = false;
+  function fallbackBoot(){
+    if(_bootDone) return; _bootDone = true;
+    var sess = loadSession();
+    if(sess){ enterApp(sess, true); }
+    else { showLogin(); }
+  }
+  function bootAuth(){
+    if(typeof fetch !== "function"){ fallbackBoot(); return; }
+    var ctl = window.AbortController ? new AbortController() : null;
+    var tm = setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} fallbackBoot(); }, 1400);
+    fetch("/api/security/status", { headers: authHeaders(), credentials:"same-origin", signal: ctl ? ctl.signal : undefined })
+      .then(function(r){ if(!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function(j){
+        clearTimeout(tm);
+        if(_bootDone || !j || j.ok === false) { fallbackBoot(); return; }
+        _bootDone = true;
+        window.__uvBackend = true;
+        window.__uvAuthInfo = j;
+        if(j.authenticated && j.user && j.user.username){
+          enterApp({ user:j.user.username, role:j.user.role || "admin", name:j.user.username, real:true }, true);
+        } else if(!j.auth_enabled){
+          enterApp({ user:"local", role:"admin", name:"local", real:true }, true);
+        } else {
+          showLogin();
+        }
+      })
+      .catch(function(){ clearTimeout(tm); fallbackBoot(); });
+  }
+  bootAuth();
 })();
 </script>
 
@@ -14533,7 +14618,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         '</div></div>' +
         '<div class="ha-card" style="grid-column:1/-1"><div class="ha-card-h">' + ico("i-refresh") + '版本与检查更新（GitHub）</div><div class="ha-card-b">' +
           '<div class="ha-update">' +
-            '<div class="ha-kv"><dt>当前版本</dt><dd id="haVerTxt">' + escH(curVersion()) + '</dd><dt>仓库</dt><dd><a href="' + REPO + '" target="_blank" rel="noopener" style="color:var(--accent)">Antruly/uvcat</a></dd><dt>协议</dt><dd>MIT License · C++20 / libuvcpp</dd></div>' +
+            '<div class="ha-kv"><dt>当前版本</dt><dd id="haVerTxt">' + escH(curVersion()) + '</dd><dt>仓库</dt><dd><a href="' + REPO + '" target="_blank" rel="noopener" style="color:var(--accent)">Antruly/uvcat</a></dd><dt>协议</dt><dd>MIT License · C++11 / libuvcpp</dd></div>' +
             '<div class="ha-update-row"><button class="btn run" id="haCheckUpdate">' + ico("i-refresh") + '检查更新</button>' +
               '<a class="btn ghost" href="' + RELEASES_URL + '" target="_blank" rel="noopener" style="text-decoration:none">' + ico("i-plus-tab") + 'GitHub Releases</a></div>' +
             '<div class="ha-status" id="haUpdateStatus">点击「检查更新」访问 GitHub Releases API 检查是否有新版本。</div>' +
