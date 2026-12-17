@@ -1597,7 +1597,15 @@ function renderTree(filter=""){
       }
       if(dbName && conn && n.type!=="db") window.__treeCurDb = { connId: conn.id, name: dbName };
       if(n.type==="db" && conn) window.__treeCurDb = { connId: conn.id, name: n.name };
-      const REN_TYPES=["table","view","fn","tr","ev"];
+      if((n.type==="table"||n.type==="view") && !(conn && conn.db === "redis")){
+        window.__treeSel = _key;
+        document.querySelectorAll("#tree .tree-row.sel").forEach(r=>r.classList.remove("sel"));
+        row.classList.add("sel");
+        _cancelTreeRenameArm();
+        row.title = "单击选中；双击打开" + (n.type === "table" ? ((conn && conn.db === "mongo") ? "集合" : "表") : "视图");
+        return;
+      }
+      const REN_TYPES=["fn","tr","ev"];
       if(REN_TYPES.indexOf(n.type)>=0 && !(conn && conn.db === "redis")){
         const nowT=Date.now();
         if(window.__treeSel === _key){
@@ -1637,6 +1645,15 @@ function renderTree(filter=""){
         }
       }
       else if(n.children&&n.children.length){ n.open=!n.open; renderTree($("#treeFilter").value); }
+    });
+    row.addEventListener("dblclick", function(e){
+      if(e.target.closest(".row-act")) return;
+      if(n.type!=="table" && n.type!=="view") return;
+      if(n.type==="table" && conn && conn.db === "redis"){
+        if(typeof window.__uvOpenRedisKey === "function") window.__uvOpenRedisKey(n.name, dbName || "");
+        return;
+      }
+      openTableTab(n.name);
     });
     row.addEventListener("contextmenu",e=>{
       e.preventDefault();
@@ -8235,7 +8252,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       if(["table","view","fn","tr","ev","db","tablespace"].indexOf(ty) < 0) return;
       window.__uvPreviewObj = { type:ty, name:nm, connId: row.dataset.conn || ((typeof CUUR_CONN !== "undefined" && CUUR_CONN) ? CUUR_CONN.id : ""), db: row.dataset.db || "" };
       var tname = { table:"表", view:"视图", fn:"存储过程", tr:"触发器", ev:"事件", db:"数据库", tablespace:"表空间" }[ty];
-      window.__uvPreviewFollowTab = (ty === "table" || ty === "view");
+      window.__uvPreviewFollowTab = false;
       setTimeout(renderDet, 30);
     }, true);
   }
