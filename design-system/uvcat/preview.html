@@ -1084,6 +1084,8 @@ table.grid.editable-grid thead th.rowno.corner-all{cursor:pointer;user-select:no
 table.grid.editable-grid thead th.rowno.corner-all:hover{background:var(--accent-soft);color:var(--accent)}
 table.grid.editable-grid thead th.corner-all::after{content:"全选";font-size:9px;position:absolute;right:3px;top:1px;opacity:.65}
 table.grid.editable-grid thead th.rowno{position:relative}
+table.grid.editable-grid td.rowno{cursor:pointer}
+table.grid.editable-grid td.rowno:hover{color:var(--accent)}
 
 table.grid.editable-grid thead th[data-j]{cursor:pointer;user-select:none}
 table.grid.editable-grid thead th.col-sel{background:var(--accent-soft);color:var(--accent);box-shadow:inset 0 -2px 0 var(--accent)}
@@ -1676,7 +1678,7 @@ function renderTree(filter=""){
             _cancelTreeRenameArm();
             if(n.type==="table"||n.type==="view"){
               if(n.type==="table" && conn && conn.db === "redis" && typeof window.__uvOpenRedisKey === "function"){ window.__uvOpenRedisKey(n.name, dbName || ""); }
-              else openTableTab(n.name);
+              else openTableTab(n.name, {connId: conn && conn.id, engine: conn && conn.db, dbName: dbName || ""});
             }
             return;
           }
@@ -1692,7 +1694,7 @@ function renderTree(filter=""){
         if(n.type==="table" && conn && conn.db === "redis"){
           if(typeof window.__uvOpenRedisKey === "function"){ window.__uvOpenRedisKey(n.name, dbName || ""); return; }
         }
-        openTableTab(n.name);
+        openTableTab(n.name, {connId: conn && conn.id, engine: conn && conn.db, dbName: dbName || ""});
       }
       else if(n.type==="connection"){
         const conn=TREE.connections.find(c=>c.id===n.id);
@@ -1716,7 +1718,7 @@ function renderTree(filter=""){
         if(typeof window.__uvOpenRedisKey === "function") window.__uvOpenRedisKey(n.name, dbName || "");
         return;
       }
-      openTableTab(n.name);
+      openTableTab(n.name, {connId: conn && conn.id, engine: conn && conn.db, dbName: dbName || ""});
     });
     row.addEventListener("contextmenu",e=>{
       e.preventDefault();
@@ -1802,7 +1804,17 @@ function newQueryTab(sql=""){
 }
 function openTableTab(name, opts){
   let t=state.tabs.find(x=>x.type==="table"&&x.name===name);
-  if(!t){ t={id:"tbl-"+name,type:"table",name,title:name,closable:true}; state.tabs.push(t); }
+  const _cu = (typeof CUUR_CONN !== "undefined" && CUUR_CONN) ? CUUR_CONN : null;
+  if(!t){
+    t={id:"tbl-"+name,type:"table",name,title:name,closable:true,
+       connId:(opts&&opts.connId)||(_cu&&_cu.id)||null,
+       engine:(opts&&opts.engine)||(_cu&&_cu.db)||null,
+       dbName:(opts&&opts.dbName)||(window.__treeCurDb && window.__treeCurDb.name)||null};
+    state.tabs.push(t);
+  } else if(opts && opts.engine){
+    t.connId = opts.connId || t.connId; t.engine = opts.engine;
+    if(opts.dbName) t.dbName = opts.dbName;
+  }
   if(opts && opts.edit) t._editUnlocked = true;
   state.activeTab=t.id; renderTabs(); renderPanes(); renderTree($("#treeFilter").value);
 }
@@ -1931,6 +1943,7 @@ function renderQueryPane(t){
   </div>`);
 
   const ta=pane.querySelector("#sqlInput"), hl=pane.querySelector("#hl"), gutter=pane.querySelector("#gutter");
+  ta.value = t.sql ?? "";
   const qfind=pane.querySelector("#qfind"), qrepRow=pane.querySelector("#qrepRow");
   const findInp=pane.querySelector("#qfindInp"), repInp=pane.querySelector("#qrepInp"), findCnt=pane.querySelector("#qfindCnt"), findCase=pane.querySelector("#qfindCase");
   const find={q:"", cs:false, matches:[], idx:-1};
@@ -2471,7 +2484,19 @@ function renderTablePane(t){
   const sqlEl = pane.querySelector("#fpSQL");
   const gridHost = pane.querySelector("#tbGrid");
 
+  function tableEngineKey(t){
+    const eng = String((t && t.engine) || (typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN.db) || "mysql").toLowerCase();
+    return eng;
+  }
+  function mongoCommandStr(sortJ, sortDir){
+    const lim = Number(t.limit);
+    let q = "db.getCollection(" + JSON.stringify(t.name) + ").find({})";
+    if(sortJ !== undefined && sortJ !== null && ds.columns[sortJ]) q += ".sort({ " + JSON.stringify(ds.columns[sortJ].name) + ": " + (String(sortDir||"ASC").toUpperCase()==="DESC" ? -1 : 1) + " })";
+    if(!isNaN(lim) && lim > 0) q += ".limit(" + lim + ")";
+    return q + ";";
+  }
   function fullSQL(){
+    if(tableEngineKey(t) === "mongo") return mongoCommandStr(t._sortJ, t._sortDir);
     const where = whereSQL(t.filter, ds.columns);
     const lim = Number(t.limit);
     const tail = (isNaN(lim) || lim <= 0) ? ";" : "\nLIMIT 0, " + lim + ";";
@@ -2483,6 +2508,7 @@ function renderTablePane(t){
     pane.querySelector("#fpCnt").textContent = "(" + countEnabled(t.filter) + ")";
   }
   function generatedSQL(){
+    if(tableEngineKey(t) === "mongo") return mongoCommandStr(t._sortJ, t._sortDir);
     var q = fullSQL();
     if(t._sortJ !== undefined && t._sortJ !== null && ds.columns[t._sortJ]){
       var ob = "\nORDER BY `" + ds.columns[t._sortJ].name + "` " + (t._sortDir || "ASC");
@@ -4212,8 +4238,8 @@ function objectMenuItems(node, conn){
   const dbref = conn && conn.children && conn.children[0] ? conn.children[0].name : "devdb";
   if(node.type === "table"){
     const _noun = (conn && conn.db === "mongo") ? "集合" : "表";
-    items.push(act("打开" + _noun + "（前 1000 行）", "i-tb", ()=>openTableTab(tb)));
-    if(!(conn && conn.db === "redis")) items.push(act("编辑" + _noun + "（解锁编辑）", "i-edit", ()=>openTableTab(tb, {edit:true})));
+    items.push(act("打开" + _noun + "（前 1000 行）", "i-tb", ()=>openTableTab(tb, {connId: conn && conn.id, engine: conn && conn.db})));
+    if(!(conn && conn.db === "redis")) items.push(act("编辑" + _noun + "（解锁编辑）", "i-edit", ()=>openTableTab(tb, {edit:true, connId: conn && conn.id, engine: conn && conn.db})));
     items.push(act("在查询页打开", "i-play", ()=>newQueryTab("SELECT * FROM `"+dbref+"`.`"+tb+"`\nLIMIT 0, 1000;")));
     items.push(act("设计表…", "i-edit", ()=>openDesignTab(tb)));
     items.push(act("查看 DDL", "i-copy", ()=>toast("SHOW CREATE TABLE `"+tb+"`")));
@@ -4230,7 +4256,7 @@ function objectMenuItems(node, conn){
     items.push(act((conn && conn.db === "mongo" ? "复制集合（结构 + 数据）" : "复制表（结构 + 数据）"), "i-copy", ()=>{ duplicateTable(node, conn); }));
     items.push(act("复制表名", "i-copy", ()=>{ copyText(tb); }));
   } else if(node.type === "view"){
-    items.push(act("打开视图", "i-vw", ()=>openTableTab(tb)));
+    items.push(act("打开视图", "i-vw", ()=>openTableTab(tb, {connId: conn && conn.id, engine: conn && conn.db})));
     items.push(act("在查询页打开", "i-play", ()=>newQueryTab("SELECT * FROM `"+dbref+"`.`"+tb+"`\nLIMIT 0, 1000;")));
     items.push(act("设计视图…", "i-edit", ()=>toast("ALTER VIEW `"+tb+"` AS …")));
     items.push(act("查看定义 DDL", "i-copy", ()=>toast("SHOW CREATE VIEW `"+tb+"`")));
@@ -11136,7 +11162,6 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var locked = !t._editUnlocked;
     var st = gh.scrollTop, sl = gh.scrollLeft;
     var h = '<table class="grid editable-grid" data-grid="tbl" data-enhanced="1"><thead><tr>' +
-      '<th class="selcol"><input type="checkbox" id="tbSelAll" title="全选当前页" aria-label="全选当前页"></th>' +
       '<th style="width:1%" class="rowno">#</th>' +
       cols.map(function(c, j){
         var sdir = (t._sortJ === j) ? t._sortDir : "";
@@ -11147,7 +11172,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       }).join("") +
       '</tr></thead><tbody>';
     (t.pending || []).forEach(function(p, pi){
-      h += '<tr class="pending ' + (p.err ? "err" : "") + '" data-pi="' + pi + '"><td class="selcol"></td><td class="rowno">+</td>' +
+      h += '<tr class="pending ' + (p.err ? "err" : "") + '" data-pi="' + pi + '"><td class="rowno">+</td>' +
         cols.map(function(c, j){
           var v = p.values[j] === undefined ? "" : p.values[j];
           var ph = (j === ai) ? "自增" : c.name;
@@ -11158,7 +11183,6 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     rows.forEach(function(r, i){
       var edited = em.has(r), deleted = dm.has(r), selected = sm.has(r);
       h += '<tr data-i="' + i + '" class="' + (selected ? "row-sel " : "") + (edited ? "row-edited " : "") + (deleted ? "row-del" : "") + '">' +
-        '<td class="selcol"><input type="checkbox" class="row-chk" aria-label="选择行"' + (selected ? " checked" : "") + (deleted ? " disabled" : "") + '></td>' +
         '<td class="rowno">' + (i + 1) + '</td>' +
         cols.map(function(c, j){
           var v = r[j];
@@ -11170,19 +11194,16 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     h += '</tbody></table>';
     gh.innerHTML = h;
     gh.scrollTop = st; gh.scrollLeft = sl;
-    var allChk = gh.querySelector("#tbSelAll");
-    if(allChk){
-      allChk.checked = rows.length > 0 && rows.every(function(r){ return sm.has(r); });
-      allChk.addEventListener("change", function(){
-        if(allChk.checked){ selectAllRows(t, pane, ds); return; }
-        sm.clear(); renderEnhanced(t, pane, ds);
+    var corner = gh.querySelector("thead th.rowno");
+    if(corner){
+      corner.classList.add("corner-all");
+      corner.title = "点击 # 全选当前查询结果的全部行（再点一次取消全选）";
+      corner.addEventListener("click", function(e){
+        e.preventDefault(); e.stopPropagation();
+        var allSel = rows.length > 0 && rows.every(function(x){ return sm.has(x); });
+        if(allSel){ sm.clear(); clearCells(t); renderEnhanced(t, pane, ds); toast("已取消全选"); }
+        else selectAllRows(t, pane, ds);
       });
-      var corner = gh.querySelector("thead th.rowno");
-      if(corner){
-        corner.classList.add("corner-all");
-        corner.title = "点击全选当前查询结果的全部行和全部列（不选中网页文字）";
-        corner.addEventListener("click", function(e){ e.preventDefault(); e.stopPropagation(); selectAllRows(t, pane, ds); });
-      }
     }
     gh.querySelectorAll("tr.pending .cell-inp").forEach(function(inp){
       inp.addEventListener("input", function(){ var p = (t.pending || [])[+inp.closest("tr").dataset.pi]; if(p) p.values[+inp.dataset.ci] = inp.value; });
@@ -11232,18 +11253,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     });
     gh.querySelectorAll("tr[data-i]").forEach(function(tr){
       var r = rows[+tr.dataset.i];
-      tr.querySelector(".row-chk").addEventListener("click", function(e){ e.stopPropagation(); });
-      tr.querySelector(".row-chk").addEventListener("change", function(e){
-        var cb = e.target;
-        t._rowAnchor = r;
-        clearCells(t);
-        if(cb.checked) sm.add(r); else sm.delete(r);
-        tr.classList.toggle("row-sel", cb.checked);
-        var hdr = gh.querySelector("#tbSelAll"); if(hdr) hdr.checked = rows.length > 0 && rows.every(function(x){ return sm.has(x); });
-        updateToolbar(t, pane, ds);
-      });
       tr.addEventListener("click", function(e){
-        if(e.target.closest(".row-chk")) return;
         var _ri = +tr.dataset.i;
         var td = e.target.closest("td.cell");
         if(td){
@@ -11255,6 +11265,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           var cm = t._cellMap || (t._cellMap = new Map());
           if(e.ctrlKey || e.metaKey){
             e.preventDefault(); e.stopPropagation();
+            sm.clear();
             var set = cm.get(r) || new Set();
             if(set.has(j)) set.delete(j); else set.add(j);
             if(set.size) cm.set(r, set); else cm.delete(r);
@@ -11266,6 +11277,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           }
           if(e.shiftKey && t._cellAnchor){
             e.preventDefault(); e.stopPropagation();
+            sm.clear();
             var ar = rows.indexOf(t._cellAnchor.r); if(ar < 0) ar = _ri;
             var ac = t._cellAnchor.j;
             var rlo = Math.min(ar, _ri), rhi = Math.max(ar, _ri), clo = Math.min(ac, j), chi = Math.max(ac, j);
@@ -11279,10 +11291,11 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
             toast("已连选单元格 " + (rhi - rlo + 1) + " 行 × " + (chi - clo + 1) + " 列（Shift 连选，Ctrl+C 复制）");
             return;
           }
-          // 普通单击：单选一个单元格
+          // 普通单击：选中该单元格并选中所在行（点击即选中，不需要勾选框）
           t._cellMap = new Map(); t._cellMap.set(r, new Set([j]));
           t._cellAnchor = { r:r, j:j };
           t._rowAnchor = r;
+          sm.clear(); if(!dm.has(r)) sm.add(r);
           renderEnhanced(t, pane, ds);
           var fv0 = pane.querySelector("#formulaVal");
           if(fv0) fv0.textContent = cols.map(function(c, cj){ return c.name + "=" + JSON.stringify(r[cj]); }).join("  ");
@@ -11309,9 +11322,10 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         }
         t._rowAnchor = r;
         clearCells(t);
-        if((t._colSel !== undefined && t._colSel !== null) || (t._colSels && t._colSels.size)){ t._colSel = null; t._colSels = new Set(); gh.querySelectorAll(".col-sel").forEach(function(x){ x.classList.remove("col-sel"); }); }
-        var fv = pane.querySelector("#formulaVal");
-        if(fv) fv.textContent = cols.map(function(c, j){ return c.name + "=" + JSON.stringify(r[j]); }).join("  ");
+        sm.clear(); if(!dm.has(r)) sm.add(r);
+        if((t._colSel !== undefined && t._colSel !== null) || (t._colSels && t._colSels.size)){ t._colSel = null; t._colSels = new Set(); }
+        renderEnhanced(t, pane, ds);
+        toast("已选中第 " + (_ri + 1) + " 行（Ctrl/Shift 点击行号可多选，右键复制/删除）");
       });
       tr.addEventListener("dblclick", function(e){
         var td = e.target.closest("td.cell"); if(!td) return;
@@ -11448,6 +11462,70 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     if(!out.length && row) out = [row];
     return out;
   }
+  function engineOfTable(t, ds){
+    var conn = null;
+    try{
+      if(t && t.connId && typeof TREE !== "undefined" && TREE.connections){
+        conn = TREE.connections.find(function(c){ return c.id === t.connId; }) || null;
+      }
+    }catch(e){}
+    if(!conn && typeof CUUR_CONN !== "undefined" && CUUR_CONN){
+      try{ if(typeof TREE !== "undefined" && TREE.connections) conn = TREE.connections.find(function(c){ return c.id === CUUR_CONN.id; }) || CUUR_CONN; else conn = CUUR_CONN; }catch(e){ conn = CUUR_CONN; }
+    }
+    var eng = (t && t.engine) || (conn && conn.db) || "mysql";
+    eng = String(eng).toLowerCase();
+    if(eng === "mongodb") eng = "mongo";
+    var schema = (ds && ds.schema) || (conn && conn.dbname) || "devdb";
+    if(eng === "mongo") schema = (t && t.dbName) || (ds && ds.schema) || (conn && conn.dbname) || "uvcat";
+    return { engine: eng, schema: String(schema), conn: conn };
+  }
+  function sqlIdent(name, engine){
+    name = String(name == null ? "" : name);
+    if(engine === "mysql" || engine === "mariadb") return "`" + name.replace(/`/g, "``") + "`";
+    if(engine === "sqlserver") return "[" + name.replace(/]/g, "]]") + "]";
+    if(engine === "oracle") return "\"" + name.toUpperCase().replace(/"/g, "\"\"") + "\"";
+    return "\"" + name.replace(/"/g, "\"\"") + "\"";
+  }
+  function sqlStrVal(v, engine){
+    var s = String(v == null ? "" : v).replace(/'/g, "''");
+    if(engine === "sqlserver") return "N'" + s + "'";
+    return "'" + s + "'";
+  }
+  function sqlValOf(v, col, engine){
+    if(v === null || v === undefined) return "NULL";
+    var ct = String(col && col.type || "");
+    var sv = String(v).trim();
+    if(/BOOL|BIT/i.test(ct)){
+      var low = sv.toLowerCase();
+      var truthy = (low === "true" || low === "1" || low === "t");
+      if(engine === "postgres" || engine === "sqlite") return truthy ? "TRUE" : "FALSE";
+      return truthy ? "1" : "0";
+    }
+    if(typeof v === "number" || (isNumCol(col) && /^-?\d+(\.\d+)?$/.test(sv))) return sv;
+    if(engine === "oracle" && /DATE|TIMESTAMP/i.test(ct) && /^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}:\d{2})?$/.test(sv)){
+      var fmt = sv.indexOf(" ") > 0 ? "YYYY-MM-DD HH24:MI:SS" : "YYYY-MM-DD";
+      return "TO_DATE('" + sv.replace(/'/g, "''") + "', '" + fmt + "')";
+    }
+    return sqlStrVal(v, engine);
+  }
+  function jsKeyName(k){ return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(String(k)) ? String(k) : JSON.stringify(String(k)); }
+  function mongoValOf(v, col){
+    if(v === null || v === undefined) return "null";
+    if(typeof v === "number") return String(v);
+    if(typeof v === "boolean") return v ? "true" : "false";
+    if(isNumCol(col) && /^-?\d+(\.\d+)?$/.test(String(v).trim())) return String(v).trim();
+    return JSON.stringify(String(v));
+  }
+  function mongoDoc(r, cols, skipIdx){
+    var parts = [];
+    cols.forEach(function(c, j){ if(j === skipIdx) return; parts.push(jsKeyName(c.name) + ": " + mongoValOf(r[j], c)); });
+    return "{ " + parts.join(", ") + " }";
+  }
+  function mongoColl(t, engineInfo){
+    var dbn = engineInfo && engineInfo.schema ? engineInfo.schema : "";
+    var coll = JSON.stringify(String(t.name));
+    return (dbn ? "db.getSiblingDB(" + JSON.stringify(dbn) + ").getCollection(" + coll + ")" : "db.getCollection(" + coll + ")");
+  }
   function rowsText(t, ds, rows, mode, withHeader){
     var d = delimChar(t), cols = ds.columns;
     function clean(v){ return String(v == null ? "" : v).replace(/\t/g, " ").replace(/\r?\n/g, " "); }
@@ -11458,17 +11536,35 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       rows.forEach(function(r){ lines.push(cols.map(function(c, j){ return clean(r[j]); }).join(d)); });
       return lines.join("\n");
     }
-    var schema = ds.schema || "devdb", tb = t.name;
-    var pkIdx = cols.findIndex(function(c){ return c.pk; }); if(pkIdx < 0) pkIdx = 0;
+    var info = engineOfTable(t, ds);
+    var engine = info.engine;
+    var schema = ds.schema || info.schema || "devdb", tb = t.name;
+    var pkIdx = cols.findIndex(function(c){ return c.pk || c.name === "_id"; }); if(pkIdx < 0) pkIdx = 0;
+    if(engine === "mongo"){
+      var coll = mongoColl(t, info);
+      if(mode === "insert"){
+        return rows.map(function(r){ return coll + ".insertOne(" + mongoDoc(r, cols, -1) + ");"; }).join("\n");
+      }
+      if(mode === "update"){
+        return rows.map(function(r){
+          var filt = "{ " + jsKeyName(cols[pkIdx].name) + ": " + mongoValOf(r[pkIdx], cols[pkIdx]) + " }";
+          var sets = [];
+          cols.forEach(function(c, j){ if(j === pkIdx) return; sets.push(jsKeyName(c.name) + ": " + mongoValOf(r[j], c)); });
+          return coll + ".updateOne(" + filt + ", { $set: { " + sets.join(", ") + " } });";
+        }).join("\n");
+      }
+      return "";
+    }
+    var tbl = sqlIdent(schema, engine) + "." + sqlIdent(tb, engine);
     if(mode === "insert"){
       return rows.map(function(r){
-        return "INSERT INTO `" + schema + "`.`" + tb + "` (" + cols.map(function(c){ return "`" + c.name + "`"; }).join(", ") + ") VALUES (" + cols.map(function(c, j){ return quoteSqlVal(r[j], c); }).join(", ") + ");";
+        return "INSERT INTO " + tbl + " (" + cols.map(function(c){ return sqlIdent(c.name, engine); }).join(", ") + ") VALUES (" + cols.map(function(c, j){ return sqlValOf(r[j], c, engine); }).join(", ") + ");";
       }).join("\n");
     }
     if(mode === "update"){
       return rows.map(function(r){
-        var sets = cols.map(function(c, j){ return j === pkIdx ? null : "`" + c.name + "` = " + quoteSqlVal(r[j], c); }).filter(Boolean).join(", ");
-        return "UPDATE `" + schema + "`.`" + tb + "` SET " + sets + " WHERE `" + cols[pkIdx].name + "` = " + quoteSqlVal(r[pkIdx], cols[pkIdx]) + ";";
+        var sets = cols.map(function(c, j){ return j === pkIdx ? null : sqlIdent(c.name, engine) + " = " + sqlValOf(r[j], c, engine); }).filter(Boolean).join(", ");
+        return "UPDATE " + tbl + " SET " + sets + " WHERE " + sqlIdent(cols[pkIdx].name, engine) + " = " + sqlValOf(r[pkIdx], cols[pkIdx], engine) + ";";
       }).join("\n");
     }
     return "";
@@ -11484,7 +11580,12 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var targets = targetRows(t, rows, row);
     if(!targets.length){ toast("没有可复制的行", "i-x"); return; }
     var txt = rowsText(t, ds, targets, mode, true);
-    if(typeof window.newQueryTab === "function"){ window.newQueryTab(txt); toast("已复制 " + targets.length + " 行 " + mode.toUpperCase() + " 到新建查询窗口"); }
+    if(typeof window.newQueryTab === "function"){
+      var info = engineOfTable(t, ds);
+      var kindWord = info.engine === "mongo" ? ("MongoDB " + mode + " 集合命令") : mode.toUpperCase();
+      window.newQueryTab(txt);
+      toast("已复制 " + targets.length + " 行 " + kindWord + " 到新建查询窗口");
+    }
     else doCopy(txt, "已复制 " + mode.toUpperCase());
   }
 
@@ -11497,6 +11598,8 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var sm = selSet(t);
     var nSel = row && sm.has(row) ? rows.filter(function(r){ return sm.has(r); }).length : 1;
     var locked = !t._editUnlocked;
+    var _eng = engineOfTable(t, ds).engine;
+    var _isMongo = _eng === "mongo";
     var curKey = t._copyDelim || localStorage.getItem("uvcat.copyDelim") || "tab";
     var m = document.createElement("div");
     m.className = "row-menu"; m.id = "rowMenu";
@@ -11507,10 +11610,10 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       '<button class="rm-item" data-a="copy-data">' + ico("i-copy") + '<span>复制数据（不带标题）</span></button>' +
       '<button class="rm-item" data-a="copy-header">' + ico("i-copy") + '<span>复制标题</span></button>' +
       '<div class="rm-sep"></div>' +
-      '<button class="rm-item" data-a="copy-insert">' + ico("i-edit") + '<span>复制为 INSERT 语句</span></button>' +
-      '<button class="rm-item" data-a="copy-update">' + ico("i-edit") + '<span>复制为 UPDATE 语句</span></button>' +
-      '<button class="rm-item" data-a="new-insert">' + ico("i-play") + '<span>复制 INSERT 到新建查询窗口</span></button>' +
-      '<button class="rm-item" data-a="new-update">' + ico("i-play") + '<span>复制 UPDATE 到新建查询窗口</span></button>' +
+      '<button class="rm-item" data-a="copy-insert">' + ico("i-edit") + '<span>' + (_isMongo ? "复制为 insertOne 命令" : "复制为 INSERT 语句") + '</span></button>' +
+      '<button class="rm-item" data-a="copy-update">' + ico("i-edit") + '<span>' + (_isMongo ? "复制为 updateOne 命令" : "复制为 UPDATE 语句") + '</span></button>' +
+      '<button class="rm-item" data-a="new-insert">' + ico("i-play") + '<span>' + (_isMongo ? "复制 insertOne 到新建查询窗口" : "复制 INSERT 到新建查询窗口") + '</span></button>' +
+      '<button class="rm-item" data-a="new-update">' + ico("i-play") + '<span>' + (_isMongo ? "复制 updateOne 到新建查询窗口" : "复制 UPDATE 到新建查询窗口") + '</span></button>' +
       '<div class="rm-sep"></div>' +
       '<div class="rm-lbl">复制分隔符 <span class="muted">（当前 ' + esc(delimLabel(t)) + '）</span></div>' +
       '<div class="rm-delims">' + [["tab","Tab"],["comma","逗号 ,"],["pipe","竖线 |"],["semi","分号 ;"]].map(function(d){
@@ -11614,6 +11717,18 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   /* ---------- 列排序：点击表头角标，全表排序（等价改 SQL ORDER BY 重新查询） ---------- */
   function decorateOrderSQL(t, pane, ds){
     var pre = pane.querySelector("#fpSQL"); if(!pre) return;
+    var _inf = engineOfTable(t, ds);
+    if(_inf.engine === "mongo"){
+      var lim = Number(t.limit);
+      var q = mongoColl(t, _inf) + ".find({})";
+      if(t._sortJ !== undefined && t._sortJ !== null && ds.columns[t._sortJ]){
+        q += ".sort({ " + jsKeyName(ds.columns[t._sortJ].name) + ": " + (String(t._sortDir||"ASC").toUpperCase()==="DESC" ? -1 : 1) + " })";
+      }
+      if(!isNaN(lim) && lim > 0) q += ".limit(" + lim + ")";
+      q += ";";
+      if(pre.textContent !== q) pre.textContent = q;
+      return;
+    }
     var txt = pre.textContent || "";
     txt = txt.replace(/\nORDER BY `[^`]+` (ASC|DESC)/i, "").replace(/\nORDER BY `[^`]+` (ASC|DESC);?/i, ";");
     if(t._sortJ !== undefined && t._sortJ !== null && ds.columns[t._sortJ]){
@@ -11637,7 +11752,9 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     });
     try{ var rf = pane.querySelector("#tbRef"); if(rf) rf.click(); }catch(e){}
     renderEnhanced(t, pane, ds);
-    toast("已按列 " + col.name + (dir === "ASC" ? " 升序" : " 降序") + " 全表排序（等价 SQL：ORDER BY `" + col.name + "` " + dir + " 重新查询）");
+    var _eng2 = engineOfTable(t, ds).engine;
+    if(_eng2 === "mongo") toast("已按列 " + col.name + (dir === "ASC" ? " 升序" : " 降序") + " 排序（等价 MongoDB：.sort({ " + col.name + ": " + (dir === "ASC" ? 1 : -1) + " })）");
+    else toast("已按列 " + col.name + (dir === "ASC" ? " 升序" : " 降序") + " 全表排序（等价 SQL：ORDER BY `" + col.name + "` " + dir + " 重新查询）");
   }
   function sortByColumn(t, pane, ds, j){
     var dir = (t._sortJ === j && t._sortDir === "ASC") ? "DESC" : "ASC";
@@ -11656,7 +11773,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     }
     try{ var rf = pane.querySelector("#tbRef"); if(rf) rf.click(); }catch(e){}
     renderEnhanced(t, pane, ds);
-    toast("已清除排序（去掉 ORDER BY，恢复原查询顺序）");
+    toast(engineOfTable(t, ds).engine === "mongo" ? "已清除排序（去掉 sort，恢复原查询顺序）" : "已清除排序（去掉 ORDER BY，恢复原查询顺序）");
   }
 
   /* ---------- 单元格多选复制 / 矩阵粘贴 ---------- */
@@ -11804,9 +11921,9 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       '<button class="rm-item" data-a="col-copy-h">' + ico("i-copy") + '<span>复制列（带标题）</span></button>' +
       '<button class="rm-item" data-a="col-select">' + ico("i-check") + '<span>全选当前列（双击列头）</span></button>' +
       '<div class="rm-sep"></div>' +
-      '<button class="rm-item' + (t._sortJ === j && t._sortDir === "ASC" ? " rm-strong" : "") + '" data-a="sort-asc">' + ico("i-chev") + '<span>按此列升序排序（ORDER BY ASC）' + (t._sortJ === j && t._sortDir === "ASC" ? " ✓" : "") + '</span></button>' +
-      '<button class="rm-item' + (t._sortJ === j && t._sortDir === "DESC" ? " rm-strong" : "") + '" data-a="sort-desc">' + ico("i-chev") + '<span>按此列降序排序（ORDER BY DESC）' + (t._sortJ === j && t._sortDir === "DESC" ? " ✓" : "") + '</span></button>' +
-      '<button class="rm-item' + (t._sortJ == null ? " dis" : "") + '" data-a="sort-clear">' + ico("i-x") + '<span>清除排序（去掉 ORDER BY）</span></button>' +
+      '<button class="rm-item' + (t._sortJ === j && t._sortDir === "ASC" ? " rm-strong" : "") + '" data-a="sort-asc">' + ico("i-chev") + '<span>按此列升序排序（' + (engineOfTable(t, ds).engine === "mongo" ? "sort 1）" : "ORDER BY ASC）") + (t._sortJ === j && t._sortDir === "ASC" ? " ✓" : "") + '</span></button>' +
+      '<button class="rm-item' + (t._sortJ === j && t._sortDir === "DESC" ? " rm-strong" : "") + '" data-a="sort-desc">' + ico("i-chev") + '<span>按此列降序排序（' + (engineOfTable(t, ds).engine === "mongo" ? "sort -1）" : "ORDER BY DESC）") + (t._sortJ === j && t._sortDir === "DESC" ? " ✓" : "") + '</span></button>' +
+      '<button class="rm-item' + (t._sortJ == null ? " dis" : "") + '" data-a="sort-clear">' + ico("i-x") + '<span>清除排序（去掉 ' + (engineOfTable(t, ds).engine === "mongo" ? "sort" : "ORDER BY") + '）</span></button>' +
       '<div class="rm-sep"></div>' +
       '<button class="rm-item" data-a="col-paste-tip">' + ico("i-play") + '<span>双击目标列后 Ctrl+V 按顺序填充</span></button>';
     document.body.appendChild(m); CM = m;
