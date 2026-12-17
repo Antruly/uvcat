@@ -1,29 +1,22 @@
 #!/usr/bin/env python3
 """uvcat PostgreSQL 后端验收"""
+from verify_creds import cred as _vc
 import json, sys, urllib.request, urllib.parse
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 CONN, PASS, FAIL = None, [], []
 PG = {"host":"127.0.0.1","port":5432,"user":"dev",
-      "password":"jS99ax82k69OjzHK0N3xbN547GXhJYt","database":"uvcat_pg"}
-
-def _open(req, timeout=180):
-    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        # 4xx 往往就是被测行为（例如读不存在的备份文件 -> {"ok":false}）。
-        # 这里把错误体当正常响应返回，让脚本自己的断言去判断对错。
-        return e
+      "password":_vc("UVCAT_PG_PASSWORD"),"database":"uvcat_pg"}
 
 def post(path, payload):
     req = urllib.request.Request(API + path, data=json.dumps(payload).encode(),
                                  headers={"Content-Type":"application/json"}, method="POST")
-    with _open(req, timeout=60) as r:
+    with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read())
 
 def get(path):
-    with _open(API + path, timeout=60) as r:
+    with urllib.request.urlopen(API + path, timeout=60) as r:
         return json.loads(r.read())
 
 def check(name, cond, detail=""):

@@ -1,31 +1,23 @@
 #!/usr/bin/env python3
 """附加功能验收：执行计划 / 序列 / 权限 / GRANT / 字符集"""
-import json
-import os, os, sys, urllib.request
+from verify_creds import cred as _vc
+import json, os, sys, urllib.request
 
-API = "http://127.0.0.1:8730"
-MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
-PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+MYP = _vc('UVDB_MYSQL_ROOT_PASS')
+PGP = _vc('UVCAT_PG_PASSWORD')
 PASS, FAIL = [], []
-
-def _open(req, timeout=180):
-    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        # 4xx 往往就是被测行为（例如读不存在的备份文件 -> {"ok":false}）。
-        # 这里把错误体当正常响应返回，让脚本自己的断言去判断对错。
-        return e
 
 def post(path, payload):
     req = urllib.request.Request(API + path,
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         headers={"Content-Type":"application/json; charset=utf-8"}, method="POST")
-    with _open(req, timeout=120) as r:
+    with urllib.request.urlopen(req, timeout=120) as r:
         return json.loads(r.read().decode('utf-8'))
 
 def get(path):
-    with _open(API + path, timeout=120) as r:
+    with urllib.request.urlopen(API + path, timeout=120) as r:
         return json.loads(r.read().decode('utf-8'))
 
 def check(name, cond, detail=""):
@@ -104,7 +96,7 @@ check("E18 SQLite 字符集（固定 UTF-8）",
       r["ok"] and any(c["charset"]=="UTF-8" for c in r["charsets"]))
 
 # ---------- SQL Server ----------
-MS = conn("sqlserver", "uvcat_sqlsrv", 1433, "sa", "Uvcat!2026")
+MS = conn("sqlserver", "uvcat_sqlsrv", 1433, "sa", _vc("UVCAT_MSSQL_PASSWORD"))
 if MS:
     print("\n[SQL Server]")
     r = post("/api/explain", {"connection_id": MS, "sql": "SELECT * FROM users"})

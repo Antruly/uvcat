@@ -3,7 +3,7 @@
 
 依赖 uvcat-oracle19c 容器
 （registry.cn-hangzhou.aliyuncs.com/zhuyijun/oracle:19c）在 127.0.0.1:1521
-上运行，SID ORCLCDB / PDB ORCLPDB，system / OraclePwd123 可登录。
+上运行，SID ORCLCDB / PDB ORCLPDB，system / *** 可登录。
 
 前置条件（run-all-tests.sh 已设置）：
   - LD_LIBRARY_PATH 含 Oracle Instant Client 与 unixODBC 的 lib
@@ -14,18 +14,20 @@
 测试用 schema：UVTEST（普通用户，避免动 SYSTEM 下的系统对象）。
 脚本会重建该用户。
 """
+from verify_creds import cred as _vc
 import json
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 CONTAINER = "uvcat-oracle19c"
 SYS_USER = "system"
-SYS_PWD = "OraclePwd123"
+SYS_PWD = _vc("UVCAT_ORACLE_PASSWORD")
 SCHEMA = "UVTEST"
-USER_PWD = "Uvcat24"
+USER_PWD = _vc("UVCAT_ORACLE_USER_PASSWORD")
 TABLES = ["UV_T_USERS", "UV_T_NOPK", "UV_T_OBJ", "UV_T_SEQ"]
 VIEWS = ["UV_V_USERS"]
 
@@ -263,7 +265,7 @@ r = get(f"/api/meta/columns?connection_id={CONN}&schema={SCHEMA}"
 cols = {c["name"]: c for c in r.get("columns", [])}
 check("meta_columns", len(cols) == 5, f"{len(cols)} 列")
 check("meta_columns_pk", cols.get("ID", {}).get("key") == "PRI")
-check("meta_columns_type", cols.get("NAME", {}).get("column_type") == "VARCHAR2",
+check("meta_columns_type", cols.get("NAME", {}).get("column_type") == "VARCHAR2(64)",
       cols.get("NAME", {}).get("column_type", ""))
 check("meta_columns_nullable",
       cols.get("NAME", {}).get("nullable") == "N"

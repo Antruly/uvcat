@@ -7,7 +7,7 @@
 
 - 服务：`build/uvcat`，监听 `127.0.0.1:8730`
 - 数据库：本机容器 `uvcat-mssql`，镜像 `mcr.microsoft.com/mssql/server:2022-latest`，
-  `127.0.0.1:1433`，`sa` / `Uvcat!2026`
+  `127.0.0.1:1433`，`sa` / `<test-password>`
 - ODBC 驱动：`FreeTDS`（`odbcinst.ini` 中指向
   `/home/zwy/.local/opt/odbc-client/lib/odbc/libtdsodbc.so`）
 - 服务与脚本需要以下环境变量，`scripts/run-all-tests.sh` 已导出：
@@ -122,18 +122,19 @@ $ ./scripts/run-all-tests.sh
   disconnect_c18=ok
 
 ======================================================================
-PASS 57  FAIL 0
+PASS 62  FAIL 0  SKIP 0
 ======================================================================
 
 ########## scripts/verify_sync.py ##########
 ...
 ==============================================
- 汇总: PASS 460  FAIL 0
+ 汇总: PASS 1685  FAIL 0  SKIP 2
  全部通过
 ==============================================
 ```
 
-退出码 `0`。
+退出码 `0`。全量数字是 2026-12-14 实测（37 个套件）；本套件自身现为
+`PASS 62 FAIL 0`。旧的 `PASS 460`（加本套件时 `57` 项）已过时。
 
 ## 覆盖项与判据
 

@@ -17,8 +17,10 @@
  * 不做任何 I/O。
  */
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -33,6 +35,8 @@ class uvcpp_work;
 
 namespace uvcat {
 
+class TaskHistory;
+
 /// 一个定时备份任务
 struct ScheduleTask {
   std::string  id;             ///< 服务端生成，形如 s1
@@ -43,7 +47,17 @@ struct ScheduleTask {
   std::string  out_dir;
   int          interval_sec = 60;
   bool         enabled = true;
-  std::string  format;         ///< native 格式，空 = sql_dump
+  std::string  format;         ///< native 格式，空 = sql_dump；export/import 格式
+  std::string  sql;            ///< query / export：要执行的 SQL
+  std::string  table;          ///< export(sql) / import：表名
+  std::string  file;           ///< import：服务端文件路径
+  std::string  target_schema;  ///< sync_data / sync_structure / transfer：目标 schema
+  std::string  template_name;  ///< transfer_template：已保存的传输模板名
+  ConnectionSpec target;       ///< sync/transfer 的目标连接
+  bool         has_target = false;
+  bool         include_deletes = false;  ///< sync_data：是否删除目标多余行
+  bool         include_drops = false;    ///< sync_structure：是否删除多余对象
+  bool         has_header = true;        ///< import csv/txt：首行是否表头
   std::string  last_run;       ///< ISO8601（UTC）
   std::string  last_status;    ///< "" | running | ok | error | skipped
   std::string  last_error;
@@ -54,8 +68,10 @@ struct ScheduleTask {
 class ScheduleService {
  public:
   /// loop 用于 uvcpp_work 投递；post 把函数投到 loop 线程（停机收尾用）。
+  /// `runs` 非空时每次运行结束追加一条任务运行历史（可空 = 不记录）。
   ScheduleService(uvcpp::uvcpp_loop* loop, std::string data_dir,
-                  std::function<void(std::function<void()>)> post);
+                  std::function<void(std::function<void()>)> post,
+                  TaskHistory* runs = nullptr);
   ~ScheduleService();
 
   ScheduleService(const ScheduleService&) = delete;
@@ -68,6 +84,9 @@ class ScheduleService {
   bool start_timer();
   /// 真正停定时器必须在 loop 线程上做；这里只是标记，由 loop 线程收尾。
   void request_stop();
+  /// 等所有在途任务（工作线程里的 execute/finish）结束。析构里也会调；
+  /// 显式调用可以让调用方在成员销毁前等待，便于排查。幂等、带超时保护。
+  void wait_idle();
 
   /// 以下接口都只能在 loop 线程上调用（路由 handler / 定时器回调）。
   std::string add(const ScheduleTask& task, std::string* err);
@@ -91,28 +110,53 @@ class ScheduleService {
   /// 客户端收到 200 之后立刻被 kill 也得能在文件里看到（异步版会输掉这个竞态）。
   bool persist_sync();
   void dispatch(const ScheduleTask& task);
+  /// 与 dispatch 相同，但指定触发来源（timer / manual），用于运行历史。
+  void dispatch_with_source(const ScheduleTask& task,
+                            const std::string& source);
   void tick();
 
   static void execute(ScheduleService* self, const ScheduleTask& task,
-                      std::string* status, std::string* error);
+                      std::string* status, std::string* error,
+                      std::string* output);
   void finish(const std::string& id, const std::string& status,
-              const std::string& error);
+              const std::string& error, const std::string& source,
+              const std::string& started_ts, uint64_t duration_ms,
+              const std::string& output);
 
   uvcpp::uvcpp_loop*  loop_;
   std::string         data_dir_;
   std::string         file_path_;
   std::function<void(std::function<void()>)> post_;
   uvcpp::uvcpp_timer* timer_ = nullptr;
+  TaskHistory*        runs_ = nullptr;   ///< 运行历史（可空）
 
   mutable std::mutex  mu_;              ///< 护 entries_ 与 next_id_
   std::vector<Entry>  entries_;
   uint64_t            next_id_ = 0;
 
-  std::mutex          persist_mu_;      ///< 护 gen_ / written_gen_ 与文件写
-  uint64_t            gen_ = 0;
-  uint64_t            written_gen_ = 0;
-
   std::atomic<bool>   stopping_{false};
+
+  /// 工作线程 / 延迟到达的完成回调需要的状态。
+  ///
+  /// 为什么不能放在 ScheduleService 自身：worker（execute + finish）与
+  /// uvcpp_work 的 after_work 回调（persist_async）都是异步的，退出时
+  /// `~UvcatServer` 可能在它们跑完之前就把 Impl 删了 —— 这时回调访问
+  /// `this` 就是 heap-use-after-free（ASAN 实测：finish() 读已释放的
+  /// entries_；after_work 里的 persist_async() 读已释放的 snapshot）。
+  /// 把在途计数、存活标记、持久化代次全放这份 shared 状态里，回调只持
+  /// 有它的 shared_ptr 副本；`alive=false` 之后回调安全地 no-op。
+  struct Shared {
+    std::mutex              inflight_mu;
+    std::condition_variable inflight_cv;
+    size_t                  inflight = 0;
+    std::atomic<bool>       alive;
+    std::mutex              persist_mu;   ///< 护 gen / written_gen 与文件写
+    uint64_t                gen = 0;
+    uint64_t                written_gen = 0;
+    std::string             file_path;
+    Shared() : alive(true) {}
+  };
+  std::shared_ptr<Shared> shared_;
 };
 
 }  // namespace uvcat

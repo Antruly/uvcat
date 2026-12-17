@@ -6,7 +6,279 @@
 
 - 8 类后端：MySQL / MariaDB、PostgreSQL、SQLite、Redis、MongoDB、SQL Server（ODBC）、Oracle（ODBC / OCI）
 - 查询与分页、取消、执行计划；参数化查询
+- 多语句查询：`/api/query` 回 `results[]`（每条语句一个结果集），兼容字段 `columns`/`rows`
+  等于第一个结果集；`atomic:true` 把整批包进一个事务（失败回滚）。按方言切分
+  （单双引号 / 反引号 / 方括号 / 行注释 / 块注释 / PG 美元引用 / Oracle PL/SQL 块）。
+  验收：`scripts/verify_multi.py`（MySQL / PostgreSQL / SQLite / Oracle）+ 切分单测
 - 元数据全套；行编辑（改/删/插，主键保护）
 - 备份还原（自有格式 / 官方工具 / `.uvb` 读写，与 `.nb3` 同构并可兼容读取）；导入导出（CSV / SQL / JSON）
+- 导入按块流式读写：`chunk_bytes`（默认 1 MiB）分块读、`batch_rows`（默认 1000）多行 INSERT
+  经 `execute_batch` 只 prepare 一次；`file` 参数让服务端按块读盘，`async:true` + 
+  `GET /api/import/status` 看进度、`POST /api/import/cancel` 在块/批边界取消；`strict:true`
+  回滚整次导入。实测 500 万行 / 307 MB CSV：耗时 153 s（约 32 600 行/秒），服务进程
+  峰值 RSS 37 MB。验收：`scripts/verify_import_stream.py`（19 项） + `scripts/verify_import.py`（64 项）
 - 结构同步、数据同步、跨库传输
-- 会话级事务、连接配置保存、查询历史、对象搜索、定时备份调度
+- 改表（ALTER 设计器）：`POST /api/alter/table`（执行）与 `/api/alter/table/preview`
+  （只回 SQL 数组）；加列 / 删列 / 改类型 / 改 nullable·default / 加删索引，按 MySQL /
+  PostgreSQL / SQL Server / Oracle / SQLite 分方言生成。不支持的动作回 `code:"UNSUPPORTED"`
+  且错误串含后端名；SQLite 的改类型等走 `rebuild:true` 的临时表重建（失败整体回滚）。
+  验收：`scripts/verify_alter.py`（153 项，五后端 + Redis/Mongo UNSUPPORTED）
+- 会话级事务、连接配置保存、收藏夹（`/api/favorites`，只存参数不存口令）、查询历史、对象搜索、定时备份调度
+- 连接配置导入导出：`GET/POST /api/connections/export` 默认**不含口令**（只给 `has_password`），
+  `include_passwords=true` 才带，写盘一律 0600；`POST /api/connections/import` 支持
+  `mode=merge|skip|replace`、`data`（对象/字符串）或 `path` 两种入口，**整批原子**
+  （缺 name / 未知 kind 都整体 400，本地配置不动）。验收：`scripts/verify_connections_io.py`（55 项）
+- 查询历史检索与回放：`GET /api/history` 支持 `q` / `database` / `table` / `min_ms` /
+  `ok` / `limit`（默认 50，上限 500）/ `before_id` 游标翻页；记录带 `id`（jsonl 行偏移）、
+  `connection_kind`、`database`、`error_code`、`tables[]`，SQL 超 2 KB 截断。
+  `POST /api/history/replay {id}` 用当前连接真正重跑，连接已不存在回 `code:"connection_gone"`。
+  历史读取只从 `history.jsonl` 尾部倒读，不把整个文件读进内存。验收：
+  `scripts/verify_history_search.py`（含 300 MB 探针，峰值 RSS < 200 MB）
+- 任务运行历史：`GET /api/tasks/runs`（`task_id` / `status` / `source` 过滤，`before_id` 游标翻页）、
+  `POST /api/tasks/runs/clear`；每次定时或手动运行记 `ts` / `duration_ms` / `status` /
+  `source` / `output` / `error`，落盘 `<data-dir>/task_runs.jsonl`（0600，超 8 MiB 自动压实），
+  `--task-history-size` 默认 500（0 = 不记录）。验收：`scripts/verify_tasks.py`（46 项）
+- 服务器进程列表与结束会话（对标 Server Monitor → Process List）：
+  `GET /api/admin/processes`（id / user / host / database / command / state / sql /
+  time_sec / started_at / is_self，`limit` 默认 200 上限 2000）、
+  `POST /api/admin/kill_process`。MySQL/MariaDB 走 `information_schema.PROCESSLIST`（`KILL`）、
+  PostgreSQL 走 `pg_stat_activity`（`pg_terminate_backend`）、SQL Server 走 `dm_exec_sessions`、
+  Oracle 走 `v$session`（`ALTER SYSTEM KILL SESSION ... IMMEDIATE`）；SQLite/Redis/Mongo 如实
+  `unsupported`。结束自己那条连接一律拒绝（`code:"self"`），会话 id 只接受纯数字。
+  验收：`scripts/verify_processes.py`（61 项，四个 SQL 后端 + 三个 unsupported）
+- 服务器变量与状态（对标 Server Monitor → Variables / Status）：
+  `GET /api/admin/variables`、`GET /api/admin/status`（默认返回全部，`q` 过滤，
+  显式 `limit` 才截断上限 2000）、`POST /api/admin/set_variable`。MySQL `SHOW GLOBAL
+  VARIABLES/STATUS`、PG `pg_settings` + `pg_stat_database`、SQL Server `sys.configurations`
+  + `dm_os_performance_counters`、Oracle `v$parameter` + `v$sysstat`；SQLite/Redis/Mongo
+  `unsupported`。改变量：`SET GLOBAL` / `ALTER SYSTEM`（`internal` 拒绝、`postmaster`
+  提示需重启）/ `sp_configure` / Oracle 仅 `ALTER SESSION`。变量名与值都做白名单校验。
+  验收：`scripts/verify_server_vars.py`（55 项）
+- SQL 美化：`POST /api/format/sql`（`src/db/sql_format.cpp`）。与 `sql_split.cpp` 同一套
+  词法，字符串 / 注释 / 引号标识符 / 美元引用整体保留不改；关键词大写、子句换行、
+  逗号续行缩进、括号缩进、`AND`/`OR` 换行；方言感知（MySQL `#`、PG 美元引用、
+  SQL Server 方括号）；未闭合引号回 400 + `unparsable`。验收：`uvcat-format-test`
+  （单测 29 项）+ `scripts/verify_format_sql.py`（HTTP 33 项）
+- 数据剖析（对标 Data Profiling）：`POST /api/profile/table`（`src/db/profiler.cpp`）。
+  逐列返回 `non_null` / `nulls` / `empty`（文本列）/ `distinct` / `unique`（只出现
+  一次的非空值）/ `min` / `max` / `top`（高频值 Top-N）；`columns` 列子集、`where`
+  过滤、`sample_limit` 采样（LIMIT/TOP/ROWNUM 方言化）、`top_n`（默认 200 上限 1000）。
+  五 SQL 后端实测（MySQL/MariaDB、PG、SQLite、SQL Server、Oracle）；Redis/Mongo
+  `unsupported`；某列不支持 MIN/MAX 时仅该列退化并附 `error`。验收：
+  `scripts/verify_profile.py`（52 项）
+- 数据字典导出（对标 Export Data Dictionary）：`POST /api/dictionary`
+  （`src/db/dictionary.cpp`）。Markdown（默认）/ 自包含 HTML；表（列/索引/外键、
+  注释/默认值/行数估算）、视图（列 + 定义）、存储过程/函数、触发器；`tables`
+  子集（未知名字回 `not_found`）、`include_*` 开关、`output_file`（0600 写盘）。
+  五 SQL 后端；Redis/Mongo `unsupported`。验收：`scripts/verify_dictionary.py`（79 项）
+- 数据脱敏（对标 Data Masking → Mask Data in Existing Tables）：`POST /api/mask/table`
+  （`src/db/masking.cpp`）。按主键/唯一索引定位行，逐列参数化 UPDATE：substitution
+  （string 保首尾字符/掩码字符/固定长度、number 范围+小数位+unique、datetime
+  范围、enum 集合）、variance（±percent%）、hashing（md5/sha1/sha256 + salt +
+  截断）、nulling（NULL/空串）、shuffling（列内非空值重排）、lookup（精确/子串/
+  正则，大小写开关）。`dry_run` 只回样本与计数；`where` / `max_rows` /
+  `use_transaction`（失败整体回滚）/ `continue_on_error`（记录逐行错误继续）。
+  五 SQL 后端实测；Redis/Mongo `unsupported`。验收：`scripts/verify_masking.py`（97 项）
+- SQL 代码片段库（对标 Code Snippet 面板）：`GET /api/snippets`（`q` / `kind` /
+  `label` / `builtin` 过滤、`id` 取单条）、`POST /api/snippets`（新建；带 `id`
+  局部更新）、`POST /api/snippets/delete`（`src/db/snippet_store.cpp`）。39 条
+  内置只读模板（通用 / MySQL / MariaDB / PostgreSQL / SQLite / SQL Server /
+  Oracle / Redis / MongoDB）；自定义片段落盘 `<data-dir>/snippets.json`（0600、
+  原子写、坏 JSON 备份 `.bad-<ts>`），字段 `name/kind/label/remarks/code/
+  placeholders[]`，占位符必须出现在 code 中。验收：`scripts/verify_snippets.py`（66 项）
+- 数据生成（对标 Data Generation）：`POST /api/generate/table`（`src/db/generator.cpp`）。
+  生成器 sequence / number / decimal / string / uuid / name / full_name / first_name /
+  last_name / email / phone / city / country / company / date / time / datetime /
+  boolean / enum / ip / mac / credit_card（Luhn）/ constant；省略 `columns` 时按列类型
+  与列名自动推断（主键整数 → sequence）。通用选项 `null_percent` / `unique` /
+  `case_convert`；`rows`（1..100000）、`truncate`、`dry_run`、`seed`（可复现）、
+  `batch_size`、`use_transaction`（含 truncate 回滚）、`continue_on_error`。
+  写入经 `execute_batch`；五 SQL 后端实测，Redis/Mongo `unsupported`。验收：
+  `scripts/verify_generator.py`（93 项）
+- SSH 隧道验收：`scripts/verify_ssh.py`（36 项）覆盖经本机 sshd 的 MySQL / PostgreSQL
+  隧道连接、并发隧道端口分配、断开后 ssh 进程退出与端口关闭、合法 / 非法 extra_args
+  白名单（拒绝 `-V` / `ProxyCommand`）、坏 key / 坏用户 / 坏端口 `ssh_failed`、ssh
+  进程被杀后 `disconnected` / `ssh_tunnel_down` 降级与重连、无残留进程。显式 `ssh_key`
+  时给 ssh 加 `IdentitiesOnly=yes`，避免传错 key 被默认身份静默顶替
+- 脱敏传输（对标 Data Masking → Transfer masked data to another database）：
+  `POST /api/mask/transfer`（`src/db/masking.cpp`）。源表全列读出，对 `columns`
+  指定的列复用现有脱敏变换，经 `execute_batch` 批量写目标表；支持同库 / 跨库 /
+  跨后端（MySQL→SQLite 实测）、`where`、`truncate`、`dry_run`（只回样本）、
+  `seed`、`batch_size`、`max_rows`、`use_transaction`（目标事务回滚）、
+  `continue_on_error`（冲突行跳过记 errors）；源表不要求主键。验收：
+  `scripts/verify_mask_transfer.py`（54 项）
+- MongoDB 聚合管道（对标 Aggregation Pipeline 工具）：`POST /api/mongo/aggregate`
+  （`server.cpp` 的 `register_admin_routes()`）。接收 `collection` + `pipeline` JSON
+  数组（可选 `allow_disk_use`、`max_documents` 默认 10000 上限 100000），执行
+  aggregate 命令，按文档逐行返回（`rows:[[docJson],...]`，与 `/api/query` 形状一致）；
+  空管道返回全部文档、$out 后可查目标集合、非法阶段回 `ok:false` + 原始错误；非
+  MongoDB 连接回 400 `unsupported`。验收：`scripts/verify_mongo_agg.py`（26 项）
+- Redis Pub/Sub（对标 Pub/Sub 面板）：`POST /api/redis/publish`（PUBLISH，回
+  `receivers`）、`POST /api/redis/subscribe`（临时连接在 `timeout_ms` 窗口内收集
+  最多 `max_messages` 条消息，支持 `channels[]` 或 `patterns[]`，消息带
+  `from_pattern`）、`GET /api/redis/channels`（PUBSUB CHANNELS 通配过滤）。
+  走 SSH 隧道的 Redis 会话会用隧道本地端口建订阅连接；非 Redis 连接 400
+  `unsupported`。验收：`scripts/verify_redis_pubsub.py`（35 项）
+- 查询构建器（对标 Query Builder）：`POST /api/query/build`（`src/db/query_builder.cpp`）。
+  结构化 tables/columns（别名、COUNT/SUM/AVG/MIN/MAX + DISTINCT）/joins（INNER/LEFT/
+  RIGHT/FULL/CROSS + ON）/where/having（含 compare_to 列比较、IN/LIKE/BETWEEN/IS NULL）/
+  group_by/order_by/distinct/limit/offset → 五方言 SELECT；标识符与字面量按后端
+  quote；SQL Server TOP 与 OFFSET/FETCH、Oracle ROWNUM 包装与 OFFSET/FETCH；
+  `execute:true` 直接执行并返回结果。验收：`scripts/verify_query_builder.py`（45 项）
+- JSON 导入：`POST /api/import/json`（`src/db/import.cpp` 的 `import_json` /
+  `import_json_file`）。支持对象数组、NDJSON/连续对象流，`data` 可传数组/对象或
+  JSON 文本，`file` 按 `chunk_bytes` 分块流式读；可选 `columns`（缺省按首条记录
+  键序，显式 columns 忽略多余键），缺键/NULL 导入 NULL，布尔→"1"/"0"，对象/数组
+  →紧凑 JSON 文本；`dry_run` / `strict` 事务回滚 / `max_rows` 硬上限 /
+  `batch_rows` / `async` + `import_id` + `/api/import/status`。MySQL/PostgreSQL/
+  SQLite 实测；Redis/Mongo unsupported。验收：`scripts/verify_import_json.py`（56 项）
+- 服务器监控增强：`GET /api/admin/locks`（MySQL performance_schema.data_locks /
+  无权限退化为 INNODB_TRX、PG pg_locks+pg_blocking_pids、SQL Server dm_tran_locks、
+  Oracle v$lock）；`GET /api/admin/monitor` 采集运行指标（MySQL SHOW GLOBAL STATUS
+  + qps、PG pg_stat_activity/database、SQL Server uptime/请求、Oracle v$sysstat）
+  并持久化到内存 `MonitorHistory`；`GET /api/admin/monitor/history` 分页取样。
+  验收：`scripts/verify_monitor.py`（25 项）
+- BI 图表 / 仪表板：`BiStore`（bi.json 0600）+ `/api/bi/charts`、`/api/bi/dashboards`
+  CRUD；`POST /api/bi/query` 支持 sql 或结构化 group_by/metrics/where/order_by
+  经 Query Builder 执行并返回表格。验收：`scripts/verify_bi.py`（23 项）
+- Model 数据模型工作区：`ModelStore`（models.json 0600）+ `/api/models` CRUD；
+  `POST /api/models/reverse` 从数据库元数据生成模型；`POST /api/models/forward`
+  按方言生成 CREATE TABLE/INDEX/外键 SQL 并可 apply。验收：
+  `scripts/verify_model.py`（21 项）
+- 表 / 列注释修改：`/api/alter/table` 与 preview 的 plan 新增 `table_comment`
+  与 `column_comments:[{name, comment}]`；MySQL `ALTER TABLE ... COMMENT` /
+  `MODIFY COLUMN ... COMMENT`（保留原类型/约束/默认值），PG `COMMENT ON ... IS`（空串
+  转 `IS NULL`），Oracle `COMMENT ON ...`，SQL Server `sp_add/update/dropextendedproperty`
+  （先查 sys.extended_properties）；SQLite 明确 UNSUPPORTED。验收：
+  `scripts/verify_comments.py`（23 项）
+- 脱敏 / 数据生成 Profile 持久化：`ProfileStore`（`profiles.json` 0600）与
+  `GET/POST /api/profiles`、`POST /api/profiles/delete`；`/api/mask/table` 与
+  `/api/generate/table` 支持 `profile` 引用（spec 与请求字段合并，请求覆盖，
+  未知 profile 404）。验收：`scripts/verify_profiles.py`（23 项）
+- 定时任务类型扩展：`/api/schedule/add` 新增 `query` / `export` / `import` /
+  `sync_data` / `sync_structure` / `transfer`（兼容原有备份三种 kind），
+  `ScheduleTask` 持久化 sql/table/file/target/target_schema/include_deletes/
+  include_drops/has_header 并在 list 回显；任务执行支持 SQL 查询摘要、结果
+  导出到 out_dir（0600）、文件导入、DataSyncService/StructSyncService 跨连接
+  同步与 transfer。验收：`scripts/verify_schedule_ext.py`（23 项）
+- 例程调用与调试能力探测：`POST /api/routine/execute`（参数绑定调用存储过程/
+  函数，MySQL/PG/SQL Server/Oracle 方言，按元数据校验例程）与
+  `GET /api/debug/capabilities`（Oracle DBMS_DEBUG / PG pldbgapi 探测）。
+  验收：`scripts/verify_routine.py`（23 项）
+- 数据同步/传输 WHERE 过滤：`DataSyncOptions.where` 同时作用于源/目标查询；
+  `/api/sync/data`、`/api/transfer` 接受 `where` 并拒绝分号。验收：
+  `scripts/verify_sync_where.py`（10 项）
+- 数据库 / Schema 级对象删除：`/api/object/op kind=database op=drop`
+  （MySQL DROP DATABASE、PG DROP SCHEMA [CASCADE]、SQL Server DROP DATABASE；
+  SQLite/Oracle 不支持，rename 明确拒绝）；验收 `scripts/verify_database_ops.py`（14 项）。
+- 同步/比较性能优化（对标 Navicat 比对/同步竞速）：
+  * `DataSyncService` 使用 `unordered_map/unordered_set` 索引目标行，预生成每表
+    参数化 INSERT/UPDATE/DELETE SQL；`DataSyncReport.batches` +
+    `apply_batches()` 走 `execute_batch`（同 SQL 只 prepare 一次），INSERT 自动
+    聚合为多行 INSERT（按后端占位符上限与 5000 行上限分组）；
+  * `/api/sync/data`、`/api/transfer`、调度任务优先走批量路径；修复 column_map
+    下 UPDATE/DELETE WHERE 键列使用目标列名；
+  * SQLite 同后端结构同步补齐显式索引 DDL，二次 diff 不再重复报告缺失索引；
+  * 修正测试对僵尸 uvcat 进程的误判（verify_connections）与测试数据路径相对化；
+  * 新增 `scripts/verify_sync_perf.py` 真实性能/准确性基准（SQLite 20k 行比较
+    0.19s、全量同步 0.22s、幂等 0.11s、增量 0.13s、30 表结构同步 4ms；MySQL
+    10k 行同步 0.83s；全部带 COUNT/SUM/抽样校验和断言）；结果记录在
+    `docs/PERFORMANCE.md`。
+- DBF（dBase III）导入导出：`dbf_encode`/`dbf_decode`（`include/uvcat/db/dbf.h` +
+  `src/db/dbf.cpp`，C/N/D/L 字段、定长记录、0x1A EOF）；`/api/export format=dbf`；
+  `POST /api/import/dbf` → `ImportService::import_dbf`（data_base64/file、
+  dry_run/strict/max_rows，列名大小写不敏感映射）。验收：
+  `scripts/verify_dbf.py`（13 项）
+- Redis 写入扩展：`/api/redis/key/write` 新增 `incr` / `decr` / `xadd`
+  （`fields` 对象 + 可选 `id`，返回条目 id）/ `xdel`。验收：
+  `scripts/verify_redis_writes.py`（12 项）
+- 数据字典 JSON / CSV：`/api/dictionary` 新增 format=json（结构化 tables/
+  columns/indexes/foreign_keys/views/routines/triggers）与 csv（扁平对象行，
+  RFC 4180 转义），兼容 md 别名。验收：`scripts/verify_dictionary_formats.py`（15 项）
+- MongoDB count / distinct：`POST /api/mongo/count` 与 `/api/mongo/distinct`
+  （filter 可选，返回 values/count）。验收：`scripts/verify_mongo_extra.py`（11 项）
+- 数据同步/传输列映射：`DataSyncOptions.column_map` 支持源列→目标列不同名同步
+  （目标 SELECT/INSERT/UPDATE 使用映射列名；目标列缺失跳过并告警）；
+  `/api/sync/data` 与 `/api/transfer` 接受 `column_map` 对象。验收：
+  `scripts/verify_sync_column_map.py`（8 项）
+- 批量行编辑：新增 `POST /api/edit/batch` → `run_batch_edit`
+  （`include/uvcat/db/batch_edit.h` + `src/db/batch_edit.cpp`）：一批内混合
+  update_cell / insert_row / delete_row，支持 preview（只回 SQL/params）、
+  事务整批执行与失败回滚、use_transaction=false 逐条执行；
+  `RowEditor::update_cell/delete_row` 新增 preview 参数。验收：
+  `scripts/verify_batch_edit.py`（12 项）
+- 表维护：新增 `POST /api/maintenance` → `run_maintenance`
+  （`include/uvcat/db/maintenance.h` + `src/db/maintenance.cpp`），按方言执行
+  ANALYZE / CHECK / OPTIMIZE / REPAIR / VACUUM / REINDEX，元数据校验表名，
+  返回 SQL 与结果集；Redis/Mongo 回 unsupported。验收：
+  `scripts/verify_maintenance.py`（29 项）
+- 服务器监控扩展：Redis `INFO` 指标（uptime/connections/memory/ops/hit_ratio）
+  与 MongoDB `serverStatus` 指标（uptime/connections/opcounters/memory/network）
+  纳入 `/api/admin/monitor` 与历史采样；`scripts/verify_monitor.py` 28 项
+- HTTP CONNECT / SOCKS5 代理隧道：`ConnectionSpec` 新增 `proxy_type/host/port/
+  user/password`，`/api/connect` 接受 `proxy` 对象；`ProxyTunnel`
+  （`include/uvcat/db/proxy_tunnel.h` + `src/db/proxy_tunnel.cpp`）在本地随机端口
+  监听，预握手验证代理可达与认证正确，HTTP CONNECT（Basic）与 SOCKS5
+  （无认证/用户名口令）逐连接握手并转发；可叠加在 SSH 隧道后；失败返回
+  `proxy_failed` / `proxy_invalid`。验收：`scripts/verify_proxy.py`（18 项）
+- 断线重连：新增 `POST /api/reconnect`（`SessionRegistry::reconnect` 通用重建
+  任意后端会话，SSH 隧道失效时重建；失败保留旧会话）；`ConnectionSpec` 新增
+  `auto_reconnect`（`/api/connect` 响应与 `/api/connections` 持久化/导出/导入），
+  `/api/query` 在开启时查询前 ping 失败自动重连并重试；MySQL 保留原有
+  `drain_pending()` 自动重连。验收：`scripts/verify_reconnect.py`（19 项）
+- XML / TXT 导入导出：`POST /api/export` 新增 `format=txt`（默认 tab 分隔）、
+  `tsv` 与 `format=xml`（`ResultExporter::to_xml`），支持 `delimiter` 自定义单字符
+  分隔符；新增 `POST /api/import/txt`（delimiter 默认 tab，复用 CSV 流式解析器，
+  支持 header/null_as_empty/dry_run/strict/max_rows/file）与
+  `POST /api/import/xml`（`MiniXmlParser` + `run_xml_import`，支持
+  `<value column="..">`/元素名/属性行、null="true"、实体与 CDATA、columns、file、
+  dry_run/strict/max_rows，跳过坏行并报错）。验收：`scripts/verify_xml_txt.py`（38 项）
+- MongoDB 文档 CRUD / 集合与索引管理：新增 `POST /api/mongo/{find,insert,
+  update,delete}`、`GET /api/mongo/collections`、`POST /api/mongo/collection`、
+  `GET /api/mongo/indexes`、`POST /api/mongo/index` → `src/db/mongo_data.cpp`。
+  Mongo 会话新增内部 `raw` 动词（原样返回完整命令应答），模块把 canonical
+  Extended JSON 转为普通 JSON；find 支持 filter/projection/sort/skip/limit
+  与 truncated，update 支持 upsert/multi，集合创建/删除先显式判存在性。
+  验收：`scripts/verify_mongo_crud.py`（45 项）
+- Redis 结构化 Key 浏览/编辑：新增 `GET /api/redis/keys`、`GET /api/redis/key`、
+  `POST /api/redis/key/write` → `redis_scan_keys` / `redis_get_key` /
+  `redis_write_key`（`include/uvcat/db/redis_keys.h` + `src/db/redis_keys.cpp`）。
+  支持 SCAN 分页与 type 过滤、TYPE/TTL、string/hash/list/set/zset/stream 读取，
+  以及 set/append/hset/hdel/lpush/rpush/lpop/rpop/lset/sadd/srem/zadd/zrem/
+  expire/persist/rename/del 写入；非 Redis 连接回 400 unsupported。
+  验收：`scripts/verify_redis_keys.py`（50 项）
+- SQL 自动补全：新增 `POST /api/complete` → `complete_sql()`
+  （`include/uvcat/db/sql_complete.h` + `src/db/sql_complete.cpp`）。
+  支持 FROM/JOIN 表与视图、WHERE/ON/SELECT 列表、`alias.`/`table.` 点号、
+  `schema.`、CALL 例程、SQL 关键字与常用函数；大小写不敏感前缀、
+  cursor 定位、limit 截断；元数据驱动，MySQL/PG/SQLite 实测，Redis
+  UNSUPPORTED。验收：`scripts/verify_complete.py`（38 项）
+- 对象定义编辑：新增 `POST /api/alter/view`、`/api/alter/routine`、
+  `/api/alter/trigger`、`/api/alter/event`（均支持 `preview`）。视图改 SELECT；
+  例程改定义（MySQL `DROP + CREATE`、PG/Oracle `CREATE OR REPLACE`、
+  SQL Server `CREATE OR ALTER`）；触发器改定义或局部字段（MySQL/SQLite 事务内
+  DROP+CREATE）；事件 support enable/disable 与 schedule/body/comment 修改。
+  对象存在性按元数据校验并解析实际名字；SQLite 例程/事件、Redis/Mongo 等回
+  UNSUPPORTED。验收：`scripts/verify_object_edit.py`（46 项）
+- 外键 / 约束设计器：`/api/alter/table` 与 `/api/alter/table/preview` 的 plan 新增
+  `add_foreign_keys` / `drop_foreign_keys` / `add_constraints`（`primary_key` /
+  `unique` / `check`）/ `drop_constraints`。支持 ON UPDATE/DELETE 动作、
+  唯一约束重复值预检、已有主键检查、列/外键名大小写不敏感解析；MySQL 生成
+  `DROP FOREIGN KEY`/`DROP PRIMARY KEY`/`DROP INDEX`/`DROP CHECK`，
+  PG/SQL Server/Oracle 用 `DROP CONSTRAINT`；SQLite 明确 UNSUPPORTED。
+  验收：`scripts/verify_constraints.py`（60 项，MySQL/PG/SQL Server/Oracle 实测）
+- 二进制单元格（BLOB）下载/写入：`POST /api/cell/blob`（按 SQL + row + column 取
+  单元格原始字节，json=base64 / raw=application/octet-stream / hex；NULL 与
+  max_bytes 超限处理）与 `POST /api/edit/blob`（base64 写入或 is_null 置空，按
+  定位键参数化 WHERE，preview 只回 SQL；MySQL/SQLite `X'..'`、PG `decode`、
+  SQL Server `CONVERT(VARBINARY(MAX),..,2)`、Oracle `HEXTORAW`）。五 SQL 后端
+  实测；Redis/Mongo unsupported。验收：`scripts/verify_binary_cell.py`（61 项）
+- 对象创建验收补齐（E01）：`scripts/verify_create.py`（30 项）覆盖 `/api/create/database`
+  / `routine` / `tablespace` 的预览方言（MySQL/PG/SQL Server/Oracle）与 MySQL root 真实
+  创建（建库删库、PROCEDURE/FUNCTION、TABLESPACE 建删 + information_schema/INNODB_TABLESPACES
+  校验），以及未知 kind / 未知连接 / 非 MySQL 后端明确拒绝
+- 连通性探测 `GET /api/ping`；连接字符集可选（`/api/connect` 的 `charset`，非法值回 400 + 允许集合）
+- 慢查询 Top-N：`GET /api/admin/slow_queries`（MySQL / MariaDB 走
+  `performance_schema.events_statements_summary_by_digest`，PostgreSQL 走
+  `pg_stat_statements`，扩展未装时回 `unsupported` 并给出开启方法；
+  SQLite / ODBC / Redis / MongoDB 显式 `unsupported`）

@@ -1,27 +1,19 @@
 #!/usr/bin/env python3
 """跨数据库同步验收：MySQL ↔ PostgreSQL / SQLite"""
-import json
-import os, sys, urllib.request, subprocess
+from verify_creds import cred as _vc
+import json, sys, urllib.request, subprocess
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 PASS, FAIL = [], []
-PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
-MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
-
-def _open(req, timeout=180):
-    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        # 4xx 往往就是被测行为（例如读不存在的备份文件 -> {"ok":false}）。
-        # 这里把错误体当正常响应返回，让脚本自己的断言去判断对错。
-        return e
+PGP = _vc('UVCAT_PG_PASSWORD')
+MYP = _vc('UVDB_MYSQL_ROOT_PASS')
 
 def post(path, payload):
     req = urllib.request.Request(API + path,
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         headers={"Content-Type":"application/json; charset=utf-8"}, method="POST")
-    with _open(req, timeout=180) as r:
+    with urllib.request.urlopen(req, timeout=180) as r:
         return json.loads(r.read().decode('utf-8'))
 
 def check(name, cond, detail=""):
@@ -62,7 +54,7 @@ print("=" * 66)
 setup()
 
 r = post("/api/connect", {"kind":"mysql","host":"127.0.0.1","port":3306,
-                          "user":"dev","password":"devpass","database":"xs_src"})
+                          "user":"dev","password":_vc("UVCAT_MYSQL_PASSWORD"),"database":"xs_src"})
 SRC = r["connection_id"]
 r = post("/api/connect", {"kind":"postgres","host":"127.0.0.1","port":5432,
                           "user":"dev","password":PGP,"database":"xs_dst"})

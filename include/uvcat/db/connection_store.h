@@ -59,6 +59,33 @@ class ConnectionStore {
   /// 该连接是否保存了口令（文件里有 password 字段且非空）。
   bool has_password(const std::string& name) const;
 
+  /// 导出成可传输的 JSON 文本（`/api/connections/export`）。
+  ///
+  /// **默认不含口令**：只带 `has_password`，导出的文件可以发给同事。
+  /// `include_passwords=true` 时把已保存的口令一并带出；响应里会带
+  /// `"passwords_included":true` 提醒调用方这份内容不能外流。
+  ///
+  /// 输出与 `connections.json` 同构（`version` + `connections[]`），另带
+  /// `"format":"uvcat-connections"` 与 `"exported_at"`，导入方据此判来源。
+  std::string export_json(bool include_passwords, std::string* err) const;
+
+  /// 从导出的 JSON 文本导入，返回导入 / 覆盖 / 跳过的条数。
+  ///
+  ///   - `mode="merge"`（默认）：同名已存在 → 覆盖，否则新增；
+  ///   - `mode="skip"`：同名已存在 → 跳过，不覆盖本地配置；
+  ///   - `mode="replace"`：先清空本地全部连接，再导入文件里的。
+  ///
+  /// 文件里带口令时才导入口令；没带口令的连接导入后仍需补口令才能打开。
+  /// 整批原子：任何一条非法就让本次导入失败、本地配置保持原样。
+  struct ImportReport {
+    size_t added = 0;
+    size_t overwritten = 0;
+    size_t skipped = 0;
+    size_t passwords_imported = 0;
+  };
+  bool import_json(const std::string& text, const std::string& mode,
+                   ImportReport* report, std::string* err);
+
   std::string path() const { return path_; }
 
  private:

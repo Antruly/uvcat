@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """对象操作验收：重命名 / 清空 / 删除（多后端）"""
+from verify_creds import cred as _vc
 import json, subprocess, sys, urllib.request
 
-API = "http://127.0.0.1:8730"
-MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
-PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+MYP = _vc('UVDB_MYSQL_ROOT_PASS')
+PGP = _vc('UVCAT_PG_PASSWORD')
 PASS, FAIL = [], []
 
 def post(path, payload):
@@ -117,10 +119,10 @@ check("S5 删除表", r["ok"], r.get("sql","")[:70])
 # ---------- SQL Server ----------
 print("\n[SQL Server]")
 subprocess.run(['docker','exec','uvcat-mssql','/opt/mssql-tools18/bin/sqlcmd',
-                '-S','localhost','-U','sa','-P','Uvcat!2026','-C','-Q',
+                '-S','localhost','-U','sa','-P',_vc('UVCAT_MSSQL_PASSWORD'),'-C','-Q',
                 "IF DB_ID('obj_sqlsrv') IS NOT NULL DROP DATABASE obj_sqlsrv; CREATE DATABASE obj_sqlsrv"],
                capture_output=True)
-MS = conn("sqlserver", "obj_sqlsrv", 1433, "sa", "Uvcat!2026")
+MS = conn("sqlserver", "obj_sqlsrv", 1433, "sa", _vc("UVCAT_MSSQL_PASSWORD"))
 # FreeTDS 不支持 DROP IF EXISTS，用查询判断再删
 chk = post("/api/query", {"connection_id": MS, "sql":
     "SELECT 1 FROM sys.tables WHERE name='t1'"})

@@ -102,8 +102,8 @@ class MongoSession final : public DbSession {
     while (i < line.size() && line[i] != ' ') verb.push_back(line[i++]);
     skip_ws(line, i);
     std::string coll;
-    // command 后面直接是 JSON，没有集合名
-    if (verb != "command") {
+    // command / raw 后面直接是 JSON，没有集合名
+    if (verb != "command" && verb != "raw") {
       while (i < line.size() && line[i] != ' ') coll.push_back(line[i++]);
       skip_ws(line, i);
     }
@@ -130,7 +130,7 @@ class MongoSession final : public DbSession {
     } else if (verb == "delete") {
       st = client_.delete_one(default_db_, coll, rest.empty() ? "{}" : rest);
       out_json = "{\"ok\":1}";
-    } else if (verb == "command") {
+    } else if (verb == "command" || verb == "raw") {
       std::string out;
       st = client_.command(default_db_, rest, &out);
       out_json = out;
@@ -146,10 +146,15 @@ class MongoSession final : public DbSession {
     } else {
       rs.ok = true;
       ColumnMeta c; c.name = "document"; rs.columns.push_back(c);
-      // 若返回 JSON 数组，每个元素一行；否则整条一行
-      auto elems = split_json_array(out_json);
-      if (!elems.empty()) for (auto& e : elems) rs.rows.push_back({e});
-      else rs.rows.push_back({out_json});
+      if (verb == "raw") {
+        // raw：原样回完整命令应答（不拆数组），供结构化 CRUD 模块解析
+        rs.rows.push_back({out_json});
+      } else {
+        // 若返回 JSON 数组，每个元素一行；否则整条一行
+        auto elems = split_json_array(out_json);
+        if (!elems.empty()) for (auto& e : elems) rs.rows.push_back({e});
+        else rs.rows.push_back({out_json});
+      }
       rs.affected_rows = rs.rows.size();
     }
     rs.elapsed_ms = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(

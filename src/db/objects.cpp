@@ -18,6 +18,8 @@ ObjectOpResult ObjectService::rename(ObjectKind kind, const std::string& schema,
     return {false, "", "名称不能为空"};
   const std::string be = sess_.backend();
   const std::string obj = to_string(kind);
+  if (kind == ObjectKind::Database)
+    return {false, "", "该接口不支持重命名数据库/模式"};
 
   if (be == "mysql" || be == "mariadb") {
     // MySQL: RENAME TABLE old TO new（表）；其它对象用 ALTER ... RENAME
@@ -84,6 +86,22 @@ ObjectOpResult ObjectService::drop(ObjectKind kind, const std::string& schema,
                                    const std::string& name, bool if_exists,
                                    bool cascade) {
   const std::string be = sess_.backend();
+  if (kind == ObjectKind::Database) {
+    // 整库/整 schema 删除：name 是目标数据库或 schema 名（schema 参数忽略）
+    if (name.empty()) return {false, "", "数据库名不能为空"};
+    if (be == "mysql" || be == "mariadb") {
+      return exec(std::string("DROP DATABASE ") + (if_exists ? "IF EXISTS " : "") +
+                  meta_.quote_ident(name));
+    }
+    if (be == "postgres") {
+      return exec(std::string("DROP SCHEMA ") + (if_exists ? "IF EXISTS " : "") +
+                  meta_.quote_ident(name) + (cascade ? " CASCADE" : ""));
+    }
+    if (be == "sqlserver") {
+      return exec("DROP DATABASE " + meta_.quote_ident(name));
+    }
+    return {false, "", std::string("该后端不支持删除数据库/模式: ") + be};
+  }
   const std::string obj = to_string(kind);
   std::string sql = "DROP " + obj + " ";
   // 各后端的 IF EXISTS 语法

@@ -13,6 +13,7 @@
  * 注意：生成的文件**尚未经 参考实现实际还原验证**。
  * 结构严格遵循逆向结论；若 参考实现拒绝，需要对照真实样本逐字段核对。
  */
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,9 @@ struct Nb3WriteOptions {
   bool include_routines = true;
   /// 每行 VALUES 的文本上限（字节），超过则分片
   size_t max_shard_bytes = 64 * 1024 * 1024;
+  /// 可选单元格脱敏回调 (table, column, value) -> 新值；NULL 不回调。
+  std::function<std::string(const std::string&, const std::string&,
+                            const std::string&)> mask_value;
 };
 
 struct Nb3WriteReport {

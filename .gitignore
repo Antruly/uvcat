@@ -5,3 +5,6 @@ data/
 *.so
 compile_commands.json
 __pycache__/
+
+# 本机测试数据库凭据（勿入库）
+tests/fixtures/credentials.env

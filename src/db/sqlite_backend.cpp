@@ -3,7 +3,9 @@
  * SQLite 无用户/密码，database 就是文件路径。
  */
 #include "uvcat/db/session.h"
+#include "uvcat/db/sql_split.h"
 #include "uvcat/compat.h"
+#include "column_meta.h"
 
 #include <uvcpp/uvcpp_config.h>
 #if UVCPP_DB_ENABLE
@@ -29,17 +31,15 @@ bool ok(const uvcpp::uvcpp_db_status& s) {
 }
 
 bool is_result(const std::string& sql) {
-  size_t i = 0; while (i < sql.size() && std::isspace((unsigned char)sql[i])) ++i;
-  std::string kw;
-  while (i < sql.size() && std::isalpha((unsigned char)sql[i]))
-    kw += (char)std::toupper((unsigned char)sql[i++]);
+  // 跳过空白与注释再取首个词（见 sql_split.h）。
+  const std::string kw = first_sql_keyword(sql);
   return kw == "SELECT" || kw == "PRAGMA" || kw == "EXPLAIN" ||
          kw == "WITH" || kw == "TABLE" || kw == "VALUES";
 }
 
 void fill(const uvcpp::uvcpp_db_table& t, ResultSet& rs) {
   rs.ok = true;
-  for (const auto& n : t.columns()) { ColumnMeta c; c.name = n; rs.columns.push_back(std::move(c)); }
+  db_column::fill_columns(t, rs);
   for (const auto& row : t.rows()) {
     std::vector<std::string> o;
     for (const auto& cell : row.cells())
@@ -165,6 +165,44 @@ class SqliteSession final : public DbSession {
     return st;
   }
 
+
+  /// 批量写入（导入用）：`execute_batch` 一条 SQL 只 prepare 一次。
+  /// NULL 走 `add_null()`，与空串可区分。
+  BatchWriteResult execute_batch(
+      const std::string& sql,
+      const std::vector<std::vector<BatchValue>>& rows,
+      bool atomic) override {
+    BatchWriteResult out;
+    if (rows.empty()) { out.ok = true; return out; }
+    if (!open_) { out.error = "not connected"; return out; }
+    std::vector<uvcpp::uvcpp_db_params> batch;
+    batch.reserve(rows.size());
+    for (const auto& row : rows) {
+      uvcpp::uvcpp_db_params p;
+      for (const auto& v : row) {
+        if (v.is_null) p.add_null();
+        else p.add(uvcpp::uvcpp_db_value(v.text));
+      }
+      batch.push_back(std::move(p));
+    }
+    uvcpp::uvcpp_db_batch_options opts;
+    opts.atomic = atomic;
+    int64_t affected = 0;
+    auto st = client_.execute_batch(sql, batch, &affected, opts);
+    if (!ok(st)) {
+      out.error = client_.last_error().empty() ? "execute_batch failed"
+                                               : client_.last_error();
+      const std::string& e = out.error;
+      if (e.size() > 6 && e.compare(0, 5, "[row ") == 0) {
+        try { out.failed_index = std::stoull(e.substr(5)); } catch (...) {}
+      }
+      return out;
+    }
+    out.ok = true;
+    out.affected = affected > 0 ? static_cast<uint64_t>(affected) : 0;
+    return out;
+  }
+
   const std::string& last_error() const override { return error_; }
   std::string database_name() const override { return db_name_; }
   std::string backend() const override { return "sqlite"; }
@@ -194,7 +232,8 @@ class SqliteSession final : public DbSession {
   }
   DbCapability capabilities() const override {
     return DbCapability::Sql | DbCapability::Tables | DbCapability::Columns |
-           DbCapability::Indexes | DbCapability::Views | DbCapability::Ddl |
+           DbCapability::Indexes | DbCapability::ForeignKeys |
+           DbCapability::Views | DbCapability::Ddl |
            DbCapability::Transactions;
   }
  private:

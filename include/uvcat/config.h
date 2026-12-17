@@ -30,6 +30,9 @@ struct AppConfig {
   /// 查询历史保留条数（内存与接口可见条数）；0 = 不记录
   size_t history_size = 200;
 
+  /// 定时任务运行历史保留条数；0 = 不记录
+  size_t task_history_size = 500;
+
   /// 建连超时（秒，0 表示不限）。到点返回「连接超时」，与认证失败区分。
   int connect_timeout_sec = 10;
 

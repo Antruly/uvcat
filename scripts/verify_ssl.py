@@ -1,23 +1,17 @@
 #!/usr/bin/env python3
 """SSL 传输验收：MySQL sslmode 各档位行为"""
-import json
-import os, sys, urllib.request
+from verify_creds import cred as _vc
+import json, sys, urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 PASS, FAIL = [], []
-
-def _open(req, timeout=180):
-    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        return e
 
 def post(path, payload):
     req = urllib.request.Request(API + path,
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         headers={"Content-Type":"application/json; charset=utf-8"}, method="POST")
-    with _open(req, timeout=60) as r:
+    with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read().decode('utf-8'))
 
 def check(name, cond, detail=""):
@@ -26,11 +20,7 @@ def check(name, cond, detail=""):
 
 def connect(mode=None):
     p = {"kind":"mysql","host":"127.0.0.1","port":3306,
-         "user":"dev","password":"devpass","database":"uvcat_test"}
-    # verify-ca 要一个可信 CA：CI 里 MySQL 的证书是容器自签的，把它的 ca.pem
-    # 通过环境变量递进来。本机不设这个变量，行为与以前一致。
-    ca = os.environ.get("UV_MYSQL_SSL_CA", "")
-    if ca: p["ssl_ca"] = ca
+         "user":"dev","password":_vc("UVCAT_MYSQL_PASSWORD"),"database":"uvcat_test"}
     if mode: p["ssl_mode"] = mode
     return post("/api/connect", p)
 

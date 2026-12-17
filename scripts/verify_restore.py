@@ -5,6 +5,7 @@
 （口令取 UVDB_MYSQL_ROOT_PASS，默认与 verify_extras/native_backup 一致），
 不影响 uvcat_test 的预置数据。每次运行会重建目标库。
 """
+from verify_creds import cred as _vc
 import gzip
 import json
 import os
@@ -14,28 +15,22 @@ import traceback
 import urllib.error
 import urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 BASE = "/tmp/uv_restore_test"
 BAD = "/tmp/uv_restore_bad"
 DB = "uvcat_restore_test"
-ROOT_PASS = os.environ.get("UVDB_MYSQL_ROOT_PASS", os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW"))
+ROOT_PASS = os.environ.get("UVDB_MYSQL_ROOT_PASS", _vc("UVDB_MYSQL_ROOT_PASS"))
 CONN = None
 PASS, FAIL = [], []
 
-
-def _open(req, timeout=180):
-    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        return e
 
 def post(path, payload):
     req = urllib.request.Request(
         API + path, data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with _open(req, timeout=120) as r:
+        with urllib.request.urlopen(req, timeout=120) as r:
             return json.loads(r.read()), r.status
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "replace")

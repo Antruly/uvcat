@@ -14,9 +14,10 @@
   8. 参数校验：未知连接、缺少 table、非法 JSON、非 SQL 后端（Redis）可读错误。
 
 依赖与其它套件相同的容器：
-  devdb-mysql 127.0.0.1:3306（dev/devpass, uvcat_test）
+  devdb-mysql 127.0.0.1:3306（dev/***, uvcat_test）
   devdb-postgres 127.0.0.1:5432（uvcat_pg）
 """
+from verify_creds import cred as _vc
 import json
 import os
 import subprocess
@@ -25,12 +26,13 @@ import time
 import urllib.error
 import urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PG = {"host": "127.0.0.1", "port": 5432, "user": "dev",
-      "password": "jS99ax82k69OjzHK0N3xbN547GXhJYt", "database": "uvcat_pg"}
+      "password": _vc("UVCAT_PG_PASSWORD"), "database": "uvcat_pg"}
 MYSQL = {"host": "127.0.0.1", "port": 3306, "user": "dev",
-         "password": "devpass", "database": "uvcat_test"}
+         "password": _vc("UVCAT_MYSQL_PASSWORD"), "database": "uvcat_test"}
 PASS, FAIL = [], []
 
 
@@ -416,7 +418,7 @@ def run_max_body_case():
 
         r = bpost("/api/connect", dict(kind="mysql", **MYSQL))
         cid = r.get("connection_id")
-        if not check("B2 连上 MySQL", r.get("ok") is True, str(r)[:300]):
+        if not check("B2 连上 MySQL", r.get("ok") is True, str(r.get("error", ""))[:120]):
             return
         q2 = lambda sql: bpost("/api/query", {"connection_id": cid, "sql": sql})
         q2("DROP TABLE IF EXISTS uvcat_test.uv_import_maxbody")

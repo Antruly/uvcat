@@ -191,6 +191,87 @@ class PgMetadata final : public MetadataProvider {
     return true;
   }
 
+  /// 外键关系图：基表 + 真实行数 + pg_constraint 里的外键边。
+  ///
+  /// 只收普通表（`relkind IN ('r','p')`），视图 / 外部表不参与；复合外键按
+  /// `conkey` 的列序逐列展开成多条边（一条外键的两个列对前端是两根线）。
+  /// 只连本 schema 内的两端 —— 跨 schema 的引用没有对应节点。
+  bool relations(const std::string& schema, RelationGraph* out,
+                 std::string* err) override {
+    out->schema = schema;
+    out->nodes.clear();
+    out->edges.clear();
+
+    std::string sql =
+      "SELECT c.relname FROM pg_class c "
+      "JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "WHERE n.nspname = " + quote_literal(schema) +
+      "  AND c.relkind IN ('r','p') ORDER BY c.relname";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      RelationNode n;
+      n.table = cell(rs,i,0);
+
+      ResultSet cols = sess_.query(
+        "SELECT a.attname FROM pg_attribute a "
+        "JOIN pg_class c ON c.oid = a.attrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = " + quote_literal(schema) +
+        "  AND c.relname = " + quote_literal(n.table) +
+        "  AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum");
+      if (!cols.ok) { if (err) *err = cols.error; return false; }
+      for (size_t k = 0; k < cols.rows.size(); ++k)
+        n.columns.push_back(cell(cols,k,0));
+
+      // 真实行数：reltuples 是估算值，节点上直接展示会和 SELECT COUNT(*) 对不上
+      ResultSet cnt = sess_.query(
+        "SELECT COUNT(*) FROM " + quote_ident(schema) + "." +
+        quote_ident(n.table));
+      if (!cnt.ok) { if (err) *err = cnt.error; return false; }
+      n.rows = u64(cnt, 0, 0);
+
+      out->nodes.push_back(std::move(n));
+    }
+
+    sql =
+      "SELECT c.relname, fc.relname, con.conname, a.attname, fa.attname, "
+      "  CASE con.confupdtype WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' "
+      "       WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' "
+      "       WHEN 'd' THEN 'SET DEFAULT' ELSE '' END, "
+      "  CASE con.confdeltype WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' "
+      "       WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' "
+      "       WHEN 'd' THEN 'SET DEFAULT' ELSE '' END "
+      "FROM pg_constraint con "
+      "JOIN pg_class c ON c.oid = con.conrelid "
+      "JOIN pg_namespace n ON n.oid = c.relnamespace "
+      "JOIN pg_class fc ON fc.oid = con.confrelid "
+      "JOIN pg_namespace fn ON fn.oid = fc.relnamespace "
+      "CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) "
+      "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum "
+      "JOIN pg_attribute fa ON fa.attrelid = fc.oid "
+      "  AND fa.attnum = con.confkey[k.ord] "
+      "WHERE con.contype = 'f' "
+      "  AND n.nspname = " + quote_literal(schema) +
+      "  AND fn.nspname = " + quote_literal(schema) +
+      " ORDER BY c.relname, con.conname, k.ord";
+    ResultSet fks = sess_.query(sql);
+    if (!fks.ok) { if (err) *err = fks.error; return false; }
+    for (size_t i = 0; i < fks.rows.size(); ++i) {
+      RelationEdge e;
+      e.from = cell(fks,i,0);
+      e.to = cell(fks,i,1);
+      e.name = cell(fks,i,2);
+      e.column = cell(fks,i,3);
+      e.ref_column = cell(fks,i,4);
+      e.on_update = cell(fks,i,5);
+      e.on_delete = cell(fks,i,6);
+      out->edges.push_back(std::move(e));
+    }
+    return true;
+  }
+
   bool list_triggers(const std::string& schema,
                      std::vector<TriggerInfo>* out, std::string* err) override {
     std::string sql =

@@ -3,10 +3,12 @@
 
 对外产物是 `.uvb`；读取按内容判断，现成的 `.nb3` 样本也必须能读。
 """
+from verify_creds import cred as _vc
 import json, os, sys, urllib.request, tarfile, gzip
 from pathlib import Path
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 ROOT = Path(__file__).resolve().parent.parent
 OUT = str(ROOT / "data" / "test.uvb")
 # 真实的 `.nb3` 样本（参考实现自己生成），保持原后缀、不改名：
@@ -14,18 +16,11 @@ OUT = str(ROOT / "data" / "test.uvb")
 LEGACY = str(ROOT / "tests" / "fixtures" / "compat" / "legacy_mysql.nb3")
 PASS, FAIL = [], []
 
-def _open(req, timeout=180):
-    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        return e
-
 def post(path, payload, timeout=120):
     req = urllib.request.Request(
         API + path, data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"}, method="POST")
-    with _open(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read())
 
 def check(name, cond, detail=""):
@@ -38,7 +33,7 @@ print("=" * 66)
 
 # 连接 nb3_routines（含存储过程/函数/触发器/事件）；库名是测试数据名，与产物后缀无关
 r = post("/api/connect", {"kind":"mysql","host":"127.0.0.1","port":3306,
-                          "user":"dev","password":"devpass",
+                          "user":"dev","password":_vc("UVCAT_MYSQL_PASSWORD"),
                           "database":"nb3_routines"})
 CONN = r["connection_id"]
 check("连接", r.get("ok") is True, CONN)
@@ -150,7 +145,7 @@ check("旧路由响应 format=uvb", r.get("format") == "uvb", str(r.get("format"
 
 print("\n[U] 编码兼容")
 r = post("/api/connect", {"kind":"mysql","host":"127.0.0.1","port":3306,
-                          "user":"dev","password":"devpass",
+                          "user":"dev","password":_vc("UVCAT_MYSQL_PASSWORD"),
                           "database":"nb3_encodings"})
 CONN2 = r["connection_id"]
 OUT2 = str(ROOT / "data" / "test_enc.uvb")

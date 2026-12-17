@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """uvcat 元数据 API 验收（B 类：对象树）"""
+from verify_creds import cred as _vc
 import json, sys, urllib.request, urllib.parse
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 CONN = None
 PASS, FAIL = [], []
 
@@ -26,7 +28,7 @@ print("uvcat 元数据 API 验收")
 print("=" * 66)
 
 r = post("/api/connect", {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
-                          "user": "dev", "password": "devpass",
+                          "user": "dev", "password": _vc("UVCAT_MYSQL_PASSWORD"),
                           "database": "uvcat_test"})
 CONN = r.get("connection_id")
 check("连接", r.get("ok") is True, CONN)

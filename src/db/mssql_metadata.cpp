@@ -188,6 +188,87 @@ class MssqlMetadata final : public MetadataProvider {
     return true;
   }
 
+  /// 外键关系图：基表 + 真实行数 + `sys.foreign_keys` 的边。
+  ///
+  /// 只收 `sys.tables`（视图 / 外部表不参与）；复合外键按 `constraint_column_id`
+  /// 逐列展开。只连同 schema 内的两端。
+  bool relations(const std::string& schema, RelationGraph* out,
+                 std::string* err) override {
+    out->schema = schema;
+    out->nodes.clear();
+    out->edges.clear();
+
+    std::string sql =
+      "SELECT t.name FROM sys.tables t "
+      "JOIN sys.schemas s ON s.schema_id = t.schema_id "
+      "WHERE s.name = " + quote_literal(schema) + " ORDER BY t.name";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      RelationNode n;
+      n.table = cell(rs,i,0);
+
+      ResultSet cols = sess_.query(
+        "SELECT c.name FROM sys.columns c "
+        "JOIN sys.tables t ON t.object_id = c.object_id "
+        "JOIN sys.schemas s ON s.schema_id = t.schema_id "
+        "WHERE s.name = " + quote_literal(schema) +
+        " AND t.name = " + quote_literal(n.table) +
+        " ORDER BY c.column_id");
+      if (!cols.ok) { if (err) *err = cols.error; return false; }
+      for (size_t k = 0; k < cols.rows.size(); ++k)
+        n.columns.push_back(cell(cols,k,0));
+
+      // 真实行数：sys.partitions 的 rows 是统计值，节点上直接展示会和 COUNT(*) 对不上
+      ResultSet cnt = sess_.query(
+        "SELECT COUNT(*) FROM " + quote_ident(schema) + "." +
+        quote_ident(n.table));
+      if (!cnt.ok) { if (err) *err = cnt.error; return false; }
+      n.rows = u64(cnt, 0, 0);
+
+      out->nodes.push_back(std::move(n));
+    }
+
+    sql =
+      "SELECT pt.name, rt.name, fk.name, pc.name, rc.name, "
+      "  fk.update_referential_action_desc, fk.delete_referential_action_desc "
+      "FROM sys.foreign_keys fk "
+      "JOIN sys.foreign_key_columns fkc "
+      "  ON fkc.constraint_object_id = fk.object_id "
+      "JOIN sys.tables pt ON pt.object_id = fk.parent_object_id "
+      "JOIN sys.schemas ps ON ps.schema_id = pt.schema_id "
+      "JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id "
+      "JOIN sys.schemas rs ON rs.schema_id = rt.schema_id "
+      "JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id "
+      "  AND pc.column_id = fkc.parent_column_id "
+      "JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id "
+      "  AND rc.column_id = fkc.referenced_column_id "
+      "WHERE ps.name = " + quote_literal(schema) +
+      " AND rs.name = " + quote_literal(schema) +
+      " ORDER BY pt.name, fk.name, fkc.constraint_column_id";
+    ResultSet fks = sess_.query(sql);
+    if (!fks.ok) { if (err) *err = fks.error; return false; }
+    // sys.foreign_keys 的 *_action_desc 是 NO_ACTION / SET_NULL 这种下划线写法；
+    // 统一成与 MySQL / PG 一致的 "NO ACTION" / "SET NULL"。
+    auto normalize = [](std::string s) {
+      for (char& c : s) if (c == '_') c = ' ';
+      return s;
+    };
+    for (size_t i = 0; i < fks.rows.size(); ++i) {
+      RelationEdge e;
+      e.from = cell(fks,i,0);
+      e.to = cell(fks,i,1);
+      e.name = cell(fks,i,2);
+      e.column = cell(fks,i,3);
+      e.ref_column = cell(fks,i,4);
+      e.on_update = normalize(cell(fks,i,5));
+      e.on_delete = normalize(cell(fks,i,6));
+      out->edges.push_back(std::move(e));
+    }
+    return true;
+  }
+
   bool list_triggers(const std::string& schema,
                      std::vector<TriggerInfo>* out, std::string* err) override {
     std::string sql =

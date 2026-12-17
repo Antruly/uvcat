@@ -6,7 +6,9 @@
  * 绝不能在事件循环线程上直接调用 query()。
  */
 #include "uvcat/db/session.h"
+#include "uvcat/db/sql_split.h"
 #include "uvcat/compat.h"
+#include "column_meta.h"
 
 #include <uvcpp/uvcpp_config.h>
 
@@ -35,42 +37,16 @@ bool is_ok_status(const uvcpp::uvcpp_db_status& st) {
 /// 判断是否为会返回结果集的语句（SELECT / SHOW / DESC / EXPLAIN / WITH / TABLE）
 /// 其余（INSERT/UPDATE/DELETE/DDL）走 execute 才能拿到准确的影响行数。
 bool is_result_statement(const std::string& sql) {
-  size_t i = 0;
-  auto skip_space = [&] {
-    while (i < sql.size() && std::isspace(static_cast<unsigned char>(sql[i]))) ++i;
-  };
-  skip_space();
-  // 跳过 -- 行注释
-  while (i + 1 < sql.size() && sql[i] == '-' && sql[i + 1] == '-') {
-    while (i < sql.size() && sql[i] != '\n') ++i;
-    skip_space();
-  }
-  // 跳过 /* */ 块注释
-  while (i + 1 < sql.size() && sql[i] == '/' && sql[i + 1] == '*') {
-    i += 2;
-    while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) ++i;
-    if (i + 1 < sql.size()) i += 2;
-    skip_space();
-  }
-  std::string kw;
-  while (i < sql.size() && std::isalpha(static_cast<unsigned char>(sql[i]))) {
-    kw += static_cast<char>(std::toupper(static_cast<unsigned char>(sql[i])));
-    ++i;
-  }
+  // 统一的「跳过空白与注释再取首个词」：之前只有 MySQL 跳注释，其余后端把
+  // `/* x */ SELECT` 当 DML。见 sql_split.h。
+  const std::string kw = first_sql_keyword(sql);
   return kw == "SELECT" || kw == "SHOW" || kw == "DESC" || kw == "DESCRIBE" ||
          kw == "EXPLAIN" || kw == "WITH" || kw == "TABLE" || kw == "VALUES";
 }
 
 void fill_from_table(const uvcpp::uvcpp_db_table& table, ResultSet& rs) {
   rs.ok = true;
-  rs.columns.reserve(table.columns().size());
-  for (const auto& name : table.columns()) {
-    ColumnMeta cm;
-    cm.name = name;
-    cm.type = "";        // libuvcpp 未暴露列类型
-    cm.nullable = true;
-    rs.columns.push_back(std::move(cm));
-  }
+  db_column::fill_columns(table, rs);
   rs.rows.reserve(table.row_count());
   for (const auto& row : table.rows()) {
     std::vector<std::string> out;
@@ -331,6 +307,49 @@ class MysqlSession final : public DbSession {
     id->clear();
     if (!new_id.is_null()) *id = new_id.to_text();
     return true;
+  }
+
+  /// 批量写入（导入用）：走 libuvcpp 的 `execute_batch`，同一条 SQL 只
+  /// prepare 一次，逐行换绑定值。NULL 经 `add_null()` 绑定，与空串可区分。
+  ///
+  /// `atomic=true` 且会话当前不在事务里时，由 libuvcpp 把整批包成一个事务；
+  /// 导入路径自己管事务时传 `false`（libuvcpp 不允许嵌套事务）。
+  BatchWriteResult execute_batch(
+      const std::string& sql,
+      const std::vector<std::vector<BatchValue>>& rows,
+      bool atomic) override {
+    BatchWriteResult out;
+    if (rows.empty()) { out.ok = true; return out; }
+    if (!open_) { out.error = "not connected"; return out; }
+    drain_pending();
+
+    std::vector<uvcpp::uvcpp_db_params> batch;
+    batch.reserve(rows.size());
+    for (const auto& row : rows) {
+      uvcpp::uvcpp_db_params p;
+      for (const auto& v : row) {
+        if (v.is_null) p.add_null();
+        else p.add(uvcpp::uvcpp_db_value(v.text));
+      }
+      batch.push_back(std::move(p));
+    }
+
+    uvcpp::uvcpp_db_batch_options opts;
+    opts.atomic = atomic;
+    int64_t affected = 0;
+    auto st = client_.execute_batch(sql, batch, &affected, opts);
+    if (!is_ok_status(st)) {
+      out.error = client_.last_error().empty() ? "execute_batch failed"
+                                               : client_.last_error();
+      const std::string& e = out.error;
+      if (e.size() > 6 && e.compare(0, 5, "[row ") == 0) {
+        try { out.failed_index = std::stoull(e.substr(5)); } catch (...) {}
+      }
+      return out;
+    }
+    out.ok = true;
+    out.affected = affected > 0 ? static_cast<uint64_t>(affected) : 0;
+    return out;
   }
 
   const std::string& last_error() const override { return error_; }

@@ -20,33 +20,35 @@
 打印原因。
 
 依赖与其它套件相同的容器：
-  devdb-mysql      127.0.0.1:3306（dev/devpass, uvcat_test）
+  devdb-mysql      127.0.0.1:3306（dev/***, uvcat_test）
   devdb-postgres   127.0.0.1:5432（uvcat_pg）
-  uvcat-mssql   127.0.0.1:1433（sa / Uvcat!2026, uvcat_sqlsrv）
-  uvcat-oracle19c 127.0.0.1:1521（system / OraclePwd123, ORCLPDB）
+  uvcat-mssql   127.0.0.1:1433（sa / ***, uvcat_sqlsrv）
+  uvcat-oracle19c 127.0.0.1:1521（system / ***, ORCLPDB）
   uvcat-redis   127.0.0.1:6379
   uvcat-mongo   127.0.0.1:27017
 """
+from verify_creds import cred as _vc
 import json
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 
 MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306, "user": "dev",
-         "password": "devpass", "database": "uvcat_test"}
+         "password": _vc("UVCAT_MYSQL_PASSWORD"), "database": "uvcat_test"}
 PG = {"kind": "postgres", "host": "127.0.0.1", "port": 5432, "user": "dev",
-      "password": "jS99ax82k69OjzHK0N3xbN547GXhJYt",
+      "password": _vc("UVCAT_PG_PASSWORD"),
       "database": "uvcat_pg"}
 MSSQL = {"kind": "sqlserver", "host": "127.0.0.1", "port": 1433, "user": "sa",
-         "password": "Uvcat!2026", "database": "uvcat_sqlsrv"}
+         "password": _vc("UVCAT_MSSQL_PASSWORD"), "database": "uvcat_sqlsrv"}
 ORACLE_SYS = {"kind": "oracle", "host": "127.0.0.1", "port": 1521,
-              "user": "system", "password": "OraclePwd123",
+              "user": "system", "password": _vc("UVCAT_ORACLE_PASSWORD"),
               "database": "ORCLPDB"}
 ORACLE_USER = {"kind": "oracle", "host": "127.0.0.1", "port": 1521,
-               "user": "UVTSP", "password": "Uvcat24",
+               "user": "UVTSP", "password": _vc("UVCAT_ORACLE_USER_PASSWORD"),
                "database": "ORCLPDB"}
 ORACLE_CONTAINER = "uvcat-oracle19c"
 
@@ -96,15 +98,6 @@ def check(name, cond, detail="", raw=None):
     return cond
 
 
-def _reachable(host, port, timeout=1.5):
-    import socket
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
 def skip(name, reason):
     SKIP.append(name)
     print(f"  [SKIP] {name}  {reason}")
@@ -136,7 +129,7 @@ def backends():
     return {b["kind"]: b["available"] for b in r.get("backends", [])}
 
 
-def sqlplus(sql, user="system", password="OraclePwd123"):
+def sqlplus(sql, user="system", password=_vc("UVCAT_ORACLE_PASSWORD")):
     """在 Oracle 容器里以 sqlplus 准备数据 / 用服务端结果交叉验证。"""
     stmt = sql.strip()
     if not stmt.endswith(";"):
@@ -176,13 +169,21 @@ def test_mysql(avail):
         check("mysql tablespaces.ok", r.get("ok") is True, preview(r), r)
         check("mysql tablespaces.source",
               r.get("source") in ("catalog", "user_view"), preview(r), r)
-        # 系统表空间的名字随版本变：MySQL 5.7 / MariaDB 叫 `innodb_system`，
-        # MySQL 8.x 的 INNODB_TABLESPACES 里叫 `mysql`（实测 8.4.13：
-        # 29 项，前几项是 mysql / innodb_temporary / innodb_undo_001…）。
-        # 判据是「系统表空间必须在列表里」，不是死盯某个名字。
-        check("mysql tablespaces 含系统表空间",
-              any(n in names for n in ("innodb_system", "mysql")),
-              f"共 {len(names)} 项，前 5: {names[:5]}", r)
+        # 系统表空间的名字随版本变：MySQL 8.0 叫 innodb_system，8.4 把系统
+        # 表空间报成 innodb_temporary（SPACE_TYPE='System'）。这里不写死名字，
+        # 而是断言「服务端报出的 System 类型表空间都出现在 API 结果里」。
+        srv_all = q(cid, "SELECT NAME, SPACE_TYPE FROM "
+                         "information_schema.INNODB_TABLESPACES "
+                         "ORDER BY NAME")
+        srv_names = {row[0] for row in srv_all.get("rows", [])} \
+            if srv_all.get("ok") else set()
+        system_names = {row[0] for row in srv_all.get("rows", [])
+                        if len(row) > 1 and row[1] == "System"} \
+            if srv_all.get("ok") else set()
+        check("mysql tablespaces 至少含一个系统表空间",
+              bool(system_names) and system_names <= set(names),
+              f"服务端 System={sorted(system_names)}，"
+              f"API 共 {len(names)} 项", r)
         for t in r.get("tablespaces", [])[:40]:
             if not isinstance(t.get("size_bytes"), int):
                 check("mysql tablespaces.size_bytes 为整数", False, preview(t), r)
@@ -191,10 +192,7 @@ def test_mysql(avail):
             check("mysql tablespaces.size_bytes 为整数", True)
 
         # 服务端交叉验证：名字集合与 INNODB_TABLESPACES 一致（有权限时）
-        srv = q(cid, "SELECT NAME FROM information_schema.INNODB_TABLESPACES "
-                     "ORDER BY NAME")
-        if srv.get("ok"):
-            srv_names = {row[0] for row in srv.get("rows", [])}
+        if srv_all.get("ok"):
             check("mysql tablespaces 与 INNODB_TABLESPACES 一致",
                   set(names) == srv_names,
                   f"API {len(names)} 项 / 服务端 {len(srv_names)} 项，"
@@ -331,10 +329,8 @@ def test_pg(avail):
 # ======================================================================
 def test_oracle(avail):
     print("\n[Oracle]")
-    # 本套件没有 ORACLE 连接字典（Oracle 那段用 ssh 进容器跑），所以这里直接探端口：
-    # CI 上没有 Oracle 容器，连不上就 SKIP，别让 NameError 把整个套件打崩。
-    if not avail.get("oracle") or not _reachable("127.0.0.1", 1521):
-        skip("oracle", "后端不可用或 127.0.0.1:1521 不可达")
+    if not avail.get("oracle"):
+        skip("oracle", "后端未编译或不可用")
         return
     if not oracle_container_running():
         skip("oracle", "容器 uvcat-oracle19c 未运行")
@@ -349,7 +345,7 @@ def test_oracle(avail):
             "  END LOOP; "
             "END;")
     sqlplus("DROP USER UVTSP CASCADE")
-    sqlplus('CREATE USER UVTSP IDENTIFIED BY "Uvcat24" '
+    sqlplus('CREATE USER UVTSP IDENTIFIED BY "' + _vc("UVCAT_ORACLE_USER_PASSWORD") + '" '
             "DEFAULT TABLESPACE USERS QUOTA UNLIMITED ON USERS")
     sqlplus("GRANT CREATE SESSION, RESOURCE TO UVTSP")
     sqlplus("CREATE TABLE UVTSP.UV_T_PT(id NUMBER) "
@@ -426,8 +422,8 @@ def test_oracle(avail):
 # ======================================================================
 def test_mssql(avail):
     print("\n[SQL Server]")
-    if not avail.get("sqlserver") or not _reachable(MSSQL["host"], MSSQL["port"]):
-        skip("sqlserver", "后端不可用或 %s:%s 不可达" % (MSSQL["host"], MSSQL["port"]))
+    if not avail.get("sqlserver"):
+        skip("sqlserver", "后端未编译或不可用")
         return
     cid = connect(MSSQL)
     if not check("sqlserver 连接", cid is not None, str(cid)):
@@ -542,7 +538,7 @@ def main():
         for name in SKIP:
             print("  - " + name)
     else:
-        print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  SKIP {len(SKIP)}")
+        print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
     if FAIL:
         print("失败项：")
         for name in FAIL:

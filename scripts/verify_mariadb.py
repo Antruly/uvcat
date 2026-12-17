@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """uvcat MariaDB 后端验收（libmariadb 动态加载，3307）"""
+from verify_creds import cred as _vc
 import json, sys, urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 CONN, PASS, FAIL = None, [], []
 
 def post(path, payload):
@@ -34,7 +36,7 @@ avail = next((b["available"] for b in r["backends"] if b["kind"]=="mariadb"), Fa
 check("D1 后端可用", avail)
 
 r = post("/api/connect", {"kind":"mariadb","host":"127.0.0.1","port":3307,
-                          "user":"dev","password":"devpass","database":"uvcat_maria"})
+                          "user":"dev","password":_vc("UVCAT_MYSQL_PASSWORD"),"database":"uvcat_maria"})
 check("D2 连接", r.get("ok") is True, r.get("connection_id"))
 CONN = r.get("connection_id")
 

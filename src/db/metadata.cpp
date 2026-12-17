@@ -311,6 +311,75 @@ class MysqlMetadata final : public MetadataProvider {
     return true;
   }
 
+  /// 外键关系图：基表 + 真实行数 + KEY_COLUMN_USAGE / REFERENTIAL_CONSTRAINTS。
+  ///
+  /// 只收基表（`BASE TABLE`）：视图没有外键，画进图里只是噪声。边只连 schema
+  /// 内的两端 —— 跨 schema 外键的 `to` 指向节点集合之外，前端画不出线，
+  /// 这里不产出（节点集合是本 schema 的基表）。
+  bool relations(const std::string& schema, RelationGraph* out,
+                 std::string* err) override {
+    out->schema = schema;
+    out->nodes.clear();
+    out->edges.clear();
+
+    std::string sql =
+        "SELECT TABLE_NAME FROM information_schema.TABLES "
+        " WHERE TABLE_SCHEMA = " + quote_literal(schema) +
+        "   AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      RelationNode n;
+      n.table = cell(rs,i,0);
+
+      ResultSet cols = sess_.query(
+          "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+          " WHERE TABLE_SCHEMA = " + quote_literal(schema) +
+          "   AND TABLE_NAME = " + quote_literal(n.table) +
+          " ORDER BY ORDINAL_POSITION");
+      if (!cols.ok) { if (err) *err = cols.error; return false; }
+      for (size_t k = 0; k < cols.rows.size(); ++k)
+        n.columns.push_back(cell(cols,k,0));
+
+      // 真实行数，不用 TABLE_ROWS（InnoDB 的估算值误差可达数量级）
+      ResultSet cnt = sess_.query(
+          "SELECT COUNT(*) FROM " + quote_ident(schema) + "." +
+          quote_ident(n.table));
+      if (!cnt.ok) { if (err) *err = cnt.error; return false; }
+      n.rows = cell_u64(cnt, 0, 0);
+
+      out->nodes.push_back(std::move(n));
+    }
+
+    sql =
+        "SELECT k.TABLE_NAME, k.REFERENCED_TABLE_NAME, k.COLUMN_NAME, "
+        "       k.REFERENCED_COLUMN_NAME, k.CONSTRAINT_NAME, "
+        "       IFNULL(r.UPDATE_RULE,''), IFNULL(r.DELETE_RULE,'') "
+        "  FROM information_schema.KEY_COLUMN_USAGE k "
+        "  LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS r "
+        "    ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA "
+        "   AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME "
+        " WHERE k.TABLE_SCHEMA = " + quote_literal(schema) +
+        "   AND k.REFERENCED_TABLE_SCHEMA = " + quote_literal(schema) +
+        "   AND k.REFERENCED_TABLE_NAME IS NOT NULL "
+        " ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
+    ResultSet fks = sess_.query(sql);
+    if (!fks.ok) { if (err) *err = fks.error; return false; }
+    for (size_t i = 0; i < fks.rows.size(); ++i) {
+      RelationEdge e;
+      e.from = cell(fks,i,0);
+      e.to = cell(fks,i,1);
+      e.column = cell(fks,i,2);
+      e.ref_column = cell(fks,i,3);
+      e.name = cell(fks,i,4);
+      e.on_update = cell(fks,i,5);
+      e.on_delete = cell(fks,i,6);
+      out->edges.push_back(std::move(e));
+    }
+    return true;
+  }
+
   bool list_views(const std::string& schema,
                   std::vector<ViewInfo>* out, std::string* err) override {
     std::string sql =

@@ -27,8 +27,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake g++ ninja-build pkg-config zlib1g-dev libuv1-dev \
-            libmariadb-dev libpq-dev libsqlite3-dev unixodbc-dev nlohmann-json3-dev \
-            mariadb-client postgresql-client
+            libmariadb-dev libpq-dev libsqlite3-dev unixodbc-dev nlohmann-json3-dev
 
       - name: 构建并安装 libuvcpp
         run: |
@@ -51,30 +50,26 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUVCPP_ROOT=/opt/uvcpp
           cmake --build build -j"$(nproc)"
 
+      - name: 生成测试库口令（不硬编码到仓库）
+        run: |
+          echo "UVDB_MYSQL_ROOT_PASS=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+          echo "UVCAT_MYSQL_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+          echo "UVCAT_PG_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+
       - name: 起测试库（容器名与脚本一致）
         run: |
-          # MySQL 的 TLS 用我们自己的证书：说是自签、但 CA 与 leaf 一致，
-          # verify-ca 才有得验；否则容器自动生成的那套 CN 对不上，S8 必然红。
-          mkdir -p /tmp/uvcat-ssl
-          openssl req -x509 -newkey rsa:2048 -days 1 -nodes \
-            -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" \
-            -addext "basicConstraints=critical,CA:TRUE" \
-            -keyout /tmp/uvcat-ssl/server.key -out /tmp/uvcat-ssl/server.crt >/dev/null 2>&1
-          sudo chmod -R a+r /tmp/uvcat-ssl
-          sudo docker run -d --name devdb-mysql -e MYSQL_ROOT_PASSWORD=root \
-            -e MYSQL_DATABASE=uvcat_test -e MYSQL_USER=dev -e MYSQL_PASSWORD=devpass -e MYSQL_ROOT_HOST=% \
-            -v /tmp/uvcat-ssl:/ssl:ro \
-            -p 3306:3306 mysql:8.4 --character-set-server=utf8mb4 \
-            --ssl-ca=/ssl/server.crt --ssl-cert=/ssl/server.crt --ssl-key=/ssl/server.key
+          sudo docker run -d --name devdb-mysql -e MYSQL_ROOT_PASSWORD="$UVDB_MYSQL_ROOT_PASS" \
+            -e MYSQL_DATABASE=uvcat_test -e MYSQL_USER=dev -e MYSQL_PASSWORD="$UVCAT_MYSQL_PASSWORD" \
+            -p 3306:3306 mysql:8.4 --character-set-server=utf8mb4
           sudo docker run -d --name devdb-postgres \
-            -e POSTGRES_USER=dev -e POSTGRES_PASSWORD=jS99ax82k69OjzHK0N3xbN547GXhJYt \
+            -e POSTGRES_USER=dev -e POSTGRES_PASSWORD="$UVCAT_PG_PASSWORD" \
             -e POSTGRES_DB=uvcat_test -p 5432:5432 postgres:17
           sudo docker run -d --name uvcat-redis -p 6379:6379 redis:7-alpine
 
       - name: 等库就绪
         run: |
           for i in $(seq 1 60); do
-            sudo docker exec devdb-mysql mysqladmin ping -uroot -proot --silent >/dev/null 2>&1 && break
+            sudo docker exec devdb-mysql mysqladmin ping -uroot -p"$UVDB_MYSQL_ROOT_PASS" --silent >/dev/null 2>&1 && break
             sleep 2
           done
           for i in $(seq 1 60); do
@@ -83,66 +78,14 @@ jobs:
             sleep 2
           done
 
-      - name: 建验收库并导入 fixtures
-        run: |
-          # MySQL：套件要的库 + 授权 + 内容（本机导出，见 tests/fixtures/*.sql）
-          # dev 需要建库权限（恢复类套件自建临时库），但**也要有库级授权**：
-          # /api/meta/privileges 读的是 SCHEMA_PRIVILEGES / TABLE_PRIVILEGES，
-          # 只给全局 ALL 的话库级视图是空的，权限列表就报 0 条。
-          sudo docker exec devdb-mysql mysql -uroot -proot \
-            -e "GRANT ALL ON *.* TO 'dev'@'%' WITH GRANT OPTION; \
-                GRANT ALL ON \`uvcat_test\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
-          for db in sync_src sync_dst xs_src xs_dst sf_src sf_dst nb3_routines nb3_complex nb3_encodings devdb; do
-            sudo docker exec devdb-mysql mysql -uroot -proot \
-              -e "CREATE DATABASE IF NOT EXISTS \`$db\`; GRANT ALL ON \`$db\`.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
-          done
-          # verify_uvb 备份的是带存储过程/函数/触发器的库
-          # 导入带 DEFINER 的函数/触发器需要这个开关，否则语句被拒
-          sudo docker exec devdb-mysql mysql -uroot -proot \
-            -e "SET GLOBAL log_bin_trust_function_creators = 1"
-          for f in mysql_nb3_routines mysql_nb3_complex mysql_nb3_encodings; do
-            if [ -f tests/fixtures/$f.sql ]; then
-              sudo docker exec -i devdb-mysql mysql -uroot -proot < tests/fixtures/$f.sql
-            fi
-          done
-          # 定时任务套件的备份对象库 / 表
-          sudo docker exec devdb-mysql mysql -uroot -proot -e "
-            CREATE TABLE IF NOT EXISTS \`devdb\`.sched_probe (id INT PRIMARY KEY, v VARCHAR(32));
-            INSERT IGNORE INTO \`devdb\`.sched_probe VALUES (1, 'ci');" || true
-          # verify_ssl 的 verify-ca 要可信 CA：拿容器自签的那份
-          sudo docker cp devdb-mysql:/var/lib/mysql/ca.pem /tmp/mysql-ca.pem || true
-          ls -l /tmp/mysql-ca.pem || true
-          sudo docker exec devdb-mysql mysql -uroot -proot -N \
-            -e "SELECT ROUTINE_SCHEMA, COUNT(*) FROM information_schema.ROUTINES GROUP BY 1" || true
-          for db in sync_src sync_dst xs_src sf_src sf_dst; do
-            sudo docker exec -i devdb-mysql mysql -uroot -proot < "tests/fixtures/mysql_${db}.sql"
-          done
-          # PG：先建库（含 sync_pg），再灌内容
-          for db in uvcat_pg sync_pg sync_src sync_dst sf_src sf_dst nb3_pg; do
-            sudo docker exec devdb-postgres psql -U dev -d uvcat_test -c "CREATE DATABASE $db" || true
-          done
-          for db in sync_pg uvcat_pg nb3_pg; do
-            [ -f "tests/fixtures/pg_${db}.sql" ] || continue
-            sudo docker exec -i devdb-postgres psql -U dev -d "$db" -q < "tests/fixtures/pg_${db}.sql"
-          done
-
       - name: 导入测试数据
         run: |
-          sudo docker exec -i devdb-mysql mysql -uroot -proot uvcat_test < tests/fixtures/schema_mysql.sql
-          sudo docker exec devdb-mysql mysql -uroot -proot -e "SELECT COUNT(*) FROM uvcat_test.users"
-
-      - name: 修 mariadb 插件目录
-        run: |
-          # 链接的 libmariadb 把 plugin 目录 bake 成了 third_party 的相对路径，
-          # 仓库不带二进制，所以这里指向系统的插件目录。
-          sudo mkdir -p third_party/mysql-client/lib/libmariadb3
-          sudo ln -sfn /usr/lib/x86_64-linux-gnu/libmariadb3/plugin \
-                       third_party/mysql-client/lib/libmariadb3/plugin
-          ls third_party/mysql-client/lib/libmariadb3/plugin | head -3
+          sudo docker exec -i devdb-mysql mysql -uroot -p"$UVDB_MYSQL_ROOT_PASS" uvcat_test < tests/fixtures/schema_mysql.sql
+          sudo docker exec devdb-mysql mysql -uroot -p"$UVDB_MYSQL_ROOT_PASS" -e "SELECT COUNT(*) FROM uvcat_test.users"
 
       - name: 启动 uvcat
         run: |
-          ./build/uvcat --port 8730 --web-root web --data-dir build/data >/tmp/uvcat.log 2>&1 &
+          ./build/uvcat --port 8730 --web-root web >/tmp/uvcat.log 2>&1 &
           for i in $(seq 1 30); do
             curl -sf http://127.0.0.1:8730/api/health && break
             sleep 1
@@ -155,69 +98,10 @@ jobs:
           ls /usr/lib/x86_64-linux-gnu/libmariadb3/plugin 2>/dev/null | head -5 || echo "无插件目录"
           find /usr/lib -name 'caching_sha2_password.so' 2>/dev/null | head -3
           curl -s -X POST http://127.0.0.1:8730/api/connect -H 'Content-Type: application/json' \
-            -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"uvcat_test"}'
+            -d "{\"kind\":\"mysql\",\"host\":\"127.0.0.1\",\"port\":3306,\"user\":\"dev\",\"password\":\"$UVCAT_MYSQL_PASSWORD\",\"database\":\"uvcat_test\"}"
           echo
-
-      - name: 诊断 PG 连接
-        if: always()
-        run: |
-          echo "--- 容器内直连"
-          sudo docker exec devdb-postgres psql -U dev -d uvcat_pg -c 'select current_database(), current_user' || true
-          echo "--- 经服务连接"
-          curl -s -X POST http://127.0.0.1:8730/api/connect -H 'Content-Type: application/json' \
-            -d '{"kind":"postgres","host":"127.0.0.1","port":5432,"user":"dev","password":"jS99ax82k69OjzHK0N3xbN547GXhJYt","database":"uvcat_pg"}'
-          echo
-          echo "--- 服务日志尾"
-          tail -20 /tmp/uvcat.log || true
-
-      - name: 准备 .uvb 样本
-        run: |
-          # 证书已在「起测试库」那步造好并挂进 MySQL；这里只确认它能读
-          ls -l /tmp/uvcat-ssl/server.crt
-          curl -s -X POST http://127.0.0.1:8730/api/backup/uvb/write \
-            -H 'Content-Type: application/json' \
-            -d '{"connection_id":"c1","schema":"uvcat_test","output_path":"/tmp/sample.uvb"}'
-          echo
-          ls -l /tmp/sample.uvb || true
-
-      - name: 诊断（口令泄露 / ssl disable / tablespaces）
-        if: always()
-        run: |
-          set -x
-          API=http://127.0.0.1:8730
-          CID=$(curl -s -X POST $API/api/connect -H 'Content-Type: application/json' \
-            -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"uvcat_test"}' \
-            | python3 -c 'import json,sys;print(json.load(sys.stdin).get("connection_id",""))')
-          echo "cid=$CID"
-          echo "--- users 原始响应（找口令）"
-          curl -s "$API/api/meta/users?connection_id=$CID" > /tmp/u.json; head -c 600 /tmp/u.json; echo
-          grep -c devpass /tmp/u.json || true
-          echo "--- user_details 原始响应（找口令）"
-          curl -s "$API/api/meta/user_details?connection_id=$CID" > /tmp/d.json; head -c 600 /tmp/d.json; echo
-          grep -c devpass /tmp/d.json || true
-          echo "--- ssl: 普通连接与 disable 连接各自的 cipher"
-          C1=$(curl -s -X POST $API/api/connect -H 'Content-Type: application/json' \
-            -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"uvcat_test"}' \
-            | python3 -c 'import json,sys;print(json.load(sys.stdin).get("connection_id",""))')
-          C2=$(curl -s -X POST $API/api/connect -H 'Content-Type: application/json' \
-            -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"uvcat_test","ssl_mode":"disable"}' \
-            | python3 -c 'import json,sys;print(json.load(sys.stdin).get("connection_id",""))')
-          for c in "$C1" "$C2"; do
-            echo -n "conn=$c cipher="
-            curl -s -X POST $API/api/query -H 'Content-Type: application/json' \
-              -d "{\"connection_id\":\"$c\",\"sql\":\"SHOW STATUS LIKE 'Ssl_cipher'\"}" \
-              | head -c 200; echo
-          done
-          echo "--- tablespaces source 与原始视图"
-          curl -s "$API/api/meta/tablespaces?connection_id=$CID" | head -c 400; echo
-          sudo docker exec devdb-mysql mysql -uroot -proot -N \
-            -e "SELECT NAME FROM information_schema.INNODB_TABLESPACES LIMIT 5; SELECT COUNT(*) FROM information_schema.INNODB_TABLESPACES;"
 
       - name: 跑 CI 套件
-        env:
-          # verify_restore 用 root 建临时库；脚本默认口令是本机的，CI 的 root 口令是 root
-          UVDB_MYSQL_ROOT_PASS: root
-          UV_MYSQL_SSL_CA: /tmp/uvcat-ssl/server.crt
         run: ./scripts/run-ci-tests.sh
 
       - name: 失败时贴服务日志

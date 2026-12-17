@@ -10,6 +10,8 @@
  *   - 执行必须显式传 confirm=true
  *   - 所有 DDL 都走参数化或严格的标识符转义
  */
+#include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -119,6 +121,8 @@ class StructSyncService {
 
 // ==================== 数据同步 ====================
 
+struct DataSyncBatch;
+
 enum class RowDiffKind { MissingInTarget, ExtraInTarget, ValueDiff };
 
 struct RowDiff {
@@ -144,11 +148,45 @@ struct DataSyncOptions {
   bool include_deletes = false;
   /// 同主键值不同时的处理方式
   ConflictMode conflict = ConflictMode::Update;
+  /// 可选源/目标过滤条件（原始 WHERE 片段，不含 WHERE 关键字）；同时作用于
+  /// 源表与目标表的 SELECT，只比较/同步满足条件的行。
+  std::string where;
+  /// 可选列映射：源列名 -> 目标列名（同主键/同数据，仅列名不同时使用）。
+  /// 未列出的列按同名映射；主键列也需在映射中给出目标列名（若不同名）。
+  std::map<std::string, std::string> column_map;
+  /// 可选表映射：源表名 -> 目标表名（目标不存在同名表时）。
+  std::map<std::string, std::string> table_map;
+  /// 开启自动列映射：column_map 为空时按精确/大小写不敏感/去下划线规范名
+  /// 自动匹配源列与目标表列；目标表不存在时按同名映射。
+  bool auto_column_map = false;
+  /// 流式比对/同步（单列主键、conflict=Update 时按主键 keyset 分批读取，
+  /// 每批只查目标对应主键行并生成该批批次；避免整表读入内存）。
+  bool streaming = false;
+  size_t stream_chunk_rows = 2000;
+  /// 流式模式下每批生成后回调（返回 false 中止，如取消/应用失败）。
+  /// 为空时批次不保留（仅统计），避免大表占内存。
+  std::function<bool(const std::vector<DataSyncBatch>&)> on_batches;
+  std::function<bool()> is_cancelled;
+  std::function<void(const std::string&, uint64_t, uint64_t, uint64_t,
+                     uint64_t)> on_progress;
   /// 执行时每多少个事务提交一次（0 = 单个事务包全部）
   size_t commit_batch = 500;
 };
 
+/// 结构化批量写入（单一参数化 SQL + 多行绑定值，apply_batches 用
+/// execute_batch 只 prepare 一次批量执行，避免逐行拼接 SQL / 逐条 prepare）。
+struct DataSyncBatch {
+  std::string sql;
+  std::vector<std::vector<DbSession::BatchValue>> rows;
+  size_t cols = 0;
+  bool insert = false;
+  /// 参数顺序对应的目标列类型（用于 Oracle DATE/TIMESTAMP 绑定归一化）。
+  std::vector<std::string> col_types;
+};
+
 struct DataSyncReport {
+  bool cancelled = false;
+  bool script_truncated = false;
   std::vector<RowDiff> diffs;
   std::string sql_script;
   uint64_t rows_compared = 0;
@@ -156,6 +194,9 @@ struct DataSyncReport {
   uint64_t updates = 0;
   uint64_t deletes = 0;
   std::vector<std::string> warnings;
+  /// conflict=Update 时收集的结构化批量操作（Insert/Update/Delete 按表分组）；
+  /// DeleteInsert 仍走脚本（保持先删后插顺序）。
+  std::vector<DataSyncBatch> batches;
 };
 
 class DataSyncService {
@@ -174,6 +215,12 @@ class DataSyncService {
   bool apply(const std::string& sql_script,
              std::vector<std::string>* failures, std::string* err,
              size_t commit_batch = 500);
+
+  /// 执行 `diff()` 收集的结构化批量操作：每条 SQL 用 execute_batch 一次
+  /// prepare、逐行绑定，按 commit_batch 分事务提交（0 = 每个批次一条事务）。
+  bool apply_batches(const std::vector<DataSyncBatch>& batches,
+                     std::vector<std::string>* failures, std::string* err,
+                     size_t commit_batch = 500);
 
  private:
   DbSession& src_sess_;

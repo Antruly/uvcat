@@ -152,6 +152,12 @@ Backup File v1 (*.pmb)
 路由：`POST /api/backup/uvb/{write,read,data,verify}`；旧
 `/api/backup/nb3/*` 保留为别名，转发到同一处理函数（响应带 `"format":"uvb"`）。
 
+离线校验：命令行 `uvcat-verify <file> [--json] [--deep]`（源码 `src/tools/verify_main.cpp`）。
+它复用 `include/uvcat/uvb_archive.h` 的 tar / gzip / SHA1 解析层，与服务端
+`/api/backup/uvb/verify` 走同一套逻辑，不连服务、不联网。格式按内容判断，
+扩展名只用于在 JSON 里标注 `"compat":"nb3"`。退出码：0 全过、1 有不一致、2 用法/打不开。
+验收见 `scripts/verify_backup.py` 的 F5/F6 段。
+
 ---
 
 ## 安全说明

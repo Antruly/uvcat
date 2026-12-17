@@ -4,6 +4,7 @@
 只依赖标准库。服务需已启动（run-all-tests.sh 会先拉起）。
 密码一律打印成 ***。
 """
+from verify_creds import cred as _vc
 import json
 import os
 import re
@@ -15,12 +16,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 ROOT = Path(__file__).resolve().parent.parent
 OUT = "/tmp/uvcat-sched-test"
 OUT_PERSIST = "/tmp/uvcat-sched-test-persist"
 SCHEMA = "devdb"
-PASSWORD = "devpass"
+PASSWORD = _vc("UVCAT_MYSQL_PASSWORD")
 MASK = "***"
 
 PASS, FAIL = [], []
@@ -248,9 +250,7 @@ try:
     check("3.1 out_dir 下出现备份文件", has_backup_files(OUT),
           str(sorted(files_state(OUT))[:5]))
     check("3.2 last_status=ok", task.get("last_status") == "ok",
-          "status=%s err=%s task=%s" % (
-              task.get("last_status"), mask(task.get("last_error", "")),
-              json.dumps(task, ensure_ascii=False)[:260]))
+          mask(task.get("last_error", "")))
     check("3.3 last_run 已填写", bool(task.get("last_run")),
           task.get("last_run", ""))
     first_run = task.get("last_run", "")
@@ -258,7 +258,7 @@ try:
 
     print("\n[4] 第二个自动周期（间隔 60 秒）")
     ok2 = wait_for(lambda: (find_task(main_id) or {}).get("last_run", "") !=
-                   first_run, 70)
+                   first_run, 90)
     task2 = find_task(main_id) or {}
     check("4.1 60 秒后再次自动执行", bool(ok2),
           f"{first_run} -> {task2.get('last_run', '')}")
@@ -298,10 +298,19 @@ try:
     check("6.1 disable ok", st == 200 and r.get("ok") is True, mask(raw[:200]))
     check("6.2 list 里 enabled=false",
           (find_task(main_id) or {}).get("enabled") is False)
+    last_before_enable = (find_task(main_id) or {}).get("last_run", "")
     st, raw, r = post("/api/schedule/enable", {"id": main_id, "enabled": True})
     check("6.3 enable ok", st == 200 and r.get("ok") is True, mask(raw[:200]))
     check("6.4 list 里 enabled=true",
           (find_task(main_id) or {}).get("enabled") is True)
+    # enable 会把 next_due 置为当前时刻，下一次 tick（≤0.5s）立刻触发一次执行。
+    # 必须先等这次执行完成（last_run 变化且不再 running）再删任务，否则
+    # 在途执行稍后落盘会撞上 7.3 的「删除后无新备份」判据。
+    wait_for(lambda: (lambda t: bool(t) and
+                      t.get("last_run", "") != last_before_enable and
+                      t.get("last_status") != "running")(find_task(main_id)),
+             30, step=0.2)
+    time.sleep(0.5)
 
     # ---------- [7] remove ----------
     print("\n[7] 删除后不再执行")

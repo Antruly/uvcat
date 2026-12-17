@@ -2,9 +2,15 @@
 #include "uvcat/fs_compat.h"
 
 #include "uvcat/db/backup.h"
+#include "uvcat/db/export.h"
+#include "uvcat/db/import.h"
+#include "uvcat/db/sync.h"
+#include "uvcat/db/transfer.h"
+#include "uvcat/db/transfer_template_store.h"
 #include "uvcat/db/metadata.h"
 #include "uvcat/db/native_backup.h"
 #include "uvcat/db/session.h"
+#include "uvcat/db/task_history.h"
 
 #include <handle/uvcpp_loop.h>
 #include <handle/uvcpp_timer.h>
@@ -291,6 +297,15 @@ ScheduleTask task_from_json(const JVal& v) {
     t.interval_sec = (int)p->num_or(60);
   if (const JVal* p = v.find("enabled")) t.enabled = p->bool_or(true);
   if (const JVal* p = v.find("format")) t.format = p->str_or();
+  if (const JVal* p = v.find("sql")) t.sql = p->str_or();
+  if (const JVal* p = v.find("table")) t.table = p->str_or();
+  if (const JVal* p = v.find("file")) t.file = p->str_or();
+  if (const JVal* p = v.find("target_schema")) t.target_schema = p->str_or();
+  if (const JVal* p = v.find("template_name")) t.template_name = p->str_or();
+  if (const JVal* p = v.find("has_target")) t.has_target = p->bool_or(false);
+  if (const JVal* p = v.find("include_deletes")) t.include_deletes = p->bool_or(false);
+  if (const JVal* p = v.find("include_drops")) t.include_drops = p->bool_or(false);
+  if (const JVal* p = v.find("has_header")) t.has_header = p->bool_or(true);
   if (const JVal* p = v.find("last_run")) t.last_run = p->str_or();
   if (const JVal* p = v.find("last_status")) t.last_status = p->str_or();
   if (const JVal* p = v.find("last_error")) t.last_error = p->str_or();
@@ -307,6 +322,16 @@ ScheduleTask task_from_json(const JVal& v) {
     if (const JVal* p = c->find("database"))
       t.connection.database = p->str_or();
   }
+  if (const JVal* c = v.find("target")) {
+    if (const JVal* p = c->find("kind"))
+      t.target.kind = db_kind_from_string(p->str_or("mysql"));
+    if (const JVal* p = c->find("host")) t.target.host = p->str_or();
+    if (const JVal* p = c->find("port")) t.target.port = (uint16_t)p->num_or(0);
+    if (const JVal* p = c->find("user")) t.target.user = p->str_or();
+    if (const JVal* p = c->find("password")) t.target.password = p->str_or();
+    if (const JVal* p = c->find("database")) t.target.database = p->str_or();
+    t.has_target = true;
+  }
   return t;
 }
 
@@ -321,6 +346,16 @@ std::string task_to_json(const ScheduleTask& t) {
     << ",\"interval_sec\":" << t.interval_sec
     << ",\"enabled\":" << (t.enabled ? "true" : "false")
     << ",\"format\":\"" << json_escape(t.format) << "\""
+    << ",\"sql\":\"" << json_escape(t.sql) << "\""
+    << ",\"table\":\"" << json_escape(t.table) << "\""
+    << ",\"file\":\"" << json_escape(t.file) << "\""
+    << ",\"target_schema\":\"" << json_escape(t.target_schema) << "\""
+    << ",\"template_name\":\"" << json_escape(t.template_name) << "\""
+    << ",\"has_target\":" << (t.has_target ? "true" : "false")
+    << ",\"include_deletes\":" << (t.include_deletes ? "true" : "false")
+    << ",\"include_drops\":" << (t.include_drops ? "true" : "false")
+    << ",\"has_header\":" << (t.has_header ? "true" : "false")
+    << ",\"target\":" << (t.has_target ? conn_to_json(t.target) : std::string("null"))
     << ",\"last_run\":\"" << json_escape(t.last_run) << "\""
     << ",\"last_status\":\"" << json_escape(t.last_status) << "\""
     << ",\"last_error\":\"" << json_escape(t.last_error) << "\"}";
@@ -405,13 +440,34 @@ std::string native_ext(NativeFormat f) {
 
 ScheduleService::ScheduleService(
     uvcpp::uvcpp_loop* loop, std::string data_dir,
-    std::function<void(std::function<void()>)> post)
-    : loop_(loop), data_dir_(std::move(data_dir)), post_(std::move(post)) {
+    std::function<void(std::function<void()>)> post, TaskHistory* runs)
+    : loop_(loop), data_dir_(std::move(data_dir)), post_(std::move(post)),
+      runs_(runs), shared_(std::make_shared<Shared>()) {
   uvcat::fs::create_directories(data_dir_);
   file_path_ = data_dir_ + "/schedules.json";
+  shared_->file_path = file_path_;
 }
 
-ScheduleService::~ScheduleService() {}
+ScheduleService::~ScheduleService() {
+  // 停掉巡检并等在途工作线程退出：worker 跑完 execute() 后会回到 finish()
+  // 访问 this / entries_ / runs_，如果这里不等，~UvcatServer 删掉 Impl 之后
+  // 就是 heap-use-after-free（ASAN 实测：worker 线程 T2 读已释放的 entries_）。
+  stopping_.store(true);
+  wait_idle();
+  shared_->alive.store(false);
+}
+
+void ScheduleService::wait_idle() {
+  std::unique_lock<std::mutex> lk(shared_->inflight_mu);
+  // 有界等待：任务里可能卡在慢数据库调用上，不能为了退出无限期挂住；
+  // 超时只报警告（此时析构继续，只可能在极端情况下留下 UAF 路径）。
+  if (!shared_->inflight_cv.wait_for(lk, std::chrono::seconds(30),
+                                     [this] { return shared_->inflight == 0; })) {
+    std::fprintf(stderr,
+                 "uvcat: 退出时仍有 %zu 个定时任务在运行，等待 30s 超时\n",
+                 shared_->inflight);
+  }
+}
 
 bool ScheduleService::load(std::string* err) {
   uvcat::fs::create_directories(data_dir_);
@@ -472,25 +528,26 @@ void ScheduleService::persist_async() {
     std::lock_guard<std::mutex> lk(mu_);
     content = snapshot_locked();
   }
+  std::shared_ptr<Shared> sh = shared_;
   uint64_t gen;
   {
-    std::lock_guard<std::mutex> lk(persist_mu_);
-    gen = ++gen_;
+    std::lock_guard<std::mutex> lk(sh->persist_mu);
+    gen = ++sh->gen;
   }
 
   auto* w = new uvcpp::uvcpp_work();
   w->init();
   const int rc = w->queue_work(
       loop_,
-      [this, content, gen](uvcpp::uvcpp_work*) {
-        std::lock_guard<std::mutex> lk(persist_mu_);
-        if (gen <= written_gen_) return;
+      [sh, content, gen](uvcpp::uvcpp_work*) {
+        std::lock_guard<std::mutex> lk(sh->persist_mu);
+        if (gen <= sh->written_gen) return;
         std::string err;
-        if (!write_atomic(file_path_, content, &err)) {
+        if (!write_atomic(sh->file_path, content, &err)) {
           std::fprintf(stderr, "uvcat: schedules.json 写入失败: %s\n",
                        err.c_str());
         } else {
-          written_gen_ = gen;
+          sh->written_gen = gen;
         }
       },
       [w](uvcpp::uvcpp_work*, int) { delete w; });
@@ -500,20 +557,21 @@ void ScheduleService::persist_async() {
 bool ScheduleService::persist_sync() {
   std::string content;
   uint64_t gen;
+  std::shared_ptr<Shared> sh = shared_;
   {
     std::lock_guard<std::mutex> lk(mu_);
     content = snapshot_locked();
-    std::lock_guard<std::mutex> lk2(persist_mu_);
-    gen = ++gen_;
+    std::lock_guard<std::mutex> lk2(sh->persist_mu);
+    gen = ++sh->gen;
   }
   std::string err;
   if (!write_atomic(file_path_, content, &err)) {
     std::fprintf(stderr, "uvcat: schedules.json 写入失败: %s\n", err.c_str());
     return false;
   }
-  std::lock_guard<std::mutex> lk(persist_mu_);
+  std::lock_guard<std::mutex> lk(sh->persist_mu);
   // 同步写完要压过任何在途的异步写（否则异步那份旧内容可能后落地）
-  if (gen > written_gen_) written_gen_ = gen;
+  if (gen > sh->written_gen) sh->written_gen = gen;
   return true;
 }
 
@@ -623,7 +681,7 @@ bool ScheduleService::run_now(const std::string& id, std::string* err) {
       return false;
     }
   }
-  dispatch(task);
+  dispatch_with_source(task, "manual");
   return true;
 }
 
@@ -666,42 +724,97 @@ void ScheduleService::tick() {
 }
 
 void ScheduleService::dispatch(const ScheduleTask& task) {
+  dispatch_with_source(task, "timer");
+}
+
+void ScheduleService::dispatch_with_source(const ScheduleTask& task,
+                                           const std::string& source) {
+  const std::string started_ts = iso_now();
+  const auto t0 = std::chrono::steady_clock::now();
+  std::shared_ptr<Shared> sh = shared_;
+  {
+    std::lock_guard<std::mutex> lk(sh->inflight_mu);
+    ++sh->inflight;
+  }
   auto* w = new uvcpp::uvcpp_work();
   w->init();
   const int rc = w->queue_work(
       loop_,
-      [this, task](uvcpp::uvcpp_work*) {
+      [this, task, source, started_ts, t0, sh](uvcpp::uvcpp_work*) {
         std::string status = "error";
         std::string error;
-        execute(this, task, &status, &error);
-        finish(task.id, status, error);
+        std::string output;
+        if (sh->alive.load()) {
+          execute(this, task, &status, &error, &output);
+          // 再查一次：execute 可能跑了很久（数据库连接超时等），期间析构
+          // 可能已超时返回并销毁了 entries_ / runs_。这时不能再碰 this。
+          if (sh->alive.load()) {
+            const uint64_t ms = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+            finish(task.id, status, error, source, started_ts, ms, output);
+          }
+        }
+        {
+          std::lock_guard<std::mutex> lk(sh->inflight_mu);
+          --sh->inflight;
+        }
+        sh->inflight_cv.notify_all();
       },
-      [this, w](uvcpp::uvcpp_work*, int) {
-        persist_async();
+      [this, w, sh](uvcpp::uvcpp_work*, int) {
+        if (sh->alive.load()) persist_async();
         delete w;
       });
   if (rc != 0) {
-    finish(task.id, "error", "无法投递到工作线程");
+    finish(task.id, "error", "无法投递到工作线程", source, started_ts, 0,
+           std::string());
+    {
+      std::lock_guard<std::mutex> lk(sh->inflight_mu);
+      --sh->inflight;
+    }
+    sh->inflight_cv.notify_all();
     delete w;
   }
 }
 
 void ScheduleService::finish(const std::string& id, const std::string& status,
-                             const std::string& error) {
-  std::lock_guard<std::mutex> lk(mu_);
-  for (auto& e : entries_) {
-    if (e.task.id != id) continue;
-    e.running = false;
-    // 实际运行的结果永远覆盖：跳过是「另一个时刻」的事，不该盖住这次的结果
-    e.task.last_status = status;
-    e.task.last_error = error;
-    e.task.last_run = iso_now();
-    break;
+                             const std::string& error,
+                             const std::string& source,
+                             const std::string& started_ts,
+                             uint64_t duration_ms,
+                             const std::string& output) {
+  TaskRunRecord rec;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& e : entries_) {
+      if (e.task.id != id) continue;
+      e.running = false;
+      // 实际运行的结果永远覆盖：跳过是「另一个时刻」的事，不该盖住这次的结果
+      e.task.last_status = status;
+      e.task.last_error = error;
+      e.task.last_run = iso_now();
+      rec.task_id = e.task.id;
+      rec.task_name = e.task.name;
+      rec.kind = e.task.kind;
+      rec.schema = e.task.schema.empty() ? e.task.connection.database
+                                         : e.task.schema;
+      break;
+    }
   }
+  // 记录在锁外做：TaskHistory 自己加锁，写盘也不该占着 entries_ 的锁。
+  if (runs_ == nullptr || rec.task_id.empty()) return;
+  rec.ts = started_ts.empty() ? iso_now() : started_ts;
+  rec.duration_ms = duration_ms;
+  rec.status = status;
+  rec.error = error;
+  rec.source = source.empty() ? "timer" : source;
+  rec.output = output;
+  runs_->record(std::move(rec));
 }
 
 void ScheduleService::execute(ScheduleService* self, const ScheduleTask& task,
-                              std::string* status, std::string* error) {
+                              std::string* status, std::string* error,
+                              std::string* output) {
   (void)self;
   *status = "error";
   try {
@@ -718,7 +831,7 @@ void ScheduleService::execute(ScheduleService* self, const ScheduleTask& task,
 
     const std::string schema =
         task.schema.empty() ? task.connection.database : task.schema;
-    if (schema.empty()) {
+    if (schema.empty() && task.kind != "transfer_template") {
       *error = "未指定 schema，且连接里没有 database";
       return;
     }
@@ -745,6 +858,7 @@ void ScheduleService::execute(ScheduleService* self, const ScheduleTask& task,
       BackupOptions opt;
       BackupReport rep;
       ok = bs.backup_schema(schema, task.out_dir, opt, &rep, error);
+      if (output) *output = rep.output_dir.empty() ? task.out_dir : rep.output_dir;
       if (ok && !rep.errors.empty()) {
         ok = false;
         *error = rep.errors.front();
@@ -760,6 +874,7 @@ void ScheduleService::execute(ScheduleService* self, const ScheduleTask& task,
       BackupOptions opt;
       BackupReport rep;
       const std::string out_file = task.out_dir + "/" + schema + ".sql";
+      if (output) *output = out_file;
       ok = bs.dump_sql(schema, out_file, opt, &rep, error);
       if (ok && !rep.errors.empty()) {
         ok = false;
@@ -770,9 +885,276 @@ void ScheduleService::execute(ScheduleService* self, const ScheduleTask& task,
       NativeBackupOptions opt;
       opt.format = native_format_from_string(task.format);
       opt.output = task.out_dir + "/" + schema + native_ext(opt.format);
+      if (output) *output = opt.output;
       NativeResult r = svc.backup(schema, opt);
       ok = r.ok;
       if (!r.ok) *error = r.error;
+    } else if (task.kind == "query") {
+      if (task.sql.empty()) {
+        *error = "query 任务缺少 sql";
+      } else {
+        ResultSet rs = sess->query(task.sql);
+        if (!rs.ok) {
+          *error = rs.error;
+        } else {
+          ok = true;
+          if (output) {
+            *output = "rows=" + std::to_string(rs.rows.size()) +
+                      " affected=" + std::to_string(rs.affected_rows);
+          }
+        }
+      }
+    } else if (task.kind == "export") {
+      if (task.sql.empty()) {
+        *error = "export 任务缺少 sql";
+      } else {
+        ResultSet rs = sess->query(task.sql);
+        if (!rs.ok) {
+          *error = rs.error;
+        } else {
+          const std::string fmt = task.format.empty() ? "csv" : task.format;
+          ExportOptions eo;
+          eo.csv_bom = false;
+          if (fmt == "txt" || fmt == "tsv") eo.csv_delimiter = '\t';
+          std::string content;
+          if (fmt == "csv" || fmt == "txt" || fmt == "tsv") {
+            content = ResultExporter::to_csv(rs, eo);
+          } else if (fmt == "json") {
+            content = ResultExporter::to_json(rs);
+          } else if (fmt == "xml") {
+            content = ResultExporter::to_xml(rs);
+          } else if (fmt == "sql") {
+            if (task.table.empty()) {
+              *error = "export format=sql 需要 table";
+            } else {
+              content = ResultExporter::to_sql_inserts(rs, schema, task.table);
+            }
+          } else {
+            *error = "export 不支持的 format: " + fmt;
+          }
+          if (error->empty()) {
+            std::string base = task.table.empty() ? task.name : task.table;
+            if (base.empty()) base = "export";
+            for (char& ch : base) {
+              if (ch == '/' || ch == '\\' || ch == ':' || ch == ' ') ch = '_';
+            }
+            const std::string ext = (fmt == "tsv") ? ".tsv"
+                                   : (fmt == "txt") ? ".txt"
+                                   : (fmt == "json") ? ".json"
+                                   : (fmt == "xml") ? ".xml"
+                                   : (fmt == "sql") ? ".sql" : ".csv";
+            const std::string path = task.out_dir + "/" + base + ext;
+            std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+              *error = "无法写入导出文件: " + path;
+            } else {
+              ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+              ofs.close();
+              ::chmod(path.c_str(), 0600);
+              ok = true;
+              if (output) *output = path;
+            }
+          }
+        }
+      }
+    } else if (task.kind == "sync_data" || task.kind == "sync_structure" ||
+               task.kind == "transfer") {
+      if (!task.has_target || task.target.database.empty() &&
+          task.target_schema.empty()) {
+        *error = task.kind + " 任务需要 target 连接（target.database 或 target_schema）";
+      } else {
+        auto tsess = make_session(task.target.kind);
+        if (!tsess) {
+          *error = "目标后端不可用: " + std::string(to_string(task.target.kind));
+        } else if (!tsess->open(task.target)) {
+          *error = "连接目标库失败: " +
+                   (tsess->last_error().empty() ? std::string("连接失败")
+                                                : tsess->last_error());
+        } else {
+          const std::string dst_schema =
+              task.target_schema.empty() ? task.target.database : task.target_schema;
+          auto smeta = make_metadata_provider(task.connection.kind, *sess);
+          auto dmeta = make_metadata_provider(task.target.kind, *tsess);
+          if (!smeta || !dmeta) {
+            *error = "源或目标后端不支持元数据浏览";
+          } else if (dst_schema.empty()) {
+            *error = "缺少目标 schema";
+          } else {
+            std::string err;
+            bool branch_ok = true;
+            std::string summary;
+            if (task.kind == "sync_structure" || task.kind == "transfer") {
+              StructSyncService ss(*sess, *smeta, *tsess, *dmeta);
+              StructSyncOptions so;
+              so.include_drops = task.include_drops;
+              StructSyncReport sr;
+              if (!ss.diff(schema, dst_schema, so, &sr, &err)) {
+                *error = err;
+                branch_ok = false;
+              } else {
+                std::vector<std::string> fails;
+                std::string aerr;
+                if (!ss.apply(sr.ddl_script, &fails, &aerr)) {
+                  *error = aerr;
+                  branch_ok = false;
+                } else if (!fails.empty()) {
+                  *error = fails.front();
+                  branch_ok = false;
+                } else {
+                  summary += "structure_changes=" + std::to_string(sr.changes);
+                }
+              }
+            }
+            if (branch_ok && (task.kind == "sync_data" ||
+                              task.kind == "transfer")) {
+              // 结构同步可能刚建了表；重新取目标元数据
+              dmeta = make_metadata_provider(task.target.kind, *tsess);
+              DataSyncService ds(*sess, *smeta, *tsess, *dmeta);
+              DataSyncOptions dop;
+              dop.include_deletes = task.include_deletes;
+              DataSyncReport dr;
+              err.clear();
+              if (!ds.diff(schema, dst_schema, dop, &dr, &err)) {
+                *error = err;
+                branch_ok = false;
+              } else {
+                std::vector<std::string> fails;
+                std::string aerr;
+                bool applied = true;
+                if (!dr.batches.empty()) {
+                  applied = ds.apply_batches(dr.batches, &fails, &err,
+                                             dop.commit_batch);
+                } else if (!dr.sql_script.empty()) {
+                  applied = ds.apply(dr.sql_script, &fails, &err,
+                                     dop.commit_batch);
+                }
+                if (!applied) {
+                  *error = err.empty() ? (fails.empty() ? "同步失败" : fails.front()) : err;
+                  branch_ok = false;
+                } else if (!fails.empty()) {
+                  *error = fails.front();
+                  branch_ok = false;
+                } else {
+                  if (!summary.empty()) summary += " ";
+                  summary += "inserts=" + std::to_string(dr.inserts) +
+                             " updates=" + std::to_string(dr.updates) +
+                             " deletes=" + std::to_string(dr.deletes);
+                }
+              }
+            }
+            if (branch_ok) {
+              ok = true;
+              if (output) *output = summary;
+            }
+          }
+          tsess->close();
+        }
+      }
+    } else if (task.kind == "transfer_template") {
+      if (!task.has_target) {
+        *error = "transfer_template 任务需要 target 连接";
+      } else if (task.template_name.empty()) {
+        *error = "transfer_template 任务需要 template_name";
+      } else {
+        auto tsess = make_session(task.target.kind);
+        if (!tsess) {
+          *error = "目标后端不可用: " + std::string(to_string(task.target.kind));
+        } else if (!tsess->open(task.target)) {
+          *error = "连接目标库失败: " +
+                   (tsess->last_error().empty() ? std::string("连接失败")
+                                                : tsess->last_error());
+        } else {
+          auto smeta = make_metadata_provider(task.connection.kind, *sess);
+          auto dmeta = make_metadata_provider(task.target.kind, *tsess);
+          if (!smeta || !dmeta) {
+            *error = "源或目标后端不支持元数据浏览";
+          } else {
+            TransferTemplateStore store(self ? self->data_dir_ : "");
+            std::string lerr;
+            store.load(&lerr);
+            std::string raw;
+            if (!store.get(task.template_name, &raw)) {
+              *error = "传输模板不存在: " + task.template_name;
+            } else {
+              TransferTemplate tmpl;
+              std::string derr;
+              if (!transfer_template_deserialize(raw, &tmpl, &derr)) {
+                *error = "传输模板无效: " + derr;
+              } else {
+                auto norm_be = [](DbKind k) {
+                  std::string b = to_string(k);
+                  return b == "mariadb" ? std::string("mysql") : b;
+                };
+                tmpl.source_backend = norm_be(task.connection.kind);
+                tmpl.target_backend = norm_be(task.target.kind);
+                std::string ddl;
+                TransferApplyReport rep = apply_transfer(
+                    task.connection.kind, *sess, *smeta, task.target.kind,
+                    *tsess, *dmeta, tmpl, tmpl.include_structure,
+                    tmpl.include_data, false, true, &ddl, nullptr);
+                if (!rep.ok) {
+                  *error = rep.error.empty() ? "传输失败" : rep.error;
+                } else {
+                  ok = true;
+                  if (output) {
+                    *output = "tables_ok=" + std::to_string(rep.tables_ok) +
+                              "/" + std::to_string(rep.tables_total) +
+                              " rows_written=" + std::to_string(rep.rows_written);
+                  }
+                }
+              }
+            }
+          }
+          tsess->close();
+        }
+      }
+    } else if (task.kind == "import") {
+      if (task.file.empty()) {
+        *error = "import 任务缺少 file";
+      } else if (task.table.empty() && task.format != "sql") {
+        *error = "import 任务缺少 table";
+      } else {
+        auto meta = make_metadata_provider(task.connection.kind, *sess);
+        if (!meta) {
+          *error = "该后端暂不支持导入（需要表结构）";
+        } else {
+          const std::string fmt = task.format.empty() ? "csv" : task.format;
+          ImportOptions io;
+          io.has_header = task.has_header;
+          io.batch_rows = 1000;
+          io.max_rows = 100000;
+          ImportService svc(*sess, *meta);
+          ImportReport rep;
+          if (fmt == "csv") {
+            rep = svc.import_csv_file(schema, task.table, task.file, io, nullptr);
+          } else if (fmt == "txt") {
+            io.csv_delimiter = '\t';
+            rep = svc.import_csv_file(schema, task.table, task.file, io, nullptr);
+          } else if (fmt == "json") {
+            rep = svc.import_json_file(schema, task.table, task.file, {}, io, nullptr);
+          } else if (fmt == "xml") {
+            rep = svc.import_xml_file(schema, task.table, task.file, {}, io, nullptr);
+          } else if (fmt == "sql") {
+            rep = svc.import_sql_file(task.file, io, nullptr);
+          } else {
+            *error = "import 不支持的 format: " + fmt;
+          }
+          if (error->empty()) {
+            if (!rep.ok) {
+              if (!rep.error.empty()) *error = rep.error;
+              else if (!rep.errors.empty())
+                *error = "第 " + std::to_string(rep.errors.front().line) +
+                         " 行: " + rep.errors.front().reason;
+              else *error = "导入失败";
+            } else {
+              ok = true;
+              if (output)
+                *output = "rows=" + std::to_string(rep.rows) +
+                          " skipped=" + std::to_string(rep.skipped);
+            }
+          }
+        }
+      }
     } else {
       *error = "未知任务类型: " + task.kind;
     }

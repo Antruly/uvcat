@@ -37,6 +37,9 @@ struct BackupOptions {
   size_t max_rows_per_table = 0;
   /// 导出进度回调：(table, done_rows, total_rows)
   std::function<void(const std::string&, uint64_t, uint64_t)> progress;
+  /// 可选单元格脱敏回调 (table, column, value) -> 新值；NULL 不回调。
+  std::function<std::string(const std::string&, const std::string&,
+                            const std::string&)> mask_value;
 };
 
 struct BackupReport {

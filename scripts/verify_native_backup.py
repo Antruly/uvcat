@@ -4,12 +4,13 @@
 依赖 devdb-mysql、devdb-postgres、uvcat-mongo 三个容器；缺任何一个都打
 SKIP、退出码 0，不计入 PASS。
 """
-import json
-import os, os, subprocess, sys, urllib.request
+from verify_creds import cred as _vc
+import json, os, subprocess, sys, urllib.request
 
-API = "http://127.0.0.1:8730"
-MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
-PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+MYP = _vc('UVDB_MYSQL_ROOT_PASS')
+PGP = _vc('UVCAT_PG_PASSWORD')
 OUT = "/tmp/native-bak-test"
 CONTAINERS = ["devdb-mysql", "devdb-postgres", "uvcat-mongo"]
 PASS, FAIL = [], []
@@ -115,7 +116,7 @@ sh(['docker','exec','devdb-mysql','mysql','-uroot',f'-p{MYP}','-e',
 c2 = conn("mysql", "nrestore", 3306, "root", MYP)
 r = post("/api/backup/native", {"connection_id": c2, "schema": "nrestore",
                                 "restore_from": f"{OUT}/mysql.sql"})
-out = sh(['docker','exec','devdb-mysql','mysql','-udev','-pdevpass','-N','-e',
+out = sh(['docker','exec','devdb-mysql','mysql','-udev','-p' + _vc('UVCAT_MYSQL_PASSWORD'),'-N','-e',
           'SHOW TABLES FROM nrestore'])
 tables = out.stdout.split()
 check("M6 还原表数", len(tables) >= 3, str(tables))

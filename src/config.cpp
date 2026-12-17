@@ -23,6 +23,7 @@ void usage() {
     "  --allow-remote      listen on all interfaces (DANGEROUS)\n"
     "  --max-rows <n>      cap rows per result (default 10000)\n"
     "  --history-size <n>  query history entries kept (default 200, 0 = off)\n"
+    "  --task-history-size <n>  scheduled-task run history kept (default 500, 0 = off)\n"
     "  --connect-timeout <s>  connection timeout in seconds (default 10, 0 = no limit)\n"
     "  --query-timeout <s>    query timeout in seconds (default 0 = no limit)\n"
     "  --help              show this help\n");
@@ -35,7 +36,7 @@ std::string home_dir() {
 
 /// 旧数据目录里的已知文件；只用来判断「有没有可迁移的数据」，不读取内容。
 const char* kLegacyFiles[] = {"connections.json", "history.jsonl",
-                              "schedules.json"};
+                              "schedules.json", "favorites.json"};
 
 void legacy_data_hint(const std::string& current) {
   const std::string legacy = legacy_data_dir();
@@ -97,6 +98,9 @@ AppConfig parse_config(int argc, char** argv) {
     } else if (a == "--history-size") {
       cfg.history_size =
           static_cast<size_t>(std::strtoull(next("--history-size").c_str(), nullptr, 10));
+    } else if (a == "--task-history-size") {
+      cfg.task_history_size =
+          static_cast<size_t>(std::strtoull(next("--task-history-size").c_str(), nullptr, 10));
     } else if (a == "--connect-timeout") {
       const std::string v = next("--connect-timeout");
       cfg.connect_timeout_sec = static_cast<int>(std::strtol(v.c_str(), nullptr, 10));

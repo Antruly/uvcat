@@ -9,7 +9,7 @@ unixODBC → `OracleODBC23` 驱动。仓库里**没有**第二套直连 ODBC 的
 
 - 服务：`build/uvcat`，监听 `127.0.0.1:8730`
 - 数据库：本机容器 `uvcat-oracle19c`（`registry.cn-hangzhou.aliyuncs.com/zhuyijun/oracle:19c`），
-  `127.0.0.1:1521`，SID `ORCLCDB` / PDB `ORCLPDB`，`system` / `OraclePwd123`
+  `127.0.0.1:1521`，SID `ORCLCDB` / PDB `ORCLPDB`，`system` / `<test-password>`
 - ODBC 驱动：`OracleODBC23`（`odbcinst.ini` 指向
   `/home/zwy/.local/opt/oracle-client/lib/libsqora.so`）
 - 客户端字符集：数据库为 `AL32UTF8`；服务进程未设 `NLS_LANG` 时，
@@ -155,20 +155,20 @@ $ ./scripts/run-all-tests.sh
 ...
 ########## scripts/verify_mssql.py ##########
 ...
-PASS 57  FAIL 0
+PASS 62  FAIL 0  SKIP 0
 
 ########## scripts/verify_oracle.py ##########
 ...
-PASS 44  FAIL 0
+PASS 55  FAIL 0  SKIP 0
 ...
 ==============================================
- 汇总: PASS 504  FAIL 0
+ 汇总: PASS 1685  FAIL 0  SKIP 2
  全部通过
 ==============================================
 ```
 
-退出码 `0`。基线为 `PASS 460 / FAIL 0`，新增 Oracle 套件后 `PASS 504`
-（460 + 44），其余 18 个套件的项数与期望值均未改动。
+退出码 `0`。全量数字是 2026-12-14 实测（37 个套件）；本套件现为
+`PASS 55 FAIL 0`（加进来时是 44 项）。旧的 `PASS 504` 已过时。
 
 ## 本轮代码改动
 

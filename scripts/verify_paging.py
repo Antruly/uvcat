@@ -12,29 +12,22 @@
 - Oracle 走 ROWNUM 包裹，多出的 uv_rn 列必须被去掉。
 
 依赖与其它套件相同的容器：
-  devdb-mysql 127.0.0.1:3306（dev/devpass, uvcat_test）
+  devdb-mysql 127.0.0.1:3306（dev/***, uvcat_test）
   devdb-postgres 127.0.0.1:5432（uvcat_pg）
-  uvcat-oracle19c 127.0.0.1:1521（system/OraclePwd123, ORCLPDB）
-  uvcat-mssql 127.0.0.1:1433（sa/Uvcat!2026, uvcat_sqlsrv）
+  uvcat-oracle19c 127.0.0.1:1521（system/***, ORCLPDB）
+  uvcat-mssql 127.0.0.1:1433（sa/***, uvcat_sqlsrv）
 """
+from verify_creds import cred as _vc
 import json
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 ROWS = 1000
-PASS, FAIL, SKIP = [], [], []
-
-
-def _reachable(host, port, timeout=1.5):
-    import socket
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+PASS, FAIL = [], []
 
 
 def post(path, payload):
@@ -97,14 +90,14 @@ def sqlplus(sql):
     return subprocess.run(
         ["docker", "exec", "-i", "-e", "NLS_LANG=AMERICAN_AMERICA.AL32UTF8",
          "uvcat-oracle19c", "sqlplus", "-S",
-         "system/OraclePwd123@//localhost:1521/ORCLPDB"],
+         "system/" + _vc("UVCAT_ORACLE_PASSWORD") + "@//localhost:1521/ORCLPDB"],
         input=stmt + "\nEXIT\n", capture_output=True, text=True)
 
 
 def sqlcmd(sql):
     return subprocess.run(
         ["docker", "exec", "uvcat-mssql", "/opt/mssql-tools18/bin/sqlcmd",
-         "-S", "localhost", "-U", "sa", "-P", "Uvcat!2026", "-C",
+         "-S", "localhost", "-U", "sa", "-P", _vc("UVCAT_MSSQL_PASSWORD"), "-C",
          "-d", "uvcat_sqlsrv", "-b", "-Q", sql],
         capture_output=True, text=True)
 
@@ -164,7 +157,7 @@ def create_oracle_user():
         "  END LOOP; "
         "END;")
     sqlplus("DROP USER UVPAGE CASCADE")
-    r = sqlplus('CREATE USER UVPAGE IDENTIFIED BY "UvPage24" '
+    r = sqlplus('CREATE USER UVPAGE IDENTIFIED BY "' + _vc("UVCAT_ORACLE_PAGE_PASSWORD") + '" '
                 "DEFAULT TABLESPACE USERS QUOTA UNLIMITED ON USERS")
     if "ORA-" in (r.stdout + r.stderr):
         return False
@@ -189,8 +182,8 @@ def prepare_mssql():
 
 # ---------- 单个后端的完整验收 ----------
 
-def _run_backend_impl(label, connect_payload, prepare, sql_text, param_sql,
-                      before_pages=None, before_connect=None):
+def run_backend(label, connect_payload, prepare, sql_text, param_sql,
+                before_pages=None, before_connect=None):
     print(f"\n[{label}]")
     if before_connect:
         check(f"{label} 准备 schema", bool(before_connect()))
@@ -291,30 +284,16 @@ print("结果分页（/api/query/page）验收")
 print("=" * 70)
 
 MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
-         "user": "dev", "password": "devpass", "database": "uvcat_test"}
+         "user": "dev", "password": _vc("UVCAT_MYSQL_PASSWORD"), "database": "uvcat_test"}
 PG = {"kind": "postgres", "host": "127.0.0.1", "port": 5432, "user": "dev",
-      "password": "jS99ax82k69OjzHK0N3xbN547GXhJYt",
+      "password": _vc("UVCAT_PG_PASSWORD"),
       "database": "uvcat_pg"}
 ORACLE = {"kind": "oracle", "host": "127.0.0.1", "port": 1521,
-          "user": "UVPAGE", "password": "UvPage24", "database": "ORCLPDB"}
+          "user": "UVPAGE", "password": _vc("UVCAT_ORACLE_PAGE_PASSWORD"), "database": "ORCLPDB"}
 MSSQL = {"kind": "sqlserver", "host": "127.0.0.1", "port": 1433,
-         "user": "sa", "password": "Uvcat!2026",
+         "user": "sa", "password": _vc("UVCAT_MSSQL_PASSWORD"),
          "database": "uvcat_sqlsrv"}
 SQLITE = {"kind": "sqlite", "database": "/tmp/uvcat_paging_test.db"}
-
-def run_backend(label, connect_payload, prepare, sql_text, param_sql,
-                before_pages=None, before_connect=None):
-    """可达的后端照常跑；不可达的记 SKIP —— CI 里没有 Oracle/SQL Server
-    容器，判 FAIL 只会把「环境缺件」和「代码坏了」混在一起。"""
-    host = connect_payload.get("host", "127.0.0.1")
-    port = connect_payload.get("port", 0)
-    if port and not _reachable(host, port):
-        SKIP.append("%s：%s:%s 不可达" % (label, host, port))
-        print("  [SKIP] %s  %s:%s 不可达" % (label, host, port))
-        return
-    return _run_backend_impl(label, connect_payload, prepare, sql_text,
-                             param_sql, before_pages, before_connect)
-
 
 run_backend("MySQL", MYSQL, prepare_mysql,
             "SELECT id, v FROM uv_page_t ORDER BY id",
@@ -355,16 +334,18 @@ run_backend("SQL Server", MSSQL, lambda cid: prepare_mssql(),
             "SELECT id, v FROM uv_page_t WHERE id > ? ORDER BY id",
             before_pages=mssql_no_order)
 
-# 清理
+# 清理：MySQL 那张 uv_page_t 建在 uvcat_test 里，跑完必须删掉，
+# 否则后面的备份套件会把它一并算进表清单。
+mysql = post("/api/connect", MYSQL)
+if mysql.get("ok"):
+    query(mysql["connection_id"], "DROP TABLE IF EXISTS uv_page_t")
 sqlcmd("IF OBJECT_ID('uv_page_t') IS NOT NULL DROP TABLE uv_page_t")
 
 # Oracle 清理（保留容器）
 sqlplus("DROP USER UVPAGE CASCADE")
 
 print("\n" + "=" * 70)
-if SKIP:
-    for why in SKIP: print("  - " + why)
-print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  SKIP {len(SKIP)}")
+print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
 if FAIL:
     print("失败项:")
     for f in FAIL:

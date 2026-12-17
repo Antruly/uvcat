@@ -21,12 +21,13 @@
   6. 参数校验：缺少 connection_id、未知连接。
 
 依赖与其它套件相同的容器：
-  devdb-mysql 127.0.0.1:3306（dev/devpass, uvcat_test）
+  devdb-mysql 127.0.0.1:3306（dev/***, uvcat_test）
   devdb-postgres 127.0.0.1:5432（uvcat_pg）
-  uvcat-mssql 127.0.0.1:1433（sa / Uvcat!2026）
-  uvcat-oracle19c 127.0.0.1:1521（system / OraclePwd123，服务名 ORCLPDB）
+  uvcat-mssql 127.0.0.1:1433（sa / ***）
+  uvcat-oracle19c 127.0.0.1:1521（system / ***，服务名 ORCLPDB）
 SQLite 使用 /tmp/uvcat_tx_test.db（每次运行前删除重建）。
 """
+from verify_creds import cred as _vc
 import json
 import os
 import subprocess
@@ -35,33 +36,19 @@ import time
 import urllib.error
 import urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SQLITE_DB = "/tmp/uvcat_tx_test.db"
 MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
-         "user": "dev", "password": "devpass", "database": "uvcat_test"}
+         "user": "dev", "password": _vc("UVCAT_MYSQL_PASSWORD"), "database": "uvcat_test"}
 PG = {"kind": "postgres", "host": "127.0.0.1", "port": 5432, "user": "dev",
-      "password": "jS99ax82k69OjzHK0N3xbN547GXhJYt", "database": "uvcat_pg"}
+      "password": _vc("UVCAT_PG_PASSWORD"), "database": "uvcat_pg"}
 MSSQL = {"kind": "sqlserver", "host": "127.0.0.1", "port": 1433,
-         "user": "sa", "password": "Uvcat!2026", "database": "uvcat_sqlsrv"}
+         "user": "sa", "password": _vc("UVCAT_MSSQL_PASSWORD"), "database": "uvcat_sqlsrv"}
 ORACLE = {"kind": "oracle", "host": "127.0.0.1", "port": 1521,
-          "user": "system", "password": "OraclePwd123", "database": "ORCLPDB"}
-PASS, FAIL, SKIP = [], [], []
-
-def _reachable(host, port, timeout=1.5):
-    """后端在不在：连不上就把这一组用例标 SKIP，而不是判失败。
-
-    CI 里没有 SQL Server / Oracle 容器；判成 FAIL 会把「环境缺件」和
-    「代码坏了」混在一起，本机（两个容器都在）行为不变。
-    """
-    import socket
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
+          "user": "system", "password": _vc("UVCAT_ORACLE_PASSWORD"), "database": "ORCLPDB"}
+PASS, FAIL = [], []
 
 
 def _request(path, payload=None, method=None, timeout=120):
@@ -371,21 +358,14 @@ def run_odbc_suite(label, spec, create_sql, insert_sql, table,
     post("/api/disconnect", {"connection_id": other})
 
 
-if _reachable(MSSQL["host"], MSSQL["port"]):
-    run_odbc_suite("sqlserver", MSSQL,
-                   "CREATE TABLE uv_tx_mssql (id INT PRIMARY KEY, v VARCHAR(20))",
-                   "INSERT INTO uv_tx_mssql VALUES ({i}, '{v}')",
-                   "uv_tx_mssql", ddl_rollback_visible=True)
-else:
-    SKIP.append("sqlserver 事务：%s:%s 不可达" % (MSSQL["host"], MSSQL["port"]))
-
-if _reachable(ORACLE["host"], ORACLE["port"]):
-    run_odbc_suite("oracle", ORACLE,
-                   "CREATE TABLE uv_tx_oracle (id NUMBER PRIMARY KEY, v VARCHAR2(20))",
-                   "INSERT INTO uv_tx_oracle VALUES ({i}, '{v}')",
-                   "uv_tx_oracle", ddl_rollback_visible=False)
-else:
-    SKIP.append("oracle 事务：%s:%s 不可达" % (ORACLE["host"], ORACLE["port"]))
+run_odbc_suite("sqlserver", MSSQL,
+               "CREATE TABLE uv_tx_mssql (id INT PRIMARY KEY, v VARCHAR(20))",
+               "INSERT INTO uv_tx_mssql VALUES ({i}, '{v}')",
+               "uv_tx_mssql", ddl_rollback_visible=True)
+run_odbc_suite("oracle", ORACLE,
+               "CREATE TABLE uv_tx_oracle (id NUMBER PRIMARY KEY, v VARCHAR2(20))",
+               "INSERT INTO uv_tx_oracle VALUES ({i}, '{v}')",
+               "uv_tx_oracle", ddl_rollback_visible=False)
 
 # ---------------- 不支持事务的后端 ----------------
 print("\n[mongodb]")
@@ -562,11 +542,7 @@ def run_exit_rollback_case():
 run_exit_rollback_case()
 
 print("\n" + "=" * 66)
-if SKIP:
-    print("跳过项:")
-    for why in SKIP:
-        print(f"  - {why}")
-print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  SKIP {len(SKIP)}")
+print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")
 if FAIL:
     for f in FAIL:
         print("  ✗", f)

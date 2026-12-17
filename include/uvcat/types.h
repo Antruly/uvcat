@@ -75,6 +75,14 @@ struct ConnectionSpec {
   uint32_t    connect_timeout_sec = 10;
   /// 是否把口令写入 <data-dir>/connections.json（默认不写）
   bool        save_password = false;
+  /// 可选自动重连：查询前探测失败 / 断线时自动重建后端会话（/api/query）。
+  bool        auto_reconnect = false;
+  /// 代理隧道（HTTP CONNECT / SOCKS5）；proxy_type 为空表示直连。
+  std::string proxy_type;
+  std::string proxy_host;
+  uint16_t    proxy_port = 0;
+  std::string proxy_user;
+  std::string proxy_password;
   /// SSL 模式：空 = 驱动默认；disable / require / verify-ca / verify-identity
   std::string ssl_mode;
   std::string ssl_ca;
@@ -96,6 +104,7 @@ struct ConnectionSpec {
   std::vector<std::string> ssh_extra_args;
 
   bool has_ssh() const { return !ssh_host.empty(); }
+  bool has_proxy() const { return !proxy_type.empty(); }
 
   /// 按类型取默认端口
   uint16_t default_port() const {
@@ -120,7 +129,12 @@ struct ConnectionSpec {
 /// 查询结果的一列
 struct ColumnMeta {
   std::string name;
-  std::string type;      ///< 驱动报告的原始类型名
+  /// 归一化后的通用类型档（`integer` / `decimal` / `text` / `json` / …），
+  /// 跨后端稳定，前端按它上色。
+  std::string type;
+  /// 后端报告的原生类型名（`VARCHAR2` / `numeric` / `NUMBER` …）。
+  /// 空串 = 该后端没报（SQLite 的声明类型没有挂到值上，ODBC 取决于驱动）。
+  std::string type_name;
   bool        nullable = true;
 };
 

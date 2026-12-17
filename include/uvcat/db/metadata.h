@@ -126,6 +126,38 @@ struct PartitionInfo {
   std::string method;         ///< RANGE / LIST / HASH / KEY 等，表级属性
 };
 
+// ---- 外键关系图（ER 图数据）----
+
+/// 关系图的一个节点：一张表。`table` 在 `schema` 内唯一。
+///
+/// `rows` 是**真实行数**（`COUNT(*)`），不是估算值 —— 前端在节点上直接显示
+/// 它会和用户 `SELECT COUNT(*)` 的结果对不上就没人信了。视图不参与，只列基表。
+struct RelationNode {
+  std::string              table;
+  std::vector<std::string> columns;
+  uint64_t                 rows = 0;
+};
+
+/// 关系图的一条边：一条外键。`from` / `to` 都是同一 `schema` 内的表名，
+/// 与节点的 `table` 对应。
+struct RelationEdge {
+  std::string from;
+  std::string to;
+  std::string column;
+  std::string ref_column;
+  std::string on_delete;   ///< CASCADE / SET NULL / RESTRICT / NO ACTION / SET DEFAULT
+  std::string on_update;   ///< 同上；图里不画，但信息完整
+  std::string name;        ///< 约束名
+};
+
+/// 一个 schema 的外键关系图。
+struct RelationGraph {
+  std::string              schema;
+  std::vector<RelationNode> nodes;
+  std::vector<RelationEdge> edges;
+};
+
+
 // ---- 对象搜索 ----
 
 /// 搜索范围。`columns` 只覆盖基表的列（视图列不参与，避免同一逻辑表
@@ -220,6 +252,22 @@ class MetadataProvider {
                                std::string* source = nullptr) {
     (void)schema; (void)table; (void)out; (void)source;
     if (err) *err = "该后端不支持分区浏览";
+    return false;
+  }
+
+  /// 一个 schema 的外键关系图（ER 图数据）：全部基表的列与真实行数，加上
+  /// 所有外键边。
+  ///
+  /// 与 `list_foreign_keys`（单表、按需）不同，这里一次返回整个 schema：
+  /// 前端画图需要完整的节点集合，逐表往返既慢又会漏掉孤立表。
+  /// 默认实现返回 `false` 并写 `err`：没有可靠外键目录的后端（Mongo / Redis）
+  /// 必须由路由回 `ok:false` + `code:"unsupported"`，**不能**用空图冒充
+  /// 「这个库没有关系」。
+  virtual bool relations(const std::string& schema, RelationGraph* out,
+                         std::string* err) {
+    (void)schema;
+    (void)out;
+    if (err) *err = "该后端不支持外键关系图";
     return false;
   }
 

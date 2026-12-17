@@ -9,11 +9,13 @@
   4. 读回自检（用我们的 reader）
   5. SHA1 校验
 """
+from verify_creds import cred as _vc
 import gzip, json, os, subprocess, sys, tarfile, urllib.request
 
-API = "http://127.0.0.1:8730"
-MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
-PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+MYP = _vc('UVDB_MYSQL_ROOT_PASS')
+PGP = _vc('UVCAT_PG_PASSWORD')
 OUT = "/tmp/uvb-multi"
 PASS, FAIL = [], []
 
@@ -143,10 +145,33 @@ sh(['docker','exec','-i','devdb-mysql','mysql','-uroot',f'-p{MYP}','nb3_complex'
    "CREATE TABLE IF NOT EXISTS t(id INT PRIMARY KEY, v VARCHAR(50));"
    "DELETE FROM t; INSERT INTO t VALUES (1,'张三'),(2,NULL);")
 
-verify_backend("mysql", "nb3_complex", 3306, "dev", "devpass", "nb3_complex", "MYSQL")
-verify_backend("mariadb", "uvcat_maria", 3307, "dev", "devpass", "uvcat_maria", "MYSQL")
+# SQLite 是文件库：每次生成一份固定内容。不能依赖 /tmp 里的残留文件
+# （上一轮被清掉 / 从没建过时，整套 SQLite 判据会静默变成 0 表）。
+SQLITE_DB = "/tmp/nb3_sqlite.db"
+if os.path.exists(SQLITE_DB): os.remove(SQLITE_DB)
+_sqlite_conn = post("/api/connect", {"kind":"sqlite","database":SQLITE_DB})
+if not _sqlite_conn.get("ok"):
+    check("sqlite 准备库", False, (_sqlite_conn.get("error") or "")[:60])
+    print(f"PASS {len(PASS)}  FAIL {len(FAIL)}"); sys.exit(1)
+_sid = _sqlite_conn["connection_id"]
+for _sql, _params in [
+    ("CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+     " name TEXT NOT NULL, age INTEGER)", None),
+    ("INSERT INTO users(name,age) VALUES(?,?)", ["张三", "28"]),
+    ("INSERT INTO users(name,age) VALUES(?,?)", ["李四", "35"]),
+    ("CREATE INDEX idx_users_name ON users(name)", None),
+]:
+    _p = {"connection_id": _sid, "sql": _sql}
+    if _params is not None: _p["params"] = _params
+    _r = post("/api/query", _p)
+    if not _r.get("ok"):
+        check("sqlite 准备库", False, (_r.get("error") or "")[:60])
+post("/api/disconnect", {"connection_id": _sid})
+
+verify_backend("mysql", "nb3_complex", 3306, "dev", _vc("UVCAT_MYSQL_PASSWORD"), "nb3_complex", "MYSQL")
+verify_backend("mariadb", "uvcat_maria", 3307, "dev", _vc("UVCAT_MYSQL_PASSWORD"), "uvcat_maria", "MYSQL")
 verify_backend("postgres", "nb3_pg", 5432, "dev", PGP, "public", "PGSQL")
-verify_backend("sqlite", "/tmp/nb3_sqlite.db", 0, "", "", "main", "SQLITE")
+verify_backend("sqlite", SQLITE_DB, 0, "", "", "main", "SQLITE")
 
 print("\n"+"="*70)
 print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")

@@ -25,8 +25,10 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "uvcat/db/sql_split.h"
 #include "uvcat/types.h"
 
 namespace uvcat {
@@ -420,10 +422,86 @@ class DbSession {
     return true;
   }
 
+  // ---- 多语句 ----
+  //
+  // **为什么是客户端切分**
+  // libuvcpp 的 `uvcpp_db_client` 只公开「一条语句 → 一个结果集」：它会
+  // 把同一批里的后续结果集 drain 掉，且不交出 `MYSQL*` / `PGconn*` /
+  // `sqlite3*` 句柄，`mysql_next_result()` / `PQgetResult()` /
+  // `SQLMoreResults()` 那一层在这里够不着。所以 uvcat 按**方言**把 SQL 切准
+  // （`sql_split.h`），再逐条走本会话的 `query()`。
+  //
+  // 方言差异收在切分器里：MySQL 的 `#` 注释、PostgreSQL 的美元引用与可嵌套
+  // 块注释、SQL Server 的 `[ ]`；Oracle 本来就不接受多语句，也只能这样逐条
+  // 执行。`atomic=true` 时用会话事务把整批包起来（失败回滚）。
+
+  /// 多语句执行的结果。
+  struct MultiResult {
+    std::vector<ResultSet> results;  ///< 成功执行的每条语句的结果（按顺序）
+    bool ok = false;
+    bool unsupported = false;   ///< 该后端不是 SQL（Redis / Mongo）
+    bool atomic = false;        ///< 是否按请求包了事务
+    bool rolled_back = false;   ///< atomic 且失败时是否真回滚了
+    /// 失败是否定位到某一条语句（执行期失败）。切分 / 参数校验 / 会话状态等
+    /// 前置错误为 false —— 那时没有「第几条」可言。
+    bool has_failed_index = false;
+    size_t failed_index = 0;    ///< 失败语句的下标（has_failed_index 时有效）
+    size_t total = 0;           ///< 切出来的语句条数
+    uint64_t elapsed_ms = 0;
+    std::string error;
+  };
+
+  /// 执行多语句。`params` 非空时只允许单条语句（参数无法映射到多条）。
+  /// 失败时 `results` 里保留**失败之前**已成功执行的语句结果。
+  ///
+  /// 默认实现：按 `backend()` 选方言切分，然后逐条调用 `query()`；
+  /// `atomic=true` 用 `begin()/commit()/rollback()` 包整体。非 SQL 后端
+  /// （Redis / Mongo）返回 `unsupported`，由路由如实回给调用方。
+  virtual MultiResult query_multi(const std::string& sql,
+                                  const std::vector<std::string>& params,
+                                  bool atomic);
+
   /// 该后端支持的能力集合
   virtual DbCapability capabilities() const {
     return DbCapability::Sql;
   }
+
+  // ---- 批量写入（导入用） ----
+  //
+  // 导入一次要写几百万行。逐行 `query(sql, params)` 每条都要 prepare、
+  // 每条一次往返；`execute_batch` 把同一条 SQL 只 prepare 一次、逐行换绑定值。
+
+  /// 批量写入里的一个参数：文本值或 NULL。参数是**位置参数**，
+  /// `sql` 用后端占位符（`?` / `$n` / `:n`），与 `query(sql, params)` 一致。
+  struct BatchValue {
+    BatchValue() : is_null(true) {}
+    explicit BatchValue(std::string text_) : text(std::move(text_)), is_null(false) {}
+    std::string text;
+    bool is_null;
+  };
+
+  /// 批量执行同一形状、同一占位符个数的语句：只 prepare 一次，逐行换绑定值。
+  ///
+  /// 这是导入几百万行时唯一可行的写入方式 —— 逐行 `query(sql, params)` 每条
+  /// 都要 prepare。`null` 通过 `BatchValue` 表达，因此 NULL 与空串仍可区分
+  /// （`query(sql, params)` 的字符串绑定做不到这一点）。
+  ///
+  /// `atomic=true` 时整批一个事务：任一行失败 → 回滚，`affected` 归零。
+  /// `atomic=false` 交给后端自动提交（调用方自己包事务时用这种）。
+  /// 两种模式都停在第一个失败行；失败时 `failed_index` 是批内下标。
+  ///
+  /// 默认实现返回 `ok=false` + "该后端不支持批量写入"：MongoDB / Redis 没有
+  /// 参数化 SQL，导入在进这一层之前已按能力位拒绝；SQL 后端各自覆写快路。
+  struct BatchWriteResult {
+    bool ok = false;
+    size_t failed_index = 0;   ///< ok=false 且 failed_index < rows.size() 时有效
+    uint64_t affected = 0;
+    std::string error;
+  };
+  virtual BatchWriteResult execute_batch(
+      const std::string& sql,
+      const std::vector<std::vector<BatchValue>>& rows,
+      bool atomic = true);
 };
 
 /// 创建会话。未实现的后端返回 nullptr。

@@ -58,11 +58,12 @@ class RowEditor {
   EditResult update_cell(const std::string& schema, const std::string& table,
                          const RowLocator& where,
                          const std::string& column, const std::string& value,
-                         bool value_is_null, bool force);
+                         bool value_is_null, bool force, bool preview = false);
 
   /// 删除行
   EditResult delete_row(const std::string& schema, const std::string& table,
-                        const RowLocator& where, bool force);
+                        const RowLocator& where, bool force,
+                        bool preview = false);
 
   /// 插入行（列名 -> 值；value_is_null 标记 NULL）
   /// @param preview 只生成并回填 sql/params，不执行

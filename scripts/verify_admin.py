@@ -18,15 +18,15 @@
                                        不支持取消，按能力位 SKIP（不算 PASS）。
 
 依赖与其它套件相同的容器（MySQL 用 root，因为 mysql.user 需要权限）：
-  devdb-mysql     127.0.0.1:3306（root / DaVOb3GzWzVcoSGowiTpdXZXMS43UyW）
-  devdb-postgres  127.0.0.1:5432（dev / jS99ax82k69OjzHK0N3xbN547GXhJYt）
+  devdb-mysql     127.0.0.1:3306（root / ***）
+  devdb-postgres  127.0.0.1:5432（dev / ***）
 Redis / MongoDB / SQLite 只用来确认「取消需要的能力位」缺失时如实 SKIP。
 
 只依赖标准库；服务需已启动（run-all-tests.sh 会先拉起）。
 口令一律打印成 ***。
 """
+from verify_creds import cred as _vc
 import json
-import os
 import random
 import string
 import sys
@@ -35,14 +35,15 @@ import time
 import urllib.error
 import urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 
 # 与其它套件一致的容器凭据
 MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
-         "user": "root", "password": os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")}
+         "user": "root", "password": _vc("UVDB_MYSQL_ROOT_PASS")}
 MYSQL_DB = "uvcat_test"
 PG = {"kind": "postgres", "host": "127.0.0.1", "port": 5432,
-      "user": "dev", "password": "jS99ax82k69OjzHK0N3xbN547GXhJYt",
+      "user": "dev", "password": _vc("UVCAT_PG_PASSWORD"),
       "database": "uvcat_pg"}
 
 TMP_USER = "uv_test_user"
@@ -103,19 +104,6 @@ def post(path, payload):
 
 def get(path):
     return _request(path, None, "GET")
-
-
-def _password_leaks(raw, probes):
-    """响应原文里是否出现了口令值。
-
-    **短口令不能当判据**：CI 里 root 的口令就是字符串 `root`，而 `/api/meta/users`
-    本来就会列出一个名叫 `root` 的用户 —— 拿 `"root" in raw` 当泄露判据必然是假红。
-    所以只拿长度 >= 6 的口令做探针，短口令交给「不含口令字段」那条判据去管。
-    """
-    for probe in probes:
-        if isinstance(probe, str) and len(probe) >= 6 and probe in raw:
-            return True
-    return False
 
 
 def connect(spec, timeout=30):
@@ -179,7 +167,7 @@ def test_meta_users(cid):
                 leak_keys.add(k)
     check("users.不含口令字段", not leak_keys, f"泄露字段={sorted(leak_keys)}")
     check("users.响应原文不含口令值",
-          not _password_leaks(raw, [MYSQL["password"], PG["password"]]))
+          MYSQL["password"] not in raw and PG["password"] not in raw)
     return users[0] if users else None
 
 
@@ -209,7 +197,7 @@ def test_user_details(cid, first_user):
           isinstance(row.get("attributes"), str) and
           row.get("attributes") != "", row.get("attributes"))
     check("details.响应原文不含口令值",
-          not _password_leaks(raw, [MYSQL["password"], PG["password"]]))
+          MYSQL["password"] not in raw and PG["password"] not in raw)
 
 
 # ======================================================================

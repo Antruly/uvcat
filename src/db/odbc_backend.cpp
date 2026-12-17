@@ -7,7 +7,9 @@
  * 注意：需要系统安装对应 ODBC 驱动，否则 open() 会报驱动找不到。
  */
 #include "uvcat/db/session.h"
+#include "uvcat/db/sql_split.h"
 #include "uvcat/compat.h"
+#include "column_meta.h"
 
 #include <uvcpp/uvcpp_config.h>
 #if UVCPP_DB_ODBC_ENABLE
@@ -18,6 +20,7 @@
 #include <db/uvcpp_db_status.h>
 #endif
 
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -33,10 +36,8 @@ namespace {
 bool ok(const uvcpp::uvcpp_db_status& s) { return s == uvcpp::uvcpp_db_status::OK; }
 
 bool is_result(const std::string& sql, DbKind kind) {
-  size_t i = 0; while (i < sql.size() && std::isspace((unsigned char)sql[i])) ++i;
-  std::string kw;
-  while (i < sql.size() && std::isalpha((unsigned char)sql[i]))
-    kw += (char)std::toupper((unsigned char)sql[i++]);
+  // 跳过空白与注释再取首个词（见 sql_split.h）。
+  const std::string kw = first_sql_keyword(sql);
   if (kw == "SELECT" || kw == "WITH" || kw == "SHOW" ||
       kw == "DESC" || kw == "DESCRIBE") return true;
   // EXEC/EXECUTE 一般会产生结果集（存储过程里的 SELECT）。但 SQL Server 的
@@ -46,9 +47,11 @@ bool is_result(const std::string& sql, DbKind kind) {
   return false;
 }
 
-void fill(const uvcpp::uvcpp_db_table& t, ResultSet& rs) {
+void fill(const uvcpp::uvcpp_db_table& t, ResultSet& rs, DbKind kind) {
   rs.ok = true;
-  for (const auto& n : t.columns()) { ColumnMeta c; c.name = n; rs.columns.push_back(std::move(c)); }
+  db_column::fill_columns(t, rs);
+  // Oracle 的 ODBC 驱动不上报 SQL_DESC_TYPE_NAME；定点数的规范名是 NUMBER。
+  if (kind == DbKind::Oracle) db_column::fill_oracle_type_names(rs);
   for (const auto& row : t.rows()) {
     std::vector<std::string> o;
     for (const auto& cell : row.cells())
@@ -114,6 +117,12 @@ class OdbcSession final : public DbSession {
     auto st = client_.open(url.str());
     if (!ok(st)) { error_ = client_.last_error(); return false; }
     open_ = true;
+    spec_ = spec;
+    needs_reopen_.store(false);
+    session_id_ = 0;
+    cancel_target_.clear();
+    can_cancel_ = false;
+    detect_session_identity();
     return true;
   }
 
@@ -131,6 +140,10 @@ class OdbcSession final : public DbSession {
       client_.close();
       open_ = false;
       tx_.reset();
+      session_id_ = 0;
+      cancel_target_.clear();
+      can_cancel_ = false;
+      needs_reopen_.store(false);
     }
   }
   bool is_open() const override { return open_; }
@@ -138,7 +151,7 @@ class OdbcSession final : public DbSession {
 
   ResultSet query(const std::string& sql) override {
     ResultSet rs;
-    if (!open_) { rs.error = "not connected"; return rs; }
+    if (!ensure_ready()) { rs.error = error_.empty() ? "not connected" : error_; return rs; }
     std::string tx_err;
     if (!tx_.prepare_statement(sql, [this](TxOp op, std::string* e) {
           return exec_tx(op, e);
@@ -151,7 +164,7 @@ class OdbcSession final : public DbSession {
     if (is_result(sql, kind_)) {
       uvcpp::uvcpp_db_table t;
       auto st = client_.query(sql, &t);
-      if (!ok(st)) rs.error = client_.last_error(); else fill(t, rs);
+      if (!ok(st)) rs.error = client_.last_error(); else fill(t, rs, kind_);
     } else {
       int64_t n = 0;
       auto st = client_.execute(sql, &n);
@@ -170,7 +183,7 @@ class OdbcSession final : public DbSession {
 
   ResultSet query(const std::string& sql, const std::vector<std::string>& params) override {
     ResultSet rs;
-    if (!open_) { rs.error = "not connected"; return rs; }
+    if (!ensure_ready()) { rs.error = error_.empty() ? "not connected" : error_; return rs; }
     std::string tx_err;
     if (!tx_.prepare_statement(sql, [this](TxOp op, std::string* e) {
           return exec_tx(op, e);
@@ -184,7 +197,7 @@ class OdbcSession final : public DbSession {
     if (is_result(sql, kind_)) {
       uvcpp::uvcpp_db_table t;
       auto st = client_.query(sql, p, &t);
-      if (!ok(st)) rs.error = client_.last_error(); else fill(t, rs);
+      if (!ok(st)) rs.error = client_.last_error(); else fill(t, rs, kind_);
     } else {
       int64_t n = 0;
       auto st = client_.execute(sql, p, &n);
@@ -228,8 +241,93 @@ class OdbcSession final : public DbSession {
     return st;
   }
 
+
+  /// 批量写入（导入用）：`execute_batch` 一条 SQL 只 prepare 一次。
+  /// NULL 走 `add_null()`，与空串可区分。
+  BatchWriteResult execute_batch(
+      const std::string& sql,
+      const std::vector<std::vector<BatchValue>>& rows,
+      bool atomic) override {
+    BatchWriteResult out;
+    if (rows.empty()) { out.ok = true; return out; }
+    if (!ensure_ready()) { out.error = error_.empty() ? "not connected" : error_; return out; }
+    std::vector<uvcpp::uvcpp_db_params> batch;
+    batch.reserve(rows.size());
+    for (const auto& row : rows) {
+      uvcpp::uvcpp_db_params p;
+      for (const auto& v : row) {
+        if (v.is_null) p.add_null();
+        else p.add(uvcpp::uvcpp_db_value(v.text));
+      }
+      batch.push_back(std::move(p));
+    }
+    uvcpp::uvcpp_db_batch_options opts;
+    opts.atomic = atomic;
+    int64_t affected = 0;
+    auto st = client_.execute_batch(sql, batch, &affected, opts);
+    if (!ok(st)) {
+      out.error = client_.last_error().empty() ? "execute_batch failed"
+                                               : client_.last_error();
+      const std::string& e = out.error;
+      if (e.size() > 6 && e.compare(0, 5, "[row ") == 0) {
+        try { out.failed_index = std::stoull(e.substr(5)); } catch (...) {}
+      }
+      return out;
+    }
+    out.ok = true;
+    out.affected = affected > 0 ? static_cast<uint64_t>(affected) : 0;
+    return out;
+  }
+
   const std::string& last_error() const override { return error_; }
   std::string database_name() const override { return db_name_; }
+
+  uint64_t server_session_id() override { return session_id_; }
+  bool supports_cancel() const override { return can_cancel_; }
+
+  bool cancel_query(uint64_t session_id, std::string* err) override {
+    if (!open_) { if (err) *err = "not connected"; return false; }
+    if (kind_ == DbKind::SQLServer) {
+      if (session_id == 0) session_id = session_id_;
+      if (session_id == 0) { if (err) *err = "SQL Server 会话 id 未知"; return false; }
+      bool ok = run_on_new_connection("KILL " + std::to_string(session_id), err);
+      // KILL 会结束整个 SQL Server 会话；标记下次使用前自动重连，
+      // 保证超时/取消后同一连接对象仍可继续执行后续查询。
+      if (ok) needs_reopen_.store(true);
+      return ok;
+    }
+    if (kind_ == DbKind::Oracle) {
+      if (cancel_target_.empty()) {
+        if (err) *err = "Oracle 会话 SID/SERIAL# 未知，无法取消";
+        return false;
+      }
+      return run_on_new_connection(
+          "ALTER SYSTEM CANCEL SQL '" + cancel_target_ + "'", err);
+    }
+    if (err) *err = "该后端不支持取消查询";
+    return false;
+  }
+
+  bool cancel_running_query(std::string* err,
+                            std::string* sql_used = nullptr) override {
+    if (!open_) { if (err) *err = "not connected"; return false; }
+    if (!can_cancel_) {
+      if (err) *err = (kind_ == DbKind::Oracle)
+          ? "当前 Oracle 用户缺少 ALTER SYSTEM 权限，无法取消/超时中断查询"
+          : "该连接不支持取消查询";
+      return false;
+    }
+    std::string e;
+    bool ok = cancel_query(session_id_, &e);
+    if (sql_used) {
+      if (kind_ == DbKind::SQLServer)
+        *sql_used = "KILL " + std::to_string(session_id_);
+      else
+        *sql_used = "ALTER SYSTEM CANCEL SQL '" + cancel_target_ + "'";
+    }
+    if (!ok && err) *err = e;
+    return ok;
+  }
 
   bool insert_and_get_id(const std::string& sql,
                          const std::vector<std::string>& params,
@@ -266,10 +364,81 @@ class OdbcSession final : public DbSession {
   DbCapability capabilities() const override {
     return DbCapability::Sql | DbCapability::Schemas | DbCapability::Tables |
            DbCapability::Columns | DbCapability::Indexes |
+           DbCapability::ForeignKeys |
            DbCapability::Views | DbCapability::Transactions |
+           DbCapability::Cancellable |
            DbCapability::Tablespaces | DbCapability::Partitions;
   }
  private:
+  /// SQL Server 取消用 KILL 会结束服务器会话；在此处透明重连，保证连接仍可用。
+  bool ensure_ready() {
+    if (!open_) return false;
+    if (!needs_reopen_.load()) return true;
+    needs_reopen_.store(false);
+    client_.close();
+    tx_.reset();
+    open_ = false;
+    ConnectionSpec sp = spec_;
+    return open(sp);
+  }
+
+  /// 查询本会话在服务器侧的标识（SQL Server @@SPID / Oracle SID+SERIAL#），
+  /// 并判断是否具备取消权限（Oracle 需要 ALTER SYSTEM）。
+  void detect_session_identity() {
+    try {
+      if (kind_ == DbKind::SQLServer) {
+        ResultSet rs = query("SELECT @@SPID");
+        if (rs.ok && !rs.rows.empty() && !rs.rows[0].empty()) {
+          try {
+            session_id_ = std::stoull(rs.rows[0][0]);
+          } catch (...) { session_id_ = 0; }
+        }
+        can_cancel_ = (session_id_ != 0);
+      } else if (kind_ == DbKind::Oracle) {
+        ResultSet rs = query(
+            "SELECT SYS_CONTEXT('USERENV','SID') FROM DUAL");
+        std::string sid;
+        if (rs.ok && !rs.rows.empty() && !rs.rows[0].empty())
+          sid = rs.rows[0][0];
+        if (!sid.empty() && sid != "\\N") {
+          try { session_id_ = std::stoull(sid); } catch (...) { session_id_ = 0; }
+          ResultSet sr = query(
+              "SELECT serial# FROM v$session WHERE sid = " + sid);
+          std::string serial;
+          if (sr.ok && !sr.rows.empty() && !sr.rows[0].empty())
+            serial = sr.rows[0][0];
+          if (!serial.empty() && serial != "\\N")
+            cancel_target_ = sid + ", " + serial;
+        }
+        ResultSet pr = query(
+            "SELECT COUNT(*) FROM session_privs WHERE privilege = 'ALTER SYSTEM'");
+        bool has_alter = false;
+        if (pr.ok && !pr.rows.empty() && !pr.rows[0].empty()) {
+          try { has_alter = std::stoll(pr.rows[0][0]) > 0; } catch (...) {}
+        }
+        can_cancel_ = has_alter && session_id_ != 0 && !cancel_target_.empty();
+      }
+    } catch (...) {
+      session_id_ = 0;
+      cancel_target_.clear();
+      can_cancel_ = false;
+    }
+  }
+
+  /// 开一条独立连接执行取消语句（KILL / ALTER SYSTEM CANCEL SQL）。
+  bool run_on_new_connection(const std::string& sql, std::string* err) {
+    auto tmp = uvcat::make_unique<OdbcSession>();
+    if (!tmp->open(spec_)) {
+      if (err) *err = tmp->last_error();
+      return false;
+    }
+    ResultSet rs = tmp->query(sql);
+    bool ok = rs.ok;
+    if (!ok && err) *err = rs.error.empty() ? "取消语句执行失败" : rs.error;
+    tmp->close();
+    return ok;
+  }
+
   /// ODBC 的事务动作交给 `uvcpp_db_client::begin/commit/rollback`：Oracle 没有
   /// SQL 层的 `BEGIN`（`SET TRANSACTION` 之外不存在），只能走
   /// `SQLSetConnectAttr(AUTOCOMMIT_OFF)` + `SQLEndTran`。驱动内部也拦了嵌套
@@ -297,6 +466,11 @@ class OdbcSession final : public DbSession {
   TxControl tx_;
   DbKind kind_ = DbKind::SQLServer;
   bool open_ = false;
+  ConnectionSpec spec_;
+  uint64_t session_id_ = 0;
+  std::string cancel_target_;
+  bool can_cancel_ = false;
+  std::atomic<bool> needs_reopen_{false};
   std::string db_name_;
   std::string error_;
 };

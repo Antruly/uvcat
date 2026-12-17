@@ -13,18 +13,20 @@
 - 参数校验：空 pattern / 非法 scope / 未知连接。
 
 依赖与其它套件相同的容器：
-  devdb-mysql 127.0.0.1:3306（dev/devpass, uvcat_test）
+  devdb-mysql 127.0.0.1:3306（dev/***, uvcat_test）
   devdb-postgres 127.0.0.1:5432（uvcat_pg）
 SQLite 使用 /tmp/uvcat_sqlite_test.db（verify_sqlite.py 会重建；本脚本
 自己也建所需的表，避免依赖执行顺序）。
 """
+from verify_creds import cred as _vc
 import json
 import os
 import sys
 import urllib.error
 import urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 SQLITE_DB = "/tmp/uvcat_search_test.db"
 PASS, FAIL = [], []
 
@@ -86,7 +88,7 @@ print("=" * 66)
 # ---------------- MySQL ----------------
 print("\n[MySQL]")
 r = post("/api/connect", {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
-                          "user": "dev", "password": "devpass",
+                          "user": "dev", "password": _vc("UVCAT_MYSQL_PASSWORD"),
                           "database": "uvcat_test"})
 MY = r.get("connection_id")
 check("M1 连接", r.get("ok") is True, MY)
@@ -98,12 +100,19 @@ q(MY, "CREATE TABLE IF NOT EXISTS uv_search_t ("
 q(MY, "CREATE VIEW uv_search_v AS SELECT id, email FROM uv_search_t")
 
 r = search(MY, pattern="email", scope="columns", schemas=["uvcat_test"])
-# 夹具里 users 与 uv_search_t 各有一个 email 列；uv_search_v 是视图，其列
-# 与基表重复，不应出现在列结果里
-check("M2 columns/email 只回基表列，视图列不重复",
-      r.get("ok") is True and r.get("count") == 2 and
-      not any(x.get("table") == "uv_search_v" for x in r.get("results", [])),
+# 夹具里本套件建了 uv_search_t.email；uv_search_v 是视图，其列与基表重复，
+# 不应出现在列结果里。
+#
+# 不断言 `count == 2`：uvcat_test 是多个套件共用的库，别的套件留下的表
+# （users、别的临时表）也可能有 email 列。全量跑时这个数字会变，断言它
+# 测的是「谁先跑完」而不是搜索。这里只钉本套件自己的夹具。
+check("M2 columns/email 命中本套件的 uv_search_t.email",
+      r.get("ok") is True and
+      has_result(r, "uvcat_test", "uv_search_t", "column", "email"),
       str(r.get("results")))
+check("M2 视图列不重复（uv_search_v 不应出现在结果里）",
+      not any(x.get("table") == "uv_search_v" for x in r.get("results", [])),
+      str([x.get("table") for x in r.get("results", [])]))
 check("M2 命中 users.email",
       has_result(r, "uvcat_test", "users", "column", "email"),
       str(r.get("results")))
@@ -186,7 +195,7 @@ check("M8 显式指定 schema 后绕过上限", r.get("ok") is True)
 # ---------------- PostgreSQL ----------------
 print("\n[PostgreSQL]")
 PG = {"host": "127.0.0.1", "port": 5432, "user": "dev",
-      "password": "jS99ax82k69OjzHK0N3xbN547GXhJYt", "database": "uvcat_pg"}
+      "password": _vc("UVCAT_PG_PASSWORD"), "database": "uvcat_pg"}
 r = post("/api/connect", dict(kind="postgres", **PG))
 PGID = r.get("connection_id")
 check("P1 连接", r.get("ok") is True, PGID)

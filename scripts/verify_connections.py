@@ -13,6 +13,7 @@
 脚本会重启本机 uvcat（pkill -x uvcat + build/uvcat），
 运行前后都会把服务拉起来。只依赖标准库。
 """
+from verify_creds import cred as _vc
 import json
 import os
 import re
@@ -23,12 +24,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 DATA_DIR = BUILD / "data"
 STORE = DATA_DIR / "connections.json"
-GOOD_PASSWORD = "devpass"
+GOOD_PASSWORD = _vc("UVCAT_MYSQL_PASSWORD")
 BAD_PASSWORD = "definitely-wrong-pass"
 NAME = "verify-conn"
 PASS, FAIL = [], []
@@ -71,6 +73,57 @@ def get(path):
     return _request(path, None, "GET")
 
 
+def _live_uvcat_pids():
+    """pgrep -x uvcat 会包含僵尸进程（父进程还没 wait），只统计真正存活的。"""
+    out = subprocess.run(["pgrep", "-x", "uvcat"], capture_output=True,
+                         text=True).stdout.split()
+    live = []
+    for pid in out:
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                if f.read().split()[2] != "Z":
+                    live.append(pid)
+        except Exception:
+            pass
+    return live
+
+
+def _server_matches():
+    """当前进程是否就是用 build/uvcat + 必需库跑起来的。"""
+    pid = _live_uvcat_pids()
+    if len(pid) != 1:
+        return False
+    try:
+        exe = os.readlink(f"/proc/{pid[0]}/exe")
+    except OSError:
+        return False
+    if os.path.realpath(exe) != os.path.realpath(BUILD / "uvcat"):
+        return False
+    try:
+        with open(f"/proc/{pid[0]}/environ", "rb") as f:
+            environ = f.read().split(b"\0")
+    except OSError:
+        return False
+    got = [e for e in environ if e.startswith(b"LD_LIBRARY_PATH=")]
+    if not got:
+        return False
+    entries = got[0].split(b"=", 1)[1].decode(errors="replace").split(":")
+    need = _required_libs()
+    return all(p in entries for p in need)
+
+
+def _required_libs():
+    return [
+        "/home/zwy/.local/opt/libuvcpp/1.15.1/lib",
+        str(ROOT / "third_party/mysql-client/lib"),
+        "/home/zwy/.local/opt/pg-client/lib",
+        "/home/zwy/.local/opt/sqlite-client/lib",
+        "/home/zwy/.local/opt/odbc-client/lib",
+        "/home/zwy/.local/opt/mongo-client/lib",
+        "/home/zwy/.local/opt/oracle-client/lib",
+    ]
+
+
 def health_ok(timeout=5):
     """返回运行中的服务是否健康；顺带记录它当前加载的文件。
 
@@ -88,27 +141,6 @@ def health_ok(timeout=5):
             pass
         time.sleep(0.2)
     return False
-
-
-def _server_matches():
-    """当前进程是否就是用 build/uvcat + 预期库跑起来的。"""
-    pid = subprocess.run(["pgrep", "-x", "uvcat"], capture_output=True,
-                         text=True).stdout.split()
-    if len(pid) != 1:
-        return False
-    try:
-        exe = os.readlink(f"/proc/{pid[0]}/exe")
-    except OSError:
-        return False
-    if os.path.realpath(exe) != os.path.realpath(BUILD / "uvcat"):
-        return False
-    try:
-        with open(f"/proc/{pid[0]}/environ", "rb") as f:
-            environ = f.read().split(b"\0")
-    except OSError:
-        return False
-    lib = b"LD_LIBRARY_PATH=" + _server_env()["LD_LIBRARY_PATH"].encode()
-    return lib in environ
 
 
 def find_conn(name):
@@ -130,17 +162,15 @@ def _server_env():
     因 ABI 不匹配段错误；这里显式把 1.15.1 和其他客户端库放在最前。
     """
     env = os.environ.copy()
-    libs = [
-        "/home/zwy/.local/opt/libuvcpp/1.15.1/lib",
-        str(ROOT / "third_party/mysql-client/lib"),
-        "/home/zwy/.local/opt/pg-client/lib",
-        "/home/zwy/.local/opt/sqlite-client/lib",
-        "/home/zwy/.local/opt/odbc-client/lib",
-        "/home/zwy/.local/opt/mongo-client/lib",
-        "/home/zwy/.local/opt/oracle-client/lib",
-    ]
-    old = env.get("LD_LIBRARY_PATH", "")
-    env["LD_LIBRARY_PATH"] = ":".join(libs + ([old] if old else []))
+    libs = _required_libs()
+    # 去重：run-all-tests.sh 已导出 LD_LIBRARY_PATH（与本列表近似），直接拼
+    # 到后面会变成两倍长度，而 `_server_matches()` 比对的是这里的完整串 ——
+    # 不一致就报「无法启动 uvcat」。所以保留顺序去重。
+    parts = list(libs)
+    for p in env.get("LD_LIBRARY_PATH", "").split(":"):
+        if p and p not in parts:
+            parts.append(p)
+    env["LD_LIBRARY_PATH"] = ":".join(parts)
     env.setdefault("MARIADB_PLUGIN_DIR",
                    str(ROOT / "third_party/mysql-client/lib/libmariadb3/plugin"))
     return env
@@ -151,13 +181,38 @@ def start_server(wait=6):
 
     显式 `--data-dir build/data`：服务默认数据目录是 `~/.local/share/uvcat`，
     验收用例只断言这个工作目录下的文件，也不该往用户主目录写测试数据。
+
+    重启环境必须**沿用正在跑的那个进程**：`run-all-tests.sh` 启动服务时带了
+    `ODBCSYSINI` / `TNS_ADMIN` 等变量，只用 `_server_env()` 会丢掉它们，
+    Oracle 驱动初始化失败 → 健康检查不过 → 报「无法启动」。所以先读一次
+    当前进程的 environ，把这几项抄过来。
     """
+    env = _server_env()
+    out = _live_uvcat_pids()
+    if out:
+        try:
+            with open(f"/proc/{out[0]}/environ", "rb") as f:
+                for item in f.read().split(b"\0"):
+                    key, sep, val = item.partition(b"=")
+                    k = key.decode(errors="replace")
+                    if sep and k in ("ODBCSYSINI", "TNS_ADMIN",
+                                     "MARIADB_PLUGIN_DIR"):
+                        env[k] = val.decode(errors="replace")
+        except OSError:
+            pass
     subprocess.run(["pkill", "-x", "uvcat"], check=False)
-    time.sleep(0.8)
+    # 等旧进程彻底退出：它在停机流程里要写 connections.json / history.jsonl，
+    # 新进程立刻起来会撞同一个数据目录（实测出现过启动段错误）。
+    for _ in range(50):
+        if not _live_uvcat_pids():
+            break
+        time.sleep(0.1)
+    subprocess.run(["pkill", "-9", "-x", "uvcat"], check=False)
+    time.sleep(0.2)
     subprocess.Popen(
         [str(BUILD / "uvcat"), "--data-dir", str(DATA_DIR)], cwd=str(BUILD),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True, env=_server_env())
+        start_new_session=True, env=env)
     return health_ok(wait)
 
 

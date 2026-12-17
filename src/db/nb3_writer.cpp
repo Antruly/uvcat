@@ -376,21 +376,24 @@ bool Nb3Writer::write_schema(const std::string& schema,
           for (size_t i = 0; i < row.size(); ++i) {
             if (i) vals << ", ";
             if (row[i] == "\\N") { vals << "NULL"; continue; }
+            std::string cell = row[i];
+            if (opt.mask_value && i < o.fields.size())
+              cell = opt.mask_value(t.name, o.fields[i], cell);
             const bool bin = (i < o.binary.size() && o.binary[i]);
             const bool num = (i < o.numeric.size() && o.numeric[i]);
             if (bin) {
               // 二进制：X'hex' —— MySQL 接受，参考实现还原也能直接执行
               vals << "X'";
-              for (unsigned char c : row[i]) {
+              for (unsigned char c : cell) {
                 char h2[3];
                 std::snprintf(h2, sizeof h2, "%02X", c);
                 vals << h2;
               }
               vals << "'";
-            } else if (num && !row[i].empty()) {
-              vals << row[i];
+            } else if (num && !cell.empty()) {
+              vals << cell;
             } else {
-              vals << sql_quote(row[i]);
+              vals << sql_quote(cell);
             }
           }
           vals << ')';
@@ -449,6 +452,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
             d << ")";
             ix.ddl = d.str();
             objs.push_back(std::move(ix));
+            ++report->objects;
           }
         }
 

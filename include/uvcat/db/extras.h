@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "uvcat/db/explain_tree.h"
 #include "uvcat/db/metadata.h"
 #include "uvcat/db/session.h"
 
@@ -54,8 +55,12 @@ class ExtrasService {
   ExtrasService(DbSession& sess, MetadataProvider& meta)
       : sess_(sess), meta_(meta) {}
 
-  /// 执行计划：MySQL/PG 支持 JSON，SQL Server 用文本，SQLite 用 QUERY PLAN
+  /// 执行计划：MySQL/PG/SQL Server/Oracle 支持 JSON，SQLite 用 QUERY PLAN
   ExplainResult explain(const std::string& sql);
+
+  /// 结构化执行计划（`/api/explain` 的 `format:"tree"`）：
+  /// 重新按后端取一次原生计划并解析成 `ExplainNode` 树。
+  ExplainTree explain_tree(const std::string& sql);
 
   /// 序列列表（PG/Oracle）；其它返回空
   bool list_sequences(const std::string& schema,
@@ -107,6 +112,9 @@ class ExtrasService {
   bool list_server_privileges(std::vector<PrivilegeInfo>* out, std::string* err);
 
  private:
+  /// Oracle PLAN_TABLE 的 STATEMENT_ID：进程内唯一、<= 30 字符。
+  static std::string oracle_statement_id();
+
   DbSession& sess_;
   MetadataProvider& meta_;
 };

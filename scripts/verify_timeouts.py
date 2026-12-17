@@ -21,10 +21,11 @@
      随后 `SELECT 1` 成功。
 
 依赖与其它套件相同的容器：
-  devdb-mysql     127.0.0.1:3306（dev/devpass, uvcat_test）
+  devdb-mysql     127.0.0.1:3306（dev/***, uvcat_test）
   devdb-postgres  127.0.0.1:5432（dev, uvcat_pg）
 只依赖标准库；需要 MySQL 与 PostgreSQL 容器可达。
 """
+from verify_creds import cred as _vc
 import json
 import os
 import pathlib
@@ -34,15 +35,16 @@ import time
 import urllib.error
 import urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 BLACKHOLE = "10.255.255.1"
 
 MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
-         "user": "dev", "password": "devpass", "database": "uvcat_test"}
+         "user": "dev", "password": _vc("UVCAT_MYSQL_PASSWORD"), "database": "uvcat_test"}
 PG = {"kind": "postgres", "host": "127.0.0.1", "port": 5432, "user": "dev",
-      "password": "jS99ax82k69OjzHK0N3xbN547GXhJYt", "database": "uvcat_pg"}
+      "password": _vc("UVCAT_PG_PASSWORD"), "database": "uvcat_pg"}
 
 PASS, FAIL = [], []
 

@@ -312,6 +312,10 @@ bool SshTunnel::spawn(const ConnectionSpec& spec, std::string* err) {
   args.push_back("-o");
   args.push_back("ConnectTimeout=10");
   if (!spec.ssh_key.empty()) {
+    // 显式指定了 key 就只用它（否则 ssh 还会尝试 ~/.ssh 下的默认身份，
+    // 传错 key 路径也能静默连上；IdentitiesOnly 让校验结果符合预期）。
+    args.push_back("-o");
+    args.push_back("IdentitiesOnly=yes");
     args.push_back("-i");
     args.push_back(spec.ssh_key);
   }

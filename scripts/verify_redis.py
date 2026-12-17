@@ -2,7 +2,8 @@
 """uvcat Redis 后端验收（需要本地 redis:6379）"""
 import json, sys, urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 CONN, PASS, FAIL = None, [], []
 
 def post(path, payload):

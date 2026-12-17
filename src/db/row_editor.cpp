@@ -57,7 +57,7 @@ EditResult RowEditor::update_cell(const std::string& schema,
                                   const RowLocator& where,
                                   const std::string& column,
                                   const std::string& value,
-                                  bool value_is_null, bool force) {
+                                  bool value_is_null, bool force, bool preview) {
   EditResult r;
   if (where.key_columns.empty() && !force) {
     r.error = "该表没有主键或唯一索引；直接更新可能影响多行。"
@@ -97,6 +97,8 @@ EditResult RowEditor::update_cell(const std::string& schema,
   for (const auto& p : params) all.push_back(p);
 
   r.sql = sql.str();
+  r.params = all;
+  if (preview) { r.ok = true; return r; }
   ResultSet rs = sess_.query(r.sql, all);
   if (!rs.ok) { r.error = rs.error; return r; }
   r.ok = true;
@@ -112,7 +114,8 @@ EditResult RowEditor::update_cell(const std::string& schema,
 
 EditResult RowEditor::delete_row(const std::string& schema,
                                  const std::string& table,
-                                 const RowLocator& where, bool force) {
+                                 const RowLocator& where, bool force,
+                                 bool preview) {
   EditResult r;
   if (where.key_columns.empty() && !force) {
     r.error = "该表没有主键或唯一索引；删除可能影响多行。"
@@ -140,6 +143,8 @@ EditResult RowEditor::delete_row(const std::string& schema,
   if (!no_where) sql << " WHERE " << where_sql;
   if (limit_ok && !no_where) sql << " LIMIT 1";
   r.sql = sql.str();
+  r.params = params;
+  if (preview) { r.ok = true; return r; }
 
   ResultSet rs = sess_.query(r.sql, params);
   if (!rs.ok) { r.error = rs.error; return r; }

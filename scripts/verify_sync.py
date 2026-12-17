@@ -1,25 +1,17 @@
 #!/usr/bin/env python3
 """uvcat 结构同步 / 数据同步验收"""
-import json
-import os, sys, urllib.request
+from verify_creds import cred as _vc
+import json, sys, urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 SRC, DST, PASS, FAIL = None, None, [], []
-
-def _open(req, timeout=180):
-    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        # 4xx 往往就是被测行为（例如读不存在的备份文件 -> {"ok":false}）。
-        # 这里把错误体当正常响应返回，让脚本自己的断言去判断对错。
-        return e
 
 def post(path, payload):
     req = urllib.request.Request(API + path,
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         headers={"Content-Type":"application/json; charset=utf-8"}, method="POST")
-    with _open(req, timeout=120) as r:
+    with urllib.request.urlopen(req, timeout=120) as r:
         return json.loads(r.read().decode('utf-8'))
 
 def check(name, cond, detail=""):
@@ -29,7 +21,7 @@ def check(name, cond, detail=""):
 def setup():
     """用容器重建两个测试库（分步执行，避免多语句限制）"""
     import subprocess
-    PW = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
+    PW = _vc('UVDB_MYSQL_ROOT_PASS')
     def sql(db, stmt):
         r = subprocess.run(['docker','exec','-i','devdb-mysql','mysql','-uroot',
                         f'-p{PW}','--default-character-set=utf8mb4','-N',db],
@@ -62,10 +54,10 @@ print("=" * 66)
 setup()
 
 r = post("/api/connect", {"kind":"mysql","host":"127.0.0.1","port":3306,
-                          "user":"dev","password":"devpass","database":"sync_src"})
+                          "user":"dev","password":_vc("UVCAT_MYSQL_PASSWORD"),"database":"sync_src"})
 SRC = r.get("connection_id")
 r = post("/api/connect", {"kind":"mysql","host":"127.0.0.1","port":3306,
-                          "user":"dev","password":"devpass","database":"sync_dst"})
+                          "user":"dev","password":_vc("UVCAT_MYSQL_PASSWORD"),"database":"sync_dst"})
 DST = r.get("connection_id")
 check("S0 建立两个连接", SRC and DST, f"{SRC} / {DST}")
 
@@ -118,7 +110,7 @@ check("T7 include_deletes 生成 DELETE", r["ok"] and "DELETE" in r["script"],
 print("\n[安全]")
 import subprocess
 def count(db):
-    out = subprocess.run(['docker','exec','devdb-mysql','mysql','-udev','-pdevpass',
+    out = subprocess.run(['docker','exec','devdb-mysql','mysql','-udev','-p' + _vc('UVCAT_MYSQL_PASSWORD'),
                           db,'-N','-e','SELECT COUNT(*) FROM users'],
                          capture_output=True, text=True)
     return out.stdout.strip()

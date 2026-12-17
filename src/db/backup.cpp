@@ -452,7 +452,14 @@ bool BackupService::write_table_data(const std::string& schema,
       for (size_t i = 0; i < row.size(); ++i) {
         if (i) line.push_back('\t');
         // \N 表示 NULL，输出为空字段并保留原始标记
-        line += (row[i] == "\\N") ? std::string("\\N") : tsv_escape(row[i]);
+        if (row[i] == "\\N") {
+          line += "\\N";
+        } else {
+          std::string v = row[i];
+          if (opt.mask_value && i < cols.size())
+            v = opt.mask_value(table, cols[i].name, v);
+          line += tsv_escape(v);
+        }
       }
       line.push_back('\n');
       if (!w.write(line)) { if (err) *err = "写入失败"; return false; }
@@ -816,8 +823,14 @@ bool BackupService::dump_sql(const std::string& schema, const std::string& out_f
       out << ") VALUES (";
       for (size_t i = 0; i < row.size(); ++i) {
         if (i) out << ", ";
-        if (row[i] == "\\N") out << "NULL";
-        else out << meta_.quote_literal(row[i]);
+        if (row[i] == "\\N") {
+          out << "NULL";
+        } else {
+          std::string v = row[i];
+          if (opt.mask_value && i < cols.size())
+            v = opt.mask_value(t.name, cols[i].name, v);
+          out << meta_.quote_literal(v);
+        }
       }
       out << ");\n";
       ++report->total_rows;

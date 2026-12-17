@@ -2,7 +2,8 @@
 """uvcat SQLite 后端验收"""
 import json, os, sys, urllib.request
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 DB = "/tmp/uvcat_sqlite_test.db"
 CONN, PASS, FAIL = None, [], []
 

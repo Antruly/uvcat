@@ -13,27 +13,19 @@
   8. 存储过程 / 函数：新建 / 更新
   9. 外键
 """
-import json
-import os, sys, subprocess, urllib.request
+from verify_creds import cred as _vc
+import json, sys, subprocess, urllib.request
 
-API = "http://127.0.0.1:8730"
-MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+MYP = _vc('UVDB_MYSQL_ROOT_PASS')
 PASS, FAIL = [], []
-
-def _open(req, timeout=180):
-    """HTTPError 只给一句 "400 Bad Request" 看不出原因：把服务端返回体带出来。"""
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        # 4xx 往往就是被测行为（例如读不存在的备份文件 -> {"ok":false}）。
-        # 这里把错误体当正常响应返回，让脚本自己的断言去判断对错。
-        return e
 
 def post(path, payload):
     req = urllib.request.Request(API + path,
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         headers={"Content-Type":"application/json; charset=utf-8"}, method="POST")
-    with _open(req, timeout=180) as r:
+    with urllib.request.urlopen(req, timeout=180) as r:
         return json.loads(r.read().decode('utf-8'))
 
 def check(name, cond, detail=""):

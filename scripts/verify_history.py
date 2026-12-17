@@ -17,6 +17,7 @@
 脚本会重启本机 uvcat（pkill -x uvcat + build/uvcat），
 结束前恢复默认配置。只依赖标准库。
 """
+from verify_creds import cred as _vc
 import json
 import os
 import subprocess
@@ -26,13 +27,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-API = "http://127.0.0.1:8730"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 DATA_DIR = BUILD / "data"
 HISTORY_FILE = DATA_DIR / "history.jsonl"
 CONN_NAME = "verify-history"
-PASSWORD = "devpass"
+PASSWORD = _vc("UVCAT_MYSQL_PASSWORD")
 LONG_MARK = "H" * 6000
 PASS, FAIL = [], []
 
@@ -101,8 +103,11 @@ def _server_env():
         "/home/zwy/.local/opt/mongo-client/lib",
         "/home/zwy/.local/opt/oracle-client/lib",
     ]
-    old = env.get("LD_LIBRARY_PATH", "")
-    env["LD_LIBRARY_PATH"] = ":".join(libs + ([old] if old else []))
+    parts = list(libs)
+    for p in env.get("LD_LIBRARY_PATH", "").split(":"):
+        if p and p not in parts:
+            parts.append(p)
+    env["LD_LIBRARY_PATH"] = ":".join(parts)
     env.setdefault("MARIADB_PLUGIN_DIR",
                    str(ROOT / "third_party/mysql-client/lib/libmariadb3/plugin"))
     return env
@@ -169,7 +174,7 @@ check("H0 初始为空", body.get("total") == 0 and body.get("items") == [],
 
 cid = connect()
 if not cid:
-    print("无法连接 MySQL（dev/devpass@127.0.0.1:3306/uvcat_test），放弃")
+    print("无法连接 MySQL（dev/***@127.0.0.1:3306/uvcat_test），放弃")
     print("PASS 0  FAIL 1")
     sys.exit(1)
 check("H0 建立临时连接", bool(cid), str(cid))
@@ -341,8 +346,8 @@ check("H5 非数字 offset 返回 400", status == 400 and body.get("ok") is Fals
       raw[:160])
 
 # ---------- H6 replay ----------
-print("\n[H6] 回放不执行")
-_, raw, before = hist("?limit=0")
+print("\n[H6] 回放")
+_, _, before = hist("?limit=0")
 base = before.get("total")
 _, _, latest = hist("?limit=1")
 target = (latest.get("items") or [{}])[0]
@@ -353,11 +358,16 @@ check("H6 replay 返回 connection_id",
       str(body.get("connection_id")))
 check("H6 replay 返回 sql", body.get("sql") == target.get("sql"),
       str(body.get("sql"))[:120])
-check("H6 replay 带 executed:false", body.get("executed") is False,
+# task-75 起 replay 用当前连接真正重跑，并记一条 source=replay 的历史。
+check("H6 replay 真正执行（executed:true）", body.get("executed") is True,
       str(body.get("executed")))
-_, _, after = hist("?limit=0")
-check("H6 replay 不新增历史", after.get("total") == base,
-      f"{after.get('total')} vs {base}")
+check("H6 replay 带结果集",
+      "columns" in body and "rows" in body, raw[:200])
+_, _, after = hist("?limit=1")
+first_after = (after.get("items") or [{}])[0]
+check("H6 replay 新增一条 source=replay 的历史",
+      first_after.get("source") == "replay" and after.get("total") == base + 1,
+      f"{after.get('total')} vs {base + 1}, source={first_after.get('source')}")
 status, raw, body = post("/api/history/replay", {"index": 10 ** 6})
 check("H6 replay 越界返回 404", status == 404 and body.get("ok") is False,
       raw[:160])
@@ -365,8 +375,8 @@ status, raw, body = post("/api/history/replay", {"index": -1})
 check("H6 replay 负数返回 400", status == 400 and body.get("ok") is False,
       raw[:160])
 status, raw, body = post("/api/history/replay", {})
-check("H6 replay 缺 index 返回 400", status == 400 and body.get("ok") is False,
-      raw[:160])
+check("H6 replay 缺 index/id 返回 400",
+      status == 400 and body.get("ok") is False, raw[:160])
 
 # ---------- H7 连接名 ----------
 print("\n[H7] 保存连接的历史带 connection_name")
@@ -423,8 +433,17 @@ check("H9 重启后内容一致",
 check("H9 重启后文件权限仍为 600",
       oct(HISTORY_FILE.stat().st_mode & 0o777) == "0o600",
       oct(HISTORY_FILE.stat().st_mode & 0o777))
-check("H9 重启后 replay 仍可用",
-      post("/api/history/replay", {"index": 0})[2].get("ok") is True)
+# task-75 起 replay 用**当前**连接真正重跑，连接不存在时回 connection_gone。
+# 重启后旧会话都没了，先新建连接并跑一条，再回放它（不能用重启前的下标）。
+cid_restart = connect()
+check("H9 重启后重新建立连接", bool(cid_restart), str(cid_restart))
+if cid_restart:
+    _, _, r = q(cid_restart, "SELECT 'after-restart' AS marker")
+    check("H9 重启后查询成功", r.get("ok") is True, str(r)[:120])
+    status, raw, body = post("/api/history/replay", {"index": 0})
+    check("H9 重启后 replay 仍可用",
+          status == 200 and body.get("ok") is True and
+          body.get("executed") is True, raw[:200])
 
 # ---------- H10 clear ----------
 print("\n[H10] 清空")

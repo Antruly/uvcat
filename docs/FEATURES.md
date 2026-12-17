@@ -28,7 +28,10 @@ P1 各节下面的 SQL 与交互描述是设计依据；实现状态以 `docs/CO
   其中 `events`、`users` 及用户详情 / 服务器级权限由 `scripts/verify_admin.py` 验收。
 - 单元格编辑：`/api/edit/locator`、`update_cell`、`delete_row`、`insert_row` 已实现并验收；
   插入行支持 `values`（列名→值，值可为 `null`）与 `preview`，缺列走数据库默认值。
-- 结构编辑器（`ALTER TABLE` 生成）：❌ 未实现，`ObjectCreator` 只有 `build_create_*`。
+- 结构编辑器（`ALTER TABLE` 生成）：`POST /api/alter/table`（执行）与 `/api/alter/table/preview`（只回 SQL 数组）
+  已实现并验收（`scripts/verify_alter.py`，五后端）。支持加列 / 删列 / 改类型 / 改 nullable·default /
+  加删索引；方言分别生成（MySQL `MODIFY COLUMN`、PG `ALTER COLUMN ... TYPE`、SQL Server `ALTER COLUMN`、
+  Oracle `MODIFY`），SQLite 的改类型走 `rebuild:true` 临时表重建；不支持的动作回 `UNSUPPORTED` 并写明后端。
 
 ### 1. 对象树（左侧栏）
 
@@ -115,7 +118,9 @@ uvcat 的对应路由：`POST /api/query/page`（`src/db/paging.cpp`），入参
 对应 参考实现的「设计表」：字段名/类型/长度/默认值/是否可空/注释/自增。
 生成 `ALTER TABLE` 语句。
 
-优先级低于查询功能，可延后。
+已实现于 `POST /api/alter/table`，预览用 `/api/alter/table/preview`（见本节开头的
+实现状态）。支持加列、删列、改类型、改 nullable/default、加/删索引；表级外键的
+新建/删除尚未提供路由。
 
 ---
 
@@ -123,11 +128,11 @@ uvcat 的对应路由：`POST /api/query/page`（`src/db/paging.cpp`），入参
 
 | 功能 | 要点 |
 |---|---|
-| 导入 CSV/SQL | 大文件需流式解析，不能整包读入 |
+| 导入 CSV/SQL | 大文件需流式解析，不能整包读入 —— **未做**，`task-73`（判峰值 RSS） |
 | 导出 CSV/SQL | 结果集流式写出，避免一次性序列化 |
-| EXPLAIN | `EXPLAIN FORMAT=JSON` 后可视化 |
+| EXPLAIN | 原始文本/JSON 有，**结构化 plan 树未做** —— `task-74` |
 | 多标签查询页 | 前端状态管理 |
-| 查询历史 | 内存环形缓冲 + `<data-dir>/history.jsonl` 追加写（已实现，见 `docs/GAPS.md`） |
+| 查询历史 | ✅ 记录 / 检索 / 翻页 / 回放（`task-75`）。`GET /api/history` 支持 `q` / `database` / `table` / `min_ms` / `ok` / `before_id` / `limit`；`POST /api/history/replay {id}` 用当前连接重跑，连接不在回 `connection_gone`；读取只扫 jsonl 尾部 |
 | 收藏连接 | 密码用系统密钥环或至少加密存储 |
 
 ---
@@ -136,12 +141,13 @@ uvcat 的对应路由：`POST /api/query/page`（`src/db/paging.cpp`），入参
 
 | 后端 | libuvcpp 支持 | 备注 |
 |---|---|---|
-| MySQL | ✅ | 已完成 |
+| MySQL | ✅ | 已完成（含 MariaDB） |
 | PostgreSQL | ✅ | 元数据走 `information_schema` + `pg_catalog` |
 | SQLite | ✅ | 无用户/密码，路径即库 |
-| SQL Server | ❌ | 需自写 TDS 协议或换驱动 |
-| Oracle | ❌ | 需 OCI，分发受 Oracle 许可限制 |
-| MongoDB | ❌ | libuvcpp 有 `uvcpp_mongo.h`，但当前构建未启用 |
+| SQL Server | ✅ | 走 ODBC（FreeTDS 驱动），`src/db/odbc_backend.cpp` + `mssql_metadata.cpp` |
+| Oracle | ✅ | 走 ODBC（OracleODBC 驱动），`oracle_metadata.cpp`；分发仍受 Oracle 许可限制 |
+| Redis | ✅ | `src/db/redis_backend.cpp`（非 SQL 能力位） |
+| MongoDB | ✅ | `src/db/mongo_backend.cpp` |
 
 ---
 
@@ -149,4 +155,6 @@ uvcat 的对应路由：`POST /api/query/page`（`src/db/paging.cpp`），入参
 
 1. **Web 优先** —— 不装客户端，浏览器即用。
 2. **无注册/无遥测** —— 开源项目不做授权。
-3. **不追求全功能** —— 先做查询与浏览，复杂功能（ER 图、数据同步、调度）按需再说。
+3. **不追求全功能** —— 先做查询与浏览。原「」的三项现在都已落地：
+   **ER 关系图**（`/api/meta/relations`，`d0fe3bc`）、**数据/结构同步**（`/api/sync` + 结构对比报告）、
+   **任务调度**（`/api/schedule`，含持久化与 `run_now`）。

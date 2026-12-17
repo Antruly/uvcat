@@ -158,6 +158,12 @@ bool ConnectionStore::load(std::string* err) {
             c.ssl_ca = str_field(*oit, "ssl_ca");
             c.ssl_cert = str_field(*oit, "ssl_cert");
             c.ssl_key = str_field(*oit, "ssl_key");
+            c.auto_reconnect = bool_field(*oit, "auto_reconnect", false);
+            c.proxy_type = str_field(*oit, "proxy_type");
+            c.proxy_host = str_field(*oit, "proxy_host");
+            c.proxy_port = port_field(*oit, "proxy_port");
+            c.proxy_user = str_field(*oit, "proxy_user");
+            c.proxy_password = str_field(*oit, "proxy_password");
           }
           c.password = str_field(item, "password");
           if (c.password.empty()) {
@@ -226,6 +232,14 @@ std::string ConnectionStore::to_json_locked(
     if (!c.ssl_ca.empty()) opts["ssl_ca"] = c.ssl_ca;
     if (!c.ssl_cert.empty()) opts["ssl_cert"] = c.ssl_cert;
     if (!c.ssl_key.empty()) opts["ssl_key"] = c.ssl_key;
+    if (c.auto_reconnect) opts["auto_reconnect"] = true;
+    if (!c.proxy_type.empty()) {
+      opts["proxy_type"] = c.proxy_type;
+      opts["proxy_host"] = c.proxy_host;
+      opts["proxy_port"] = c.proxy_port;
+      if (!c.proxy_user.empty()) opts["proxy_user"] = c.proxy_user;
+      if (!c.proxy_password.empty()) opts["proxy_password"] = c.proxy_password;
+    }
     o["options"] = std::move(opts);
     o["has_password"] = !c.password.empty();
     if (!c.password.empty()) {
@@ -241,6 +255,187 @@ std::string ConnectionStore::to_json_locked(
 bool ConnectionStore::save_locked(std::string* err) {
   const std::string content = to_json_locked(items_);
   return write_atomic_0600(path_, content, err);
+}
+
+std::string ConnectionStore::export_json(bool include_passwords,
+                                         std::string* err) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  json root;
+  root["format"] = "uvcat-connections";
+  root["version"] = 1;
+  {
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    root["exported_at_ms"] = static_cast<long long>(now);
+  }
+  json arr = json::array();
+  for (const auto& c : items_) {
+    json o;
+    o["name"] = c.name;
+    o["group"] = c.group;
+    o["color"] = c.color;
+    o["kind"] = to_string(c.kind);
+    o["host"] = c.host;
+    o["port"] = c.port;
+    o["user"] = c.user;
+    o["database"] = c.database;
+    json opts = json::object();
+    if (!c.charset.empty()) opts["charset"] = c.charset;
+    if (!c.ssl_mode.empty()) opts["ssl_mode"] = c.ssl_mode;
+    if (!c.ssl_ca.empty()) opts["ssl_ca"] = c.ssl_ca;
+    if (!c.ssl_cert.empty()) opts["ssl_cert"] = c.ssl_cert;
+    if (!c.ssl_key.empty()) opts["ssl_key"] = c.ssl_key;
+    if (c.auto_reconnect) opts["auto_reconnect"] = true;
+    if (!c.proxy_type.empty()) {
+      opts["proxy_type"] = c.proxy_type;
+      opts["proxy_host"] = c.proxy_host;
+      opts["proxy_port"] = c.proxy_port;
+      if (!c.proxy_user.empty()) opts["proxy_user"] = c.proxy_user;
+      if (!c.proxy_password.empty()) opts["proxy_password"] = c.proxy_password;
+    }
+    o["options"] = std::move(opts);
+    o["has_password"] = !c.password.empty();
+    // 口令默认不导出：这是可分享的文件，不是内部存储。
+    if (include_passwords && !c.password.empty()) {
+      o["save_password"] = true;
+      o["password"] = c.password;
+    }
+    arr.push_back(std::move(o));
+  }
+  root["connections"] = std::move(arr);
+  (void)err;  // 目前不会失败；保留签名以便以后加写盘/过滤
+  return root.dump(2) + "\n";
+}
+
+bool ConnectionStore::import_json(const std::string& text,
+                                  const std::string& mode,
+                                  ImportReport* report,
+                                  std::string* err) {
+  ImportReport rep;
+
+  // 先完整解析成临时列表，再一次性落到 items_ —— 任何一条非法都整体失败，
+  // 本地配置保持原样（不留半份导入）。
+  std::vector<ConnectionSpec> incoming;
+  json root;
+  try {
+    root = json::parse(text);
+  } catch (const std::exception& e) {
+    if (err) *err = std::string("不是合法 JSON: ") + e.what();
+    return false;
+  }
+  if (!root.is_object()) {
+    if (err) *err = "根节点必须是 JSON 对象";
+    return false;
+  }
+  auto arr = root.find("connections");
+  if (arr == root.end() || !arr->is_array()) {
+    if (err) *err = "缺少 connections 数组";
+    return false;
+  }
+  const std::string fmt = str_field(root, "format");
+  if (!fmt.empty() && fmt != "uvcat-connections") {
+    if (err) *err = "不是连接配置导出文件（format=" + fmt + "）";
+    return false;
+  }
+
+  for (size_t i = 0; i < arr->size(); ++i) {
+    const json& item = (*arr)[i];
+    if (!item.is_object()) {
+      if (err) *err = "第 " + std::to_string(i + 1) + " 条不是对象";
+      return false;
+    }
+    ConnectionSpec c;
+    c.name = trim(str_field(item, "name"));
+    if (c.name.empty()) {
+      if (err) *err = "第 " + std::to_string(i + 1) + " 条缺少 name";
+      return false;
+    }
+    c.group = str_field(item, "group");
+    c.color = str_field(item, "color");
+    const std::string kind_s = str_field(item, "kind");
+    if (!kind_s.empty() && db_kind_from_string(kind_s) == DbKind::MySQL &&
+        kind_s != "mysql") {
+      // db_kind_from_string 对未知值回落到 MySQL；导出文件里出现未知类型
+      // 说明来源更新，静默改成 MySQL 会连错库 —— 直接拒绝。
+      if (err) *err = "第 " + std::to_string(i + 1) + " 条的 kind 无法识别: " +
+                      kind_s;
+      return false;
+    }
+    c.kind = kind_s.empty() ? DbKind::MySQL : db_kind_from_string(kind_s);
+    c.host = str_field(item, "host");
+    if (c.host.empty()) c.host = "127.0.0.1";
+    c.port = port_field(item, "port");
+    c.user = str_field(item, "user");
+    c.database = str_field(item, "database");
+    const auto oit = item.find("options");
+    if (oit != item.end() && oit->is_object()) {
+      const std::string charset = str_field(*oit, "charset");
+      if (!charset.empty()) c.charset = charset;
+      c.ssl_mode = str_field(*oit, "ssl_mode");
+      c.ssl_ca = str_field(*oit, "ssl_ca");
+      c.ssl_cert = str_field(*oit, "ssl_cert");
+      c.ssl_key = str_field(*oit, "ssl_key");
+      c.auto_reconnect = bool_field(*oit, "auto_reconnect", false);
+      c.proxy_type = str_field(*oit, "proxy_type");
+      c.proxy_host = str_field(*oit, "proxy_host");
+      c.proxy_port = port_field(*oit, "proxy_port");
+      c.proxy_user = str_field(*oit, "proxy_user");
+      c.proxy_password = str_field(*oit, "proxy_password");
+    }
+    const std::string pw = str_field(item, "password");
+    if (!pw.empty() && bool_field(item, "save_password", true)) {
+      c.password = pw;
+      c.save_password = true;
+      // passwords_imported 在真正写进本地时才计数（skip 模式跳过的条目
+      // 不该算「导入了口令」），所以这里只标记，下面统计。
+    } else {
+      c.password.clear();
+      c.save_password = false;
+    }
+    incoming.push_back(std::move(c));
+  }
+
+  std::lock_guard<std::mutex> lk(mu_);
+  std::vector<ConnectionSpec> before = items_;
+  if (mode == "replace") {
+    // replace：先清空再导入。清掉的条数不计入 overwritten —— 那个字段
+    // 只统计「导入后覆盖了同名已存在条目」的情况，导出里的每条按 added
+    // 或 overwritten 各记一次。
+    items_.clear();
+  }
+  for (const auto& c : incoming) {
+    bool found = false;
+    for (auto& existing : items_) {
+      if (existing.name != c.name) continue;
+      found = true;
+      if (mode == "skip") {
+        ++rep.skipped;
+        break;
+      }
+      // 导入文件里没带口令时保留本地已存的口令（与 upsert 的语义一致）。
+      ConnectionSpec next = c;
+      if (next.password.empty()) next.password = existing.password;
+      existing = std::move(next);
+      ++rep.overwritten;
+      if (!c.password.empty()) ++rep.passwords_imported;
+      break;
+    }
+    if (!found) {
+      items_.push_back(c);
+      ++rep.added;
+      if (!c.password.empty()) ++rep.passwords_imported;
+    }
+  }
+
+  std::string e;
+  if (!save_locked(&e)) {
+    items_ = std::move(before);  // 写盘失败：内存也回滚
+    if (err) *err = e;
+    return false;
+  }
+  if (report) *report = rep;
+  return true;
 }
 
 bool ConnectionStore::upsert(const ConnectionSpec& spec, std::string* err) {

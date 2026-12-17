@@ -87,9 +87,20 @@ class OracleMetadata final : public MetadataProvider {
 
   bool list_columns(const std::string& schema, const std::string& table,
                     std::vector<ColumnInfo>* out, std::string* err) override {
+    // column_type 带长度/精度（VARCHAR2(64) / NUMBER(10) / NUMBER(12,2)），
+    // 跨库传输时才能生成正确的目标列类型；data_type 保留原始类型名。
     std::string sql =
-      "SELECT c.column_name, c.data_type, c.data_type, c.nullable, "
-      "  '', NVL(c.data_default,''), '', NVL(cc.comments,''), c.column_id "
+      "SELECT c.column_name, c.data_type, "
+      "  CASE "
+      "    WHEN c.data_type IN ('VARCHAR2','NVARCHAR2','CHAR','NCHAR','RAW') "
+      "         AND c.char_length IS NOT NULL "
+      "      THEN c.data_type || '(' || c.char_length || ')' "
+      "    WHEN c.data_type = 'NUMBER' AND c.data_precision IS NOT NULL THEN "
+      "      'NUMBER(' || c.data_precision || "
+      "      CASE WHEN c.data_scale IS NOT NULL AND c.data_scale > 0 "
+      "           THEN ',' || c.data_scale ELSE '' END || ')' "
+      "    ELSE c.data_type END, "
+      "  c.nullable, '', NVL(c.data_default,''), '', NVL(cc.comments,''), c.column_id "
       "FROM all_tab_columns c "
       "LEFT JOIN all_col_comments cc "
       "  ON cc.owner = c.owner AND cc.table_name = c.table_name "
@@ -174,6 +185,76 @@ class OracleMetadata final : public MetadataProvider {
       f.ref_schema = cell(rs,i,2); f.ref_table = cell(rs,i,3);
       f.ref_column = cell(rs,i,4); f.on_delete = cell(rs,i,5);
       out->push_back(std::move(f));
+    }
+    return true;
+  }
+
+  /// 外键关系图：基表 + 真实行数 + `all_constraints` 的 R（引用）约束。
+  ///
+  /// 只收 `all_tables`（排除回收站与视图）；`delete_rule` 即 ON DELETE，
+  /// Oracle 没有 ON UPDATE 子句，`on_update` 留空。复合外键按 `cc.position`
+  /// 逐列展开，只连同 schema（owner）内的两端。
+  bool relations(const std::string& schema, RelationGraph* out,
+                 std::string* err) override {
+    out->schema = schema;
+    out->nodes.clear();
+    out->edges.clear();
+
+    std::string sql =
+      "SELECT table_name FROM all_tables WHERE owner = " + quote_literal(schema) +
+      " AND table_name NOT LIKE 'BIN$%' ORDER BY table_name";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      RelationNode n;
+      n.table = cell(rs,i,0);
+
+      ResultSet cols = sess_.query(
+        "SELECT column_name FROM all_tab_columns "
+        "WHERE owner = " + quote_literal(schema) +
+        " AND table_name = " + quote_literal(n.table) +
+        " ORDER BY column_id");
+      if (!cols.ok) { if (err) *err = cols.error; return false; }
+      for (size_t k = 0; k < cols.rows.size(); ++k)
+        n.columns.push_back(cell(cols,k,0));
+
+      // 真实行数：all_tables.num_rows 是统计值，节点上直接展示会和 COUNT(*) 对不上
+      ResultSet cnt = sess_.query(
+        "SELECT COUNT(*) FROM " + quote_ident(schema) + "." +
+        quote_ident(n.table));
+      if (!cnt.ok) { if (err) *err = cnt.error; return false; }
+      n.rows = u64(cnt, 0, 0);
+
+      out->nodes.push_back(std::move(n));
+    }
+
+    sql =
+      "SELECT c.table_name, r.table_name, c.constraint_name, "
+      "  cc.column_name, rc.column_name, c.delete_rule "
+      "FROM all_constraints c "
+      "JOIN all_constraints r ON r.owner = c.r_owner "
+      "  AND r.constraint_name = c.r_constraint_name "
+      "JOIN all_cons_columns cc ON cc.owner = c.owner "
+      "  AND cc.constraint_name = c.constraint_name "
+      "JOIN all_cons_columns rc ON rc.owner = r.owner "
+      "  AND rc.constraint_name = r.constraint_name "
+      " AND rc.position = cc.position "
+      "WHERE c.owner = " + quote_literal(schema) +
+      " AND r.owner = " + quote_literal(schema) +
+      " AND c.constraint_type = 'R' "
+      "ORDER BY c.table_name, c.constraint_name, cc.position";
+    ResultSet fks = sess_.query(sql);
+    if (!fks.ok) { if (err) *err = fks.error; return false; }
+    for (size_t i = 0; i < fks.rows.size(); ++i) {
+      RelationEdge e;
+      e.from = cell(fks,i,0);
+      e.to = cell(fks,i,1);
+      e.name = cell(fks,i,2);
+      e.column = cell(fks,i,3);
+      e.ref_column = cell(fks,i,4);
+      e.on_delete = cell(fks,i,5);
+      out->edges.push_back(std::move(e));
     }
     return true;
   }

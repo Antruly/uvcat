@@ -1,6 +1,11 @@
 #include "uvcat/db/extras.h"
 
+#include <climits>
+#include <cstdlib>
+#include <fstream>
+#include <mutex>
 #include <sstream>
+#include <unistd.h>
 
 namespace uvcat {
 
@@ -9,6 +14,25 @@ std::string cell(const ResultSet& rs, size_t r, size_t c) {
   if (r >= rs.rows.size() || c >= rs.rows[r].size()) return {};
   return rs.rows[r][c] == "\\N" ? std::string() : rs.rows[r][c];
 }
+
+/// 去掉结尾分号与空白（EXPLAIN 前缀后面直接接语句）。
+std::string strip_trailing(const std::string& sql) {
+  std::string q = sql;
+  while (!q.empty() && (q.back() == ';' || q.back() == ' ' ||
+                        q.back() == '\n' || q.back() == '\t' ||
+                        q.back() == '\r'))
+    q.pop_back();
+  return q;
+}
+
+/// SQL Server 的计划需要会话级 SET SHOWPLAN_ALL ON。同一个后端里其它请求
+/// 也可能在跑（HTTP 层是并发的），所以对 `backend()=="sqlserver"` 的会话
+/// 加一把进程内的锁，保证 SET → 取计划 → SET OFF 之间不插进别的语句。
+std::mutex& sqlserver_showplan_lock() {
+  static std::mutex m;
+  return m;
+}
+
 }  // namespace
 
 ExplainResult ExtrasService::explain(const std::string& sql) {
@@ -59,6 +83,119 @@ ExplainResult ExtrasService::explain(const std::string& sql) {
     r.rows = rs.rows;
   }
   return r;
+}
+
+ExplainTree ExtrasService::explain_tree(const std::string& sql) {
+  const std::string be = sess_.backend();
+  const std::string q = strip_trailing(sql);
+
+  if (be == "mysql" || be == "mariadb") {
+    ResultSet rs = sess_.query("EXPLAIN FORMAT=JSON " + q);
+    if (!rs.ok) {
+      ExplainTree t;
+      t.error = rs.error.empty() ? "EXPLAIN 执行失败" : rs.error;
+      return t;
+    }
+    // 结果只有一行一列（JSON 文本）；MariaDB 可能把它按行折开，拼回去。
+    std::string raw;
+    for (const auto& row : rs.rows)
+      for (const auto& c : row) raw += (c == "\\N" ? std::string() : c);
+    return explain_tree_from_mysql_json(raw);
+  }
+
+  if (be == "postgres") {
+    ResultSet rs = sess_.query("EXPLAIN (FORMAT JSON) " + q);
+    if (!rs.ok) {
+      ExplainTree t;
+      t.error = rs.error.empty() ? "EXPLAIN 执行失败" : rs.error;
+      return t;
+    }
+    std::string raw;
+    for (const auto& row : rs.rows)
+      for (const auto& c : row) raw += (c == "\\N" ? std::string() : c);
+    return explain_tree_from_pg_json(raw);
+  }
+
+  if (be == "sqlite") {
+    ResultSet rs = sess_.query("EXPLAIN QUERY PLAN " + q);
+    if (!rs.ok) {
+      ExplainTree t;
+      t.error = rs.error.empty() ? "EXPLAIN QUERY PLAN 执行失败" : rs.error;
+      return t;
+    }
+    return explain_tree_from_sqlite_rows(rs.rows);
+  }
+
+  if (be == "sqlserver") {
+    // SHOWPLAN_ALL 是会话级开关，期间所有语句只编译不执行。必须保证
+    // SET OFF 一定执行（失败也要关），否则这个会话后面的查询都不再真正执行。
+    std::lock_guard<std::mutex> lk(sqlserver_showplan_lock());
+    ResultSet on = sess_.query("SET SHOWPLAN_ALL ON");
+    if (!on.ok) {
+      ExplainTree t;
+      t.code = "UNSUPPORTED";
+      t.error = on.error.empty()
+                    ? "SQL Server 不支持 SHOWPLAN_ALL（当前驱动/权限）"
+                    : on.error;
+      return t;
+    }
+    ResultSet rs = sess_.query(q);
+    ResultSet off = sess_.query("SET SHOWPLAN_ALL OFF");
+    (void)off;  // 关不上时只能靠连接重建；这里不额外报错。
+    if (!rs.ok) {
+      ExplainTree t;
+      t.error = rs.error.empty() ? "SHOWPLAN_ALL 执行失败" : rs.error;
+      return t;
+    }
+    std::vector<std::string> cols;
+    for (const auto& c : rs.columns) cols.push_back(c.name);
+    return explain_tree_from_sqlserver_rows(cols, rs.rows);
+  }
+
+  if (be == "oracle") {
+    // Oracle 没有 EXPLAIN 的 JSON 形式，走 PLAN_TABLE：EXPLAIN PLAN 写入后
+    // 按 STATEMENT_ID + 最大 PLAN_ID 读出（PLAN_ID 每次递增，同一条 SQL
+    // 重复 EXPLAIN 不会被旧行干扰）。
+    const std::string tag = oracle_statement_id();
+    ResultSet ex = sess_.query("EXPLAIN PLAN SET STATEMENT_ID='" + tag +
+                               "' FOR " + q);
+    if (!ex.ok) {
+      ExplainTree t;
+      t.error = ex.error.empty() ? "EXPLAIN PLAN 执行失败" : ex.error;
+      return t;
+    }
+    ResultSet rs = sess_.query(
+        "SELECT ID, PARENT_ID, OPERATION, OPTIONS, OBJECT_NAME, OBJECT_TYPE, "
+        "COST, CARDINALITY, ACCESS_PREDICATES, FILTER_PREDICATES "
+        "FROM PLAN_TABLE WHERE STATEMENT_ID='" +
+        tag + "' AND PLAN_ID=(SELECT MAX(PLAN_ID) FROM PLAN_TABLE "
+              "WHERE STATEMENT_ID='" + tag + "') ORDER BY ID");
+    // 清理这次写入的计划行（PLAN_TABLE 是真实表，不清理会越积越多）。
+    sess_.query("DELETE FROM PLAN_TABLE WHERE STATEMENT_ID='" + tag + "'");
+    if (!rs.ok) {
+      ExplainTree t;
+      t.error = rs.error.empty() ? "读取 PLAN_TABLE 失败" : rs.error;
+      return t;
+    }
+    std::vector<std::string> cols;
+    for (const auto& c : rs.columns) cols.push_back(c.name);
+    return explain_tree_from_oracle_rows(cols, rs.rows);
+  }
+
+  ExplainTree t;
+  t.code = "UNSUPPORTED";
+  t.error = "该后端不支持结构化执行计划: " + be;
+  return t;
+}
+
+std::string ExtrasService::oracle_statement_id() {
+  // 进程唯一：以 pid 与一个递增序号拼成 <= 30 字符的标识。
+  static unsigned long counter = 0;
+  std::ostringstream o;
+  o << "UVCAT" << static_cast<unsigned long>(::getpid()) << "_" << ++counter;
+  std::string s = o.str();
+  if (s.size() > 30) s = s.substr(s.size() - 30);
+  return s;
 }
 
 bool ExtrasService::list_sequences(const std::string& schema,

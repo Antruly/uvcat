@@ -36,7 +36,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | 本地服务，默认只监听 `127.0.0.1` | 不是带账号体系的 Web 应用 |
 | 一套统一的 JSON API，前端可任意替换 | 不绑定某个 UI 框架（自带页面只是参考实现） |
 | 同步/导入导出/备份的**引擎** | 不做云同步、不做团队协作、不做审计合规 |
-| 纯 C++**（C++11 标准，静态链接 libstdc++/libgcc）**，零 Python/Node 运行时依赖 | 不依赖 JVM |
+| 纯 C++（C++20），零 Python/Node 运行时依赖 | 不依赖 JVM |
 
 ## 特性
 
@@ -48,45 +48,84 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | SQL 执行、参数化查询、影响行数、耗时 | ✅ |
 | 结果分页（5 后端原生写法，Oracle 11g 用 `ROWNUM`；69 项用例） | ✅ |
 | 元数据：库/表/列/索引/外键/触发器/视图/例程/事件/DDL/字符集/序列/权限 | ✅ |
+| 外键关系图（`/api/meta/relations`，ER 图数据：节点 + 边 + 真实行数） | ✅ |
 | 用户 / 事件 / 服务器权限 / 改密删用户 / 传输 / 取消（`verify_admin.py`） | ✅ |
-| 数据编辑：改单元格 / 删行 / 插入行（主键定位、无主键拒绝） | ✅ |
+| 数据编辑：改单元格 / 删行 / 插入行（主键定位、无主键拒绝） | ；批量 `/api/edit/batch` 事务/preview | ✅ |
 | 备份：自有格式、SQL 导出、`mysqldump`/`pg_dump`/`mongodump`、SQL Server `.bak` | ✅ |
 | 还原：自有格式（dry-run、冲突检测）、官方工具还原 | ✅ |
 | 备份格式 `.uvb`：写、读、SHA1 校验（与 `.nb3` 同构，可被同类工具直接读取） | ✅ |
-| 导入：CSV / SQL（分批提交、坏行跳过并报行号） | ✅ |
-| 导出：CSV / JSON / SQL INSERT | ✅ |
+| 离线校验命令行 `uvcat-verify`（`--json` / `--deep`，不连服务） | ✅ |
+| 导入：CSV / SQL / JSON（按块流式读，5 000 000 行 / 307 MB 峰值内存 37 MB；坏行跳过并报行号；`/api/import/status` 看进度、可取消；JSON 支持数组/NDJSON/文件流） | ✅ |
+| 导出：CSV / JSON / SQL INSERT / XLSX / XML / TXT（自定义分隔符） | ✅ |
+| DBF（dBase III）导入导出（`/api/export` format=dbf、`/api/import/dbf` data_base64/file/dry_run） | ✅ |
 | 结构同步 / 数据同步 / 跨库传输（16 种后端组合） | ✅ |
 | 会话级事务：begin / commit / rollback / autocommit 开关（5 个 SQL 后端） | ✅ |
-| 定时备份调度（`/api/schedule/*`，持久化到 `schedules.json`） | ✅ |
+| 定时任务调度（`/api/schedule/*`，持久化到 `schedules.json`；备份/查询/导出/导入/数据同步/结构同步/搬库） | ✅ |
+| 任务运行历史（`/api/tasks/runs`，`task_runs.jsonl` 0600，`--task-history-size` 默认 500，游标翻页） | ✅ |
 | 对象搜索（跨库按名找表/列） | ✅ |
-| 查询历史（环形缓冲 + 落盘 `history.jsonl`） | ✅ |
-| 连接配置保存（`connections.json`，0600，永不回明文口令） | ✅ |
+| 查询历史（环形缓冲 + 落盘 `history.jsonl`，支持检索 / 游标翻页 / 一键回放） | ✅ |
+| 连接配置保存 / 导入导出（`connections.json` 0600，永不回明文口令；导出默认不带口令，导入 merge/skip/replace） | ✅ |
+| 收藏夹（`/api/favorites`，`favorites.json`，0600，只存连接参数不存口令） | ✅ |
 | 连接/查询超时（`--connect-timeout` / `--query-timeout`，`timeout_ms` 覆盖） | ✅ |
 | 表空间 / 分区浏览（MySQL / PG / Oracle / SQL Server，其余按能力位返回 `unsupported`） | ✅ |
-| SSH 隧道（复用系统 `ssh` 子进程，免密钥登录） | 🚧 已实现，缺验收脚本 |
+| 慢查询 Top-N（`/api/admin/slow_queries`、`/api/admin/{processes,kill_process}`：MySQL `performance_schema` / PG `pg_stat_statements`，其余 `unsupported`） | ✅ |
+| 服务器进程列表 / 结束会话（`/api/admin/processes`、`/api/admin/kill_process`：MySQL `PROCESSLIST`、PG `pg_stat_activity`、SQL Server `dm_exec_sessions`、Oracle `v$session`） | ✅ |
+| 服务器变量 / 状态（`/api/admin/variables`、`/api/admin/status`、`/api/admin/set_variable`，四 SQL 后端） | ✅ |
+| SQL 美化（`/api/format/sql`，方言感知；字符串与注释原文不改） | ✅ |
+| 数据剖析（`/api/profile/table`：逐列 NULL/空串/去重/唯一/最值/Top-N 分布，五 SQL 后端） | ✅ |
+| 数据字典导出（`/api/dictionary`：Markdown / HTML，表/列/索引/外键/视图/存储过程/触发器） | ✅ |
+| 数据字典 JSON / CSV 格式（`/api/dictionary` format=json/csv，output_file 0600） | ✅ |
+| MongoDB count / distinct（`/api/mongo/count`、`/api/mongo/distinct`） | ✅ |
+| 数据脱敏（`/api/mask/table`：替换/方差/哈希/置空/乱序/查找映射，dry_run 预览，事务/继续-on-error） | ✅ |
+| 脱敏传输（`/api/mask/transfer`：读源表脱敏后批量写目标表，支持跨库/跨后端、truncate/dry_run/continue_on_error） | ✅ |
+| 整库脱敏（`/api/mask/database`：自动识别敏感列、跨表一致格式保持假名化、JSON/日志内嵌字段脱敏，时间列默认不动） | ✅ |
+| 脱敏模板 / 隐私模式 / 本地 RBAC（`/api/mask/templates*` 扫描/修改/保存/激活，`/api/privacy` 开关，`/api/security/*` 用户/自定义角色/权限/密码登录，`/api/auth/*` 登录登出；强制脱敏只读角色、真实数据权限、DDL 细分权限 data/edit+ddl:create|alter|drop|maintenance；导出/备份支持脱敏） | ✅ |
+| MCP AI 接口 / API Key / 审批 / 审计回放 / Skills / 危险命令拦截（`/mcp` JSON-RPC：tools/list、query、request_approval、resources/read 技能；`/api/api-keys*` 独立 API Key 权限/连接/Schema 范围/过期/轮换；`/api/approvals*` 申请-审核-执行；`/api/audit*` 审计查询与回放；`/api/skills*` 官方技能下载安装启用；DROP DATABASE/无 WHERE DELETE·UPDATE/TRUNCATE/系统设置可配置拦截） | ✅ |
+| SQL 代码片段库（`/api/snippets`：39 条内置模板 + 自定义片段，`snippets.json` 0600，可按类型/标签/关键字过滤） | ✅ |
+| 数据生成（`/api/generate/table`：25+ 生成器、自动按列/类型推断、dry_run/seed/事务/批量写入） | ✅ |
+| Profile 持久化（`/api/profiles` 保存脱敏/生成配置，`profile` 字段复用，`profiles.json` 0600） | ✅ |
+| 服务器监控增强（`/api/admin/locks` 锁/事务视图、`/api/admin/monitor` 指标快照、`/api/admin/monitor/history` 采样历史） | ✅ |
+| 表维护（`/api/maintenance`：ANALYZE / CHECK / OPTIMIZE / REPAIR / VACUUM / REINDEX，按方言映射） | ✅ |
+| 存储过程 / 函数调用与 Debugger 能力探测（`/api/routine/execute` 参数化 CALL/SELECT，`/api/debug/capabilities` 探测 DBMS_DEBUG / pldbgapi） | ✅ |
+| 数据同步 / 传输 WHERE 过滤（`/api/sync/data` 与 `/api/transfer` 的 `where` 选项） | ✅ |
+| 数据同步 / 传输列映射（`/api/sync/data` 与 `/api/transfer` 的 `column_map` 源列→目标列映射） | ✅ |
+| 智能同步（`/api/sync/smart`：结构+数据自动同步、完成后二次差异比对；本机 CPU/内存/IO 与远端单行延迟自适应降速/暂停/并发，批大小自适应） | ✅ |
+| 综合性能基准（`verify_perf.py`：查询/分页/并发/导入导出/智能同步；与 `verify_sync_perf.py` 互补） | ✅ |
+| 真实环境模拟验收（`verify_realistic_env.py`：MySQL 6 表 11,301 行业务库、CPU 高负载/慢目标触发器/并发业务负载、整库脱敏跨表一致、隐私/RBAC/MCP/审批/审计/危险拦截） | ✅ |
+| 跨数据库传输模板（`/api/transfer/template` 预览表映射/字段自动映射/跨方言 DDL/脱敏规则，`/api/transfer/apply` 按模板建表+流式搬运+COUNT 校验；支持 MySQL/MariaDB/PG/SQLite/SQL Server/Oracle） | ✅ |
+| 跨数据库互传全矩阵（`verify_transfer_cross_matrix.py`：6 引擎 × 有向 30 组全部通过：传输/同步/脱敏传输） | ✅ |
+| 传输后台任务（`async:true` + `job_id`、`GET /api/transfer/status` 进度、`POST /api/transfer/cancel` 取消、`POST /api/transfer/resume` 断点续传；checkpoint 落盘 `data-dir/transfer_jobs/`，支持服务重启后继续） | ✅ |
+| 传输模板库与定时任务（`/api/transfer/templates*` CRUD 落盘 `transfer_templates.json` 0600；`/api/transfer/template` `save_as`；`/api/transfer/apply` `template_name`；`schedule kind=transfer_template`） | ✅ |
+| 传输冲突策略与内容校验（`conflict=insert|skip|upsert|replace`，统计 `rows_inserted/rows_updated/rows_skipped`；`verify_content=true` 抽样逐列比对 `content_verified/content_rows_checked/content_mismatches`） | ✅ |
+| 大表流式同步（`/api/sync/data` 默认 `streaming:true` 单列主键 keyset 分块比对/应用、脚本 4MB 截断；智能同步与二次比对自动流式；`DataSyncOptions` 提供进度/取消/批次回调） | ✅ |
+| ODBC 取消查询/查询超时（SQL Server `@@SPID` + `KILL` 自动重连；Oracle `ALTER SYSTEM CANCEL SQL`，普通用户如实 `unsupported`） | ✅ |
+| 大库跨引擎传输（`verify_detection_transfer.py`：本机 580 万行 MySQL `detection` 库→PG/SQL Server/Oracle，流式分批、可选脱敏） | ✅ |
+| 集群管理 / 主备管理（uvdbproxy 代理：镜像/分布式切片、多主多备、拓扑监控） | 📋 商业授权版规划，社区版不提供（见 `docs/CLUSTER.md`） |
+| 数据库 / Schema 级对象删除（`/api/object/op kind=database op=drop`，MySQL/PG/SQL Server） | ✅ |
+| 同步性能优化与基准（哈希索引 + prepared 批量写入 + 多行 INSERT 聚合；见 `verify_sync_perf` 与 `docs/PERFORMANCE.md`） | ✅ |
+| BI 图表 / 仪表板（`/api/bi/charts`、`/api/bi/dashboards` CRUD 与 `/api/bi/query` 结构化/ SQL 图表查询） | ✅ |
+| 数据模型工作区（`/api/models` 保存/列表、`reverse` DB→模型、`forward` 模型→DDL 预览/执行） | ✅ |
+| JSON 导入（`/api/import/json`：对象数组/NDJSON/流式文件，dry_run/strict/async/进度） | ✅ |
+| 二进制单元格（`/api/cell/blob` 下载 base64/raw/hex、`/api/edit/blob` base64 写入/置空，五 SQL 后端） | ✅ |
+| 外键 / 约束设计器（`/api/alter/table` 增删外键、主键、UNIQUE、CHECK；重复值预检与约束生效校验） | ✅ |
+| 表 / 列注释修改（`/api/alter/table` plan 的 `table_comment` / `column_comments`，五 SQL 方言，SQLite UNSUPPORTED） | ✅ |
+| 对象定义编辑（`/api/alter/{view,routine,trigger,event}`：视图/例程/触发器改定义，事件启停与调度修改，支持 preview） | ✅ |
+| SQL 自动补全（`/api/complete`：表/视图/列/别名点号/schema 点号/例程/关键字补全，前缀过滤与 limit 截断） | ✅ |
+| Redis 结构化 Key 管理（`/api/redis/keys` SCAN/TYPE/TTL、`/api/redis/key` 按类型读取、`/api/redis/key/write` 写入/INCR/DECR/XADD/XDEL/过期/重命名/删除） | ✅ |
+| MongoDB 文档 CRUD 与集合/索引管理（`/api/mongo/{find,insert,update,delete,collection,index}`、`collections`/`indexes`） | ✅ |
+| MongoDB 聚合管道（`/api/mongo/aggregate`：pipeline/$match/$group/$sort/$project/$limit/$unwind/$out） | ✅ |
+| Redis Pub/Sub（`/api/redis/{publish,subscribe,channels}`、`/api/query/build`：发布、有界窗口订阅频道/模式、活跃频道列表） | ✅ |
+| 查询构建器（`/api/query/build`：表/列/聚合/JOIN/WHERE/HAVING/GROUP BY/ORDER BY，五方言 SELECT，可 execute） | ✅ |
+| SSH 隧道（复用系统 `ssh` 子进程，免密钥登录；`verify_ssh` 36 项，含断开检测与参数白名单） | ✅ |
+| HTTP CONNECT / SOCKS5 代理隧道（`proxy` 连接参数，Basic / 用户名口令认证，本地端口转发，`verify_proxy` 18 项） | ✅ |
+| 断线重连（`POST /api/reconnect` 通用重建会话；`auto_reconnect` 查询前探活自动重连，已持久化到连接配置） | ✅ |
 | Snowflake | ❌ 不做（云端，`make_session` 返回 nullptr） |
 
 完整清单与每条的实现位置、验收脚本见 [`docs/GAPS.md`](docs/GAPS.md) 与 [`docs/COVERAGE.md`](docs/COVERAGE.md)。
 
 ## 快速开始
 
-依赖：CMake ≥ 3.20、**支持 C++11 的编译器**（GCC 4.8+ / Clang 3.4+ / MSVC 2015+）、libuvcpp（DB + Web 模块）、zlib；各数据库的客户端库按需装。
-
-### 为什么是 C++11
-
-这是要装到老设备上用的数据库工具，标准压到 **C++11**（`CMAKE_CXX_STANDARD 11` + `CMAKE_CXX_EXTENSIONS OFF`，
-得到严格的 `-std=c++11`），并静态链接 `libstdc++` / `libgcc`，目标机不需要新版 C++ 运行时。
-
-写新代码时**不要**用：`std::filesystem`（用 `include/uvcat/fs_compat.h`）、`std::make_unique`（用 `uvcat::make_unique`）、
-`std::string_view` / `optional` / `variant`、结构化绑定、`if constexpr`、`inline` 变量、lambda 捕获初始化器；
-`std::string::data()` 在 C++11 里返回 `const char*`，写路径要 `&s[0]`。
-
-**glibc 才是老系统的真门槛**：本机（较新的发行版）编出来的产物依赖 `GLIBC_2.38`，装不到 CentOS 7 那代机器上。
-要出老系统包必须用老基线镜像构建，别把本机产物直接发出去：
-
-```bash
-python3 tests/tools/check_glibc_symbols.py build/uvcat   # 打印产物依赖的最高 GLIBC_x.y
-```
+依赖：CMake ≥ 3.20、C++20 编译器、libuvcpp（DB + Web 模块）、zlib；各数据库的客户端库按需装。
 
 ```bash
 # 1) 先装 libuvcpp（或用官方 release），记下前缀
@@ -111,7 +150,7 @@ cmake --build build -j
 ```bash
 curl -s -X POST http://127.0.0.1:8730/api/connect \
   -H 'Content-Type: application/json' \
-  -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass","database":"test"}'
+  -d '{"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"<db-password>","database":"test"}'
 
 curl -s -X POST http://127.0.0.1:8730/api/query \
   -H 'Content-Type: application/json' \
@@ -120,7 +159,7 @@ curl -s -X POST http://127.0.0.1:8730/api/query \
 
 ## 数据目录
 
-运行数据（`connections.json`、`history.jsonl`、`schedules.json`、备份产物）默认放在
+运行数据（`connections.json`、`favorites.json`、`history.jsonl`、`schedules.json`、备份产物）默认放在
 `~/.local/share/uvcat`（无 `HOME` 时退回 `./data`），用 `--data-dir` 可改。
 
 改名前的旧版本会把数据放在同一位置下的旧目录：启动时若该目录存在且含上述文件，
@@ -132,6 +171,23 @@ curl -s -X POST http://127.0.0.1:8730/api/query \
 备份产物是 **`.uvb`** 文件：tar + gzip + JSON 归档，带 SHA1 校验，可被同类桌面工具直接读取。
 `.uvb` 与 `.nb3` 同构（类似 war 与 zip），`.nb3` 只是兼容的协议名；
 读取只按内容判断，两种扩展名都接受，还原既支持本工具产出的文件，也支持现成的 `.nb3`。
+
+### 离线校验 `uvcat-verify`
+
+`uvcat-verify` 是不连服务、不联网的命令行工具，适合在归档服务器或 CI 里验备份：
+
+```bash
+./build/uvcat-verify backup.uvb                # 一行结论，退出码 0/1/2
+./build/uvcat-verify backup.nb3 --json         # 机器可读结果
+./build/uvcat-verify backup.uvb --json --deep  # 再逐对象、逐数据分片校验 SHA1
+```
+
+- 默认校验 tar 结构（含头部校验和与结束块）、每个 `.gz` 成员的 gzip 完整性、
+  以及 manifest 记录的元数据 SHA1；
+- `--deep` 额外校验每一段数据的 SHA1，并解开确认内容是 `VALUES` 元组；
+- 格式按内容判断：`.nb3` 只用于在 JSON 里标注 `"compat":"nb3"`，`format` 恒为 `uvb`；
+- 退出码 `0` 全过、`1` 有不一致（错误串写明第几个对象、第几段数据）、
+  `2` 用法错误或文件打不开。
 
 ## 后端
 
@@ -152,16 +208,16 @@ OCI 后端在运行时 `dlopen` 本机的 `libclntsh`，没装时该后端返回
 
 所有接口都是 JSON，成功 `{"ok":true,...}`，失败 `{"ok":false,"error":"..."}`。分十一组：
 
-- 连接：`/api/connect`、`/api/disconnect`、`/api/backends`、`/api/connections*`
+- 连接：`/api/connect`、`/api/disconnect`、`/api/ping`、`/api/backends`、`/api/connections*`（含 `/export`、`/import`）、`/api/favorites`
 - 查询：`/api/query`、`/api/query/page`、`/api/cancel`、`/api/explain`
-- 元数据：`/api/meta/{schemas,tables,columns,indexes,foreign_keys,triggers,views,routines,events,ddl,users,privileges,grant,charsets,sequences,server_privileges,user_details,tablespaces,partitions}`
-- 编辑：`/api/edit/{locator,update_cell,delete_row,insert_row}`
+- 元数据：`/api/meta/{schemas,tables,columns,indexes,foreign_keys,relations,triggers,views,routines,events,ddl,users,privileges,grant,charsets,sequences,server_privileges,user_details,tablespaces,partitions}`
+- 编辑：`/api/edit/{locator,update_cell,delete_row,insert_row}`、`/api/alter/table`（含 `/preview`）
 - 事务：`/api/tx/{begin,commit,rollback,autocommit,status}`
-- 导入导出：`/api/export`、`/api/import/{csv,sql}`
+- 导入导出：`/api/export`（CSV / JSON / SQL）、`/api/export/xlsx`、`/api/import/{csv,sql,json}`、`/api/import/{status,cancel}`
 - 备份还原：`/api/backup/{schema,dump_sql,native}`、`/api/backup/restore`、`/api/backup/uvb/*`（`/nb3/*` 为兼容别名）
-- 同步：`/api/sync/{structure,data}`、`/api/transfer`
+- 同步/传输：`/api/sync/{structure,data,smart}`、`/api/transfer`、`/api/transfer/{template,apply,templates,status,cancel,resume,jobs}`
 - 对象与用户：`/api/create/:kind`、`/api/object/op`、`/api/user/alter`
-- 运维：`/api/schedule/*`、`/api/search`、`/api/health`、`/api/history*`
+- 运维：`/api/schedule/*`、`/api/tasks/runs*`、`/api/search`、`/api/health`、`/api/history*`、`/api/admin/slow_queries`、`/api/profile/table`、`/api/dictionary`、`/api/mask/table`、`/api/mask/transfer`、`/api/mask/database`、`/api/mask/templates*`、`/api/privacy`、`/api/security/*`、`/api/auth/*`、`/api/api-keys*`、`/api/approvals*`、`/api/audit*`、`/api/skills*`、`/mcp`、`/api/snippets*`、`/api/generate/table`、`/api/mongo/aggregate`、`/api/redis/{publish,subscribe,channels}`
 
 逐条参数与返回见 [`docs/`](docs/)。
 
@@ -177,6 +233,7 @@ OCI 后端在运行时 `dlopen` 本机的 `libclntsh`，没装时该后端返回
 
 ```bash
 ./scripts/run-all-tests.sh      # 全量套件（需要本机起好 MySQL/PG/Redis/Mongo/SQL Server/Oracle）
+./build/uvcat-verify file.uvb   # 单独验一个备份，无需服务
 ./scripts/run-ci-tests.sh       # CI 子集（只需 MySQL/PG/SQLite/Redis/Mongo）
 python3 tests/tools/check_routes_docs.py   # README 的 API 清单与源码路由一致
 ```

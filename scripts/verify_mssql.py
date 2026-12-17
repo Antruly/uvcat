@@ -2,12 +2,14 @@
 """SQL Server 后端验收（连接 / 元数据 / 查询 / 编辑 / 导出 / 建对象 / .bak 备份还原）
 
 依赖 uvcat-mssql 容器（mcr.microsoft.com/mssql/server:2022-latest）在
-127.0.0.1:1433 上运行，且 sa / Uvcat!2026 可登录。
+127.0.0.1:1433 上运行，且 sa / *** 可登录。
 """
+from verify_creds import cred as _vc
 import json, subprocess, sys, urllib.error, urllib.request
 
-API = "http://127.0.0.1:8730"
-SA = "Uvcat!2026"
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+SA = _vc("UVCAT_MSSQL_PASSWORD")
 CONTAINER = "uvcat-mssql"
 DB = "uvcat_sqlsrv"
 DB_RESTORED = "uvcat_sqlsrv_restored"
@@ -200,9 +202,13 @@ check("query_batch_cleanup", r["ok"] and r["affected_rows"] == 2,
       f"affected={r.get('affected_rows')}")
 
 r = q("SELECT 1 AS a; SELECT 2 AS b")
-# 契约只返回第一个结果集
-check("query_batch_select", r["ok"] and r["rows"] == [["1"]],
-      str(r.get("rows")))
+# 多语句：results 收齐每个结果集；rows 兼容字段仍等于第一个。
+check("query_batch_select",
+      r["ok"] and r.get("results") and len(r["results"]) == 2
+      and r["results"][0]["rows"] == [["1"]]
+      and r["results"][1]["rows"] == [["2"]]
+      and r["rows"] == [["1"]],
+      str(r.get("results")))
 
 # ---------- 元数据 ----------
 r = get(f"/api/meta/schemas?connection_id={CONN}")

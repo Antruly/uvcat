@@ -9,12 +9,13 @@
   
   验证：按主键匹配而不是按行位置；冲突时以源为准。
 """
-import json
-import os, sys, subprocess, itertools, urllib.request
+from verify_creds import cred as _vc
+import json, sys, subprocess, itertools, urllib.request
 
-API = "http://127.0.0.1:8730"
-MYP = os.environ.get("UVDB_MYSQL_ROOT_PASS", "DaVOb3GzWzVcoSGowiTpdXZXMS43UyW")
-PGP = 'jS99ax82k69OjzHK0N3xbN547GXhJYt'
+import os as _uvc_os
+API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+MYP = _vc('UVDB_MYSQL_ROOT_PASS')
+PGP = _vc('UVCAT_PG_PASSWORD')
 PASS, FAIL, CONNS = [], [], {}
 
 def post(path, payload):
@@ -33,13 +34,13 @@ def sh(cmd, inp=None):
 
 B = {
  "mysql": dict(
-   connect={"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":"devpass"},
+   connect={"kind":"mysql","host":"127.0.0.1","port":3306,"user":"dev","password":_vc("UVCAT_MYSQL_PASSWORD")},
    setup=lambda db: sh(['docker','exec','-i','devdb-mysql','mysql','-uroot',f'-p{MYP}'],
         f"DROP DATABASE IF EXISTS {db}; CREATE DATABASE {db} CHARACTER SET utf8mb4;GRANT ALL ON {db}.* TO 'dev'@'%';"),
    schema=lambda db: db, conn_db=lambda db: db),
  "mariadb": dict(
-   connect={"kind":"mariadb","host":"127.0.0.1","port":3307,"user":"dev","password":"devpass"},
-   setup=lambda db: sh(['docker','exec','-i','uvcat-mariadb','mariadb','-uroot','-pmariadbpass'],
+   connect={"kind":"mariadb","host":"127.0.0.1","port":3307,"user":"dev","password":_vc("UVCAT_MYSQL_PASSWORD")},
+   setup=lambda db: sh(['docker','exec','-i','uvcat-mariadb','mariadb','-uroot','-p' + _vc('UVCAT_MARIADB_PASSWORD')],
         f"DROP DATABASE IF EXISTS {db}; CREATE DATABASE {db} CHARACTER SET utf8mb4;GRANT ALL ON {db}.* TO 'dev'@'%';"),
    schema=lambda db: db, conn_db=lambda db: db),
  "postgres": dict(

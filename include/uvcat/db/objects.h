@@ -10,7 +10,7 @@
 
 namespace uvcat {
 
-enum class ObjectKind { Table, View, Sequence, Index, Procedure, Function };
+enum class ObjectKind { Table, View, Sequence, Index, Procedure, Function, Database };
 
 struct ObjectOpResult {
   ObjectOpResult() : ok(false) {}
@@ -52,6 +52,7 @@ inline const char* to_string(ObjectKind k) {
     case ObjectKind::Index:     return "INDEX";
     case ObjectKind::Procedure: return "PROCEDURE";
     case ObjectKind::Function:  return "FUNCTION";
+    case ObjectKind::Database:  return "DATABASE";
   }
   return "TABLE";
 }
