@@ -1329,8 +1329,36 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
 #results table.grid th .tname,#tbGrid table.grid th .tname{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #tbGrid table.grid th .ccmt{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:400 10px/1.35 var(--font-sans);color:var(--fg-dim);margin-top:2px;opacity:.92}
 #tbGrid table.grid.editable-grid thead th{vertical-align:top}
-#tbComments .ic{color:#8ea2ff}
-@media (max-width:820px){#tbGrid table.grid th .ccmt{font-size:9.5px}}
+#tbDisplay .ic{color:#8ea2ff}
+#tbDisplay .disp-chev{width:11px;height:11px;margin-left:2px;transition:transform .15s}
+#tbDisplay.open .disp-chev{transform:rotate(90deg)}
+.pk-tag{display:inline-block;font:700 9px var(--font-mono);line-height:14px;padding:0 4px;margin-left:4px;border-radius:4px;background:color-mix(in srgb,var(--warn) 20%,transparent);color:var(--warn);vertical-align:1px;letter-spacing:.3px}
+#tbGrid table.grid.editable-grid th .pk-tag{color:var(--warn)}
+#tbGrid table.grid.compact-grid th,#tbGrid table.grid.compact-grid td{padding-top:3px!important;padding-bottom:3px!important}
+#tbGrid table.grid.compact-grid th .ccmt{font-size:9.5px;margin-top:1px}
+#tbGrid table.grid.compact-grid th .tname{font-size:9.5px}
+.disp-menu{position:fixed;z-index:260;width:252px;background:var(--card);border:1px solid var(--border);border-radius:12px;
+  box-shadow:0 16px 44px rgba(0,0,0,.38);padding:6px;display:none;color:var(--fg)}
+.disp-menu.on{display:block}
+.disp-menu .dm-hd{display:flex;align-items:center;gap:6px;padding:7px 8px 8px;font-size:12px;font-weight:600;color:var(--fg-muted);border-bottom:1px solid var(--border-soft);margin-bottom:4px}
+.disp-menu .dm-hd .ic{width:14px;height:14px;color:var(--accent)}
+.disp-menu .dm-hd .dm-close{margin-left:auto;display:none;border:0;background:transparent;color:var(--fg-muted);width:30px;height:30px;border-radius:8px;align-items:center;justify-content:center}
+.disp-menu label.dm-item{display:flex;align-items:center;gap:9px;padding:8px 9px;border-radius:8px;cursor:pointer;font-size:13px;line-height:1.35;user-select:none}
+.disp-menu label.dm-item:hover,.disp-menu label.dm-item:active{background:var(--muted)}
+.disp-menu label.dm-item input{width:16px;height:16px;accent-color:#3f66f0;flex:none;margin:0}
+.disp-menu .dm-tx{flex:1;min-width:0}
+.disp-menu .dm-tx b{display:block;font-weight:500}
+.disp-menu .dm-tx span{display:block;font-size:10.5px;color:var(--fg-dim);margin-top:1px}
+.disp-menu .dm-foot{padding:6px 8px 4px;font-size:11px;color:var(--fg-dim);border-top:1px solid var(--border-soft);margin-top:4px;line-height:1.5}
+@media (max-width:820px){
+  #tbGrid table.grid th .ccmt{font-size:9.5px}
+  .disp-menu{left:8px!important;right:8px!important;top:auto!important;bottom:calc(64px + env(safe-area-inset-bottom))!important;width:auto!important;max-height:72vh;overflow:auto;border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.45)}
+  .disp-menu .dm-hd{padding:10px 10px 10px;font-size:13px}
+  .disp-menu .dm-hd .dm-close{display:inline-flex}
+  .disp-menu label.dm-item{padding:11px 10px;min-height:48px}
+  .disp-menu label.dm-item input{width:19px;height:19px}
+  .disp-menu .dm-tx b{font-size:13.5px}
+}
 #tbGrid table.grid th.rowno,#tbGrid table.grid td.rowno{overflow:visible}
 #results table.grid colgroup.fit-cg col{min-width:0}
 
@@ -11461,14 +11489,33 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var cnt = pane.querySelector("#tbCount");
     if(cnt){ var base = ((t._rows || ds.data).length) + s.np; cnt.textContent = "共 " + base + " 行" + (s.total ? "（含待提交）" : ""); }
   }
-  function colCommentsVisible(){
-    try{ return localStorage.getItem("uvcat.colComments") !== "0"; }catch(e){ return true; }
+  /* ---------- 列显示设置（统一「显示设置」下拉按钮） ---------- */
+  var DISPLAY_DEFAULTS = { comments:true, types:true, pk:true, sort:true, rowno:true, compact:false };
+  var DISPLAY_ITEMS = [
+    { key:"comments", label:"列注释", desc:"在列名下方显示字段注释", icon:"i-copy" },
+    { key:"types",    label:"列字段类型", desc:"显示 VARCHAR(64) 等字段类型", icon:"i-tb" },
+    { key:"pk",       label:"主键标记", desc:"高亮主键列并显示 PK 标签", icon:"i-key" },
+    { key:"sort",     label:"排序角标", desc:"列头右上角显示 ↕ 排序按钮", icon:"i-filt" },
+    { key:"rowno",    label:"行号列（#）", desc:"最左侧行号与点击全选列", icon:"i-plan" },
+    { key:"compact",  label:"紧凑行高", desc:"缩小表格行高，显示更多数据", icon:"i-chev" }
+  ];
+  function displayPrefs(){
+    var o = {};
+    for(var k in DISPLAY_DEFAULTS) o[k] = DISPLAY_DEFAULTS[k];
+    try{
+      var raw = localStorage.getItem("uvcat.displayPrefs");
+      if(raw){ var j = JSON.parse(raw); if(j && typeof j === "object"){ for(var k2 in DISPLAY_DEFAULTS){ if(k2 in j) o[k2] = !!j[k2]; } } }
+      else if(localStorage.getItem("uvcat.colComments") === "0"){ o.comments = false; }
+    }catch(e){}
+    return o;
   }
+  function saveDisplayPrefs(o){ try{ localStorage.setItem("uvcat.displayPrefs", JSON.stringify(o)); }catch(e){} }
+  function displayPref(key){ return !!displayPrefs()[key]; }
+  function colCommentsVisible(){ return displayPref("comments"); }
   function colComment(t, ds, c){
     if(c && c.comment) return String(c.comment);
-    // 视图列：按列名回退到基表注释（如 v_active_users -> users）
     if(ds && ds.kind === "view" && typeof TABLES !== "undefined"){
-      var bases = (ds.kind === "view") ? ["users", "orders", "products"] : [];
+      var bases = ["users", "orders", "products"];
       for(var bi = 0; bi < bases.length; bi++){
         var b = TABLES[bases[bi]];
         if(!b || !b.columns) continue;
@@ -11478,13 +11525,64 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     }
     return "";
   }
-  function syncCommentsBtn(t, pane){
-    var b = pane.querySelector("#tbComments"); if(!b) return;
-    var on = colCommentsVisible();
-    b.innerHTML = ico(on ? "i-eye" : "i-eye-off") + '<span>' + (on ? "隐藏注释" : "显示注释") + '</span>';
-    b.title = on ? "当前显示字段注释；点击隐藏列头注释" : "当前已隐藏字段注释；点击显示列头注释";
-    b.classList.toggle("on", on);
+  var _dispMenu = null, _dispPane = null, _dispTab = null, _dispBtn = null, _dispDocClick = null;
+  function closeDisplayMenu(){
+    if(_dispMenu){ _dispMenu.classList.remove("on"); _dispMenu.innerHTML = ""; }
+    if(_dispBtn) _dispBtn.classList.remove("open");
+    if(_dispDocClick){ document.removeEventListener("click", _dispDocClick); _dispDocClick = null; }
   }
+  function syncDisplayMenuChecks(){
+    if(!_dispMenu) return;
+    var p = displayPrefs();
+    _dispMenu.querySelectorAll("input[data-dkey]").forEach(function(inp){ inp.checked = !!p[inp.getAttribute("data-dkey")]; });
+  }
+  function applyDisplayToggle(key){
+    var p = displayPrefs(); p[key] = !p[key]; saveDisplayPrefs(p);
+    if(_dispTab && _dispPane && _dispPane.isConnected){
+      renderEnhanced(_dispTab, _dispPane, dsOf(_dispTab));
+      syncDisplayMenuChecks();
+      try{ if(typeof fitAll === "function") fitAll(); }catch(e){}
+      toast((p[key] ? "已开启：" : "已关闭：") + (DISPLAY_ITEMS.filter(function(x){ return x.key === key; })[0] || {label:key}).label, p[key] ? "i-eye" : "i-eye-off");
+    }
+  }
+  function openDisplayMenu(t, pane, btn){
+    if(_dispMenu && _dispMenu.classList.contains("on") && _dispBtn === btn){ closeDisplayMenu(); return; }
+    closeDisplayMenu();
+    _dispPane = pane; _dispTab = t; _dispBtn = btn;
+    var menu = document.createElement("div");
+    menu.className = "disp-menu"; menu.id = "dispMenu";
+    var p = displayPrefs();
+    menu.innerHTML =
+      '<div class="dm-hd">' + ico("i-eye") + '<span>显示设置</span><button class="dm-close" type="button" aria-label="关闭">' + ico("i-x") + '</button></div>' +
+      DISPLAY_ITEMS.map(function(it){
+        return '<label class="dm-item"><input type="checkbox" data-dkey="' + it.key + '"' + (p[it.key] ? ' checked' : '') + '>' +
+          '<span class="dm-tx"><b>' + esc(it.label) + '</b><span>' + esc(it.desc) + '</span></span></label>';
+      }).join("") +
+      '<div class="dm-foot">仅影响当前会话的表格列显示，设置会自动记住。</div>';
+    document.body.appendChild(menu);
+    _dispMenu = menu;
+    btn.classList.add("open");
+    // 定位：桌面端在按钮下方；移动端由 CSS 固定为底部面板
+    if(!isMobileView()){
+      var r = btn.getBoundingClientRect();
+      menu.style.top = Math.round(r.bottom + 6) + "px";
+      var mw = 252;
+      var left = Math.min(Math.max(8, r.right - mw), window.innerWidth - mw - 8);
+      menu.style.left = Math.round(left) + "px";
+    }
+    menu.classList.add("on");
+    menu.querySelector(".dm-close").addEventListener("click", function(e){ e.stopPropagation(); closeDisplayMenu(); });
+    menu.querySelectorAll("input[data-dkey]").forEach(function(inp){
+      inp.addEventListener("change", function(){ applyDisplayToggle(inp.getAttribute("data-dkey")); });
+    });
+    menu.addEventListener("click", function(e){ e.stopPropagation(); });
+    setTimeout(function(){
+      if(!_dispMenu || !_dispMenu.classList.contains("on")) return;
+      _dispDocClick = function(){ closeDisplayMenu(); };
+      document.addEventListener("click", _dispDocClick);
+    }, 0);
+  }
+  function isMobileView(){ return !!(window.matchMedia && window.matchMedia("(max-width: 820px)").matches); }
   function ensureToolbar(t, pane){
     var tb = pane.querySelector(".toolbar"); if(!tb) return;
     if(!tb.querySelector("#tbEditLock")){
@@ -11494,20 +11592,17 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       var roll = document.createElement("button"); roll.id = "tbRollback"; roll.className = "btn ghost"; roll.type = "button"; roll.style.display = "none";
       tb.insertBefore(commit, tb.querySelector("#tbRef"));
       tb.insertBefore(roll, tb.querySelector("#tbRef"));
-      if(!tb.querySelector("#tbComments")){
-        var cmb = document.createElement("button"); cmb.id = "tbComments"; cmb.className = "btn ghost"; cmb.type = "button";
-        cmb.addEventListener("click", function(){
-          var now = !colCommentsVisible();
-          try{ localStorage.setItem("uvcat.colComments", now ? "1" : "0"); }catch(e){}
-          renderEnhanced(t, pane, dsOf(t));
-          syncCommentsBtn(t, pane);
-          try{ if(typeof fitAll === "function") fitAll(); }catch(e){}
-          toast(now ? "已显示字段注释" : "已隐藏字段注释", now ? "i-eye" : "i-eye-off");
-        });
-        tb.insertBefore(cmb, tb.querySelector("#tbRef"));
-      }
     }
-    syncCommentsBtn(t, pane);
+    if(!tb.querySelector("#tbComments") && !tb.querySelector("#tbDisplay")){
+      var cmb = document.createElement("button"); cmb.id = "tbDisplay"; cmb.className = "btn ghost"; cmb.type = "button";
+      cmb.title = "显示设置：列注释 / 列字段类型 / 主键标记 / 排序角标 / 行号列 / 紧凑行高";
+      cmb.innerHTML = ico("i-eye") + '<span>显示设置</span>' + ico("i-chev") + '';
+      cmb.querySelector("svg:nth-of-type(2)").classList.add("disp-chev");
+      cmb.addEventListener("click", function(e){ e.preventDefault(); e.stopPropagation(); openDisplayMenu(t, pane, cmb); });
+      tb.insertBefore(cmb, tb.querySelector("#tbRef"));
+    }
+    // 兼容旧按钮：移除旧版隐藏注释按钮
+    var old = tb.querySelector("#tbComments"); if(old) old.remove();
     var lockBtn = tb.querySelector("#tbEditLock");
     if(lockBtn){ lockBtn.title = t._editUnlocked ? "点击锁定编辑（禁止修改 / 新增 / 删除）" : "点击解锁编辑（单元格双击修改、新增/删除行、粘贴）"; }
     var cb = tb.querySelector("#tbCommit");
@@ -11525,21 +11620,24 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var ai = autoIncIdx(ds);
     var locked = !t._editUnlocked;
     var st = gh.scrollTop, sl = gh.scrollLeft;
-    var h = '<table class="grid editable-grid" data-grid="tbl" data-enhanced="1"><thead><tr>' +
-      '<th style="width:1%" class="rowno">#</th>' +
+    var dp = displayPrefs();
+    var h = '<table class="grid editable-grid' + (dp.compact ? ' compact-grid' : '') + '" data-grid="tbl" data-enhanced="1"><thead><tr>' +
+      (dp.rowno ? '<th style="width:1%" class="rowno">#</th>' : '') +
       cols.map(function(c, j){
         var sdir = (t._sortJ === j) ? t._sortDir : "";
         var arrow = sdir === "ASC" ? "▲" : sdir === "DESC" ? "▼" : "↕";
         var cmt = colComment(t, ds, c);
-        var showCmt = colCommentsVisible();
-        return '<th data-j="' + j + '" class="' + (c.pk ? "pl " : "") + (colSelHas(t, j) ? "col-sel " : "") + (sdir ? "sorted" : "") + '" title="' + esc(cmt ? ("字段注释：" + cmt + "；") : "") + '双击全选此列；点击角标按此列全表排序">' +
-          esc(c.name) + '<span class="tname">' + esc(c.type) + '</span>' +
-          (showCmt && cmt ? '<span class="ccmt" title="' + esc(cmt) + '">' + esc(cmt) + '</span>' : '') +
-          '<span class="sort-badge' + (sdir ? " on" : "") + '" data-sort="' + j + '" title="点击全表排序（相当于改 SQL ORDER BY 重新查询）">' + arrow + '</span></th>';
+        var tip = (cmt ? ("字段注释：" + cmt + "；") : "") + "双击全选此列" + (dp.sort ? "；点击角标按此列全表排序" : "");
+        return '<th data-j="' + j + '" class="' + ((c.pk && dp.pk) ? "pl " : "") + (colSelHas(t, j) ? "col-sel " : "") + (sdir ? "sorted" : "") + '" title="' + esc(tip) + '">' +
+          esc(c.name) + ((c.pk && dp.pk) ? '<span class="pk-tag" title="主键 Primary Key">PK</span>' : '') +
+          (dp.types ? '<span class="tname">' + esc(c.type) + '</span>' : '') +
+          ((dp.comments && cmt) ? '<span class="ccmt" title="' + esc(cmt) + '">' + esc(cmt) + '</span>' : '') +
+          (dp.sort ? '<span class="sort-badge' + (sdir ? " on" : "") + '" data-sort="' + j + '" title="点击全表排序（相当于改 SQL ORDER BY 重新查询）">' + arrow + '</span>' : '') +
+          '</th>';
       }).join("") +
       '<th class="actcol" title="操作列"></th></tr></thead><tbody>';
     (t.pending || []).forEach(function(p, pi){
-      h += '<tr class="pending ' + (p.err ? "err" : "") + '" data-pi="' + pi + '"><td class="rowno">+</td>' +
+      h += '<tr class="pending ' + (p.err ? "err" : "") + '" data-pi="' + pi + '">' + (dp.rowno ? '<td class="rowno">+</td>' : '') +
         cols.map(function(c, j){
           var v = p.values[j] === undefined ? "" : p.values[j];
           var ph = (j === ai) ? "自增" : c.name;
@@ -11550,7 +11648,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     rows.forEach(function(r, i){
       var edited = em.has(r), deleted = dm.has(r), selected = sm.has(r);
       h += '<tr data-i="' + i + '" class="' + (selected ? "row-sel " : "") + (edited ? "row-edited " : "") + (deleted ? "row-del" : "") + '">' +
-        '<td class="rowno">' + (i + 1) + '</td>' +
+        (dp.rowno ? '<td class="rowno">' + (i + 1) + '</td>' : '') +
         cols.map(function(c, j){
           var v = r[j];
           var dirty = edited && String(em.get(r)[j]) !== String(v);
@@ -13213,7 +13311,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       if(i === 0 && th.classList.contains("rowno")) return isMob() ? 42 : 38;
       if(th.classList.contains("actcol")) return 52;
       var clone = th.cloneNode(true);
-      clone.querySelectorAll(".tname,.sort-badge,.ccmt").forEach(function(n){ n.remove(); });
+      clone.querySelectorAll(".tname,.sort-badge,.ccmt,.pk-tag").forEach(function(n){ n.remove(); });
       var name = (clone.textContent || "").trim();
       var units = textUnits(name) + 3;
       for(var r = 0; r < rows.length; r++){
