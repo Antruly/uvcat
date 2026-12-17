@@ -4362,8 +4362,15 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   if(!saved || !Array.isArray(saved.list) || !saved.list.length){
     saved = {active:"ws-main", list:[{id:"ws-main", name:"主工作台", group:"默认", connId:(CUUR_CONN ? CUUR_CONN.id : "c1"), tabs:null, activeTab:null}]};
   }
-  // 迁移旧结构 → connTabs（每个连接一个上下文：独立的下方标签集合）
+  // 迁移旧结构 → connTabs（每个连接一个上下文：独立的下方标签集合）；同时清理不可序列化的内部编辑状态
   saved.list.forEach(function(w){
+    (w.connTabs || []).forEach(function(ctx){
+      (ctx.tabs || []).forEach(function(tab){
+        if(!tab || typeof tab !== "object") return;
+        ["_edits","_delSet","_selSet","_cellMap","_cellAnchor","_colSels","_rows"].forEach(function(k){ delete tab[k]; });
+        if(tab.pending !== undefined && !Array.isArray(tab.pending)) delete tab.pending;
+      });
+    });
     if(!Array.isArray(w.connTabs)){
       w.connTabs = [{connId: w.connId || (CUUR_CONN ? CUUR_CONN.id : "c1"), tabs: w.tabs || null, activeTab: w.activeTab || null}];
       w.activeConn = w.connTabs[0].connId;
@@ -4467,7 +4474,31 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   function connOfId(id){ return TREE.connections.find(function(x){ return x.id === id; }); }
   function wsSave(){
     if(connBarHidden() && hiddenState.tabs) syncHidden();
-    try{ localStorage.setItem(KEY, JSON.stringify({active:ws.active, list:ws.list})); }catch(e){}
+    try{
+      var _cleanTab = function(tab){
+        if(!tab || typeof tab !== "object") return tab;
+        var c = {};
+        for(var k in tab){
+          if(!Object.prototype.hasOwnProperty.call(tab, k)) continue;
+          if(k === "_edits" || k === "_delSet" || k === "_selSet" || k === "_cellMap" || k === "_cellAnchor" || k === "_colSels" || k === "_rows") continue;
+          c[k] = tab[k];
+        }
+        if(c.pending !== undefined && !Array.isArray(c.pending)) delete c.pending;
+        return c;
+      };
+      var _out = { active: ws.active, list: ws.list.map(function(w){
+        var cw = {};
+        for(var k in w){ if(Object.prototype.hasOwnProperty.call(w, k) && k !== "connTabs") cw[k] = w[k]; }
+        cw.connTabs = (w.connTabs || []).map(function(ctx){
+          var cc = {};
+          for(var k2 in ctx){ if(Object.prototype.hasOwnProperty.call(ctx, k2) && k2 !== "tabs") cc[k2] = ctx[k2]; }
+          cc.tabs = (ctx.tabs || []).map(_cleanTab);
+          return cc;
+        });
+        return cw;
+      })};
+      localStorage.setItem(KEY, JSON.stringify(_out));
+    }catch(e){}
   }
   function freshQuery(conn){
     var id = "q" + Date.now() + Math.floor(Math.random()*1000);
@@ -7638,6 +7669,10 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           resolve(P);
         }
         var mock = mockMe();
+        if(location.pathname.indexOf("prototype.html") >= 0){
+          finish(mock, "mock（原型演示身份，无需 /api/auth/me）");
+          return;
+        }
         try{
           if(typeof fetch === "function" && window.AbortController) ctl = new AbortController();
           fetch("/api/auth/me", { headers:{ "Accept":"application/json" }, signal: ctl ? ctl.signal : undefined, credentials:"same-origin" })
@@ -11075,13 +11110,23 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 <script>
 /* ===== 表 / 集合数据网格：解锁编辑、单元格编辑、行右键复制/删除/INSERT/UPDATE、粘贴新增、提交/回滚（前端处理） ===== */
 (function(){
+  function sanitizeTab(t){
+    if(!t || typeof t !== "object") return;
+    if(!(t._edits instanceof Map)) t._edits = new Map();
+    if(!(t._delSet instanceof Set)) t._delSet = new Set();
+    if(!(t._selSet instanceof Set)) t._selSet = new Set();
+    if(t._cellMap !== undefined && !(t._cellMap instanceof Map)) t._cellMap = new Map();
+    if(t._colSels !== undefined && !(t._colSels instanceof Set)) t._colSels = new Set();
+    if(t.pending !== undefined && !Array.isArray(t.pending)) t.pending = [];
+    if(t._rows !== undefined && !Array.isArray(t._rows)) delete t._rows;
+  }
   function colSelHas(t, j){ return !!(t._colSels && t._colSels.has ? t._colSels.has(j) : t._colSel === j); }
-  function cellHas(t, r, j){ var m = t._cellMap; if(!m) return false; var st = m.get(r); return !!(st && st.has(j)); }
-  function cellCount(t){ var n = 0; if(t._cellMap) t._cellMap.forEach(function(st){ n += st.size; }); return n; }
+  function cellHas(t, r, j){ var m = t._cellMap; if(!(m instanceof Map)){ t._cellMap = new Map(); return false; } var st = m.get(r); return !!(st && st.has(j)); }
+  function cellCount(t){ if(!(t._cellMap instanceof Map)){ t._cellMap = new Map(); return 0; } var n = 0; t._cellMap.forEach(function(st){ n += st.size; }); return n; }
   function clearCells(t){ t._cellMap = new Map(); t._cellAnchor = null; }
-  function editsMap(t){ return t._edits || (t._edits = new Map()); }
-  function delSet(t){ return t._delSet || (t._delSet = new Set()); }
-  function selSet(t){ return t._selSet || (t._selSet = new Set()); }
+  function editsMap(t){ sanitizeTab(t); return t._edits; }
+  function delSet(t){ sanitizeTab(t); return t._delSet; }
+  function selSet(t){ sanitizeTab(t); return t._selSet; }
   function activeTab(){
     try{ return state.tabs.find(function(x){ return x.id === state.activeTab; }); }catch(e){ return null; }
   }
@@ -11166,6 +11211,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   }
 
   function renderEnhanced(t, pane, ds){
+    sanitizeTab(t);
     var gh = pane.querySelector("#tbGrid"); if(!gh) return;
     var rows = (t._rows || ds.data).slice();
     var cols = ds.columns;
@@ -12043,7 +12089,8 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       toast("已锁定编辑：禁止修改、新增行和删除行");
     }
     clearCells(t);
-    renderEnhanced(t, pane, dsOf(t));
+    try{ renderEnhanced(t, pane, dsOf(t)); }catch(_e2){}
+    try{ updateToolbar(t, pane, dsOf(t)); }catch(_e3){}
   }, true);
 
   var scheduled = null;
@@ -12052,10 +12099,12 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var t = activeTab(); if(!isTableTab(t)) return;
     var pane = document.querySelector("#panes .pane.active"); if(!pane || !pane.querySelector("#tbAdd")) return;
     var ds = dsOf(t);
+    sanitizeTab(t);
     ensureToolbar(t, pane);
+    try{ updateToolbar(t, pane, ds); }catch(_e){}
     var gh = pane.querySelector("#tbGrid"); if(!gh) return;
-    if(gh.querySelector("table.grid[data-enhanced='1']")){ updateToolbar(t, pane, ds); return; }
-    renderEnhanced(t, pane, ds);
+    if(gh.querySelector("table.grid.editable-grid[data-enhanced='1']")){ try{ updateToolbar(t, pane, ds); }catch(_e2){} return; }
+    try{ renderEnhanced(t, pane, ds); }catch(err){ try{ updateToolbar(t, pane, ds); }catch(_e3){} }
   }
   try{
     var obs = new MutationObserver(schedule);
