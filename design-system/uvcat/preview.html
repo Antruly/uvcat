@@ -764,6 +764,10 @@ table.mini tr:hover td{background:var(--row-hover)}
 .dock-menu button.perm-denied{opacity:.42!important;filter:grayscale(.8)}
 
 /* 顶栏自适应：窄窗口收缩搜索框、面板开关只留图标，避免溢出 */
+@media (max-width:1500px){
+  .topbar .search{max-width:220px;flex:1 1 140px;min-width:100px}
+  .conn-sub{max-width:120px}
+}
 @media (max-width:1360px){
   #btnConnBar,#btnObjects,#btnModules,#btnHistory,#btnDetails{width:32px;padding:0;justify-content:center;gap:0;font-size:0}
   #btnConnBar .ic,#btnObjects .ic,#btnModules .ic,#btnHistory .ic,#btnDetails .ic{width:15px;height:15px}
@@ -1146,6 +1150,175 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
 .tb-exec-loading b{color:var(--fg);font-size:13px;display:flex;align-items:center;gap:6px}
 .tb-exec-loading .spin{width:14px;height:14px;border-width:2px}
 .dimmed-busy{pointer-events:none;opacity:.5}
+
+/* ================= Mobile / responsive (<= 820px) ================= */
+.mob-panel-close{display:none}
+.mob-backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:220;-webkit-tap-highlight-color:transparent}
+.mob-backdrop.on{display:block}
+.mob-nav{display:none;position:fixed;left:0;right:0;bottom:0;z-index:260;background:var(--card);border-top:1px solid var(--border);
+  padding:0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  height:calc(58px + env(safe-area-inset-bottom));box-shadow:0 -6px 24px rgba(0,0,0,.18)}
+.mob-nav button{flex:1;min-width:0;height:58px;min-height:44px;border:0;background:transparent;color:var(--fg-muted);
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font-size:11px;position:relative;padding:0;
+  -webkit-tap-highlight-color:transparent;touch-action:manipulation}
+.mob-nav button .ic{width:20px;height:20px;stroke-width:1.7}
+.mob-nav button.on{color:var(--accent);background:var(--accent-soft)}
+.mob-nav .mb-badge{position:absolute;top:5px;left:calc(50% + 6px);min-width:16px;height:16px;border-radius:99px;background:var(--accent);color:#fff;
+  font:600 10px/16px var(--font-mono);padding:0 4px;text-align:center}
+.mob-sheet{display:none;position:fixed;left:0;right:0;top:0;bottom:calc(58px + env(safe-area-inset-bottom));z-index:235;background:var(--bg);
+  flex-direction:column;overflow:hidden}
+.mob-sheet.on{display:flex}
+.mob-sheet-h{height:52px;flex:none;display:flex;align-items:center;gap:8px;padding:0 12px;border-bottom:1px solid var(--border);background:var(--card);font-weight:600;font-size:15px}
+.mob-sheet-h .mob-close{margin-left:auto;width:40px;height:40px;border:0;background:transparent;color:var(--fg-muted);display:grid;place-items:center;border-radius:9px;font-size:20px;line-height:1}
+.mob-sheet-b{flex:1;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch;padding:12px 12px calc(18px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:10px}
+.mob-sec-title{font:600 11px var(--font-mono);letter-spacing:.06em;color:var(--fg-dim);text-transform:uppercase;margin:6px 2px 0}
+.mob-menu-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.mob-menu-grid button{min-height:54px;border:1px solid var(--border);border-radius:12px;background:var(--card);color:var(--fg);font-size:13px;
+  display:flex;align-items:center;gap:8px;padding:0 12px;text-align:left;touch-action:manipulation}
+.mob-menu-grid button .ic{width:18px;height:18px;color:var(--accent);flex:none}
+.mob-theme-chips,.mob-cat-chips{display:flex;flex-wrap:wrap;gap:8px}
+.mob-theme-chips button,.mob-cat-chips button{min-height:38px;padding:0 12px;border:1px solid var(--border);border-radius:99px;background:var(--card);color:var(--fg-muted);font-size:12.5px;touch-action:manipulation}
+.mob-theme-chips button.on,.mob-cat-chips button.on{border-color:var(--accent);color:var(--accent);background:var(--accent-soft);font-weight:600}
+.mob-ws-list{display:flex;flex-direction:column;gap:8px}
+.mob-ws-item{display:flex;align-items:center;gap:10px;min-height:48px;padding:0 12px;border:1px solid var(--border);border-radius:11px;background:var(--card);color:var(--fg);font-size:13px;text-align:left}
+.mob-ws-item.on{border-color:var(--accent);background:var(--accent-soft)}
+.mob-ws-item .ws-pid{margin-left:auto;font:11px var(--font-mono);color:var(--fg-dim)}
+.mob-tabs-list{display:flex;flex-direction:column;gap:8px}
+.mob-tab-item{display:flex;align-items:center;gap:10px;min-height:52px;padding:0 8px 0 12px;border:1px solid var(--border);border-radius:12px;background:var(--card);color:var(--fg);font-size:13.5px}
+.mob-tab-item.on{border-color:var(--accent);background:var(--accent-soft)}
+.mob-tab-item .ic{width:17px;height:17px;color:var(--accent);flex:none}
+.mob-tab-item .tt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;background:none;border:0;color:inherit;font:inherit;padding:8px 0}
+.mob-tab-item .ttype{font:11px var(--font-mono);color:var(--fg-dim)}
+.mob-tab-item .tclose{width:40px;height:40px;border:0;background:transparent;color:var(--fg-dim);display:grid;place-items:center;border-radius:9px;flex:none}
+.mob-primary-btn{min-height:46px;border-radius:12px;border:0;background:#3f66f0;color:#fff;font-weight:600;font-size:13.5px;display:flex;align-items:center;justify-content:center;gap:6px;width:100%}
+.mob-ghost-btn{min-height:42px;border-radius:11px;border:1px solid var(--border);background:var(--card);color:var(--fg);font-size:13px;display:flex;align-items:center;justify-content:center;gap:6px;padding:0 12px}
+.mob-sn-item{border:1px solid var(--border);border-radius:12px;background:var(--card);padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.mob-sn-hd{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mob-sn-hd b{font-size:13.5px}
+.mob-sn-badge{font:600 10.5px var(--font-mono);padding:2px 8px;border-radius:99px;background:var(--accent-soft);color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 30%,transparent)}
+.mob-sn-pre{margin:0;padding:8px 10px;border-radius:8px;background:var(--bg);color:var(--fg);font:12px/1.5 var(--font-mono);white-space:pre-wrap;word-break:break-word;max-height:110px;overflow:auto}
+.mob-sn-acts{display:flex;gap:6px;flex-wrap:wrap}
+.mob-sn-acts button{min-height:36px;padding:0 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--fg);font-size:12.5px;display:inline-flex;align-items:center;gap:5px;touch-action:manipulation}
+.mob-sn-acts button.run{background:#3f66f0;border-color:transparent;color:#fff;font-weight:600}
+.mob-sn-acts button.del{color:var(--danger);margin-left:auto}
+.mob-snfilters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.mob-snfilters .inp{flex:1;min-width:160px}
+
+@media (max-width: 820px){
+  html,body{height:100%;overflow:hidden;-webkit-text-size-adjust:100%}
+  body{overflow:hidden}
+  .topbar{height:auto;min-height:52px;padding:calc(5px + env(safe-area-inset-top)) 8px 5px;gap:6px;flex-wrap:nowrap;position:relative;z-index:60}
+  .topbar .search,.topbar #wsPill,.topbar .srv-host-pill,.topbar #btnConnBar,.topbar #btnObjects,.topbar #btnModules,.topbar #btnHistory,.topbar #btnDetails,.topbar #btnTheme,.topbar #btnUserMgr{display:none!important}
+  .brand{gap:5px;padding-right:0;flex:none}
+  .brand-svg{height:21px}
+  .brand-name{font-size:14px}
+  .brand-ver{display:none}
+  .conn-pill{flex:1;min-width:0;height:38px;padding:0 9px;gap:6px}
+  .conn-sub{display:none!important}
+  .conn-name{overflow:hidden;text-overflow:ellipsis;font-size:12px}
+  #btnNewQuery{height:38px;min-height:38px;padding:0 10px;font-size:12px;flex:none}
+  .avatar{width:34px;height:34px;font-size:12px;flex:none}
+  .statusbar{display:none!important}
+  .shell{flex:1;min-height:0;display:flex;padding-bottom:calc(58px + env(safe-area-inset-bottom));overflow:hidden}
+  .center{flex:1;min-height:0;display:flex;flex-direction:column;width:100%;min-width:0}
+  .main{flex:1;min-height:0;display:flex;flex-direction:column;width:100%;min-width:0}
+  .dock{display:none!important}
+  .dock.mob-open{display:flex!important;position:fixed;left:0;right:0;top:env(safe-area-inset-top);bottom:calc(58px + env(safe-area-inset-bottom));z-index:230;background:var(--bg);
+    flex-direction:column;width:auto!important;min-width:0!important;max-width:none!important;height:auto!important;border:0!important;padding:0!important;box-shadow:none!important;overflow:hidden;margin:0!important}
+  .dock.mob-open > .panel{display:none!important}
+  .dock.mob-open > .panel.mob-active{display:flex!important;flex-direction:column;flex:1;min-height:0;width:100%!important;min-width:0!important;height:100%!important;border:0!important;border-radius:0!important;margin:0!important;background:var(--bg)}
+  .dock.mob-open .panel-head{height:52px;flex:none;display:flex;align-items:center;gap:8px;padding:0 10px 0 12px;border-bottom:1px solid var(--border);background:var(--card)}
+  .dock.mob-open .panel-head .grip,.dock.mob-open .panel-head .dock-menu-btn{display:none!important}
+  .dock.mob-open .panel-body{flex:1;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch;padding:0}
+  .mob-panel-close{display:grid!important;width:40px;height:40px;place-items:center;border:0;background:transparent;color:var(--fg-muted);border-radius:9px;font-size:20px;margin-left:auto;flex:none}
+  .dock.mob-open .filter{height:42px;margin:10px 12px 6px;padding:0 10px}
+  .dock.mob-open .filter input{font-size:15px}
+  .dock.mob-open .tree{font-size:14px;padding:4px 6px 24px}
+  .dock.mob-open .tree-row{height:44px;padding:0 8px 0 4px;gap:6px;border-radius:9px}
+  .dock.mob-open .tree-row .chev{width:30px;height:30px}
+  .dock.mob-open .tree-row .chev .ic{width:16px;height:16px}
+  .dock.mob-open .tree-row .ic{width:17px;height:17px}
+  .dock.mob-open .tree-row .row-act{display:inline-flex!important;width:34px;height:34px}
+  .dock.mob-open .tree-row .row-act .ic{width:15px;height:15px}
+  .dock.mob-open .tree-group-label{height:30px;font-size:12px}
+  .dock.mob-open .side-mods{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:10px;padding:12px;overflow-y:auto;flex:1;min-height:0;height:auto!important;
+    flex-direction:unset!important;width:100%!important;box-sizing:border-box}
+  .dock.mob-open .side-mods .mod-btn{width:auto!important;min-width:0!important;height:76px!important;min-height:76px!important;flex-direction:column!important;
+    justify-content:center!important;align-items:center!important;gap:8px!important;font-size:13px!important;line-height:1.25!important;white-space:normal!important;
+    text-align:center;padding:8px 6px!important;border:1px solid var(--border);border-radius:13px;background:var(--card);display:flex!important}
+  .dock.mob-open .side-mods .mod-btn .ic{width:21px;height:21px;padding:6px;border-radius:11px}
+  .dock.mob-open .side-mods .mod-btn.active{border-color:var(--accent);background:var(--accent-soft)}
+  .dock.mob-open .side-mods .mod-row{display:contents}
+  .dock.mob-open .hist-list{padding:8px 10px}
+  .dock.mob-open .hist-item{padding:10px;font-size:12.5px}
+  .dock.mob-open .hist-item .sql{font-size:12.5px}
+  .dock.mob-open .det-wrap{padding:12px;font-size:13px}
+  .conn-tabs{height:40px;padding:4px 8px;gap:6px;overflow-x:auto;flex-wrap:nowrap;flex:none;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .conn-tabs::-webkit-scrollbar{display:none}
+  .conn-tabs .ctab{height:32px;flex:none;min-width:auto!important;max-width:none!important;padding:0 10px;font-size:12px}
+  .conn-tabs .ctab .ct-x{width:24px;height:24px}
+  .tabs{height:44px;padding:0 4px;gap:2px;overflow-x:auto;flex-wrap:nowrap;flex:none;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .tabs::-webkit-scrollbar{display:none}
+  .tab{height:44px;padding:0 12px;font-size:13px;flex:none;border-radius:0;gap:8px}
+  .tab .x{width:28px;height:28px;font-size:15px}
+  .tab-new{width:42px;height:42px;flex:none;font-size:20px}
+  .editor-wrap{height:clamp(140px,26vh,200px);min-height:140px}
+  .toasts{left:8px;right:8px;bottom:calc(66px + env(safe-area-inset-bottom));align-items:stretch}
+  .toast{max-width:none;font-size:12.5px;padding:10px 12px}
+  .editor-bar{height:auto;min-height:42px;flex-wrap:wrap;padding:5px 8px;gap:6px}
+  .editor-bar .btn{height:34px;min-height:34px;padding:0 10px;font-size:12px}
+  .editor-bar .kbd{display:none}
+  .editor-main{flex:1;min-height:0}
+  .code-ta,.code-hl{font-size:13px!important;line-height:1.55;padding:9px 10px}
+  .qfind{padding:6px 8px}
+  .qfind .inp{height:38px;font-size:16px}
+  .qfind .icon-btn{width:38px;height:38px}
+  .qfind-opt{font-size:12px}
+  .res-bar{height:auto;min-height:38px;flex-wrap:wrap;padding:6px 10px;gap:6px}
+  .pane .toolbar{min-height:44px;padding:6px 8px;gap:6px;row-gap:6px}
+  .pane .toolbar .btn{height:36px;min-height:36px;padding:0 10px;font-size:12.5px}
+  .toolbar .pager{width:100%;margin-left:0;justify-content:flex-end;font-size:11.5px}
+  .formula-bar{padding:7px 10px;font-size:11.5px;display:flex;flex-wrap:wrap;gap:4px 8px;height:auto;min-height:32px}
+  .grid-scroll{overflow:auto;-webkit-overflow-scrolling:touch}
+  table.grid{font-size:12.5px;min-width:max-content;width:100%}
+  table.grid th,table.grid td{padding:8px 10px;white-space:nowrap}
+  .results .grid-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+  table.grid.editable-grid td.rowno{min-width:34px}
+  .fp-head{height:auto;min-height:44px;padding:8px 10px;row-gap:6px}
+  .fp-body{padding:8px 10px}
+  .cond{flex-wrap:wrap;height:auto!important;min-height:40px;padding:6px 8px!important;gap:6px}
+  .cond select,.cond input{height:34px!important;min-height:34px;font-size:14px!important}
+  .cond .c-val{min-width:110px;flex:1}
+  .fp-sql{padding:8px 10px;height:auto;flex-wrap:wrap;gap:6px}
+  .fp-limit input{width:76px;height:34px}
+  .fp-add{flex-wrap:wrap;gap:6px}
+  .sm-bar{height:auto;min-height:44px;flex-wrap:wrap;padding:6px 10px;gap:6px}
+  .sm-editor-wrap{height:clamp(150px,30vh,220px)}
+  .sm-foot{padding:6px 10px;font-size:11px;flex-wrap:wrap}
+  .card{border-radius:0;border-left:0;border-right:0;margin:0 0 8px}
+  .card-h{height:auto;min-height:44px;padding:8px 12px;flex-wrap:wrap;gap:6px}
+  .card-b{padding:10px 12px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+  .card-b > table{display:block;overflow-x:auto;white-space:nowrap}
+  .inp{height:36px;font-size:15px}
+  input:not([type=checkbox]):not([type=radio]),select,textarea{font-size:16px}
+  .code-ta,.code-hl,.sm-input,.sm-hl{font-size:13px!important}
+  .preview-actions{flex-wrap:wrap;gap:6px}
+  .modal{width:calc(100vw - 24px)!important;max-width:none!important}
+  .modal-f{flex-wrap:wrap;gap:6px}
+  .dock-menu{max-width:calc(100vw - 16px)}
+  .mob-nav{display:flex}
+  body:has(#loginPage:not(.hidden)) .mob-nav, body:has(#loginPage:not(.hidden)) .mob-sheet, body:has(#loginPage:not(.hidden)) .mob-backdrop{display:none!important}
+  #panelStage{display:none!important}
+  .dock-resize,.resizer,.rz-handle{display:none!important}
+}
+@media (min-width: 821px){
+  .mob-backdrop.on{display:block}
+  .mob-sheet.on{display:flex;position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(760px,92vw);height:min(80vh,720px);bottom:auto;z-index:300;
+    border:1px solid var(--border);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}
+  .mob-nav{display:none!important}
+  .mob-panel-close{display:none!important}
+}
+
 </style>
 </head>
 <body>
@@ -1650,6 +1823,14 @@ function renderTree(filter=""){
       if(dbName && conn && n.type!=="db") window.__treeCurDb = { connId: conn.id, name: dbName };
       if(n.type==="db" && conn) window.__treeCurDb = { connId: conn.id, name: n.name };
       if((n.type==="table"||n.type==="view") && !(conn && conn.db === "redis")){
+        if(window.matchMedia && window.matchMedia("(max-width: 820px)").matches){
+          window.__treeSel = _key;
+          document.querySelectorAll("#tree .tree-row.sel").forEach(r=>r.classList.remove("sel"));
+          row.classList.add("sel");
+          if(typeof window.__mobCloseSheets === "function") window.__mobCloseSheets();
+          openTableTab(n.name, {connId: conn && conn.id, engine: conn && conn.db, dbName: dbName || ""});
+          return;
+        }
         const _nowT = Date.now();
         if(window.__treeSel === _key){
           if(window.__treeLastKey === _key && _nowT - (window.__treeLastT||0) < 350){
@@ -1916,6 +2097,7 @@ function renderQueryPane(t){
         <button class="btn ghost" id="btnFormat">格式化</button>
         <button class="btn ghost" id="btnFind" title="查找与替换（Ctrl+F / Ctrl+H）">${ico("i-search")}查找替换</button>
         <span class="spacer"></span>
+        <button class="btn ghost" id="btnSnippets">${ico("i-copy")}片段库</button>
         <button class="btn ghost" id="btnSaveSnip">${ico("i-copy")}保存为片段</button>
       </div>
       <div class="qfind" id="qfind" hidden>
@@ -12206,6 +12388,510 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       toast("已重命名" + noun + "：" + oldName + " → " + nv + "（模拟）");
     };
     setTimeout(function(){ try{ inp.focus(); inp.select(); }catch(e){} }, 30);
+  };
+})();
+</script>
+
+
+<!-- ================= Mobile layout / bottom nav / sheets / snippets ================= -->
+<script>
+(function(){
+  var MOB_MQ = "(max-width: 820px)";
+  function isMob(){ return !!(window.matchMedia && window.matchMedia(MOB_MQ).matches); }
+  function svgIcon(id){ return '<svg class="ic" aria-hidden="true"><use href="#' + id + '"/></svg>'; }
+  function esc2(v){ return (typeof esc === "function") ? esc(String(v == null ? "" : v)) : String(v == null ? "" : v).replace(/[&<>"']/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]; }); }
+  function safeToast(msg, icon){ try{ if(typeof toast === "function") toast(msg, icon); }catch(e){} }
+
+  /* ================= 保存的代码片段（localStorage uvcat.snippets） ================= */
+  var SNIP_KEY = "uvcat.snippets";
+  var DEFAULT_SNIPS = [
+    { id:"s1", name:"分页查询", cat:"通用", sql:"SELECT * FROM users\nLIMIT 100 OFFSET 0;" },
+    { id:"s2", name:"查看表状态", cat:"MySQL", sql:"SHOW TABLE STATUS FROM devdb LIKE 'users';" },
+    { id:"s3", name:"慢查询统计", cat:"MySQL", sql:"SELECT digest_text, count_star, avg_timer_wait/1e9 avg_ms\nFROM performance_schema.events_statements_summary_by_digest\nORDER BY sum_timer_wait DESC LIMIT 20;" },
+    { id:"s4", name:"表大小排序", cat:"PostgreSQL", sql:"SELECT relname, pg_size_pretty(pg_total_relation_size(relid)) total\nFROM pg_catalog.pg_statio_user_tables\nORDER BY pg_total_relation_size(relid) DESC LIMIT 20;" },
+    { id:"s5", name:"锁等待", cat:"PostgreSQL", sql:"SELECT pid, pg_blocking_pids(pid) blockers, query\nFROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0;" },
+    { id:"s6", name:"扫描键", cat:"Redis", sql:"SCAN 0 MATCH * COUNT 100" },
+    { id:"s7", name:"聚合示例", cat:"MongoDB", sql:"db.users.aggregate([\n  { $match: { status: 'active' } },\n  { $group: { _id: '$status', n: { $sum: 1 } } }\n])" },
+    { id:"s8", name:"查看索引", cat:"SQL Server", sql:"SELECT name, type_desc FROM sys.indexes\nWHERE object_id = OBJECT_ID('users');" },
+    { id:"s9", name:"表段大小", cat:"Oracle", sql:"SELECT segment_name, bytes/1024/1024 mb FROM user_segments\nWHERE segment_name = 'USERS';" }
+  ];
+  function loadSnips(){
+    var list = null;
+    try{ list = JSON.parse(localStorage.getItem(SNIP_KEY) || "null"); }catch(e){}
+    if(!Array.isArray(list) || !list.length){
+      list = DEFAULT_SNIPS.map(function(x){ return Object.assign({}, x); });
+      saveSnips(list);
+    }
+    return list.filter(function(x){ return x && x.name && x.sql !== undefined; }).map(function(x){
+      return { id: String(x.id || ("s" + Math.random().toString(36).slice(2,8))), name: String(x.name), cat: String(x.cat || "通用"), sql: String(x.sql) };
+    });
+  }
+  function saveSnips(list){
+    try{ localStorage.setItem(SNIP_KEY, JSON.stringify(list)); }catch(e){}
+  }
+  function copySnipText(txt){
+    var done = function(){ safeToast("已复制片段 SQL"); };
+    try{
+      if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done, function(){ fallbackCopy(txt, done); });
+      else fallbackCopy(txt, done);
+    }catch(e){ fallbackCopy(txt, done); }
+  }
+  function fallbackCopy(txt, done){
+    var ta = document.createElement("textarea"); ta.value = txt; ta.style.position = "fixed"; ta.style.left = "-9999px";
+    document.body.appendChild(ta); ta.select();
+    try{ document.execCommand("copy"); done(); }catch(e){ safeToast("复制失败", "i-x"); }
+    ta.remove();
+  }
+  function activeQueryTab(){ try{ return state.tabs.find(function(x){ return x.id === state.activeTab; }) || null; }catch(e){ return null; } }
+  function currentQuerySQL(){
+    var pane = document.querySelector("#panes .pane.active");
+    var ta = pane && pane.querySelector("#sqlInput");
+    if(ta && ta.value.trim()) return ta.value;
+    var t = activeQueryTab();
+    return (t && t.type === "query" && t.sql) ? t.sql : "";
+  }
+  function runSnippet(sn){
+    if(!sn) return;
+    try{
+      if(window.UVPerm && typeof UVPerm.can === "function" && !UVPerm.can("query.execute")){
+        safeToast((UVPerm.why ? UVPerm.why("query.execute") : "无权限：需要 执行 SQL（query.execute）"), "i-x"); return;
+      }
+    }catch(e){}
+    closeMobileSheets();
+    var cur = activeQueryTab();
+    var reuse = cur && cur.type === "query" && !String(cur.sql || "").trim();
+    if(reuse){
+      var pane = document.querySelector("#panes .pane.active");
+      var ta = pane && pane.querySelector("#sqlInput");
+      if(ta){ ta.value = sn.sql; ta.dispatchEvent(new Event("input", { bubbles:true })); }
+    } else {
+      newQueryTab(sn.sql);
+    }
+    setTimeout(function(){
+      var pane = document.querySelector("#panes .pane.active");
+      var runBtn = pane && pane.querySelector("#btnRun");
+      if(runBtn) runBtn.click();
+      scrollActiveTabMobile();
+    }, 160);
+    safeToast("执行片段：" + sn.name);
+  }
+  function fillSnippet(sn){
+    if(!sn) return;
+    closeMobileSheets();
+    var cur = activeQueryTab();
+    if(!cur || cur.type !== "query"){
+      newQueryTab(sn.sql);
+      safeToast("已在新查询中打开片段：" + sn.name);
+    } else {
+      var pane = document.querySelector("#panes .pane.active");
+      var ta = pane && pane.querySelector("#sqlInput");
+      if(ta){
+        ta.value = sn.sql;
+        ta.dispatchEvent(new Event("input", { bubbles:true }));
+        ta.focus();
+      }
+      safeToast("已填入片段：" + sn.name + "（可编辑后 Ctrl+Enter 执行）");
+    }
+    setTimeout(scrollActiveTabMobile, 80);
+  }
+  function deleteSnippet(sn){
+    if(!sn) return;
+    var back = document.createElement("div");
+    back.className = "modal-backdrop"; back.id = "snDelModal"; back.style.zIndex = 420;
+    back.innerHTML = '<div class="modal" style="width:420px" role="dialog" aria-modal="true"><div class="modal-h"><span>删除代码片段？</span><span class="spacer"></span><button class="icon-btn" id="snDelX">' + svgIcon("i-x") + '</button></div>' +
+      '<div class="modal-b"><div class="cf-target">' + esc2(sn.name) + '</div><div class="cf-msg" style="margin-top:8px">将从本浏览器保存的代码片段中移除（localStorage）。</div></div>' +
+      '<div class="modal-f"><button class="btn ghost" id="snDelCancel">取消</button><span class="spacer"></span><button class="btn" id="snDelOk" style="background:var(--danger);color:#fff;border-color:transparent">' + svgIcon("i-tr") + '确认删除</button></div></div>';
+    document.body.appendChild(back);
+    function close(){ back.remove(); }
+    back.querySelector("#snDelX").onclick = close;
+    back.querySelector("#snDelCancel").onclick = close;
+    back.addEventListener("click", function(e){ if(e.target === back) close(); });
+    back.querySelector("#snDelOk").onclick = function(){
+      var list = loadSnips().filter(function(x){ return x.id !== sn.id; });
+      saveSnips(list);
+      close();
+      safeToast("已删除片段：" + sn.name);
+      refreshSnippetViews();
+    };
+  }
+  function refreshSnippetViews(){
+    if(mobSheet.classList.contains("on") && mobSheetMode === "snippets") openSnippetsSheet();
+    var cur = activeQueryTab();
+    if(cur && cur.type === "snippets"){ try{ renderPanes(); }catch(e){} }
+  }
+  function openSnippetEditor(prefillSQL, sn){
+    var back = document.createElement("div");
+    back.className = "modal-backdrop"; back.id = "snEditModal"; back.style.zIndex = 420;
+    var cats = ["通用","MySQL","MariaDB","PostgreSQL","SQLite","SQL Server","Oracle","Redis","MongoDB"];
+    var sql = sn ? sn.sql : (prefillSQL && prefillSQL.trim() ? prefillSQL : "-- 在此输入 SQL\nSELECT * FROM users LIMIT 100;");
+    var nm = sn ? sn.name : ("片段 " + (loadSnips().length + 1));
+    back.innerHTML = '<div class="modal" style="width:520px" role="dialog" aria-modal="true" aria-label="保存代码片段"><div class="modal-h"><span>' + svgIcon("i-copy") + (sn ? '编辑代码片段' : '保存为代码片段') + '</span><span class="spacer"></span><button class="icon-btn" id="snEdX">' + svgIcon("i-x") + '</button></div>' +
+      '<div class="modal-b">' +
+      '<label class="field">片段名称<input class="inp" id="snEdName" value="' + esc2(nm) + '" placeholder="例如：活跃用户查询"></label>' +
+      '<label class="field">分类 / 数据库<select class="inp" id="snEdCat">' + cats.map(function(c){ return '<option' + ((sn && sn.cat === c) || (!sn && c === "通用") ? ' selected' : '') + '>' + c + '</option>'; }).join('') + '</select></label>' +
+      '<label class="field">SQL 内容<textarea class="inp mono" id="snEdSql" rows="8" style="height:auto;padding:8px;white-space:pre;font:12.5px/1.55 var(--font-mono)" spellcheck="false">' + esc2(sql) + '</textarea></label>' +
+      '<div class="cf-msg" style="margin-top:4px">保存在当前浏览器 localStorage（uvcat.snippets），在「片段」里可一键填入或执行。</div></div>' +
+      '<div class="modal-f"><button class="btn ghost" id="snEdCancel">取消</button><span class="spacer"></span><button class="btn run" id="snEdSave">' + svgIcon("i-check") + '保存片段</button></div></div>';
+    document.body.appendChild(back);
+    var nameI = back.querySelector("#snEdName"), catI = back.querySelector("#snEdCat"), sqlI = back.querySelector("#snEdSql");
+    function close(){ back.remove(); }
+    back.querySelector("#snEdX").onclick = close;
+    back.querySelector("#snEdCancel").onclick = close;
+    back.addEventListener("click", function(e){ if(e.target === back) close(); });
+    back.addEventListener("keydown", function(e){ if(e.key === "Escape"){ e.preventDefault(); close(); } });
+    back.querySelector("#snEdSave").onclick = function(){
+      var n = nameI.value.trim(), c = catI.value, q = sqlI.value;
+      if(!n){ safeToast("请填写片段名称", "i-x"); nameI.focus(); return; }
+      if(!q.trim()){ safeToast("SQL 内容不能为空", "i-x"); sqlI.focus(); return; }
+      var list = loadSnips();
+      if(sn){
+        list = list.map(function(x){ return x.id === sn.id ? { id:sn.id, name:n, cat:c, sql:q } : x; });
+      } else {
+        list.push({ id:"s" + Date.now() + Math.floor(Math.random()*900), name:n, cat:c, sql:q });
+      }
+      saveSnips(list);
+      close();
+      safeToast((sn ? "已更新片段：" : "已保存片段：") + n);
+      refreshSnippetViews();
+    };
+    setTimeout(function(){ try{ nameI.focus(); nameI.select(); }catch(e){} }, 40);
+  }
+
+  /* ================= 代码片段模块（桌面 + 移动共用同一份数据） ================= */
+  if(typeof MODULE_RENDER !== "undefined"){
+    MODULE_RENDER["snippets"] = function(t){
+      var p = paneWrap('<div class="card"><div class="card-h">' + svgIcon("i-copy") + '代码片段库 <span class="muted">本地保存 · uvcat.snippets</span><span class="spacer"></span>' +
+        '<button class="btn ghost" id="snNew">' + svgIcon("i-plus") + '新建片段</button></div><div class="card-b">' +
+        '<div class="mob-snfilters"><select class="inp" id="snKind" style="width:140px"></select><input class="inp" id="snQ" placeholder="搜索名称 / 内容" style="flex:1;min-width:160px"></div>' +
+        '<div id="snList"></div></div></div>');
+      var cats = ["全部","通用","MySQL","MariaDB","PostgreSQL","SQLite","SQL Server","Oracle","Redis","MongoDB"];
+      var kind = "全部", q = "";
+      var kEl = p.querySelector("#snKind"), qEl = p.querySelector("#snQ"), listEl = p.querySelector("#snList");
+      kEl.innerHTML = cats.map(function(c){ return '<option>' + c + '</option>'; }).join("");
+      function render(){
+        var list = loadSnips().filter(function(s){
+          return (kind === "全部" || s.cat === kind) && (!q || (s.name + " " + s.sql + " " + s.cat).toLowerCase().indexOf(q.toLowerCase()) >= 0);
+        });
+        listEl.innerHTML = list.length ? list.map(function(s){
+          return '<div class="mob-sn-item"><div class="mob-sn-hd"><b>' + esc2(s.name) + '</b><span class="mob-sn-badge">' + esc2(s.cat) + '</span></div>' +
+            '<pre class="mob-sn-pre">' + esc2(s.sql) + '</pre>' +
+            '<div class="mob-sn-acts"><button class="run" data-act="run" data-id="' + esc2(s.id) + '">' + svgIcon("i-play") + '执行</button>' +
+            '<button data-act="fill" data-id="' + esc2(s.id) + '">' + svgIcon("i-edit") + '填入查询</button>' +
+            '<button data-act="copy" data-id="' + esc2(s.id) + '">' + svgIcon("i-copy") + '复制</button>' +
+            '<button data-act="edit" data-id="' + esc2(s.id) + '">编辑</button>' +
+            '<button class="del" data-act="del" data-id="' + esc2(s.id) + '">' + svgIcon("i-tr") + '删除</button></div></div>';
+        }).join("") : '<div class="empty">没有匹配的片段</div>';
+        listEl.querySelectorAll("[data-act]").forEach(function(b){
+          b.onclick = function(){
+            var sn = loadSnips().filter(function(x){ return x.id === b.dataset.id; })[0];
+            if(!sn) return;
+            var a = b.dataset.act;
+            if(a === "run") runSnippet(sn);
+            else if(a === "fill") fillSnippet(sn);
+            else if(a === "copy") copySnipText(sn.sql);
+            else if(a === "edit") openSnippetEditor(null, sn);
+            else if(a === "del") deleteSnippet(sn);
+          };
+        });
+      }
+      kEl.onchange = function(){ kind = kEl.value; render(); };
+      qEl.oninput = function(){ q = qEl.value; render(); };
+      p.querySelector("#snNew").onclick = function(){ openSnippetEditor(currentQuerySQL(), null); };
+      render();
+      return p;
+    };
+  }
+
+  /* ================= DOM：遮罩、移动端底部导航、通用 Sheet ================= */
+  var backdrop = document.createElement("div");
+  backdrop.className = "mob-backdrop"; backdrop.id = "mobBackdrop";
+  document.body.appendChild(backdrop);
+  var mobSheet = document.createElement("div");
+  mobSheet.className = "mob-sheet"; mobSheet.id = "mobSheet"; mobSheet.setAttribute("role", "dialog"); mobSheet.setAttribute("aria-modal", "true");
+  mobSheet.innerHTML = '<div class="mob-sheet-h"><span id="mobSheetTitle">菜单</span><button class="mob-close" id="mobSheetClose" aria-label="关闭">' + svgIcon("i-x") + '</button></div><div class="mob-sheet-b" id="mobSheetBody"></div>';
+  document.body.appendChild(mobSheet);
+  var mobNav = document.createElement("nav");
+  mobNav.className = "mob-nav"; mobNav.id = "mobNav"; mobNav.setAttribute("aria-label", "移动端快捷导航");
+  mobNav.innerHTML =
+    '<button data-mob="objects" aria-label="对象">' + svgIcon("i-db") + '<span>对象</span></button>' +
+    '<button data-mob="modules" aria-label="功能">' + svgIcon("i-proc") + '<span>功能</span></button>' +
+    '<button data-mob="snippets" aria-label="片段">' + svgIcon("i-copy") + '<span>片段</span></button>' +
+    '<button data-mob="tabs" aria-label="标签页">' + svgIcon("i-tb") + '<span id="mobTabLbl">标签</span><span class="mb-badge" id="mobTabCnt" style="display:none">0</span></button>' +
+    '<button data-mob="menu" aria-label="菜单">' + svgIcon("i-plan") + '<span>菜单</span></button>';
+  document.body.appendChild(mobNav);
+
+  var PANEL_IDS = { objects:"pnlObjects", modules:"pnlModules", history:"historyPanel", details:"detailsPanel" };
+  var mobSheetMode = "", mobPanelOpen = "";
+  function markNav(mode){
+    mobNav.querySelectorAll("button").forEach(function(b){ b.classList.toggle("on", b.dataset.mob === mode); });
+  }
+  function closeMobileSheets(){
+    document.querySelectorAll(".dock.mob-open").forEach(function(d){ d.classList.remove("mob-open"); });
+    document.querySelectorAll(".panel.mob-active").forEach(function(p){ p.classList.remove("mob-active"); });
+    mobSheet.classList.remove("on");
+    backdrop.classList.remove("on");
+    mobPanelOpen = ""; mobSheetMode = "";
+    markNav("");
+    document.body.classList.remove("mob-sheet-open");
+  }
+  window.__mobCloseSheets = closeMobileSheets;
+
+  function ensurePanelCloseButtons(){
+    Object.keys(PANEL_IDS).forEach(function(k){
+      var p = document.getElementById(PANEL_IDS[k]); if(!p) return;
+      var h = p.querySelector(".panel-head"); if(!h || h.querySelector(".mob-panel-close")) return;
+      var b = document.createElement("button");
+      b.type = "button"; b.className = "icon-btn mob-panel-close"; b.setAttribute("aria-label", "关闭面板");
+      b.innerHTML = svgIcon("i-x");
+      b.addEventListener("click", function(e){ e.preventDefault(); e.stopPropagation(); closeMobileSheets(); });
+      h.appendChild(b);
+    });
+  }
+  function openPanel(name){
+    if(!isMob()) return;
+    if(mobPanelOpen === name && document.querySelector(".dock.mob-open")){ closeMobileSheets(); return; }
+    var id = PANEL_IDS[name]; var panel = id && document.getElementById(id); if(!panel) return;
+    closeMobileSheets();
+    ensurePanelCloseButtons();
+    if(!panel.closest(".dock")){
+      var dl = document.getElementById("dockLeft"); if(dl) dl.appendChild(panel);
+    }
+    var dock = panel.closest(".dock"); if(!dock) return;
+    dock.classList.add("mob-open");
+    panel.classList.add("mob-active");
+    backdrop.classList.add("on");
+    mobPanelOpen = name; mobSheetMode = "";
+    markNav(name);
+    try{
+      if(name === "objects" && typeof renderTree === "function"){
+        var tf = document.getElementById("treeFilter"); renderTree(tf ? tf.value : "");
+      }
+      if(name === "modules" && typeof window.renderModuleList === "function") window.renderModuleList();
+      if(name === "history" && typeof renderHistory === "function") renderHistory();
+    }catch(e){}
+    var body = panel.querySelector(".panel-body"); if(body) body.scrollTop = 0;
+  }
+  function openSheet(mode, title){
+    closeMobileSheets();
+    mobSheetMode = mode; mobPanelOpen = "";
+    document.getElementById("mobSheetTitle").textContent = title;
+    mobSheet.classList.add("on");
+    backdrop.classList.add("on");
+    markNav(mode);
+    return document.getElementById("mobSheetBody");
+  }
+  window.__mobOpenPanel = openPanel;
+  window.__mobOpenSheet = openSheet;
+
+  backdrop.addEventListener("click", closeMobileSheets);
+  document.getElementById("mobSheetClose").addEventListener("click", closeMobileSheets);
+  mobNav.addEventListener("click", function(e){
+    var b = e.target.closest("button[data-mob]"); if(!b) return;
+    var m = b.dataset.mob;
+    if(m === "objects" || m === "modules"){ openPanel(m); return; }
+    if(m === "snippets"){ openSnippetsSheet(); return; }
+    if(m === "tabs"){ openTabsSheet(); return; }
+    if(m === "menu"){ openMenuSheet(); return; }
+  });
+
+  /* ================= 标签页 Sheet ================= */
+  function tabIcon(type){
+    return ({ query:"i-play", table:"i-tb", design:"i-edit", er:"i-plan" })[type] || "i-proc";
+  }
+  function tabTypeLabel(t){
+    if(t.type === "query") return "查询";
+    if(t.type === "table") return "表/集合";
+    if(t.type === "design") return "设计";
+    if(t.type === "er") return "ER";
+    return "功能";
+  }
+  function scrollActiveTabMobile(){
+    if(!isMob()) return;
+    var bar = document.getElementById("tabs"); var el = bar && bar.querySelector(".tab.active"); if(!bar || !el) return;
+    var left = el.offsetLeft - bar.clientWidth / 2 + el.offsetWidth / 2;
+    try{ bar.scrollTo({ left: Math.max(0, left), behavior: "smooth" }); }catch(e){ bar.scrollLeft = Math.max(0, left); }
+  }
+  window.__mobScrollActiveTab = scrollActiveTabMobile;
+  function activateTab(id){
+    if(!id) return;
+    state.activeTab = id;
+    try{ renderTabs(); renderPanes(); }catch(e){}
+    closeMobileSheets();
+    setTimeout(scrollActiveTabMobile, 50);
+  }
+  function openTabsSheet(){
+    var body = openSheet("tabs", "标签页（" + state.tabs.length + "）");
+    var html = '<div class="mob-tabs-list">';
+    if(!state.tabs.length){
+      html += '<div class="empty">没有打开的标签</div>';
+    } else {
+      state.tabs.forEach(function(t){
+        html += '<div class="mob-tab-item' + (t.id === state.activeTab ? ' on' : '') + '" data-tab="' + esc2(t.id) + '">' +
+          svgIcon(tabIcon(t.type)) +
+          '<button class="tt" data-pick="' + esc2(t.id) + '">' + esc2(t.title || t.name || t.type) + '</button>' +
+          '<span class="ttype">' + esc2(tabTypeLabel(t)) + '</span>' +
+          '<button class="tclose" data-close="' + esc2(t.id) + '" aria-label="关闭标签">' + svgIcon("i-x") + '</button></div>';
+      });
+    }
+    html += '</div><button class="mob-primary-btn" id="mobNewQ">' + svgIcon("i-plus") + '新建查询</button>' +
+      (state.tabs.length > 1 ? '<button class="mob-ghost-btn" id="mobCloseOthers">关闭其他标签</button>' : '');
+    body.innerHTML = html;
+    body.querySelectorAll("[data-pick]").forEach(function(b){ b.onclick = function(){ activateTab(b.dataset.pick); }; });
+    body.querySelectorAll("[data-tab]").forEach(function(row){
+      row.addEventListener("click", function(e){ if(e.target.closest("[data-close]")) return; activateTab(row.dataset.tab); });
+    });
+    body.querySelectorAll("[data-close]").forEach(function(b){
+      b.onclick = function(e){
+        e.stopPropagation();
+        var id = b.dataset.close;
+        try{ closeTab(id); }catch(err){}
+        if(state.tabs.length) openTabsSheet(); else closeMobileSheets();
+        setTimeout(scrollActiveTabMobile, 60);
+      };
+    });
+    var nq = body.querySelector("#mobNewQ"); if(nq) nq.onclick = function(){ closeMobileSheets(); try{ newQueryTab(); }catch(e){} setTimeout(scrollActiveTabMobile, 60); };
+    var co = body.querySelector("#mobCloseOthers");
+    if(co) co.onclick = function(){
+      var keep = state.tabs.find(function(x){ return x.id === state.activeTab; }) || state.tabs[0];
+      state.tabs = keep ? [keep] : []; state.activeTab = keep ? keep.id : null;
+      try{ renderTabs(); renderPanes(); }catch(e){}
+      closeMobileSheets();
+    };
+  }
+
+  /* ================= 片段 Sheet ================= */
+  function openSnippetsSheet(){
+    var body = openSheet("snippets", "代码片段");
+    var activeCat = "全部", q = "";
+    body.innerHTML = '<div class="mob-snfilters"><input class="inp" id="mobSnQ" placeholder="搜索片段名称 / SQL…" style="flex:1;min-width:150px"></div>' +
+      '<div class="mob-cat-chips" id="mobSnCats"></div>' +
+      '<div id="mobSnList" style="display:flex;flex-direction:column;gap:10px"></div>' +
+      '<div class="mob-snfilters" style="margin:4px 0 0"><button class="mob-primary-btn" id="mobSnNew">' + svgIcon("i-plus") + '保存当前查询为片段 / 新建片段</button></div>';
+    var cats = ["全部","通用","MySQL","PostgreSQL","SQL Server","Oracle","SQLite","Redis","MongoDB","MariaDB"];
+    var catsEl = body.querySelector("#mobSnCats"), listEl = body.querySelector("#mobSnList"), qEl = body.querySelector("#mobSnQ");
+    function drawCats(){
+      catsEl.innerHTML = cats.map(function(c){ return '<button data-c="' + esc2(c) + '" class="' + (c === activeCat ? 'on' : '') + '">' + esc2(c) + '</button>'; }).join("");
+      catsEl.querySelectorAll("button").forEach(function(b){ b.onclick = function(){ activeCat = b.dataset.c; drawCats(); renderList(); }; });
+    }
+    function renderList(){
+      var list = loadSnips().filter(function(s){
+        return (activeCat === "全部" || s.cat === activeCat) && (!q || (s.name + " " + s.sql + " " + s.cat).toLowerCase().indexOf(q.toLowerCase()) >= 0);
+      });
+      listEl.innerHTML = list.length ? list.map(function(s){
+        return '<div class="mob-sn-item"><div class="mob-sn-hd"><b>' + esc2(s.name) + '</b><span class="mob-sn-badge">' + esc2(s.cat) + '</span></div>' +
+          '<pre class="mob-sn-pre">' + esc2(s.sql) + '</pre>' +
+          '<div class="mob-sn-acts"><button class="run" data-sn-run="' + esc2(s.id) + '">' + svgIcon("i-play") + '执行</button>' +
+          '<button data-sn-fill="' + esc2(s.id) + '">' + svgIcon("i-edit") + '填入查询</button>' +
+          '<button data-sn-copy="' + esc2(s.id) + '">' + svgIcon("i-copy") + '复制</button>' +
+          '<button data-sn-edit="' + esc2(s.id) + '">编辑</button>' +
+          '<button class="del" data-sn-del="' + esc2(s.id) + '">' + svgIcon("i-tr") + '删除</button></div></div>';
+      }).join("") : '<div class="empty">' + (q ? '没有匹配的片段' : '还没有保存的片段，点击下方按钮新建') + '</div>';
+      var map = {}; loadSnips().forEach(function(s){ map[s.id] = s; });
+      listEl.querySelectorAll("[data-sn-run]").forEach(function(b){ b.onclick = function(){ runSnippet(map[b.dataset.snRun]); }; });
+      listEl.querySelectorAll("[data-sn-fill]").forEach(function(b){ b.onclick = function(){ fillSnippet(map[b.dataset.snFill]); }; });
+      listEl.querySelectorAll("[data-sn-copy]").forEach(function(b){ b.onclick = function(){ if(map[b.dataset.snCopy]) copySnipText(map[b.dataset.snCopy].sql); }; });
+      listEl.querySelectorAll("[data-sn-edit]").forEach(function(b){ b.onclick = function(){ if(map[b.dataset.snEdit]) openSnippetEditor(null, map[b.dataset.snEdit]); }; });
+      listEl.querySelectorAll("[data-sn-del]").forEach(function(b){ b.onclick = function(){ if(map[b.dataset.snDel]) deleteSnippet(map[b.dataset.snDel]); }; });
+    }
+    qEl.addEventListener("input", function(){ q = qEl.value; renderList(); });
+    body.querySelector("#mobSnNew").onclick = function(){ openSnippetEditor(currentQuerySQL(), null); };
+    drawCats(); renderList();
+  }
+
+  /* ================= 菜单 / 布局设置 Sheet（移动浏览器风格） ================= */
+  function openMenuSheet(){
+    var body = openSheet("menu", "菜单");
+    var pref = (typeof window.uvThemePref === "function") ? window.uvThemePref() : "dark";
+    var themes = [["light","亮色"],["dark","暗色"],["eye","护眼"],["contrast","高对比"],["auto","自动"]];
+    var ws = null; try{ ws = JSON.parse(localStorage.getItem("uvcat.ws") || "null"); }catch(e){}
+    var curWs = ws && ws.active;
+    var html = '<div class="mob-sec-title">面板与快捷操作</div><div class="mob-menu-grid">' +
+      '<button data-act="new-query">' + svgIcon("i-plus") + '新建查询</button>' +
+      '<button data-act="objects">' + svgIcon("i-db") + '数据库对象</button>' +
+      '<button data-act="modules">' + svgIcon("i-proc") + '功能菜单</button>' +
+      '<button data-act="history">' + svgIcon("i-hist") + '查询历史</button>' +
+      '<button data-act="details">' + svgIcon("i-plan") + '对象预览</button>' +
+      '<button data-act="conn">' + svgIcon("i-key") + '切换连接</button>' +
+      '<button data-act="snippets">' + svgIcon("i-copy") + '代码片段</button>' +
+      '<button data-act="account">' + svgIcon("i-db") + '我的账号</button>' +
+      '</div>' +
+      '<div class="mob-sec-title">界面主题</div><div class="mob-theme-chips">' +
+      themes.map(function(x){ return '<button data-theme="' + x[0] + '" class="' + (pref === x[0] ? 'on' : '') + '">' + x[1] + '</button>'; }).join("") +
+      '</div>';
+    if(ws && Array.isArray(ws.list) && ws.list.length){
+      html += '<div class="mob-sec-title">工作台（' + ws.list.length + '/5）</div><div class="mob-ws-list">' +
+        ws.list.map(function(w){
+          return '<button class="mob-ws-item' + (w.id === curWs ? ' on' : '') + '" data-ws="' + esc2(w.id) + '">' + svgIcon("i-cat") +
+            '<span>' + esc2(w.name || "工作台") + '</span>' +
+            '<span class="ws-pid">PID ' + esc2(w.pid || "—") + '</span></button>';
+        }).join("") + '</div>';
+    }
+    html += '<div class="mob-sec-title">说明</div><div class="muted" style="font-size:12px;line-height:1.7">移动端：底部导航切换「对象 / 功能 / 片段 / 标签 / 菜单」；对象树点表 / 视图 / 集合即打开数据页；顶部标签栏可横向滑动，标签页列表也可在「标签」中切换。</div>';
+    body.innerHTML = html;
+    body.querySelectorAll("[data-act]").forEach(function(b){
+      b.onclick = function(){
+        var a = b.dataset.act;
+        if(a === "objects" || a === "modules" || a === "history" || a === "details"){ openPanel(a); return; }
+        if(a === "snippets"){ openSnippetsSheet(); return; }
+        closeMobileSheets();
+        if(a === "new-query"){ try{ newQueryTab(); }catch(e){} setTimeout(scrollActiveTabMobile, 80); }
+        else if(a === "conn"){ var cp = document.getElementById("connPill"); if(cp) cp.click(); }
+        else if(a === "account"){ if(typeof window.openMyAccount === "function") window.openMyAccount(); }
+      };
+    });
+    body.querySelectorAll("[data-theme]").forEach(function(b){
+      b.onclick = function(){
+        if(typeof window.uvSetTheme === "function") window.uvSetTheme(b.dataset.theme);
+        body.querySelectorAll("[data-theme]").forEach(function(x){ x.classList.toggle("on", x === b); });
+      };
+    });
+    body.querySelectorAll("[data-ws]").forEach(function(b){
+      b.onclick = function(){
+        closeMobileSheets();
+        try{ if(typeof window.wsSwitch === "function") window.wsSwitch(b.dataset.ws); }catch(e){}
+      };
+    });
+  }
+
+  /* ================= 注入按钮、移动端交互补丁 ================= */
+  ensurePanelCloseButtons();
+  function updateMobBadge(){
+    var b = document.getElementById("mobTabCnt"); if(!b) return;
+    var n = 0; try{ n = state.tabs.length; }catch(e){}
+    b.textContent = String(n);
+    b.style.display = n ? "block" : "none";
+  }
+  setInterval(function(){ updateMobBadge(); if(isMob()){ var bar=document.getElementById("tabs"); var el=bar&&bar.querySelector(".tab.active"); if(el && (el.offsetLeft < bar.scrollLeft || el.offsetLeft + el.offsetWidth > bar.scrollLeft + bar.clientWidth)) scrollActiveTabMobile(); } }, 1000);
+  updateMobBadge();
+
+  document.addEventListener("click", function(e){
+    var el = e.target.closest && e.target.closest("#btnSaveSnip");
+    if(!el) return;
+    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+    openSnippetEditor(currentQuerySQL(), null);
+  }, true);
+  document.addEventListener("click", function(e){
+    var el = e.target.closest && e.target.closest("#btnSnippets");
+    if(!el) return;
+    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+    openSnippetsSheet();
+  }, true);
+  document.addEventListener("click", function(e){
+    var b = e.target.closest && e.target.closest("#modList .mod-btn");
+    if(b && isMob()){ setTimeout(closeMobileSheets, 180); }
+  }, false);
+  document.addEventListener("click", function(e){
+    var row = e.target.closest && e.target.closest("#tree .tree-row");
+    if(row && isMob()){ setTimeout(closeMobileSheets, 120); }
+  }, false);
+
+  window.addEventListener("resize", function(){ if(!isMob()) closeMobileSheets(); setTimeout(scrollActiveTabMobile, 80); });
+  document.addEventListener("keydown", function(e){ if(e.key === "Escape" && isMob()){ closeMobileSheets(); } });
+
+  window.__uvSnippets = {
+    list: loadSnips, save: saveSnips, run: runSnippet, fill: fillSnippet, editor: openSnippetEditor,
+    openSheet: openSnippetsSheet, openTabs: openTabsSheet, openMenu: openMenuSheet, openPanel: openPanel,
+    close: closeMobileSheets, isMob: isMob
   };
 })();
 </script>
