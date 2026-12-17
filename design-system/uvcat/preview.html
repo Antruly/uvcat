@@ -1546,6 +1546,48 @@ body.col-resizing,body.col-resizing *{cursor:col-resize!important;user-select:no
 .col-defs select.col-inp{padding-right:18px;cursor:pointer;appearance:auto}
 .col-defs .col-inp[data-cf="type"]{font-family:var(--font-mono)}
 
+
+/* ===== 导出 SQL 文件：弹窗 + 功能视图模块 ===== */
+.sql-exp-card{width:min(780px,100%)}
+.sql-exp-label{font-size:12px;color:var(--fg-muted);margin-bottom:6px}
+.sql-exp-opts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.sql-exp-opt{display:flex;align-items:flex-start;gap:8px;padding:9px 10px;border:1px solid var(--border);border-radius:10px;cursor:pointer;background:var(--bg);user-select:none}
+.sql-exp-opt:hover{border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}
+.sql-exp-opt.on{border-color:var(--accent);background:var(--accent-soft)}
+.sql-exp-opt input{margin:2px 0 0;accent-color:#3f66f0;flex:none}
+.sql-exp-opt .tx{display:flex;flex-direction:column;gap:2px;min-width:0}
+.sql-exp-opt .tx b{font-size:12.5px;color:var(--fg);font-weight:600}
+.sql-exp-opt .tx span{font-size:10.5px;color:var(--fg-dim);line-height:1.45}
+.sql-exp-meta{font:11px var(--font-mono);color:var(--fg-dim);margin:10px 0 6px;word-break:break-all}
+.sql-exp-preview{background:var(--muted-2);border:1px solid var(--border-soft);border-radius:10px;overflow:auto;max-height:280px;-webkit-overflow-scrolling:touch}
+.sql-exp-preview pre{margin:0;padding:10px 11px;font:11.5px/1.65 var(--font-mono);color:var(--fg);white-space:pre;min-width:max-content}
+.sqld-row{display:grid;grid-template-columns:1.2fr 1fr .9fr;gap:10px;margin-bottom:12px}
+.sqld-row label.fld,.sqld-row .fld{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--fg-muted)}
+.sql-exp-label+.sql-exp-opts .sql-exp-opt{padding:8px}
+.sqld-row select.inp{height:32px;font-size:12px;width:100%;min-width:0}
+.sqld-sec-h{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--fg-muted);margin-bottom:6px}
+.sqld-sec-h .btn{height:24px;padding:0 8px;font-size:11px}
+.sqld-tables{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:6px;max-height:170px;overflow:auto;padding:2px}
+.sqld-tbl{display:flex;align-items:center;gap:7px;padding:6px 9px;border:1px solid var(--border);border-radius:8px;background:var(--bg);cursor:pointer;font-size:12px;user-select:none;min-width:0}
+.sqld-tbl.on{border-color:color-mix(in srgb,var(--accent) 45%,var(--border));background:color-mix(in srgb,var(--accent) 6%,var(--bg))}
+.sqld-tbl input{accent-color:#3f66f0;flex:none;margin:0}
+.sqld-tbl .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.sqld-tbl-meta{font:10.5px var(--font-mono);color:var(--fg-dim);flex:none}
+.sqld-empty{font-size:12px;color:var(--fg-dim);padding:8px}
+.sqld-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px}
+.sqld-meta{font:11px var(--font-mono);color:var(--fg-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:48%}
+.sqld-help{font-size:12.5px;line-height:1.85;color:var(--fg-muted);display:flex;flex-direction:column;gap:5px}
+.sqld-help b{color:var(--fg)}
+@media (max-width:820px){
+  .sql-exp-opts{grid-template-columns:1fr}
+  .sql-exp-opt{padding:10px;min-height:46px}
+  .sql-exp-preview{max-height:220px}
+  .sqld-row{grid-template-columns:1fr}
+  .sqld-tables{grid-template-columns:1fr;max-height:200px}
+  .sqld-meta{max-width:100%;width:100%}
+  .sqld-actions .btn.run{width:100%;justify-content:center;min-height:42px}
+}
+
 </style>
 </head>
 <body>
@@ -5465,7 +5507,7 @@ function objectMenuItems(node, conn){
     items.push(act("查看 DDL", "i-copy", ()=>toast("SHOW CREATE TABLE `"+tb+"`")));
     items.push(sepItem());
     items.push(act("导出 CSV…", "i-down", ()=>{ openModule("export"); }));
-    items.push(act("导出 SQL…", "i-copy", ()=>toast("导出 " + tb + " 的结构 + 数据为 .sql（含分批 INSERT）")));
+    items.push(act("导出 SQL 文件…", "i-down", ()=>{ if(window.__uvOpenSqlExport) window.__uvOpenSqlExport({ connId: conn && conn.id, engine: conn && conn.db, dbName: _dbn, table: tb }); }));
     items.push(act("导入数据到表…", "i-plus", ()=>{ openModule("import"); }));
     items.push(act("备份表…", "i-down", ()=>toast("备份表 " + tb + " → .uvb")));
     items.push(sepItem());
@@ -8134,14 +8176,14 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   try{ MOD_ICON["user-roles"] = "i-key"; MOD_TITLE["user-roles"] = "用户角色"; }catch(e){}
   var SYS_MODS = ["user-roles","api-keys","mcp-skills","security","schedule","snippets","models","bi","terminal","help-about"];
   var DB_CAPS = {
-    mysql:    ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","events","triggers","sqlcmd","help-about"],
-    mariadb:  ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","events","triggers","sqlcmd","help-about"],
-    postgres: ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd","help-about"],
-    oracle:   ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd","help-about"],
-    sqlserver:["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd","help-about"],
-    sqlite:   ["sync-struct","sync-data","backup","import","export","dictionary","query-builder","masking","generate","profile","triggers","sqlcmd","help-about"],
-    redis:    ["backup","import","export","monitor","db-users","sync-data","rediscli","help-about"],
-    mongo:    ["sync-data","backup","import","export","monitor","db-users","mongosh","help-about"]
+    mysql:    ["sync-struct","sync-data","backup","import","export","sqldump","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","events","triggers","sqlcmd","help-about"],
+    mariadb:  ["sync-struct","sync-data","backup","import","export","sqldump","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","events","triggers","sqlcmd","help-about"],
+    postgres: ["sync-struct","sync-data","backup","import","export","sqldump","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd","help-about"],
+    oracle:   ["sync-struct","sync-data","backup","import","export","sqldump","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd","help-about"],
+    sqlserver:["sync-struct","sync-data","backup","import","export","sqldump","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd","help-about"],
+    sqlite:   ["sync-struct","sync-data","backup","import","export","sqldump","dictionary","query-builder","masking","generate","profile","triggers","sqlcmd","help-about"],
+    redis:    ["backup","import","export","sqldump","monitor","db-users","sync-data","rediscli","help-about"],
+    mongo:    ["sync-data","backup","import","export","sqldump","monitor","db-users","mongosh","help-about"]
   };
   var TYPE_NAME = { mysql:"MySQL", mariadb:"MariaDB", postgres:"PostgreSQL", oracle:"Oracle", sqlserver:"SQL Server", sqlite:"SQLite", redis:"Redis", mongo:"MongoDB" };
   var mode = "db";
@@ -14578,5 +14620,420 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 })();
 </script>
 
+<script>
+/* ===== 导出 SQL 文件：对象树右键表导出 + 功能视图「导出 SQL 文件」模块 ===== */
+(function(){
+  var ENG_NAME = { mysql:"MySQL", mariadb:"MariaDB", postgres:"PostgreSQL", oracle:"Oracle", sqlserver:"SQL Server", sqlite:"SQLite", mongo:"MongoDB" };
+  function escS(v){ return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){ return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]; }); }
+  function escName(v){ return String(v == null ? "" : v).replace(/'/g, "''"); }
+  function q(eng, name){
+    name = String(name == null ? "" : name);
+    if(eng === "mysql" || eng === "mariadb") return "`" + name.replace(/`/g, "``") + "`";
+    if(eng === "sqlserver") return "[" + name.replace(/]/g, "]]") + "]";
+    if(eng === "oracle") return '"' + name.replace(/"/g, '""').toUpperCase() + '"';
+    return '"' + name.replace(/"/g, '""') + '"';
+  }
+  function qt(eng, schema, table){
+    if(eng === "sqlite") return q(eng, table);
+    if(eng === "mongo"){
+      var base = schema ? "db.getSiblingDB(" + JSON.stringify(schema) + ")" : "db";
+      return base + ".getCollection(" + JSON.stringify(table) + ")";
+    }
+    return q(eng, schema) + "." + q(eng, table);
+  }
+  function colType(eng, t){
+    var s = String(t == null ? "" : t).trim();
+    if(eng === "oracle") s = s.replace(/^VARCHAR\b/i, "VARCHAR2").replace(/^INT\b/i, "NUMBER(10)");
+    if(eng === "sqlserver") s = s.replace(/^VARCHAR\b/i, "NVARCHAR");
+    return s;
+  }
+  function lit(eng, v, typ){
+    if(v === null || v === undefined) return "NULL";
+    var ct = String(typ || "").toUpperCase();
+    var s = String(v);
+    if(typeof v === "number") return s;
+    if(eng === "oracle" && /DATE|TIMESTAMP/.test(ct) && /^\d{4}-\d{2}-\d{2}/.test(s)) return "TO_DATE('" + escName(s) + "','YYYY-MM-DD HH24:MI:SS')";
+    if(/^(INT|BIGINT|SMALLINT|TINYINT|MEDIUMINT|DECIMAL|NUMERIC|NUMBER|FLOAT|DOUBLE|REAL|MONEY)/.test(ct) && /^-?\d+(\.\d+)?$/.test(s)) return s;
+    return "'" + escName(s) + "'";
+  }
+  function jsonLit(v, typ){
+    if(v === null || v === undefined) return "null";
+    if(typeof v === "number") return String(v);
+    var ct = String(typ || "").toUpperCase();
+    if(/INT|DECIMAL|NUMERIC|NUMBER|FLOAT|DOUBLE|REAL|MONEY/.test(ct) && /^-?\d+(\.\d+)?$/.test(String(v))) return String(v);
+    return JSON.stringify(String(v));
+  }
+  function tableNamesOfDb(conn, dbName){
+    var db = null;
+    (conn.children || []).forEach(function(dbNode){
+      if(dbNode.type === "db" && dbNode.name === dbName) db = dbNode;
+    });
+    if(!db) db = (conn.children || []).find(function(x){ return x.type === "db"; });
+    if(!db) return [];
+    var names = [];
+    (function walk(arr){
+      (arr || []).forEach(function(x){
+        if(x.type === "table" && names.indexOf(x.name) < 0) names.push(x.name);
+        if(x.children) walk(x.children);
+      });
+    })(db.children || []);
+    return names;
+  }
+  function dbNamesOf(conn){
+    return (conn.children || []).filter(function(x){ return x.type === "db"; }).map(function(x){ return x.name; });
+  }
+  function hasAnyTable(conn){
+    if(!conn || conn.db === "redis") return false;
+    return dbNamesOf(conn).some(function(d){ return tableNamesOfDb(conn, d).length > 0; });
+  }
+  function engineOfConn(conn){
+    var e = String((conn && conn.db) || "mysql").toLowerCase();
+    if(e === "mongodb") e = "mongo";
+    if(e === "mssql") e = "sqlserver";
+    return e;
+  }
+  function schemaOf(conn, dbName, ds){
+    if(dbName) return dbName;
+    if(conn && conn.dbname) return conn.dbname;
+    return (ds && ds.schema) || "devdb";
+  }
+  function headerComment(eng, text){ return (eng === "mongo" ? "// " : "-- ") + text; }
+  function colLine(eng, c, idx, schema, table){
+    var nm = q(eng, c.name), ty = colType(eng, c.type), cmt = c.comment ? String(c.comment) : "";
+    if(eng === "mysql" || eng === "mariadb"){
+      var s = "  " + nm + " " + ty + (c.pk ? " NOT NULL" : " NULL");
+      if(c.pk && idx === 0) s += " AUTO_INCREMENT";
+      if(cmt) s += " COMMENT '" + escName(cmt) + "'";
+      return s;
+    }
+    if(eng === "postgres") return "  " + nm + " " + ty + (c.pk ? " NOT NULL" : "");
+    if(eng === "oracle") return "  " + nm + " " + ty + (c.pk ? " NOT NULL" : " NULL");
+    if(eng === "sqlserver") return "  " + nm + " " + ty + (c.pk ? " NOT NULL" : " NULL");
+    if(eng === "sqlite") return "  " + nm + " " + ty + (c.pk ? " PRIMARY KEY" : "");
+    return "  " + nm + " " + ty;
+  }
+  function dropStmt(eng, schema, table){
+    var T = qt(eng, schema, table);
+    if(eng === "mysql" || eng === "mariadb") return "DROP TABLE IF EXISTS " + T + ";";
+    if(eng === "postgres") return "DROP TABLE IF EXISTS " + T + " CASCADE;";
+    if(eng === "oracle") return "DROP TABLE " + T + " CASCADE CONSTRAINTS;";
+    if(eng === "sqlserver") return "IF OBJECT_ID(N'" + q(eng, schema) + "." + q(eng, table) + "', N'U') IS NOT NULL\n  DROP TABLE " + T + ";";
+    if(eng === "sqlite") return "DROP TABLE IF EXISTS " + T + ";";
+    return "";
+  }
+  function createTableStmt(eng, schema, table, ds){
+    var cols = ds.columns || [], pk = cols.filter(function(c){ return c.pk; });
+    if(eng === "mongo"){
+      var base = schema ? "db.getSiblingDB(" + JSON.stringify(schema) + ")" : "db";
+      return base + ".createCollection(" + JSON.stringify(table) + ");";
+    }
+    var lines = cols.map(function(c, i){ return colLine(eng, c, i, schema, table); });
+    if(pk.length && eng !== "sqlite") lines.push("  PRIMARY KEY (" + pk.map(function(c){ return q(eng, c.name); }).join(", ") + ")");
+    var head = "CREATE TABLE " + qt(eng, schema, table) + " (";
+    var tail = eng === "mysql" || eng === "mariadb" ? "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;" : "\n);";
+    return head + "\n" + lines.join(",\n") + tail;
+  }
+  function indexCreateStmt(eng, schema, table, ix){
+    var T = qt(eng, schema, table), cols = (ix.cols || []).map(function(c){ return q(eng, c); }).join(", ");
+    var nm = q(eng, ix.name), u = ix.unique ? "UNIQUE " : "";
+    if(eng === "mongo"){
+      return qt(eng, schema, table) + ".createIndex({ " + (ix.cols || []).map(function(c){ return JSON.stringify(c) + ": 1"; }).join(", ") + " }, { name: " + JSON.stringify(ix.name) + (ix.unique ? ", unique: true" : "") + " });";
+    }
+    if(eng === "mysql" || eng === "mariadb") return "ALTER TABLE " + T + " ADD " + u + "INDEX " + nm + " (" + cols + ");";
+    if(eng === "postgres") return "CREATE " + u + "INDEX " + q(eng, ix.name) + " ON " + T + " (" + cols + ");";
+    if(eng === "oracle") return "CREATE " + u + "INDEX " + q(eng, schema) + "." + q(eng, ix.name) + " ON " + T + " (" + cols + ");";
+    if(eng === "sqlserver") return "CREATE " + u + "INDEX " + nm + " ON " + T + " (" + cols + ");";
+    return "CREATE " + u + "INDEX " + nm + " ON " + T + " (" + cols + ");";
+  }
+  function exportTableSQL(name, opts, dsOverride){
+    var eng = opts.engine || "mysql";
+    var ds = dsOverride || (typeof TABLES !== "undefined" && TABLES[name]) || (typeof TABLES !== "undefined" ? TABLES.users : { columns:[], data:[] });
+    var schema = schemaOf(opts.conn, opts.schema, ds);
+    var cols = ds.columns || [], rows = ds.data || [];
+    var cm = function(s){ return headerComment(eng, s); };
+    var out = [];
+    if(opts.mode !== "data"){
+      out.push(cm(" ----------------------------"));
+      out.push(cm(" Table structure for " + (eng === "mongo" ? "collection " : "table ") + name + " (" + (ENG_NAME[eng] || eng) + ")"));
+      out.push(cm(" ----------------------------"));
+      if(opts.drop && eng !== "mongo") out.push(dropStmt(eng, schema, name));
+      out.push(createTableStmt(eng, schema, name, ds));
+      if((eng === "postgres" || eng === "oracle") && eng !== "mongo"){
+        cols.forEach(function(c){
+          if(c.comment) out.push("COMMENT ON COLUMN " + qt(eng, schema, name) + "." + q(eng, c.name) + " IS '" + escName(c.comment) + "';");
+        });
+      }
+      var idxs = (typeof DESIGN_INDEX_DEFAULTS !== "undefined" && DESIGN_INDEX_DEFAULTS[name]) || [];
+      idxs.forEach(function(ix){
+        if(ix.primary) return;
+        out.push(indexCreateStmt(eng, schema, name, ix));
+      });
+    }
+    if(opts.mode !== "structure"){
+      out.push("");
+      out.push(cm(" ----------------------------"));
+      out.push(cm(" Data for " + (eng === "mongo" ? "collection " : "table ") + name));
+      out.push(cm(" ----------------------------"));
+      if(eng === "mongo"){
+        if(rows.length){
+          var docs = rows.map(function(r){
+            var parts = cols.map(function(c, j){ return JSON.stringify(c.name) + ": " + jsonLit(r[j], c.type); });
+            return "  { " + parts.join(", ") + " }";
+          });
+          out.push(qt(eng, schema, name) + ".insertMany([\n" + docs.join(",\n") + "\n]);");
+        } else {
+          out.push(cm(" no rows"));
+        }
+      } else {
+        var colList = cols.map(function(c){ return q(eng, c.name); }).join(", ");
+        rows.forEach(function(r){
+          var vals = cols.map(function(c, j){ return lit(eng, r[j], c.type); }).join(", ");
+          out.push("INSERT INTO " + qt(eng, schema, name) + " (" + colList + ") VALUES (" + vals + ");");
+        });
+      }
+    }
+    return out.join("\n");
+  }
+  function buildExport(opts){
+    var eng = opts.engine || "mysql";
+    var schema = opts.schema || "devdb";
+    var tables = opts.tables || [];
+    var lines = [];
+    var pre = eng === "mongo" ? "// " : "-- ";
+    lines.push(pre + "uvcat SQL Export");
+    lines.push(pre + "Engine: " + (ENG_NAME[eng] || eng) + " / Database: " + schema);
+    lines.push(pre + "Mode: " + ({ structure:"结构 (schema only)", both:"结构 + 数据", data:"仅数据" }[opts.mode] || opts.mode));
+    lines.push(pre + "Tables: " + tables.join(", "));
+    lines.push(pre + "Generated: " + new Date().toLocaleString());
+    lines.push("");
+    if(eng === "mysql" || eng === "mariadb"){
+      lines.push("SET NAMES utf8mb4;");
+      lines.push("SET FOREIGN_KEY_CHECKS = 0;");
+      lines.push("");
+    } else if(eng === "postgres"){
+      lines.push("SET client_encoding = 'UTF8';");
+      lines.push("");
+    }
+    var parts = tables.map(function(tb){ return exportTableSQL(tb, { engine:eng, schema:schema, mode:opts.mode, drop:opts.drop, conn:opts.conn, dbName:opts.dbName }); });
+    lines.push(parts.join("\n\n"));
+    if(eng === "mysql" || eng === "mariadb") lines.push("\nSET FOREIGN_KEY_CHECKS = 1;");
+    return lines.join("\n");
+  }
+  function downloadText(filename, text){
+    var blob = new Blob([text], { type:"text/sql;charset=utf-8" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url; a.download = filename; a.style.display = "none";
+    document.body.appendChild(a); a.click();
+    setTimeout(function(){ try{ URL.revokeObjectURL(url); }catch(e){} if(a.parentNode) a.parentNode.removeChild(a); }, 400);
+    window.__uvLastSqlExport = { filename: filename, bytes: blob.size, text: text };
+  }
+  function stamp(){
+    var d = new Date(), p = function(n){ return String(n).padStart(2, "0"); };
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "_" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+  function fileNameFor(schema, tables, mode){
+    var part = tables.length === 1 ? tables[0] : "database";
+    return String(schema || "db").replace(/[^\w\-]+/g, "_") + "_" + String(part).replace(/[^\w\-]+/g, "_") + "_" + mode + "_" + stamp() + ".sql";
+  }
+  function modeOptionsHTML(prefix, cur){
+    var opts = [
+      ["structure", "仅结构", "只导出 CREATE TABLE / 索引 / 注释"],
+      ["both", "结构 + 数据", "建表语句 + INSERT 数据（默认）"],
+      ["data", "仅数据", "只导出 INSERT 数据语句"]
+    ];
+    return opts.map(function(o){
+      return '<label class="sql-exp-opt' + (cur === o[0] ? ' on' : '') + '" data-mode="' + o[0] + '">' +
+        '<input type="radio" name="' + prefix + 'Mode" value="' + o[0] + '"' + (cur === o[0] ? ' checked' : '') + '>' +
+        '<span class="tx"><b>' + o[1] + '</b><span>' + o[2] + '</span></span></label>';
+    }).join("");
+  }
+  /* ---------- 对象树右键 / 单表导出弹窗 ---------- */
+  window.__uvOpenSqlExport = function(opts){
+    opts = opts || {};
+    var conn = null;
+    try{ conn = (TREE.connections || []).find(function(c){ return c.id === opts.connId; }) || null; }catch(e){}
+    var eng = opts.engine || engineOfConn(conn);
+    if(eng === "mongodb") eng = "mongo";
+    if(eng === "mssql") eng = "sqlserver";
+    var ds = (typeof TABLES !== "undefined" && TABLES[opts.table]) || null;
+    var schema = schemaOf(conn, opts.dbName || opts.schema, ds);
+    var old = document.getElementById("sqlExpModal"); if(old) old.remove();
+    var modal = document.createElement("div");
+    modal.className = "idx-modal"; modal.id = "sqlExpModal";
+    modal.innerHTML =
+      '<div class="idx-modal-card sql-exp-card" role="dialog" aria-modal="true" aria-label="导出 SQL 文件">' +
+        '<div class="idx-modal-hd">' + ico("i-down") + '<span>导出 SQL 文件</span>' +
+          '<span class="muted" style="font-weight:400;font-size:11.5px">' + escS(ENG_NAME[eng] || eng) + ' · ' + escS(schema) + ' · ' + escS(opts.table || "") + '</span>' +
+          '<button class="dm-close" type="button" id="sqlExpClose" aria-label="关闭">' + ico("i-x") + '</button>' +
+        '</div>' +
+        '<div class="idx-modal-b">' +
+          '<div class="sql-exp-label">导出内容</div>' +
+          '<div class="sql-exp-opts" id="sqlExpModes">' + modeOptionsHTML("sqlExpOne", "both") + '</div>' +
+          '<label class="sw" style="margin-top:10px;font-size:12px"><input type="checkbox" id="sqlExpDrop" checked><span>包含 DROP TABLE IF EXISTS（重建表前先删除）</span></label>' +
+          '<div class="sql-exp-meta" id="sqlExpMeta"></div>' +
+          '<div class="sql-exp-preview"><pre id="sqlExpPreview"></pre></div>' +
+        '</div>' +
+        '<div class="idx-modal-ft">' +
+          '<span class="idx-modal-tip">导出为 .sql 文件，按 ' + escS(ENG_NAME[eng] || eng) + ' 方言生成</span>' +
+          '<button class="btn ghost" type="button" id="sqlExpCancel">取消</button>' +
+          '<button class="btn run" type="button" id="sqlExpDownload">' + ico("i-down") + '下载 .sql 文件</button>' +
+        '</div>' +
+      '</div>';
+    document.body.appendChild(modal);
+    function currentMode(){ var r = modal.querySelector('input[name="sqlExpOneMode"]:checked'); return r ? r.value : "both"; }
+    function currentText(){
+      return buildExport({ engine:eng, schema:schema, tables:[opts.table], mode:currentMode(), drop:modal.querySelector("#sqlExpDrop").checked, conn:conn, dbName:schema });
+    }
+    function refresh(){
+      var txt = currentText();
+      var bytes = new Blob([txt]).size;
+      modal.querySelector("#sqlExpMeta").textContent = "文件：" + fileNameFor(schema, [opts.table], currentMode()) + " · " + bytes.toLocaleString() + " 字节 · " + txt.split("\n").length + " 行";
+      var prev = modal.querySelector("#sqlExpPreview");
+      prev.textContent = txt.length > 30000 ? txt.slice(0, 30000) + "\n-- …（预览已截断，下载文件包含完整内容）" : txt;
+      modal.querySelectorAll(".sql-exp-opt").forEach(function(l){ l.classList.toggle("on", l.getAttribute("data-mode") === currentMode()); });
+    }
+    modal.addEventListener("click", function(e){
+      if(e.target === modal){ modal.remove(); return; }
+      if(e.target.closest && (e.target.closest("#sqlExpClose") || e.target.closest("#sqlExpCancel"))){ modal.remove(); return; }
+      if(e.target.closest && e.target.closest("#sqlExpDownload")){
+        var txt = currentText();
+        var fn = fileNameFor(schema, [opts.table], currentMode());
+        downloadText(fn, txt);
+        toast("已导出 SQL 文件：" + fn, "i-down");
+      }
+    });
+    modal.addEventListener("change", function(){ refresh(); });
+    modal.addEventListener("keydown", function(e){ if(e.key === "Escape") modal.remove(); });
+    refresh();
+    return modal;
+  };
+  /* ---------- 功能视图：导出 SQL 文件（数据库级） ---------- */
+  function renderSqlDump(){
+    var conns = [];
+    try{ conns = (TREE.connections || []).filter(hasAnyTable); }catch(e){}
+    var initConn = null;
+    try{ if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && conns.indexOf(CUUR_CONN) >= 0) initConn = CUUR_CONN; }catch(e){}
+    if(!initConn && window.__treeCurDb){ initConn = conns.find(function(c){ return c.id === window.__treeCurDb.connId; }) || null; }
+    if(!initConn) initConn = conns[0] || null;
+    var pane = paneWrap(
+      '<div class="card">' +
+        '<div class="card-h">' + ico("i-down") + '导出 SQL 文件 <span class="muted">数据库 / 表导出 · 结构 / 结构+数据 / 仅数据</span><span class="spacer"></span><span class="idx-engine" id="sqldEngineTag">SQL</span></div>' +
+        '<div class="card-b">' +
+          '<div class="sqld-row">' +
+            '<label class="fld">连接<select class="inp" id="sqldConn">' + conns.map(function(c){ return '<option value="' + escS(c.id) + '"' + (initConn && c.id === initConn.id ? ' selected' : '') + '>' + escS(c.name) + ' · ' + escS(ENG_NAME[c.db] || c.db) + '</option>'; }).join("") + '</select></label>' +
+            '<label class="fld">数据库 / Schema<select class="inp" id="sqldDb"></select></label>' +
+            '<label class="fld">导出范围<select class="inp" id="sqldScope"><option value="db">整个数据库（选中的表）</option></select></label>' +
+          '</div>' +
+          '<div class="sqld-sec-h"><span>选择表 / 集合</span><span class="spacer"></span><button class="btn ghost" type="button" id="sqldAll">全选</button><button class="btn ghost" type="button" id="sqldNone">取消全选</button></div>' +
+          '<div class="sqld-tables" id="sqldTables"></div>' +
+          '<div class="sqld-sec-h" style="margin-top:12px"><span>导出内容</span></div>' +
+          '<div class="sql-exp-opts" id="sqldModes">' + modeOptionsHTML("sqld", "both") + '</div>' +
+          '<label class="sw" style="margin-top:9px;font-size:12px"><input type="checkbox" id="sqldDrop" checked><span>包含 DROP TABLE IF EXISTS（结构 / 结构+数据时生效）</span></label>' +
+          '<div class="sqld-actions"><button class="btn ghost" type="button" id="sqldRefresh">' + ico("i-refresh") + '刷新预览</button><span class="sqld-meta" id="sqldMeta"></span><span class="spacer"></span><button class="btn run" type="button" id="sqldDownload">' + ico("i-down") + '下载 .sql 文件</button></div>' +
+          '<div class="sql-exp-preview" style="margin-top:10px"><pre id="sqldPreview"></pre></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="card"><div class="card-h">' + ico("i-plan") + '导出说明</div><div class="card-b sqld-help">' +
+        '<div><b>仅结构</b>：导出 CREATE TABLE、主键、索引与字段注释，适合迁移表结构或对比 DDL。</div>' +
+        '<div><b>结构 + 数据</b>：在建表语句后追加 INSERT 数据；对象树右键单个表导出时可直接下载。</div>' +
+        '<div><b>仅数据</b>：只导出 INSERT / insertMany 语句，适合补数据或同步部分记录。</div>' +
+        '<div><b>方言适配</b>：MySQL / MariaDB（反引号、AUTO_INCREMENT、COMMENT）、PostgreSQL / Oracle / SQL Server / SQLite 各自标识符与建表语法；MongoDB 导出 createCollection / createIndex / insertMany 脚本（.sql 文本）。</div>' +
+      '</div></div>'
+    );
+    var $ = function(id){ return pane.querySelector("#" + id); };
+    var selTables = {};
+    function currentConn(){ var c = conns.find(function(x){ return x.id === $("sqldConn").value; }); return c || conns[0] || null; }
+    function currentDb(){ return $("sqldDb").value; }
+    function fillDbs(){
+      var conn = currentConn(); if(!conn) return;
+      var dbs = dbNamesOf(conn);
+      $("sqldDb").innerHTML = dbs.map(function(d){ return '<option value="' + escS(d) + '">' + escS(d) + '</option>'; }).join("");
+      var prefer = (window.__treeCurDb && window.__treeCurDb.connId === conn.id && dbs.indexOf(window.__treeCurDb.name) >= 0) ? window.__treeCurDb.name : null;
+      if(prefer){ $("sqldDb").value = prefer; }
+      else {
+        // 默认选第一个有表的库
+        var firstWith = dbs.find(function(d){ return tableNamesOfDb(conn, d).length > 0; });
+        if(firstWith){ $("sqldDb").value = firstWith; }
+      }
+      $("sqldEngineTag").textContent = ENG_NAME[conn.db] || conn.db;
+    }
+    function fillTables(){
+      var conn = currentConn(), db = currentDb();
+      var names = conn ? tableNamesOfDb(conn, db) : [];
+      selTables = {};
+      names.forEach(function(n){ selTables[n] = true; });
+      $("sqldTables").innerHTML = names.length ? names.map(function(n){
+        var ds = (typeof TABLES !== "undefined" && TABLES[n]) || null;
+        var cnt = ds && ds.data ? ds.data.length : 0;
+        var cols = ds && ds.columns ? ds.columns.length : 0;
+        return '<label class="sqld-tbl on"><input type="checkbox" class="sqld-tbl-chk" value="' + escS(n) + '" checked><span class="nm mono">' + escS(n) + '</span><span class="sqld-tbl-meta">' + cols + ' 列 · ' + cnt + ' 行</span></label>';
+      }).join("") : '<div class="sqld-empty">当前数据库没有可导出的表或集合</div>';
+    }
+    function exportOpts(){
+      var conn = currentConn();
+      var tables = Object.keys(selTables).filter(function(k){ return selTables[k]; });
+      var mode = ($("sqldModes").querySelector("input:checked") || {}).value || "both";
+      var eng = conn ? engineOfConn(conn) : "mysql";
+      return { engine:eng, schema:currentDb(), tables:tables, mode:mode, drop:$("sqldDrop").checked, conn:conn, dbName:currentDb() };
+    }
+    function refresh(){
+      var o = exportOpts();
+      var txt = buildExport(o);
+      var bytes = new Blob([txt]).size;
+      var fn = fileNameFor(o.schema, o.tables, o.mode);
+      $("sqldMeta").textContent = o.tables.length + " 张表 · " + bytes.toLocaleString() + " 字节 · " + fn;
+      var prev = $("sqldPreview");
+      prev.textContent = txt.length > 50000 ? txt.slice(0, 50000) + "\n-- …（预览已截断，下载文件包含完整内容）" : txt;
+      pane.querySelectorAll(".sql-exp-opt").forEach(function(l){ l.classList.toggle("on", l.getAttribute("data-mode") === o.mode); });
+      $("sqldDownload").disabled = !(o.tables.length);
+    }
+    if(!conns.length){
+      $("sqldTables").innerHTML = '<div class="sqld-empty">没有可导出的连接</div>';
+      return pane;
+    }
+    fillDbs(); fillTables(); refresh();
+    $("sqldConn").addEventListener("change", function(){ fillDbs(); fillTables(); refresh(); });
+    $("sqldDb").addEventListener("change", function(){ fillTables(); refresh(); });
+    $("sqldModes").addEventListener("change", refresh);
+    $("sqldDrop").addEventListener("change", refresh);
+    $("sqldRefresh").addEventListener("click", function(){ fillDbs(); fillTables(); refresh(); toast("已刷新导出预览", "i-refresh"); });
+    $("sqldTables").addEventListener("change", function(e){
+      var cb = e.target.closest && e.target.closest(".sqld-tbl-chk"); if(!cb) return;
+      selTables[cb.value] = cb.checked;
+      var lb = cb.closest(".sqld-tbl"); if(lb) lb.classList.toggle("on", cb.checked);
+      refresh();
+    });
+    $("sqldAll").addEventListener("click", function(){
+      Object.keys(selTables).forEach(function(k){ selTables[k] = true; });
+      pane.querySelectorAll(".sqld-tbl-chk").forEach(function(cb){ cb.checked = true; cb.closest(".sqld-tbl").classList.add("on"); });
+      refresh();
+    });
+    $("sqldNone").addEventListener("click", function(){
+      Object.keys(selTables).forEach(function(k){ selTables[k] = false; });
+      pane.querySelectorAll(".sqld-tbl-chk").forEach(function(cb){ cb.checked = false; cb.closest(".sqld-tbl").classList.remove("on"); });
+      refresh();
+    });
+    $("sqldDownload").addEventListener("click", function(){
+      var o = exportOpts();
+      if(!o.tables.length){ toast("请至少选择一张表", "i-x"); return; }
+      var txt = buildExport(o);
+      var fn = fileNameFor(o.schema, o.tables, o.mode);
+      downloadText(fn, txt);
+      toast("已导出 SQL 文件：" + o.tables.length + " 张表 → " + fn, "i-down");
+    });
+    return pane;
+  }
+  if(typeof MODULE_RENDER !== "undefined") MODULE_RENDER["sqldump"] = function(){ return renderSqlDump(); };
+  if(typeof MODS !== "undefined" && !MODS.some(function(m){ return m[0] === "sqldump"; })){
+    MODS.push(["sqldump", "导出 SQL 文件", "i-down", "#f59e0b"]);
+  }
+  try{
+    if(typeof MOD_ICON !== "undefined") MOD_ICON["sqldump"] = "i-down";
+    if(typeof MOD_TITLE !== "undefined") MOD_TITLE["sqldump"] = "导出 SQL 文件";
+  }catch(e){}
+})();
+
+</script>
 </body>
 </html>
