@@ -1327,6 +1327,10 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
 #results table.grid.grid, #results table.grid, #tbGrid table.grid{table-layout:fixed}
 #results table.grid th,#results table.grid td,#tbGrid table.grid th,#tbGrid table.grid td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #results table.grid th .tname,#tbGrid table.grid th .tname{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#tbGrid table.grid th .ccmt{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:400 10px/1.35 var(--font-sans);color:var(--fg-dim);margin-top:2px;opacity:.92}
+#tbGrid table.grid.editable-grid thead th{vertical-align:top}
+#tbComments .ic{color:#8ea2ff}
+@media (max-width:820px){#tbGrid table.grid th .ccmt{font-size:9.5px}}
 #tbGrid table.grid th.rowno,#tbGrid table.grid td.rowno{overflow:visible}
 #results table.grid colgroup.fit-cg col{min-width:0}
 
@@ -1405,6 +1409,8 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
 
 <!-- icon sprite -->
 <svg style="display:none" aria-hidden="true">
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.8"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.8"/><path d="M4 4l16 16"/></symbol>
   <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .8A11.2 11.2 0 0 0 .8 12a11.2 11.2 0 0 0 7.66 10.63c.56.1.77-.24.77-.54v-2.1c-3.12.68-3.78-1.32-3.78-1.32-.51-1.3-1.25-1.64-1.25-1.64-1.02-.7.08-.68.08-.68 1.13.08 1.72 1.16 1.72 1.16 1 1.72 2.64 1.22 3.28.94.1-.73.39-1.22.71-1.5-2.48-.29-5.1-1.25-5.1-5.55 0-1.22.43-2.22 1.15-3-.12-.28-.5-1.43.1-2.98 0 0 .94-.3 3.08 1.15a10.7 10.7 0 0 1 5.62 0c2.14-1.45 3.08-1.15 3.08-1.15.6 1.55.22 2.7.1 2.98.72.78 1.15 1.78 1.15 3 0 4.31-2.62 5.26-5.12 5.54.4.35.76 1.03.76 2.08v3.08c0 .3.2.65.78.54A11.2 11.2 0 0 0 23.2 12 11.2 11.2 0 0 0 12 .8Z"/></symbol>
   <symbol id="i-cat" viewBox="0 0 24 24"><path d="M4 9V4l4.5 3.2a8 8 0 0 1 7 0L20 4v5a8 8 0 1 1-16 0Z"/><circle cx="9.5" cy="12" r=".6" fill="currentColor"/><circle cx="14.5" cy="12" r=".6" fill="currentColor"/><path d="M10 15.5c1.2.9 2.8.9 4 0"/></symbol>
   <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
@@ -1563,12 +1569,12 @@ const TABLES = {
   users: {
     kind:"table", schema:"devdb", rows:57,
     columns:[
-      {name:"id",type:"INT",pk:true},
-      {name:"name",type:"VARCHAR(64)"},
-      {name:"email",type:"VARCHAR(128)"},
-      {name:"status",type:"ENUM('active','disabled','pending')"},
-      {name:"balance",type:"DECIMAL(12,2)"},
-      {name:"created_at",type:"DATETIME"},
+      {name:"id",type:"INT",pk:true,comment:"用户主键 ID"},
+      {name:"name",type:"VARCHAR(64)",comment:"用户姓名 / 昵称"},
+      {name:"email",type:"VARCHAR(128)",comment:"登录邮箱（唯一）"},
+      {name:"status",type:"ENUM('active','disabled','pending')",comment:"账号状态：active 正常 / disabled 禁用 / pending 待激活"},
+      {name:"balance",type:"DECIMAL(12,2)",comment:"账户余额（元）"},
+      {name:"created_at",type:"DATETIME",comment:"注册时间"},
     ],
     data:[
       [1,"张伟","zhangwei@example.com","active",1280.50,"2026-01-12 09:14:02"],
@@ -1586,8 +1592,8 @@ const TABLES = {
   orders: {
     kind:"table", schema:"devdb", rows:1284,
     columns:[
-      {name:"id",type:"BIGINT",pk:true},{name:"user_id",type:"INT"},{name:"amount",type:"DECIMAL(12,2)"},
-      {name:"status",type:"VARCHAR(16)"},{name:"created_at",type:"DATETIME"},
+      {name:"id",type:"BIGINT",pk:true,comment:"订单主键 ID"},{name:"user_id",type:"INT",comment:"下单用户 ID（关联 users.id）"},{name:"amount",type:"DECIMAL(12,2)",comment:"订单总金额（元）"},
+      {name:"status",type:"VARCHAR(16)",comment:"订单状态：paid 已支付 / pending 待支付 / refunded 已退款"},{name:"created_at",type:"DATETIME",comment:"下单时间"},
     ],
     data:[
       [9401,1,199.00,"paid","2026-03-01 10:00:12"],
@@ -1600,7 +1606,7 @@ const TABLES = {
   },
   products: {
     kind:"table", schema:"devdb", rows:212,
-    columns:[{name:"id",type:"INT",pk:true},{name:"sku",type:"CHAR(12)"},{name:"title",type:"VARCHAR(200)"},{name:"price",type:"DECIMAL(10,2)"},{name:"stock",type:"INT"}],
+    columns:[{name:"id",type:"INT",pk:true,comment:"商品主键 ID"},{name:"sku",type:"CHAR(12)",comment:"商品编码（唯一）"},{name:"title",type:"VARCHAR(200)",comment:"商品名称"},{name:"price",type:"DECIMAL(10,2)",comment:"销售单价（元）"},{name:"stock",type:"INT",comment:"当前库存数量"}],
     data:[
       [1,"SKU-0001","机械键盘 87 键",329.00,128],
       [2,"SKU-0002","27 寸 4K 显示器",1899.00,14],
@@ -1611,13 +1617,13 @@ const TABLES = {
   },
   sessions: {
     kind:"table", schema:"devdb", rows:38,
-    columns:[{name:"token",type:"CHAR(32)",pk:true},{name:"user_id",type:"INT"},{name:"ip",type:"VARCHAR(45)"},{name:"expires_at",type:"DATETIME"}],
+    columns:[{name:"token",type:"CHAR(32)",pk:true,comment:"会话令牌（主键）"},{name:"user_id",type:"INT",comment:"所属用户 ID"},{name:"ip",type:"VARCHAR(45)",comment:"登录 IP 地址"},{name:"expires_at",type:"DATETIME",comment:"会话过期时间"}],
     data:[
       ["9f2c4b7a0d1e5f8a3b6c9d2e4f7a0b1c",1,"192.168.1.20","2026-03-09 10:00:00"],
       ["b1e4d7c0a3f6...","2","10.0.0.7","2026-03-09 11:30:00"],
     ],
   },
-  v_active_users: {kind:"view", schema:"devdb", rows:12, columns:[{name:"id",type:"INT"},{name:"name",type:"VARCHAR(64)"},{name:"orders",type:"BIGINT"}], data:[[1,"张伟",42],[2,"李娜",7],[4,"刘洋",105]]},
+  v_active_users: {kind:"view", schema:"devdb", rows:12, columns:[{name:"id",type:"INT",comment:"用户 ID（来自 users.id）"},{name:"name",type:"VARCHAR(64)",comment:"用户姓名"},{name:"orders",type:"BIGINT",comment:"近 30 天订单数量"}], data:[[1,"张伟",42],[2,"李娜",7],[4,"刘洋",105]]},
 };
 
 const TREE = {
@@ -11455,6 +11461,30 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var cnt = pane.querySelector("#tbCount");
     if(cnt){ var base = ((t._rows || ds.data).length) + s.np; cnt.textContent = "共 " + base + " 行" + (s.total ? "（含待提交）" : ""); }
   }
+  function colCommentsVisible(){
+    try{ return localStorage.getItem("uvcat.colComments") !== "0"; }catch(e){ return true; }
+  }
+  function colComment(t, ds, c){
+    if(c && c.comment) return String(c.comment);
+    // 视图列：按列名回退到基表注释（如 v_active_users -> users）
+    if(ds && ds.kind === "view" && typeof TABLES !== "undefined"){
+      var bases = (ds.kind === "view") ? ["users", "orders", "products"] : [];
+      for(var bi = 0; bi < bases.length; bi++){
+        var b = TABLES[bases[bi]];
+        if(!b || !b.columns) continue;
+        var hit = b.columns.filter(function(x){ return x.name === c.name && x.comment; })[0];
+        if(hit) return String(hit.comment);
+      }
+    }
+    return "";
+  }
+  function syncCommentsBtn(t, pane){
+    var b = pane.querySelector("#tbComments"); if(!b) return;
+    var on = colCommentsVisible();
+    b.innerHTML = ico(on ? "i-eye" : "i-eye-off") + '<span>' + (on ? "隐藏注释" : "显示注释") + '</span>';
+    b.title = on ? "当前显示字段注释；点击隐藏列头注释" : "当前已隐藏字段注释；点击显示列头注释";
+    b.classList.toggle("on", on);
+  }
   function ensureToolbar(t, pane){
     var tb = pane.querySelector(".toolbar"); if(!tb) return;
     if(!tb.querySelector("#tbEditLock")){
@@ -11464,7 +11494,20 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       var roll = document.createElement("button"); roll.id = "tbRollback"; roll.className = "btn ghost"; roll.type = "button"; roll.style.display = "none";
       tb.insertBefore(commit, tb.querySelector("#tbRef"));
       tb.insertBefore(roll, tb.querySelector("#tbRef"));
+      if(!tb.querySelector("#tbComments")){
+        var cmb = document.createElement("button"); cmb.id = "tbComments"; cmb.className = "btn ghost"; cmb.type = "button";
+        cmb.addEventListener("click", function(){
+          var now = !colCommentsVisible();
+          try{ localStorage.setItem("uvcat.colComments", now ? "1" : "0"); }catch(e){}
+          renderEnhanced(t, pane, dsOf(t));
+          syncCommentsBtn(t, pane);
+          try{ if(typeof fitAll === "function") fitAll(); }catch(e){}
+          toast(now ? "已显示字段注释" : "已隐藏字段注释", now ? "i-eye" : "i-eye-off");
+        });
+        tb.insertBefore(cmb, tb.querySelector("#tbRef"));
+      }
     }
+    syncCommentsBtn(t, pane);
     var lockBtn = tb.querySelector("#tbEditLock");
     if(lockBtn){ lockBtn.title = t._editUnlocked ? "点击锁定编辑（禁止修改 / 新增 / 删除）" : "点击解锁编辑（单元格双击修改、新增/删除行、粘贴）"; }
     var cb = tb.querySelector("#tbCommit");
@@ -11487,8 +11530,11 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       cols.map(function(c, j){
         var sdir = (t._sortJ === j) ? t._sortDir : "";
         var arrow = sdir === "ASC" ? "▲" : sdir === "DESC" ? "▼" : "↕";
-        return '<th data-j="' + j + '" class="' + (c.pk ? "pl " : "") + (colSelHas(t, j) ? "col-sel " : "") + (sdir ? "sorted" : "") + '" title="双击全选此列；点击角标按此列全表排序">' +
+        var cmt = colComment(t, ds, c);
+        var showCmt = colCommentsVisible();
+        return '<th data-j="' + j + '" class="' + (c.pk ? "pl " : "") + (colSelHas(t, j) ? "col-sel " : "") + (sdir ? "sorted" : "") + '" title="' + esc(cmt ? ("字段注释：" + cmt + "；") : "") + '双击全选此列；点击角标按此列全表排序">' +
           esc(c.name) + '<span class="tname">' + esc(c.type) + '</span>' +
+          (showCmt && cmt ? '<span class="ccmt" title="' + esc(cmt) + '">' + esc(cmt) + '</span>' : '') +
           '<span class="sort-badge' + (sdir ? " on" : "") + '" data-sort="' + j + '" title="点击全表排序（相当于改 SQL ORDER BY 重新查询）">' + arrow + '</span></th>';
       }).join("") +
       '<th class="actcol" title="操作列"></th></tr></thead><tbody>';
@@ -13167,7 +13213,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       if(i === 0 && th.classList.contains("rowno")) return isMob() ? 42 : 38;
       if(th.classList.contains("actcol")) return 52;
       var clone = th.cloneNode(true);
-      clone.querySelectorAll(".tname,.sort-badge").forEach(function(n){ n.remove(); });
+      clone.querySelectorAll(".tname,.sort-badge,.ccmt").forEach(function(n){ n.remove(); });
       var name = (clone.textContent || "").trim();
       var units = textUnits(name) + 3;
       for(var r = 0; r < rows.length; r++){
