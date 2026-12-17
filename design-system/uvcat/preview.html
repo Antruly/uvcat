@@ -7580,6 +7580,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   function rbac(){ try{ return JSON.parse(localStorage.getItem("uvcat.rbac") || "null"); }catch(e){ return null; } }
   function permsFor(user, roleName){
     if(user === "guest" || roleName === "guest") return [];
+    if(String(user || "").toLowerCase() === "admin" || String(roleName || "").toUpperCase() === "DBA") return ALL.slice();
     var rb = rbac();
     var role = rb && rb.roles && rb.roles.filter(function(r){ return r.name === roleName; })[0];
     if(!role){
@@ -11157,19 +11158,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       tb.insertBefore(roll, tb.querySelector("#tbRef"));
     }
     var lockBtn = tb.querySelector("#tbEditLock");
-    if(!lockBtn.__bound){
-      lockBtn.__bound = true;
-      lockBtn.addEventListener("click", function(e){
-        e.preventDefault(); e.stopPropagation();
-        if(!t._editUnlocked){
-          try{ if(window.UVPerm && !UVPerm.can("data.edit")){ toast("无权限：需要 数据编辑（data.edit）", "i-x"); return; } }catch(_e){}
-          t._editUnlocked = true; toast("已解锁编辑：可双击单元格修改、新增/删除行、粘贴新增");
-        } else {
-          t._editUnlocked = false; toast("已锁定编辑：禁止修改、新增行和删除行");
-        }
-        var p = pane, d = dsOf(t); renderEnhanced(t, p, d);
-      });
-    }
+    if(lockBtn){ lockBtn.title = t._editUnlocked ? "点击锁定编辑（禁止修改 / 新增 / 删除）" : "点击解锁编辑（单元格双击修改、新增/删除行、粘贴）"; }
     var cb = tb.querySelector("#tbCommit");
     if(cb && !cb.__bound){ cb.__bound = true; cb.addEventListener("click", function(e){ e.preventDefault(); e.stopPropagation(); commitAll(t, pane, dsOf(t)); }); }
     var rb = tb.querySelector("#tbRollback");
@@ -11314,12 +11303,17 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
             toast("已连选单元格 " + (rhi - rlo + 1) + " 行 × " + (chi - clo + 1) + " 列（Shift 连选，Ctrl+C 复制）");
             return;
           }
-          // 普通单击：选中该单元格并选中所在行（点击即选中，不需要勾选框）
+          // 普通单击：选中该单元格并选中所在行；不重绘整表（保证双击进入单元格编辑不被 DOM 替换打断）
           t._cellMap = new Map(); t._cellMap.set(r, new Set([j]));
           t._cellAnchor = { r:r, j:j };
           t._rowAnchor = r;
           sm.clear(); if(!dm.has(r)) sm.add(r);
-          renderEnhanced(t, pane, ds);
+          gh.querySelectorAll("tbody tr[data-i]").forEach(function(trx){
+            trx.classList.toggle("row-sel", sm.has(rows[+trx.dataset.i]));
+          });
+          gh.querySelectorAll("td.cell.cell-sel").forEach(function(x){ x.classList.remove("cell-sel"); });
+          td.classList.add("cell-sel");
+          try{ updateToolbar(t, pane, ds); }catch(_e){}
           var fv0 = pane.querySelector("#formulaVal");
           if(fv0) fv0.textContent = cols.map(function(c, cj){ return c.name + "=" + JSON.stringify(r[cj]); }).join("  ");
           return;
@@ -12018,6 +12012,38 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
       deleteSelected(t, pane, ds, null); return;
     }
+  }, true);
+
+  /* 解锁/锁定编辑：文档级事件委托（按钮重绘后依然生效） */
+  document.addEventListener("click", function(e){
+    var lock = e.target.closest && e.target.closest("#tbEditLock");
+    if(!lock) return;
+    var pane = lock.closest("#panes .pane.active");
+    if(!pane) return;
+    var t = activeTab(); if(!isTableTab(t)) return;
+    e.preventDefault(); e.stopPropagation();
+    if(!t._editUnlocked){
+      var allowed = true, who = "";
+      try{
+        if(window.UVPerm && typeof UVPerm.can === "function"){
+          if(UVPerm.ready && !UVPerm.can("data.edit")){
+            allowed = false;
+            who = (UVPerm.user || "") + (UVPerm.role ? "（" + UVPerm.role + "）" : "");
+          }
+        }
+      }catch(_e){}
+      if(!allowed){
+        toast("无法解锁：当前身份 " + who + " 缺少 数据编辑（data.edit）权限；请点右上角头像 → 我的账号 → 演示身份 切回 admin · DBA", "i-x");
+        return;
+      }
+      t._editUnlocked = true;
+      toast("已解锁编辑：可双击单元格修改、新增/删除行、粘贴新增 / 提交回滚");
+    } else {
+      t._editUnlocked = false;
+      toast("已锁定编辑：禁止修改、新增行和删除行");
+    }
+    clearCells(t);
+    renderEnhanced(t, pane, dsOf(t));
   }, true);
 
   var scheduled = null;
