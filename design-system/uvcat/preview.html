@@ -976,6 +976,27 @@ select.dbsel-native{position:absolute!important;left:0;bottom:0;opacity:0!import
 
 .ws-force{margin-left:4px;font:600 10px var(--font-mono);color:#dc2626;border:1px solid color-mix(in srgb,#ef4444 45%,transparent);border-radius:99px;padding:1px 6px;cursor:pointer;white-space:nowrap;flex:none}
 .ws-force:hover{background:color-mix(in srgb,#ef4444 14%,transparent)}
+
+/* 标签页 / 连接标签 拖出为独立窗口 */
+.tab-drag-ghost{position:fixed;z-index:9999;display:flex;align-items:center;gap:6px;padding:6px 10px;background:var(--card);border:1px solid var(--accent);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.25);font-size:12px;pointer-events:none;opacity:.92}
+.tab-drag-ghost.detach{border-style:dashed;background:var(--accent-soft)}
+.tab-drag-ghost .ic{width:14px;height:14px}
+.tab-drag-ghost .gh-tip{font-size:10.5px;color:var(--accent);margin-left:4px}
+.tab.dragging,.ctab.dragging{opacity:.4}
+.tab.tab-popped,.ctab.ctab-popped{border-style:dashed;color:var(--fg-dim)}
+.tab.tab-popped .ic,.ctab.ctab-popped .ic{color:var(--accent)}
+body.pop-mode .topbar,body.pop-mode .dock,body.pop-mode #panelStage{display:none!important}
+body.pop-mode .shell{padding:0!important;height:100vh;box-sizing:border-box;display:flex;gap:0!important}
+body.pop-mode .center{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;padding-top:42px;box-sizing:border-box}
+body.pop-mode .main{flex:1;min-height:0;display:flex;flex-direction:column}
+body.pop-mode .panes{flex:1;min-height:0}
+body.pop-mode.pop-tab #tabs,body.pop-mode.pop-tab #connTabs{display:none!important}
+body.pop-mode.pop-conn #connTabs{display:none!important}
+#popHeader{position:fixed;top:0;left:0;right:0;height:42px;z-index:120;display:flex;align-items:center;gap:8px;padding:0 12px;background:var(--card);border-bottom:1px solid var(--border);box-shadow:0 2px 8px rgba(0,0,0,.08)}
+#popHeader .pop-brand{font-weight:700;color:var(--accent)}
+#popHeader .pop-sep{color:var(--fg-dim)}
+#popHeader .pop-title{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:48vw}
+#popHeader .pop-kind{font-size:11px;margin-right:6px}
 </style>
 </head>
 <body>
@@ -9999,6 +10020,322 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     }
   }, 650);
   window.addEventListener("beforeunload", function(){ try{ snapshot(activeWs()); }catch(e){} });
+})();
+</script>
+
+<script>
+/* ===== PC：标签页 / 连接标签页 拖出为独立浏览器窗口（单独网页显示） ===== */
+(function(){
+  var PKEY = "uvcat.popped";
+  function readPopped(){
+    var p = null;
+    try{ p = JSON.parse(localStorage.getItem(PKEY) || "null"); }catch(e){}
+    if(!p) p = { tabs:{}, conns:{} };
+    if(!p.tabs) p.tabs = {}; if(!p.conns) p.conns = {};
+    var now = Date.now(), changed = false;
+    Object.keys(p.tabs).forEach(function(k){ if(now - (p.tabs[k].ts || 0) > 6000){ delete p.tabs[k]; changed = true; } });
+    Object.keys(p.conns).forEach(function(k){ if(now - (p.conns[k].ts || 0) > 6000){ delete p.conns[k]; changed = true; } });
+    if(changed){ try{ localStorage.setItem(PKEY, JSON.stringify(p)); }catch(e){} }
+    return p;
+  }
+  function writePopped(p){ try{ localStorage.setItem(PKEY, JSON.stringify(p)); }catch(e){} }
+  function registerPop(kind, id, info){
+    var p = readPopped();
+    (kind === "tab" ? p.tabs : p.conns)[id] = Object.assign({ ts: Date.now(), kind: kind }, info);
+    writePopped(p);
+  }
+  function unregisterPop(kind, id){
+    var p = readPopped();
+    if(kind === "tab") delete p.tabs[id]; else delete p.conns[id];
+    writePopped(p);
+  }
+  function touchPop(kind, id){
+    var p = readPopped();
+    var obj = (kind === "tab" ? p.tabs : p.conns)[id];
+    if(obj){ obj.ts = Date.now(); writePopped(p); }
+  }
+  function popUrl(params){
+    var q = Object.keys(params).map(function(k){ return k + "=" + encodeURIComponent(params[k]); }).join("&");
+    return location.origin + location.pathname + location.search + "#pop=1&" + q;
+  }
+
+  var hash = String(location.hash || "");
+  function hashHasPop(){ return String(location.hash || "").indexOf("pop=1") >= 0; }
+  if(hash.indexOf("pop=1") >= 0){ startPopup(); }
+  else {
+    startMain();
+    setTimeout(function(){ if(hashHasPop() && !window.__uvPopStarted) startPopup(); }, 60);
+    setTimeout(function(){ if(hashHasPop() && !window.__uvPopStarted) startPopup(); }, 600);
+  }
+
+  /* ---------- 弹出窗口 ---------- */
+  function startPopup(){
+    if(window.__uvPopStarted) return;
+    window.__uvPopStarted = true;
+    var q = {}; hash.replace(/^#/, "").split("&").forEach(function(kv){ var i = kv.indexOf("="); if(i > 0) q[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1)); });
+    var kind = q.kind || "tab", connId = q.conn || "c1", tabId = q.tab || "", title = q.title || "uvcat";
+    var key = kind + ":" + (kind === "tab" ? tabId : connId);
+    document.body.classList.add("pop-mode", "pop-" + kind);
+    var header = document.createElement("div"); header.id = "popHeader";
+    header.innerHTML = '<span class="pop-brand">uvcat</span><span class="pop-sep">/</span><span class="pop-title" id="popTitle">' + esc(title) + '</span>' +
+      '<span class="badge y" title="已从主窗口拖出，作为独立网页运行">独立窗口</span><span class="spacer"></span>' +
+      '<span class="muted pop-kind">' + (kind === "tab" ? "标签页独立视图" : "连接标签独立窗口") + '</span>' +
+      '<button class="btn ghost" id="popRecall" title="关闭此独立窗口并回到主窗口">' + ico("i-refresh") + '在主窗口继续</button>';
+    document.body.appendChild(header);
+    document.title = title + " · uvcat 独立窗口";
+    header.querySelector("#popRecall").onclick = function(){
+      try{ if(window.opener) window.opener.postMessage({ uvPopClose:true, key:key, kind:kind, id: kind === "tab" ? tabId : connId }, location.origin); }catch(e){}
+      window.close();
+    };
+    window.addEventListener("beforeunload", function(){
+      try{ if(window.opener) window.opener.postMessage({ uvPopClose:true, key:key, kind:kind, id: kind === "tab" ? tabId : connId }, location.origin); }catch(e){}
+    });
+    setInterval(function(){ touchPop(kind, kind === "tab" ? tabId : connId); }, 1500);
+
+    function apply(){
+      try{
+        var wsId = q.ws;
+        var wso = window.wsState;
+        if(wsId && wso && wso.active !== wsId && window.wsSwitch) window.wsSwitch(wsId);
+        if(kind === "tab"){
+          var conn = TREE.connections.filter(function(c){ return c.id === connId; })[0];
+          if(conn && typeof window.openConnTab === "function") window.openConnTab(conn);
+          var tab = state.tabs.filter(function(t){ return t.id === tabId; })[0];
+          if(tab){
+            state.activeTab = tabId;
+            try{ renderTabs(); }catch(e){}
+            var origRP = window.renderPanes;
+            if(origRP && !origRP.__uvPinned){
+              var pinned = function(){
+                try{ if(state.tabs.some(function(t){ return t.id === tabId; })) state.activeTab = tabId; }catch(e){}
+                return origRP.apply(this, arguments);
+              };
+              pinned.__uvPinned = true;
+              window.renderPanes = pinned;
+            }
+            renderPanes();
+            header.querySelector("#popTitle").textContent = tab.title || title;
+            document.title = (tab.title || title) + " · uvcat 独立窗口";
+          }
+        } else {
+          if(connId === "__sys__"){
+            var sb = document.querySelector("#connTabs .ctab-sys"); if(sb) sb.click();
+          } else {
+            var conn2 = TREE.connections.filter(function(c){ return c.id === connId; })[0];
+            if(conn2 && typeof window.openConnTab === "function") window.openConnTab(conn2);
+          }
+          var c3 = connId === "__sys__" ? { name:"系统功能" } : (TREE.connections.filter(function(c){ return c.id === connId; })[0] || {});
+          header.querySelector("#popTitle").textContent = (c3.name || connId) + " · 连接窗口";
+          document.title = (c3.name || connId) + " · uvcat 独立窗口";
+        }
+        try{ if(window.wsSave) wsSave(); }catch(e){}
+      }catch(e){}
+    }
+    setTimeout(apply, 420);
+    setTimeout(function(){ try{ if(document.querySelector("#popTitle") && document.querySelector("#popTitle").textContent === title) apply(); }catch(e){} }, 1100);
+  }
+
+  /* ---------- 主窗口：拖拽 + 隐藏占位 + 聚焦 ---------- */
+  function startMain(){
+    window.__uvPopWins = window.__uvPopWins || {};
+    window.__uvPoppedEntries = [];
+    var suppressClick = false;
+    var drag = null;
+
+    function connIdNow(){ try{ return (typeof CUUR_CONN !== "undefined" && CUUR_CONN) ? CUUR_CONN.id : "c1"; }catch(e){ return "c1"; } }
+    function wsIdNow(){ try{ var st = JSON.parse(localStorage.getItem("uvcat.ws") || "null"); return st && st.active; }catch(e){ return "ws-main"; } }
+
+    function openPopupWindow(kind, id, connId, title){
+      var key = kind + ":" + (kind === "tab" ? id : connId);
+      if(window.__uvPopWins[key] && !window.__uvPopWins[key].closed){
+        try{ window.__uvPopWins[key].focus(); }catch(e){}
+        return window.__uvPopWins[key];
+      }
+      try{ if(window.wsSave) wsSave(); }catch(e){}
+      registerPop(kind, kind === "tab" ? id : connId, { connId:connId, tabId: kind === "tab" ? id : "", title:title });
+      var url = popUrl({ kind:kind, conn:connId, tab: kind === "tab" ? id : "", ws:wsIdNow() || "", title:title });
+      var wn = "uvpop_" + kind + "_" + String(kind === "tab" ? id : connId).replace(/[^A-Za-z0-9_]/g, "_");
+      var w = window.open(url, wn, "width=1220,height=860,menubar=no,toolbar=no,location=no,status=no");
+      window.__uvPopWins[key] = w;
+      if(!w){ toast("浏览器拦截了弹出窗口，请允许本页弹出窗口后重试", "i-x"); unregisterPop(kind, id); refreshBars(); return null; }
+      refreshBars();
+      toast("已拖出为独立窗口：" + title);
+      return w;
+    }
+    window.__uvPopTab = function(tabId){
+      var t = null; try{ t = state.tabs.filter(function(x){ return x.id === tabId; })[0]; }catch(e){}
+      if(!t){ toast("未找到标签", "i-x"); return; }
+      var cid = t.__owner || connIdNow();
+      return openPopupWindow("tab", tabId, cid, t.title || "标签");
+    };
+    window.__uvPopConn = function(connId){
+      var c = null; try{ c = TREE.connections.filter(function(x){ return x.id === connId; })[0]; }catch(e){}
+      return openPopupWindow("conn", connId, connId, c ? c.name : (connId === "__sys__" ? "系统功能" : connId));
+    };
+    window.__uvFocusPop = function(key){
+      var w = window.__uvPopWins[key];
+      if(w && !w.closed){ try{ w.focus(); toast("已切换到独立窗口"); }catch(e){} return; }
+      toast("独立窗口已关闭，标签已回到主窗口");
+    };
+
+    function refreshBars(){
+      var p = readPopped();
+      var tb = document.getElementById("tabs");
+      if(tb){
+        Array.prototype.forEach.call(tb.querySelectorAll(".tab[data-id]"), function(b){
+          var id = b.dataset.id;
+          b.style.display = p.tabs[id] ? "none" : "";
+          b.classList.toggle("in-pop", !!p.tabs[id]);
+        });
+        Array.prototype.forEach.call(tb.querySelectorAll(".tab-popped"), function(x){ x.remove(); });
+        Object.keys(p.tabs).forEach(function(id){
+          var info = p.tabs[id];
+          var ph = document.createElement("button");
+          ph.className = "tab tab-popped"; ph.dataset.popKey = "tab:" + id;
+          ph.title = "该标签已在独立窗口中打开；点击切换到独立窗口（关闭独立窗口后自动回到主窗口）";
+          ph.innerHTML = ico("i-cat") + '<span>' + esc(info.title || "独立窗口") + ' · 独立窗口</span>';
+          ph.addEventListener("click", function(e){ e.stopPropagation(); window.__uvFocusPop("tab:" + id); });
+          tb.insertBefore(ph, tb.querySelector(".tab-new"));
+        });
+      }
+      var cb = document.getElementById("connTabs");
+      if(cb){
+        Array.prototype.forEach.call(cb.querySelectorAll(".ctab[data-ct]"), function(b){
+          var ct = b.dataset.ct;
+          b.style.display = p.conns[ct] ? "none" : "";
+          b.classList.toggle("in-pop", !!p.conns[ct]);
+        });
+        Array.prototype.forEach.call(cb.querySelectorAll(".ctab-popped"), function(x){ x.remove(); });
+        Object.keys(p.conns).forEach(function(ct){
+          var info = p.conns[ct];
+          var ph = document.createElement("button");
+          ph.className = "ctab ctab-popped"; ph.dataset.popKey = "conn:" + ct;
+          ph.title = "该连接标签已在独立窗口中打开；点击切换到独立窗口";
+          ph.innerHTML = ico("i-cat", "ct-ic") + '<span class="ct-name">' + esc(info.title || ct) + ' · 独立窗口</span>';
+          ph.addEventListener("click", function(e){ e.stopPropagation(); window.__uvFocusPop("conn:" + ct); });
+          cb.appendChild(ph);
+        });
+      }
+    }
+    var refTimer = null;
+    function scheduleRefresh(){ if(refTimer) return; refTimer = setTimeout(function(){ refTimer = null; refreshBars(); }, 60); }
+    try{
+      new MutationObserver(scheduleRefresh).observe(document.getElementById("tabs"), { childList:true });
+      new MutationObserver(scheduleRefresh).observe(document.getElementById("connTabs"), { childList:true });
+    }catch(e){}
+    setInterval(function(){
+      var p = readPopped();
+      var keys = Object.keys(p.tabs).length + Object.keys(p.conns).length;
+      var has = document.querySelectorAll(".tab-popped,.ctab-popped").length;
+      if(keys !== has || (keys && Math.random() < 0.25)) scheduleRefresh();
+    }, 1500);
+    window.addEventListener("message", function(e){
+      if(!e || !e.data || !e.data.uvPopClose) return;
+      unregisterPop(e.data.kind, e.data.id);
+      try{ var w = window.__uvPopWins[e.data.key]; if(w) delete window.__uvPopWins[e.data.key]; }catch(_e){}
+      scheduleRefresh();
+    });
+
+    /* 指针拖拽：标签 / 连接标签 拖出标签栏 → 独立窗口 */
+    function ghostFor(text){
+      var g = document.createElement("div"); g.className = "tab-drag-ghost";
+      g.innerHTML = ico("i-cat") + '<span>' + esc(text) + '</span><span class="gh-tip">拖出为独立窗口</span>';
+      document.body.appendChild(g); return g;
+    }
+    document.addEventListener("pointerdown", function(e){
+      if(e.button !== 0) return;
+      var tabEl = e.target.closest("#tabs .tab[data-id]");
+      var ctabEl = e.target.closest("#connTabs .ctab[data-ct]");
+      if(!tabEl && !ctabEl) return;
+      if(e.target.closest(".x, .ct-x, .tab-popped, .ctab-popped")) return;
+      if(tabEl){
+        try{ var tt = state.tabs.filter(function(x){ return x.id === tabEl.dataset.id; })[0]; if(tt && tt.popped) return; }catch(_e){}
+        drag = { kind:"tab", id:tabEl.dataset.id, el:tabEl, x:e.clientX, y:e.clientY, bar:document.getElementById("tabs"), title:(tabEl.querySelector("span") ? tabEl.querySelector("span").textContent : "查询") };
+      } else {
+        ctabEl = ctabEl.closest(".ctab");
+        drag = { kind:"conn", id:ctabEl.dataset.ct, el:ctabEl, x:e.clientX, y:e.clientY, bar:document.getElementById("connTabs"), title:(ctabEl.querySelector(".ct-name") ? ctabEl.querySelector(".ct-name").textContent : "连接") };
+      }
+      drag.moved = false; drag.ghost = null;
+    });
+    document.addEventListener("pointermove", function(e){
+      if(!drag) return;
+      var dx = Math.abs(e.clientX - drag.x), dy = Math.abs(e.clientY - drag.y);
+      if(!drag.moved && (dx > 8 || dy > 8)){
+        drag.moved = true; drag.el.classList.add("dragging");
+        drag.ghost = ghostFor(drag.title);
+      }
+      if(drag.moved && drag.ghost){
+        drag.ghost.style.left = (e.clientX + 10) + "px";
+        drag.ghost.style.top = (e.clientY + 12) + "px";
+        var r = drag.bar.getBoundingClientRect();
+        var outside = e.clientY > r.bottom + 24 || e.clientX < r.left - 30 || e.clientX > r.right + 30;
+        drag.ghost.classList.toggle("detach", outside || dy > 55);
+      }
+    });
+    document.addEventListener("pointerup", function(e){
+      if(!drag) return;
+      var d = drag; drag = null;
+      if(d.el) d.el.classList.remove("dragging");
+      if(d.ghost) d.ghost.remove();
+      if(!d.moved) return;
+      var r = d.bar.getBoundingClientRect();
+      var dy = Math.abs(e.clientY - d.y);
+      var outside = e.clientY > r.bottom + 24 || e.clientX < r.left - 30 || e.clientX > r.right + 30;
+      suppressClick = true; setTimeout(function(){ suppressClick = false; }, 80);
+      if(outside || dy > 55){
+        if(d.kind === "tab") window.__uvPopTab(d.id);
+        else window.__uvPopConn(d.id);
+      }
+    });
+    document.addEventListener("click", function(e){
+      if(!suppressClick) return;
+      if(e.target.closest("#tabs .tab, #connTabs .ctab")){ e.preventDefault(); e.stopPropagation(); }
+    }, true);
+
+    /* 标签右键菜单追加「在新窗口打开」 */
+    if(typeof window.showTabMenu === "function"){
+      var origSTM = window.showTabMenu;
+      window.showTabMenu = function(x, y, tab){
+        origSTM.apply(this, arguments);
+        setTimeout(function(){
+          var menus = document.querySelectorAll(".dock-menu");
+          var m = menus[menus.length - 1]; if(!m) return;
+          var hr = m.querySelector("hr");
+          var b = document.createElement("button");
+          b.dataset.a = "popout";
+          b.innerHTML = ico("i-cat") + '在新窗口打开（拖出）';
+          b.addEventListener("click", function(ev){
+            ev.stopPropagation();
+            try{ m.remove(); }catch(_e){}
+            window.__uvPopTab(tab.id);
+          });
+          if(hr) m.insertBefore(b, hr); else m.appendChild(b);
+        }, 0);
+      };
+    }
+    /* 连接标签右键菜单追加「在新窗口打开」 */
+    document.addEventListener("contextmenu", function(e){
+      var ct = e.target.closest("#connTabs .ctab[data-ct]");
+      if(!ct) return;
+      var cid = ct.dataset.ct;
+      setTimeout(function(){
+        var menus = document.querySelectorAll(".dock-menu");
+        var m = menus[menus.length - 1];
+        if(!m || m.querySelector('[data-a="popout-conn"]')) return;
+        var hr = m.querySelector("hr");
+        var b = document.createElement("button");
+        b.dataset.a = "popout-conn";
+        b.innerHTML = ico("i-cat") + '在新窗口打开（拖出）';
+        b.addEventListener("click", function(ev){
+          ev.stopPropagation();
+          try{ m.remove(); }catch(_e){}
+          window.__uvPopConn(cid);
+        });
+        if(hr) m.insertBefore(b, hr); else m.appendChild(b);
+      }, 0);
+    }, true);
+    setTimeout(refreshBars, 500);
+  }
 })();
 </script>
 
