@@ -766,7 +766,7 @@ table.mini tr:hover td{background:var(--row-hover)}
 
 /* 顶栏自适应：窄窗口收缩搜索框、面板开关只留图标，避免溢出 */
 @media (max-width:1500px){
-  .topbar .search{max-width:160px;flex:1 1 110px;min-width:80px}
+  .topbar .search{max-width:150px;flex:1 1 100px;min-width:80px}
   .conn-sub{max-width:120px}
 }
 @media (max-width:1360px){
@@ -1405,6 +1405,7 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
 
 <!-- icon sprite -->
 <svg style="display:none" aria-hidden="true">
+  <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .8A11.2 11.2 0 0 0 .8 12a11.2 11.2 0 0 0 7.66 10.63c.56.1.77-.24.77-.54v-2.1c-3.12.68-3.78-1.32-3.78-1.32-.51-1.3-1.25-1.64-1.25-1.64-1.02-.7.08-.68.08-.68 1.13.08 1.72 1.16 1.72 1.16 1 1.72 2.64 1.22 3.28.94.1-.73.39-1.22.71-1.5-2.48-.29-5.1-1.25-5.1-5.55 0-1.22.43-2.22 1.15-3-.12-.28-.5-1.43.1-2.98 0 0 .94-.3 3.08 1.15a10.7 10.7 0 0 1 5.62 0c2.14-1.45 3.08-1.15 3.08-1.15.6 1.55.22 2.7.1 2.98.72.78 1.15 1.78 1.15 3 0 4.31-2.62 5.26-5.12 5.54.4.35.76 1.03.76 2.08v3.08c0 .3.2.65.78.54A11.2 11.2 0 0 0 23.2 12 11.2 11.2 0 0 0 12 .8Z"/></symbol>
   <symbol id="i-cat" viewBox="0 0 24 24"><path d="M4 9V4l4.5 3.2a8 8 0 0 1 7 0L20 4v5a8 8 0 1 1-16 0Z"/><circle cx="9.5" cy="12" r=".6" fill="currentColor"/><circle cx="14.5" cy="12" r=".6" fill="currentColor"/><path d="M10 15.5c1.2.9 2.8.9 4 0"/></symbol>
   <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
   <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="7" ry="2.8"/><path d="M5 5.5v13c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-13"/><path d="M5 12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8"/></symbol>
@@ -13244,6 +13245,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   var API_REL = API_REPO + "/releases/latest";
   var API_TAGS = API_REPO + "/tags?per_page=1";
   function ico(id){ return '<svg class="ic" aria-hidden="true"><use href="#' + id + '"/></svg>'; }
+  function ghIco(){ return '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="fill:currentColor;stroke:none"><use href="#i-github"/></svg>'; }
   function escH(v){ return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]; }); }
   function curVersion(){
     var el = document.querySelector(".brand-ver");
@@ -13285,9 +13287,9 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var p = paneWrap(
       '<div class="pane-body" style="max-width:1080px;margin:0 auto;padding:14px">' +
       '<div class="ha-hero">' +
-        '<div class="ha-logo">' + ico("i-cat") + '</div>' +
+        '<div class="ha-logo">' + ghIco() + '</div>' +
         '<div style="flex:1;min-width:200px"><h2>帮助与关于</h2><p>uvcat · 多引擎数据库工作台（MySQL / MariaDB / PostgreSQL / Oracle / SQL Server / SQLite / Redis / MongoDB）。本页面提供使用说明、GitHub 资源入口、Star 引导与版本更新检查。</p></div>' +
-        '<div class="ha-ver"><span class="ha-ver-tag" id="haCurVer">当前版本：' + escH(curVersion()) + '</span><a class="btn ghost" href="' + REPO + '" target="_blank" rel="noopener" style="text-decoration:none">' + ico("i-cat") + 'GitHub 仓库</a></div>' +
+        '<div class="ha-ver"><span class="ha-ver-tag" id="haCurVer">当前版本：' + escH(curVersion()) + '</span><a class="btn ghost" href="' + REPO + '" target="_blank" rel="noopener" style="text-decoration:none">' + ghIco() + 'GitHub 仓库</a></div>' +
       '</div>' +
       '<div class="ha-grid" style="margin-top:12px">' +
         '<div class="ha-card"><div class="ha-card-h">' + ico("i-plan") + '快速上手 / 帮助说明</div><div class="ha-card-b">' +
@@ -13300,9 +13302,9 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
             '<div class="ha-step"><span class="n">6</span><div><b>移动端</b><span>底部导航：对象 / 功能 / 片段 / 标签 / 菜单。顶部标签可滑动；点「标签」可切换、关闭或新建标签；长按数据单元格弹出编辑 / 复制菜单。</span></div></div>' +
           '</div>' +
         '</div></div>' +
-        '<div class="ha-card"><div class="ha-card-h">' + ico("i-cat") + 'GitHub 与文档</div><div class="ha-card-b">' +
+        '<div class="ha-card"><div class="ha-card-h">' + ghIco() + 'GitHub 与文档</div><div class="ha-card-b">' +
           '<div class="ha-links">' +
-            '<a class="ha-link" href="' + REPO + '" target="_blank" rel="noopener">' + ico("i-cat") + '<span><b>GitHub 仓库</b><br><span style="font-size:11.5px">代码、Issue、Release、Star</span></span><span class="ha-sub">Antruly/uvcat</span></a>' +
+            '<a class="ha-link" href="' + REPO + '" target="_blank" rel="noopener">' + ghIco() + '<span><b>GitHub 仓库</b><br><span style="font-size:11.5px">代码、Issue、Release、Star</span></span><span class="ha-sub">Antruly/uvcat</span></a>' +
             '<a class="ha-link" href="' + DOCS_URL + '" target="_blank" rel="noopener">' + ico("i-copy") + '<span><b>说明文档（README）</b><br><span style="font-size:11.5px">安装、构建、功能与配置说明</span></span><span class="ha-sub">README.md</span></a>' +
             '<a class="ha-link" href="' + DOCS_DIR + '" target="_blank" rel="noopener">' + ico("i-tb") + '<span><b>docs 文档目录</b><br><span style="font-size:11.5px">功能清单、备份同步、UVB 格式等</span></span><span class="ha-sub">/docs</span></a>' +
             '<a class="ha-link" href="' + ISSUES_URL + '" target="_blank" rel="noopener">' + ico("i-edit") + '<span><b>问题反馈 / Issues</b><br><span style="font-size:11.5px">Bug、建议、功能请求</span></span><span class="ha-sub">New Issue</span></a>' +
@@ -13382,10 +13384,10 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     MODULE_RENDER["help-about"] = function(){ return renderHelp(); };
   }
   if(typeof MODS !== "undefined" && !MODS.some(function(m){ return m[0] === "help-about"; })){
-    MODS.push(["help-about","帮助与关于","i-cat","#8ea2ff"]);
+    MODS.push(["help-about","帮助与关于","i-github","#8ea2ff"]);
   }
   try{
-    if(typeof MOD_ICON !== "undefined") MOD_ICON["help-about"] = "i-cat";
+    if(typeof MOD_ICON !== "undefined") MOD_ICON["help-about"] = "i-github";
     if(typeof MOD_TITLE !== "undefined") MOD_TITLE["help-about"] = "帮助与关于";
   }catch(e){}
   window.__uvOpenHelp = function(){
