@@ -1280,7 +1280,8 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
   .toolbar .pager{width:100%;margin-left:0;justify-content:flex-end;font-size:11.5px}
   .formula-bar{padding:7px 10px;font-size:11.5px;display:flex;flex-wrap:wrap;gap:4px 8px;height:auto;min-height:32px}
   .grid-scroll{overflow:auto;-webkit-overflow-scrolling:touch}
-  table.grid{font-size:12.5px;min-width:max-content;width:100%}
+  table.grid{font-size:12.5px}
+  table.grid.editable-grid{min-width:max-content}
   table.grid th,table.grid td{padding:8px 10px;white-space:nowrap}
   .results .grid-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
   table.grid.editable-grid td.rowno{min-width:34px}
@@ -1321,6 +1322,12 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
   .mob-panel-close{display:none!important}
 }
 
+
+/* ===== 查询结果网格：自适应列宽（最小/最大列宽 + 内容测量） ===== */
+#results table.grid{table-layout:fixed}
+#results table.grid th,#results table.grid td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#results table.grid th .tname{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#results table.grid colgroup.fit-cg col{min-width:0}
 </style>
 </head>
 <body>
@@ -12929,6 +12936,88 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     openSheet: openSnippetsSheet, openTabs: openTabsSheet, openMenu: openMenuSheet, openPanel: openPanel,
     close: closeMobileSheets, isMob: isMob
   };
+})();
+</script>
+
+
+<!-- ===== 查询结果列宽自适应：最小列宽 / 最大默认列宽 + 按内容测量 + 视口分配 ===== -->
+<script>
+(function(){
+  var COL_MIN = 64;
+  var COL_MAX_PC = 240;
+  var COL_MAX_MOB = 180;
+  function isMob(){ return !!(window.matchMedia && window.matchMedia("(max-width: 820px)").matches); }
+  function textUnits(s){
+    s = String(s == null ? "" : s);
+    var n = 0;
+    for(var i = 0; i < s.length; i++){
+      var c = s.charCodeAt(i);
+      n += (c > 0x2e7f) ? 2 : 1;
+    }
+    return n;
+  }
+  function fitTable(table){
+    if(!table || !table.classList.contains("grid")) return;
+    if(table.classList.contains("editable-grid")) return; // 编辑网格由表格编辑模块自行控制
+    var sc = table.closest(".grid-scroll"); if(!sc) return;
+    var ths = table.tHead && table.tHead.rows[0] ? Array.prototype.slice.call(table.tHead.rows[0].cells) : [];
+    if(!ths.length) return;
+    var body = table.tBodies[0]; if(!body) return;
+    var rows = Array.prototype.slice.call(body.rows).slice(0, 60);
+    var maxW = isMob() ? COL_MAX_MOB : COL_MAX_PC;
+    var widths = ths.map(function(th, i){
+      if(i === 0 && th.classList.contains("rowno")) return isMob() ? 42 : 38;
+      var clone = th.cloneNode(true);
+      clone.querySelectorAll(".tname,.sort-badge").forEach(function(n){ n.remove(); });
+      var name = (clone.textContent || "").trim();
+      var units = textUnits(name) + 3;
+      for(var r = 0; r < rows.length; r++){
+        var td = rows[r].cells[i]; if(!td) continue;
+        var txt = (td.textContent || "").trim(); if(!txt) continue;
+        units = Math.max(units, textUnits(txt) + 1);
+      }
+      var px = Math.round(units * 6.7 + 24);
+      return Math.max(COL_MIN, Math.min(maxW, px));
+    });
+    var dataStart = (ths[0].classList.contains("rowno")) ? 1 : 0;
+    var avail = sc.clientWidth || 0;
+    var total = widths.reduce(function(a, b){ return a + b; }, 0);
+    if(avail > 0 && total < avail){
+      var extra = avail - total;
+      var room = widths.map(function(w, i){ return i >= dataStart ? Math.max(0, maxW - w) : 0; });
+      var totalRoom = room.reduce(function(a, b){ return a + b; }, 0);
+      if(totalRoom > 0.5){
+        var add = Math.min(extra, totalRoom);
+        widths = widths.map(function(w, i){ return w + add * room[i] / totalRoom; });
+      }
+    }
+    widths = widths.map(function(w){ return Math.max(1, Math.round(w)); });
+    var wsum = widths.reduce(function(a, b){ return a + b; }, 0);
+    var key = widths.join(",") + "|" + table.rows.length + "|" + avail;
+    if(table.dataset.fitKey === key) return;
+    table.dataset.fitKey = key;
+    table.style.tableLayout = "fixed";
+    table.style.width = wsum + "px";
+    table.style.minWidth = wsum + "px";
+    var cg = table.querySelector("colgroup.fit-cg");
+    if(!cg){ cg = document.createElement("colgroup"); cg.className = "fit-cg"; table.insertBefore(cg, table.firstChild); }
+    cg.innerHTML = widths.map(function(w){ return '<col style="width:' + w + 'px">'; }).join("");
+  }
+  function fitAll(){
+    document.querySelectorAll("#results table.grid, .pane table.grid[data-grid='res']").forEach(fitTable);
+  }
+  var timer = null;
+  function schedule(){ if(timer) return; timer = setTimeout(function(){ timer = null; fitAll(); }, 60); }
+  try{
+    var host = document.getElementById("panes");
+    if(host && window.MutationObserver){
+      new MutationObserver(schedule).observe(host, { childList:true, subtree:true });
+    }
+  }catch(e){}
+  window.addEventListener("resize", schedule);
+  setTimeout(fitAll, 180);
+  setInterval(fitAll, 1200);
+  window.__uvFitGrids = fitAll;
 })();
 </script>
 
