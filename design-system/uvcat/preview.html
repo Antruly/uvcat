@@ -459,7 +459,7 @@ table.grid th.actcol,table.grid td.rowact{width:60px;min-width:60px;text-align:c
 table.grid th.actcol{background:var(--muted);z-index:3}
 table.grid tr.pending td.rowact{background:color-mix(in srgb,var(--warn) 16%,var(--card))}
 table.grid tr.pending:hover td.rowact{background:color-mix(in srgb,var(--warn) 22%,var(--card))}
-table.grid tr[data-i] td:last-child{position:sticky;right:0;background:var(--card);border-left:1px solid var(--border-soft)}
+/* 最后数据列保持普通滚动（仅操作列 .rowact/.actcol 吸右），避免日期列固定在页面上遮挡内容 */
 table.grid tr[data-i]:hover td:last-child{background:var(--row-hover)}
 table.grid tr[data-i].sel td:last-child{background:var(--sel)}
 .rowact .icon-btn{width:22px;height:22px;display:inline-grid;place-items:center}
@@ -1307,6 +1307,8 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
   .modal-f{flex-wrap:wrap;gap:6px}
   .dock-menu{max-width:calc(100vw - 16px)}
   .mob-nav{display:flex}
+  button,.tab,.ctab,.tree-row,table.grid td,table.grid th,.btn,.mod-btn,.mob-sn-acts button{touch-action:manipulation}
+  .mob-edit-cell{display:inline-flex;align-items:center;gap:5px;margin-left:auto;height:32px;min-height:32px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--accent);font-size:12.5px;font-weight:600;flex:none}
   body:has(#loginPage:not(.hidden)) .mob-nav, body:has(#loginPage:not(.hidden)) .mob-sheet, body:has(#loginPage:not(.hidden)) .mob-backdrop{display:none!important}
   #panelStage{display:none!important}
   .dock-resize,.resizer,.rz-handle{display:none!important}
@@ -12888,6 +12890,40 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   window.addEventListener("resize", function(){ if(!isMob()) closeMobileSheets(); setTimeout(scrollActiveTabMobile, 80); });
   document.addEventListener("keydown", function(e){ if(e.key === "Escape" && isMob()){ closeMobileSheets(); } });
 
+
+  /* ================= 移动端表格单元格编辑快捷按钮 ================= */
+  function ensureMobEditBtn(){
+    if(!isMob()){ var old0 = document.getElementById("mobEditCell"); if(old0) old0.remove(); return; }
+    var pane = document.querySelector("#panes .pane.active"); if(!pane) return;
+    var fb = pane.querySelector(".formula-bar"); if(!fb || !pane.querySelector("#tbGrid")){ var old1 = document.getElementById("mobEditCell"); if(old1) old1.remove(); return; }
+    var btn = fb.querySelector("#mobEditCell");
+    if(!btn){
+      btn = document.createElement("button");
+      btn.id = "mobEditCell"; btn.type = "button"; btn.className = "mob-edit-cell"; btn.title = "编辑选中的单元格";
+      btn.addEventListener("click", function(e){ e.preventDefault(); e.stopPropagation(); onMobEditCell(); });
+      fb.appendChild(btn);
+    }
+    var unlocked = false, sel = false;
+    try{ var st = window.__uvTableState && window.__uvTableState(); unlocked = !!(st && st.editUnlocked); }catch(e){}
+    sel = !!pane.querySelector("#tbGrid td.cell.cell-sel");
+    btn.innerHTML = svgIcon("i-edit") + (unlocked ? (sel ? "编辑单元格" : "点击单元格后编辑") : "解锁并编辑");
+    btn.style.display = "inline-flex";
+  }
+  function onMobEditCell(){
+    var pane = document.querySelector("#panes .pane.active"); if(!pane) return;
+    var st = null; try{ st = window.__uvTableState && window.__uvTableState(); }catch(e){}
+    if(!st || !st.editUnlocked){
+      var lock = pane.querySelector("#tbEditLock"); if(lock) lock.click();
+      safeToast("已解锁编辑：点击单元格选中，再点「编辑单元格」或双击");
+      return;
+    }
+    var td = pane.querySelector("#tbGrid td.cell.cell-sel");
+    if(!td){ safeToast("请先点击要编辑的单元格", "i-x"); return; }
+    td.dispatchEvent(new MouseEvent("dblclick", { bubbles:true, cancelable:true }));
+  }
+  setInterval(ensureMobEditBtn, 450);
+  document.addEventListener("click", function(){ setTimeout(ensureMobEditBtn, 40); }, false);
+  window.addEventListener("resize", function(){ setTimeout(ensureMobEditBtn, 80); });
   window.__uvSnippets = {
     list: loadSnips, save: saveSnips, run: runSnippet, fill: fillSnippet, editor: openSnippetEditor,
     openSheet: openSnippetsSheet, openTabs: openTabsSheet, openMenu: openMenuSheet, openPanel: openPanel,
