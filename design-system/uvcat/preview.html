@@ -1084,6 +1084,16 @@ table.grid.editable-grid thead th.rowno.corner-all{cursor:pointer;user-select:no
 table.grid.editable-grid thead th.rowno.corner-all:hover{background:var(--accent-soft);color:var(--accent)}
 table.grid.editable-grid thead th.corner-all::after{content:"全选";font-size:9px;position:absolute;right:3px;top:1px;opacity:.65}
 table.grid.editable-grid thead th.rowno{position:relative}
+
+table.grid.editable-grid thead th[data-j]{cursor:pointer;user-select:none}
+table.grid.editable-grid thead th.col-sel{background:var(--accent-soft);color:var(--accent);box-shadow:inset 0 -2px 0 var(--accent)}
+table.grid.editable-grid td.cell.col-sel{background:color-mix(in srgb,var(--accent) 12%,transparent);box-shadow:inset 1px 0 0 color-mix(in srgb,var(--accent) 45%,transparent),inset -1px 0 0 color-mix(in srgb,var(--accent) 45%,transparent)}
+
+table.grid.editable-grid thead th .sort-badge{position:absolute;right:3px;top:2px;font-size:9px;line-height:1;color:var(--fg-dim);opacity:.45;cursor:pointer;padding:1px 3px;border-radius:4px;user-select:none}
+table.grid.editable-grid thead th{position:relative;padding-right:20px!important}
+table.grid.editable-grid thead th .sort-badge:hover{opacity:1;background:var(--muted);color:var(--accent)}
+table.grid.editable-grid thead th .sort-badge.on{opacity:1;color:var(--accent);font-weight:700}
+table.grid.editable-grid thead th.sorted{color:var(--accent)}
 </style>
 </head>
 <body>
@@ -10534,6 +10544,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 <script>
 /* ===== 表 / 集合数据网格：解锁编辑、单元格编辑、行右键复制/删除/INSERT/UPDATE、粘贴新增、提交/回滚（前端处理） ===== */
 (function(){
+  function colSelHas(t, j){ return !!(t._colSels && t._colSels.has ? t._colSels.has(j) : t._colSel === j); }
   function editsMap(t){ return t._edits || (t._edits = new Map()); }
   function delSet(t){ return t._delSet || (t._delSet = new Set()); }
   function selSet(t){ return t._selSet || (t._selSet = new Set()); }
@@ -10643,7 +10654,13 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var h = '<table class="grid editable-grid" data-grid="tbl" data-enhanced="1"><thead><tr>' +
       '<th class="selcol"><input type="checkbox" id="tbSelAll" title="全选当前页" aria-label="全选当前页"></th>' +
       '<th style="width:1%" class="rowno">#</th>' +
-      cols.map(function(c){ return '<th class="' + (c.pk ? "pl" : "") + '">' + esc(c.name) + '<span class="tname">' + esc(c.type) + '</span></th>'; }).join("") +
+      cols.map(function(c, j){
+        var sdir = (t._sortJ === j) ? t._sortDir : "";
+        var arrow = sdir === "ASC" ? "▲" : sdir === "DESC" ? "▼" : "↕";
+        return '<th data-j="' + j + '" class="' + (c.pk ? "pl " : "") + (colSelHas(t, j) ? "col-sel " : "") + (sdir ? "sorted" : "") + '" title="双击全选此列；点击角标按此列全表排序">' +
+          esc(c.name) + '<span class="tname">' + esc(c.type) + '</span>' +
+          '<span class="sort-badge' + (sdir ? " on" : "") + '" data-sort="' + j + '" title="点击全表排序（相当于改 SQL ORDER BY 重新查询）">' + arrow + '</span></th>';
+      }).join("") +
       '</tr></thead><tbody>';
     (t.pending || []).forEach(function(p, pi){
       h += '<tr class="pending ' + (p.err ? "err" : "") + '" data-pi="' + pi + '"><td class="selcol"></td><td class="rowno">+</td>' +
@@ -10663,7 +10680,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           var v = r[j];
           var dirty = edited && String(em.get(r)[j]) !== String(v);
           var ci = cellInner(c, v);
-          return '<td class="cell ' + ci.cls + ' ' + (locked ? "" : "editable ") + (dirty ? "cell-dirty " : "") + '" data-j="' + j + '">' + ci.html + '</td>';
+          return '<td class="cell ' + ci.cls + ' ' + (locked ? "" : "editable ") + (dirty ? "cell-dirty " : "") + (colSelHas(t, j) ? "col-sel " : "") + '" data-j="' + j + '">' + ci.html + '</td>';
         }).join("") + '</tr>';
     });
     h += '</tbody></table>';
@@ -10703,11 +10720,36 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         m.querySelector("[data-a=rm-pend]").onclick = function(){ closeRowMenu(); (t.pending || []).splice(pi, 1); renderEnhanced(t, pane, ds); };
       });
     });
+    gh.querySelectorAll("thead th[data-j]").forEach(function(th){
+      var cj = +th.dataset.j;
+      th.addEventListener("click", function(e){
+        if(e.target.closest(".sort-badge")) return;
+        if(e.ctrlKey || e.metaKey){
+          e.preventDefault(); e.stopPropagation();
+          if(!t._colSels) t._colSels = new Set();
+          if(t._colSels.has(cj)) t._colSels.delete(cj); else t._colSels.add(cj);
+          t._colSel = t._colSels.size ? cj : null; t._colAnchorCol = cj;
+          renderEnhanced(t, pane, ds);
+          toast(t._colSels.size ? ("已选 " + t._colSels.size + " 列（Ctrl 多选，Ctrl+C 复制）") : "已取消列选择");
+        } else if(e.shiftKey && t._colAnchorCol !== undefined && t._colAnchorCol !== null){
+          e.preventDefault(); e.stopPropagation();
+          var lo = Math.min(t._colAnchorCol, cj), hi = Math.max(t._colAnchorCol, cj);
+          t._colSels = new Set(); for(var k = lo; k <= hi; k++) t._colSels.add(k);
+          t._colSel = cj; renderEnhanced(t, pane, ds);
+          toast("已连选列 " + (hi - lo + 1) + " 个（Shift 连选，Ctrl+C 复制）");
+        } else { t._colAnchorCol = cj; }
+      });
+      th.addEventListener("dblclick", function(e){ if(e.target.closest(".sort-badge")) return; e.preventDefault(); e.stopPropagation(); selectColumn(t, pane, ds, cj); });
+      var sb = th.querySelector(".sort-badge");
+      if(sb) sb.addEventListener("click", function(e){ e.preventDefault(); e.stopPropagation(); sortByColumn(t, pane, ds, cj); });
+      th.addEventListener("contextmenu", function(e){ e.preventDefault(); e.stopPropagation(); openColMenu(t, pane, ds, e.clientX, e.clientY, cj); });
+    });
     gh.querySelectorAll("tr[data-i]").forEach(function(tr){
       var r = rows[+tr.dataset.i];
       tr.querySelector(".row-chk").addEventListener("click", function(e){ e.stopPropagation(); });
       tr.querySelector(".row-chk").addEventListener("change", function(e){
         var cb = e.target;
+        t._rowAnchor = r;
         if(cb.checked) sm.add(r); else sm.delete(r);
         tr.classList.toggle("row-sel", cb.checked);
         var hdr = gh.querySelector("#tbSelAll"); if(hdr) hdr.checked = rows.length > 0 && rows.every(function(x){ return sm.has(x); });
@@ -10715,7 +10757,27 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       });
       tr.addEventListener("click", function(e){
         if(e.target.closest(".row-chk")) return;
+        var _ri = +tr.dataset.i;
+        if(e.shiftKey && t._rowAnchor && rows.indexOf(t._rowAnchor) >= 0){
+          e.preventDefault(); e.stopPropagation();
+          var _a = rows.indexOf(t._rowAnchor), _b = _ri;
+          var _lo = Math.min(_a, _b), _hi = Math.max(_a, _b);
+          sm.clear(); for(var _k = _lo; _k <= _hi; _k++){ if(!dm.has(rows[_k])) sm.add(rows[_k]); }
+          renderEnhanced(t, pane, ds);
+          toast("已连选 " + (_hi - _lo + 1) + " 行（Shift 连选，可右键复制 / 删除）");
+          return;
+        }
+        if(e.ctrlKey || e.metaKey){
+          e.preventDefault(); e.stopPropagation();
+          if(sm.has(r)) sm.delete(r); else sm.add(r);
+          t._rowAnchor = r;
+          renderEnhanced(t, pane, ds);
+          toast(sm.size ? ("已选 " + sm.size + " 行（Ctrl 多选，可右键复制 / 删除）") : "已取消行选择");
+          return;
+        }
+        t._rowAnchor = r;
         gh.querySelectorAll(".cell.cell-sel").forEach(function(x){ x.classList.remove("cell-sel"); });
+        if((t._colSel !== undefined && t._colSel !== null) || (t._colSels && t._colSels.size)){ t._colSel = null; t._colSels = new Set(); gh.querySelectorAll(".col-sel").forEach(function(x){ x.classList.remove("col-sel"); }); }
         var td = e.target.closest("td.cell"); if(td) td.classList.add("cell-sel");
         var fv = pane.querySelector("#formulaVal");
         if(fv) fv.textContent = cols.map(function(c, j){ return c.name + "=" + JSON.stringify(r[j]); }).join("  ");
@@ -10732,6 +10794,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         openRowMenu(t, pane, ds, e.clientX, e.clientY, r, -1);
       });
     });
+    decorateOrderSQL(t, pane, ds);
     updateToolbar(t, pane, ds);
   }
 
@@ -10998,20 +11061,180 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     try{ text = (e.clipboardData || window.clipboardData).getData("text/plain") || ""; }catch(_e){}
     if(!text.trim()) return;
     e.preventDefault();
-    addPastedRows(t, pane, dsOf(t), text);
+    if(selectedCols(t, dsOf(t)).length) columnPaste(t, pane, dsOf(t), text);
+    else addPastedRows(t, pane, dsOf(t), text);
   }, true);
   window.__uvTablePaste = function(text){
     var t = activeTab(); if(!isTableTab(t)) return 0;
     var pane = document.querySelector("#panes .pane.active"); if(!pane) return 0;
-    return addPastedRows(t, pane, dsOf(t), text);
+    var ds = dsOf(t);
+    if(selectedCols(t, ds).length) return columnPaste(t, pane, ds, text);
+    return addPastedRows(t, pane, ds, text);
   };
   window.__uvTableState = function(){
     var t = activeTab(); if(!isTableTab(t)) return null;
     return { editUnlocked: !!t._editUnlocked, pending:(t.pending || []).length, edits: editsMap(t).size, deleted: delSet(t).size, rows: ((t._rows || dsOf(t).data).length) };
   };
 
+  /* ---------- 列排序：点击表头角标，全表排序（等价改 SQL ORDER BY 重新查询） ---------- */
+  function decorateOrderSQL(t, pane, ds){
+    var pre = pane.querySelector("#fpSQL"); if(!pre) return;
+    var txt = pre.textContent || "";
+    txt = txt.replace(/\nORDER BY `[^`]+` (ASC|DESC)/i, "").replace(/\nORDER BY `[^`]+` (ASC|DESC);?/i, ";");
+    if(t._sortJ !== undefined && t._sortJ !== null && ds.columns[t._sortJ]){
+      var ob = "\nORDER BY `" + ds.columns[t._sortJ].name + "` " + (t._sortDir || "ASC");
+      if(/\nLIMIT/i.test(txt)) txt = txt.replace(/\nLIMIT/i, ob + "\nLIMIT");
+      else txt = txt.replace(/;?\s*$/, "") + ob + ";";
+    }
+    if(pre.textContent !== txt) pre.textContent = txt;
+  }
+  function sortByColumnDir(t, pane, ds, j, dir){
+    var col = ds.columns[j]; if(!col) return;
+    if(!t._origOrder) t._origOrder = ds.data.slice();
+    t._sortJ = j; t._sortDir = dir;
+    var numeric = isNumCol(col) || ds.data.every(function(r){ return r[j] === "" || r[j] == null || !isNaN(Number(r[j])); });
+    ds.data.sort(function(a, b){
+      var va = a[j], vb = b[j];
+      var na = (va === "" || va == null), nb = (vb === "" || vb == null);
+      if(na && nb) return 0; if(na) return 1; if(nb) return -1;
+      var res = numeric ? (Number(va) - Number(vb)) : String(va).localeCompare(String(vb), "zh-CN");
+      return dir === "ASC" ? res : -res;
+    });
+    try{ var rf = pane.querySelector("#tbRef"); if(rf) rf.click(); }catch(e){}
+    renderEnhanced(t, pane, ds);
+    toast("已按列 " + col.name + (dir === "ASC" ? " 升序" : " 降序") + " 全表排序（等价 SQL：ORDER BY `" + col.name + "` " + dir + " 重新查询）");
+  }
+  function sortByColumn(t, pane, ds, j){
+    var dir = (t._sortJ === j && t._sortDir === "ASC") ? "DESC" : "ASC";
+    sortByColumnDir(t, pane, ds, j, dir);
+  }
+  function clearSort(t, pane, ds){
+    if(t._sortJ === undefined || t._sortJ === null){ toast("当前没有排序", "i-x"); return; }
+    t._sortJ = null; t._sortDir = null;
+    if(t._origOrder && t._origOrder.length){
+      var curSet = new Set(ds.data);
+      var restored = t._origOrder.filter(function(r){ return curSet.has(r); });
+      var origSet = new Set(t._origOrder);
+      var extras = ds.data.filter(function(r){ return !origSet.has(r); });
+      ds.data = restored.concat(extras);
+      t._rows = ds.data.slice();
+    }
+    try{ var rf = pane.querySelector("#tbRef"); if(rf) rf.click(); }catch(e){}
+    renderEnhanced(t, pane, ds);
+    toast("已清除排序（去掉 ORDER BY，恢复原查询顺序）");
+  }
+
+  /* ---------- 列选择 / 复制列 / 列粘贴（按顺序向下填写） ---------- */
+  function selectColumn(t, pane, ds, j){
+    t._colSel = j; t._colSels = new Set([j]); t._colAnchorCol = j;
+    try{ var sel = window.getSelection ? window.getSelection() : null; if(sel && sel.removeAllRanges) sel.removeAllRanges(); }catch(e){}
+    renderEnhanced(t, pane, ds);
+    var rows = (t._rows || ds.data).filter(function(r){ return !delSet(t).has(r); });
+    toast("已全选列 " + ds.columns[j].name + "（" + rows.length + " 行，当前查询结果）· Ctrl+C 或右键列头复制；双击另一列后 Ctrl+V 按顺序填充；Ctrl/Shift 点击列头可多选");
+  }
+  function selectedCols(t, ds){
+    var arr = [];
+    if(t._colSels && t._colSels.size) arr = Array.from(t._colSels).sort(function(a, b){ return a - b; });
+    else if(t._colSel !== undefined && t._colSel !== null) arr = [t._colSel];
+    return arr.filter(function(j){ return ds.columns[j]; });
+  }
+  function copyColumns(t, ds, colsArr, withHeader){
+    if(!colsArr.length) return;
+    var rows = (t._rows || ds.data).filter(function(r){ return !delSet(t).has(r); });
+    var txt;
+    if(colsArr.length === 1){
+      var j = colsArr[0];
+      txt = (withHeader ? (ds.columns[j].name + "\n") : "") + rows.map(function(r){ return String(r[j] == null ? "" : r[j]); }).join("\n");
+    } else {
+      var d = delimChar(t);
+      txt = (withHeader ? colsArr.map(function(j){ return ds.columns[j].name; }).join(d) + "\n" : "") +
+        rows.map(function(r){ return colsArr.map(function(j){ return String(r[j] == null ? "" : r[j]); }).join(d); }).join("\n");
+    }
+    var label = colsArr.length === 1 ? ("列 " + ds.columns[colsArr[0]].name) : (colsArr.length + " 列");
+    doCopy(txt, "已复制 " + label + "（" + rows.length + " 行" + (withHeader ? " · 带标题" : "") + "）");
+  }
+  function copyColumn(t, ds, j, withHeader){
+    var colsArr = selectedCols(t, ds);
+    if(colsArr.indexOf(j) < 0 || colsArr.length === 0) colsArr = [j];
+    copyColumns(t, ds, colsArr, withHeader);
+  }
+  function columnPaste(t, pane, ds, text){
+    if(!t._editUnlocked){ toast("编辑已锁定：请先解锁编辑后再粘贴填充列", "i-x"); return 0; }
+    var colsArr = selectedCols(t, ds); if(!colsArr.length) return -1;
+    var rawLines = String(text || "").replace(/\r/g, "").split("\n");
+    while(rawLines.length && rawLines[rawLines.length - 1] === "") rawLines.pop();
+    if(!rawLines.length){ toast("剪贴板为空", "i-x"); return 0; }
+    var rows = (t._rows || ds.data).slice();
+    var em = editsMap(t), filled = 0, maxFilled = 0;
+    var single = colsArr.length === 1;
+    var d = text.indexOf("\t") >= 0 ? "\t" : (text.indexOf(",") >= 0 ? "," : (text.indexOf(";") >= 0 ? ";" : delimChar(t)));
+    for(var k = 0; k < rawLines.length && k < rows.length; k++){
+      var parts = single ? [rawLines[k]] : rawLines[k].split(d);
+      var r = rows[k], any = false;
+      for(var ci = 0; ci < colsArr.length; ci++){
+        var j = colsArr[ci], col = ds.columns[j];
+        var v = parts[ci] === undefined ? "" : parts[ci].trim();
+        if(/^".*"$/.test(v)) v = v.slice(1, -1).replace(/""/g, '"');
+        if(isNumCol(col) && v !== "" && !isNaN(Number(v))) v = Number(v);
+        if(!em.has(r)) em.set(r, Array.prototype.slice.call(r));
+        r[j] = v; filled++; any = true;
+      }
+      if(any) maxFilled = k + 1;
+    }
+    renderEnhanced(t, pane, ds);
+    var names = colsArr.map(function(j){ return ds.columns[j].name; }).join(" / ");
+    toast("已粘贴 " + filled + " 个值到列 " + names + "（从第 1 行向下按顺序填入，待提交）" + (rawLines.length > maxFilled ? " · 忽略多余 " + (rawLines.length - maxFilled) + " 行" : ""));
+    return filled;
+  }
+  var CM = null;
+  function closeColMenu(){ if(CM){ CM.remove(); CM = null; } }
+  function openColMenu(t, pane, ds, x, y, j){
+    closeColMenu(); closeRowMenu();
+    var rows = (t._rows || ds.data).filter(function(r){ return !delSet(t).has(r); });
+    var col = ds.columns[j];
+    var m = document.createElement("div"); m.className = "row-menu"; m.id = "colMenu";
+    m.innerHTML = '<div class="rm-hd">列 · ' + esc(col.name) + ' · ' + rows.length + ' 行</div>' +
+      '<button class="rm-item rm-strong" data-a="col-copy">' + ico("i-copy") + '<span>复制列（单列文本，每行一个值）</span></button>' +
+      '<button class="rm-item" data-a="col-copy-h">' + ico("i-copy") + '<span>复制列（带标题）</span></button>' +
+      '<button class="rm-item" data-a="col-select">' + ico("i-check") + '<span>全选当前列（双击列头）</span></button>' +
+      '<div class="rm-sep"></div>' +
+      '<button class="rm-item' + (t._sortJ === j && t._sortDir === "ASC" ? " rm-strong" : "") + '" data-a="sort-asc">' + ico("i-chev") + '<span>按此列升序排序（ORDER BY ASC）' + (t._sortJ === j && t._sortDir === "ASC" ? " ✓" : "") + '</span></button>' +
+      '<button class="rm-item' + (t._sortJ === j && t._sortDir === "DESC" ? " rm-strong" : "") + '" data-a="sort-desc">' + ico("i-chev") + '<span>按此列降序排序（ORDER BY DESC）' + (t._sortJ === j && t._sortDir === "DESC" ? " ✓" : "") + '</span></button>' +
+      '<button class="rm-item' + (t._sortJ == null ? " dis" : "") + '" data-a="sort-clear">' + ico("i-x") + '<span>清除排序（去掉 ORDER BY）</span></button>' +
+      '<div class="rm-sep"></div>' +
+      '<button class="rm-item" data-a="col-paste-tip">' + ico("i-play") + '<span>双击目标列后 Ctrl+V 按顺序填充</span></button>';
+    document.body.appendChild(m); CM = m;
+    m.style.left = Math.max(6, Math.min(x, innerWidth - 280)) + "px";
+    m.style.top = Math.max(6, Math.min(y, innerHeight - 190)) + "px";
+    m.addEventListener("click", function(e){
+      var b = e.target.closest("[data-a]"); if(!b) return;
+      var a = b.dataset.a;
+      if(a === "col-copy") copyColumn(t, ds, j, false);
+      else if(a === "col-copy-h") copyColumn(t, ds, j, true);
+      else if(a === "col-select") selectColumn(t, pane, ds, j);
+      else if(a === "sort-asc"){ closeColMenu(); sortByColumnDir(t, pane, ds, j, "ASC"); return; }
+      else if(a === "sort-desc"){ closeColMenu(); sortByColumnDir(t, pane, ds, j, "DESC"); return; }
+      else if(a === "sort-clear"){ closeColMenu(); clearSort(t, pane, ds); return; }
+      closeColMenu();
+    });
+  }
+  document.addEventListener("click", function(e){ if(CM && !e.target.closest("#colMenu")) closeColMenu(); }, true);
+  document.addEventListener("keydown", function(e){
+    if(e.key === "Escape") closeColMenu();
+    if(!(e.ctrlKey || e.metaKey)) return;
+    if(String(e.key || "").toLowerCase() !== "c") return;
+    var t = activeTab(); if(!isTableTab(t)) return;
+    var pane = document.querySelector("#panes .pane.active"); if(!pane || !pane.querySelector("#tbGrid table.editable-grid")) return;
+    var ae = document.activeElement || {};
+    if(ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable) return;
+    var ds = dsOf(t);
+    var colsSel = selectedCols(t, ds);
+    if(colsSel.length){ e.preventDefault(); e.stopPropagation(); copyColumns(t, ds, colsSel, false); }
+  }, true);
+
   /* ---------- Ctrl/Cmd+A：全选当前表全部行与列（不选中网页文字） ---------- */
   function selectAllRows(t, pane, ds){
+    t._colSel = null; t._colSels = new Set();
     var sm = selSet(t), dm = delSet(t);
     var rows = (t._rows || ds.data).slice();
     var n = 0;
