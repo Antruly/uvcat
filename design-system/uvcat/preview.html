@@ -766,7 +766,7 @@ table.mini tr:hover td{background:var(--row-hover)}
 
 /* 顶栏自适应：窄窗口收缩搜索框、面板开关只留图标，避免溢出 */
 @media (max-width:1500px){
-  .topbar .search{max-width:220px;flex:1 1 140px;min-width:100px}
+  .topbar .search{max-width:160px;flex:1 1 110px;min-width:80px}
   .conn-sub{max-width:120px}
 }
 @media (max-width:1360px){
@@ -1209,7 +1209,7 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
   html,body{height:100%;overflow:hidden;-webkit-text-size-adjust:100%}
   body{overflow:hidden}
   .topbar{height:auto;min-height:52px;padding:calc(5px + env(safe-area-inset-top)) 8px 5px;gap:6px;flex-wrap:nowrap;position:relative;z-index:60}
-  .topbar .search,.topbar #wsPill,.topbar .srv-host-pill,.topbar #btnConnBar,.topbar #btnObjects,.topbar #btnModules,.topbar #btnHistory,.topbar #btnDetails,.topbar #btnTheme,.topbar #btnUserMgr{display:none!important}
+  .topbar .search,.topbar #wsPill,.topbar .srv-host-pill,.topbar #btnConnBar,.topbar #btnObjects,.topbar #btnModules,.topbar #btnHistory,.topbar #btnDetails,.topbar #btnTheme,.topbar #btnUserMgr,.topbar #btnHelpAbout{display:none!important}
   .brand{gap:5px;padding-right:0;flex:none}
   .brand-svg{height:21px}
   .brand-name{font-size:14px}
@@ -1347,6 +1347,58 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
   .mob-cell-menu button.cm-item.cancel{justify-content:center;color:var(--fg-muted);border-top:1px solid var(--border-soft);border-radius:0}
   .mob-cell-menu .cm-tip{font-size:11.5px;color:var(--fg-dim);padding:0 8px 4px}
 }
+
+/* ===== 帮助与关于（Help & About） ===== */
+.ha-hero{display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:16px;border-radius:14px;background:linear-gradient(120deg,color-mix(in srgb,var(--accent) 16%,var(--card)),var(--card));border:1px solid var(--border)}
+.ha-hero .ha-logo{width:54px;height:54px;border-radius:14px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);flex:none}
+.ha-hero .ha-logo .ic{width:30px;height:30px}
+.ha-hero h2{margin:0 0 3px;font-size:19px}
+.ha-hero p{margin:0;color:var(--fg-muted);font-size:12.5px;line-height:1.65}
+.ha-ver{margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.ha-ver-tag{font:700 12px var(--font-mono);padding:4px 10px;border-radius:99px;border:1px solid var(--border);background:var(--card);color:var(--fg)}
+.ha-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.ha-card{border:1px solid var(--border);border-radius:13px;background:var(--card);overflow:hidden}
+.ha-card-h{display:flex;align-items:center;gap:8px;padding:11px 13px;border-bottom:1px solid var(--border-soft);font-weight:600;font-size:13px}
+.ha-card-h .ic{width:16px;height:16px;color:var(--accent)}
+.ha-card-b{padding:12px 13px;font-size:12.5px;color:var(--fg-muted);line-height:1.8}
+.ha-card-b b{color:var(--fg)}
+.ha-steps{display:flex;flex-direction:column;gap:9px}
+.ha-step{display:flex;gap:9px;align-items:flex-start}
+.ha-step .n{width:22px;height:22px;border-radius:50%;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font:700 11px var(--font-mono);flex:none;margin-top:2px}
+.ha-step b{color:var(--fg);font-size:12.5px;display:block;margin-bottom:1px}
+.ha-step span{font-size:12px;color:var(--fg-muted);line-height:1.6}
+.ha-links{display:flex;flex-direction:column;gap:9px}
+.ha-link{display:flex;align-items:center;gap:10px;min-height:46px;padding:8px 11px;border:1px solid var(--border);border-radius:10px;color:var(--fg);text-decoration:none;background:var(--bg);font-size:13px}
+.ha-link:hover{border-color:var(--accent);background:var(--accent-soft)}
+.ha-link .ic{width:18px;height:18px;color:var(--accent);flex:none}
+.ha-link .ha-sub{margin-left:auto;font:11px var(--font-mono);color:var(--fg-dim);white-space:nowrap}
+.ha-star{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:13px;border:1px dashed color-mix(in srgb,var(--warn) 55%,var(--border));border-radius:12px;background:color-mix(in srgb,var(--warn) 8%,var(--card))}
+.ha-star .star-ico{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;background:color-mix(in srgb,var(--warn) 22%,transparent);color:var(--warn);flex:none}
+.ha-star .star-ico .ic{width:20px;height:20px}
+.ha-star .ha-star-tx{flex:1;min-width:190px;font-size:12.5px;line-height:1.65;color:var(--fg-muted)}
+.ha-star .ha-star-tx b{color:var(--fg)}
+.ha-update{display:flex;flex-direction:column;gap:8px}
+.ha-update-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ha-status{font-size:12px;color:var(--fg-muted);line-height:1.6;min-height:20px}
+.ha-status.ok{color:var(--accent)}
+.ha-status.warn{color:var(--warn)}
+.ha-status.err{color:var(--danger)}
+.ha-kv{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;font-size:12px}
+.ha-kv dt{color:var(--fg-dim)}
+.ha-kv dd{margin:0;color:var(--fg);font-family:var(--font-mono)}
+.ha-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:4px}
+.ha-actions a.btn{text-decoration:none;display:inline-flex;align-items:center;gap:5px}
+@media (max-width: 820px){
+  .ha-grid{grid-template-columns:1fr}
+  .ha-hero{padding:13px}
+  .ha-hero h2{font-size:17px}
+  .ha-ver{margin-left:0;flex-direction:row;align-items:center;width:100%;justify-content:space-between}
+  .ha-link{min-height:52px;font-size:13.5px}
+  .ha-link .ha-sub{display:none}
+  .ha-card-b{font-size:13px}
+  .ha-star button{min-height:44px}
+}
+
 </style>
 </head>
 <body>
@@ -7145,16 +7197,16 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     try{ MOD_ICON[m[0]] = m[2]; MOD_TITLE[m[0]] = m[1]; }catch(e){}
   });
   try{ MOD_ICON["user-roles"] = "i-key"; MOD_TITLE["user-roles"] = "用户角色"; }catch(e){}
-  var SYS_MODS = ["user-roles","api-keys","mcp-skills","security","schedule","snippets","models","bi","terminal"];
+  var SYS_MODS = ["user-roles","api-keys","mcp-skills","security","schedule","snippets","models","bi","terminal","help-about"];
   var DB_CAPS = {
-    mysql:    ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","events","triggers","sqlcmd"],
-    mariadb:  ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","events","triggers","sqlcmd"],
-    postgres: ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd"],
-    oracle:   ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd"],
-    sqlserver:["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd"],
-    sqlite:   ["sync-struct","sync-data","backup","import","export","dictionary","query-builder","masking","generate","profile","triggers","sqlcmd"],
-    redis:    ["backup","import","export","monitor","db-users","sync-data","rediscli"],
-    mongo:    ["sync-data","backup","import","export","monitor","db-users","mongosh"]
+    mysql:    ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","events","triggers","sqlcmd","help-about"],
+    mariadb:  ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","events","triggers","sqlcmd","help-about"],
+    postgres: ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd","help-about"],
+    oracle:   ["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd","help-about"],
+    sqlserver:["sync-struct","sync-data","backup","import","export","monitor","dictionary","query-builder","masking","generate","profile","db-users","tablespace","triggers","sqlcmd","help-about"],
+    sqlite:   ["sync-struct","sync-data","backup","import","export","dictionary","query-builder","masking","generate","profile","triggers","sqlcmd","help-about"],
+    redis:    ["backup","import","export","monitor","db-users","sync-data","rediscli","help-about"],
+    mongo:    ["sync-data","backup","import","export","monitor","db-users","mongosh","help-about"]
   };
   var TYPE_NAME = { mysql:"MySQL", mariadb:"MariaDB", postgres:"PostgreSQL", oracle:"Oracle", sqlserver:"SQL Server", sqlite:"SQLite", redis:"Redis", mongo:"MongoDB" };
   var mode = "db";
@@ -7743,7 +7795,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 /* ===== 系统标签：系统功能打开的页面归属独立的「系统」标签，不挂在任何数据库连接下 ===== */
 (function(){
   var SYS_ID = "__sys__";
-  var SYS = ["user-roles","api-keys","mcp-skills","security","schedule","snippets","models","bi"];
+  var SYS = ["user-roles","api-keys","mcp-skills","security","schedule","snippets","models","bi","help-about"];
   function wsCur(){ var ws = window.wsState; if(!ws) return null; return ws.list.filter(function(x){ return x.id === ws.active; })[0] || ws.list[0]; }
   function ctxOf(w, id){ return (w.connTabs || []).filter(function(x){ return x.connId === id; })[0]; }
   function ensureSys(w){ if(!ctxOf(w, SYS_ID)){ (w.connTabs = w.connTabs || []).push({ connId:SYS_ID, tabs:[], activeTab:null }); } return ctxOf(w, SYS_ID); }
@@ -12842,6 +12894,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       '<button data-act="conn">' + svgIcon("i-key") + '切换连接</button>' +
       '<button data-act="snippets">' + svgIcon("i-copy") + '代码片段</button>' +
       '<button data-act="account">' + svgIcon("i-db") + '我的账号</button>' +
+      '<button data-act="help">' + svgIcon("i-plan") + '帮助与关于</button>' +
       '</div>' +
       '<div class="mob-sec-title">界面主题</div><div class="mob-theme-chips">' +
       themes.map(function(x){ return '<button data-theme="' + x[0] + '" class="' + (pref === x[0] ? 'on' : '') + '">' + x[1] + '</button>'; }).join("") +
@@ -12861,6 +12914,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         var a = b.dataset.act;
         if(a === "objects" || a === "modules" || a === "history" || a === "details"){ openPanel(a); return; }
         if(a === "snippets"){ openSnippetsSheet(); return; }
+        if(a === "help"){ closeMobileSheets(); try{ if(typeof window.openModule === "function") window.openModule("help-about"); }catch(e){} return; }
         closeMobileSheets();
         if(a === "new-query"){ try{ newQueryTab(); }catch(e){} setTimeout(scrollActiveTabMobile, 80); }
         else if(a === "conn"){ var cp = document.getElementById("connPill"); if(cp) cp.click(); }
@@ -13174,6 +13228,184 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   setTimeout(fitAll, 180);
   setInterval(fitAll, 1200);
   window.__uvFitGrids = fitAll;
+})();
+</script>
+
+
+<!-- ===== 帮助与关于 / GitHub 链接 / Star 引导 / 版本检查更新 ===== -->
+<script>
+(function(){
+  var REPO = "https://github.com/Antruly/uvcat";
+  var DOCS_URL = REPO + "/blob/master/README.md";
+  var DOCS_DIR = REPO + "/tree/master/docs";
+  var RELEASES_URL = REPO + "/releases";
+  var ISSUES_URL = REPO + "/issues";
+  var API_REPO = "https://api.github.com/repos/Antruly/uvcat";
+  var API_REL = API_REPO + "/releases/latest";
+  var API_TAGS = API_REPO + "/tags?per_page=1";
+  function ico(id){ return '<svg class="ic" aria-hidden="true"><use href="#' + id + '"/></svg>'; }
+  function escH(v){ return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]; }); }
+  function curVersion(){
+    var el = document.querySelector(".brand-ver");
+    var txt = el ? String(el.textContent || "").trim() : "";
+    return txt || "v0.14";
+  }
+  function parseVer(v){
+    v = String(v || "").trim().replace(/^v/i, "");
+    var m = v.match(/\d+(?:\.\d+)*/);
+    if(!m) return null;
+    var arr = m[0].split(".").map(function(x){ return parseInt(x, 10) || 0; });
+    while(arr.length < 3) arr.push(0);
+    return arr;
+  }
+  function cmpVer(a, b){
+    var pa = parseVer(a), pb = parseVer(b);
+    if(!pa || !pb) return 0;
+    for(var i = 0; i < Math.max(pa.length, pb.length); i++){
+      var x = pa[i] || 0, y = pb[i] || 0;
+      if(x > y) return 1;
+      if(x < y) return -1;
+    }
+    return 0;
+  }
+  function starSvg(){
+    return '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3.6 2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.8l5.9-.9L12 3.6Z"/></svg>';
+  }
+  function ghFetch(url, ms){
+    return new Promise(function(resolve, reject){
+      var ctl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+      var tm = setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} reject(new Error("timeout")); }, ms || 6500);
+      fetch(url, { headers:{ "Accept":"application/vnd.github+json" }, signal: ctl ? ctl.signal : undefined, cache:"no-store" })
+        .then(function(r){ clearTimeout(tm); if(!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+        .then(function(j){ clearTimeout(tm); resolve(j); })
+        .catch(function(e){ clearTimeout(tm); reject(e); });
+    });
+  }
+  function renderHelp(){
+    var p = paneWrap(
+      '<div class="pane-body" style="max-width:1080px;margin:0 auto;padding:14px">' +
+      '<div class="ha-hero">' +
+        '<div class="ha-logo">' + ico("i-cat") + '</div>' +
+        '<div style="flex:1;min-width:200px"><h2>帮助与关于</h2><p>uvcat · 多引擎数据库工作台（MySQL / MariaDB / PostgreSQL / Oracle / SQL Server / SQLite / Redis / MongoDB）。本页面提供使用说明、GitHub 资源入口、Star 引导与版本更新检查。</p></div>' +
+        '<div class="ha-ver"><span class="ha-ver-tag" id="haCurVer">当前版本：' + escH(curVersion()) + '</span><a class="btn ghost" href="' + REPO + '" target="_blank" rel="noopener" style="text-decoration:none">' + ico("i-cat") + 'GitHub 仓库</a></div>' +
+      '</div>' +
+      '<div class="ha-grid" style="margin-top:12px">' +
+        '<div class="ha-card"><div class="ha-card-h">' + ico("i-plan") + '快速上手 / 帮助说明</div><div class="ha-card-b">' +
+          '<div class="ha-steps">' +
+            '<div class="ha-step"><span class="n">1</span><div><b>连接与对象树</b><span>展开数据库连接 → 库 → 表 / 视图 / 集合。单击仅预览，双击打开数据页；右键有打开、编辑、设计、导出、备份、重命名、复制表等操作。移动端在底栏「对象」点表/集合即打开。</span></div></div>' +
+            '<div class="ha-step"><span class="n">2</span><div><b>新建查询与快捷键</b><span>Ctrl+Enter 运行（选中一段则只执行选中）；Ctrl+F 查找，Ctrl+H 替换；Tab 缩进；Esc 停止执行；执行中实时显示耗时、可停止、显示最后执行时间。</span></div></div>' +
+            '<div class="ha-step"><span class="n">3</span><div><b>表 / 集合编辑</b><span>先点「编辑已锁定」解锁（移动端点「解锁并编辑」或长按单元格）；双击单元格编辑，Shift/Ctrl 可多选单元格，Ctrl+C / Ctrl+V 复制粘贴；新增或删除行后点「提交更改」，也可回滚。</span></div></div>' +
+            '<div class="ha-step"><span class="n">4</span><div><b>筛选构建器与 SQL 模式</b><span>勾选生效条件自动生成 SQL；修改条件后切到「SQL」会自动同步；排序、列多选、右键复制为方言化的 INSERT / UPDATE / MongoDB 集合命令。</span></div></div>' +
+            '<div class="ha-step"><span class="n">5</span><div><b>代码片段</b><span>查询窗口「保存为片段」写入浏览器本地；移动端底栏「片段」或查询工具栏「片段库」可搜索、一键填入或直接执行。</span></div></div>' +
+            '<div class="ha-step"><span class="n">6</span><div><b>移动端</b><span>底部导航：对象 / 功能 / 片段 / 标签 / 菜单。顶部标签可滑动；点「标签」可切换、关闭或新建标签；长按数据单元格弹出编辑 / 复制菜单。</span></div></div>' +
+          '</div>' +
+        '</div></div>' +
+        '<div class="ha-card"><div class="ha-card-h">' + ico("i-cat") + 'GitHub 与文档</div><div class="ha-card-b">' +
+          '<div class="ha-links">' +
+            '<a class="ha-link" href="' + REPO + '" target="_blank" rel="noopener">' + ico("i-cat") + '<span><b>GitHub 仓库</b><br><span style="font-size:11.5px">代码、Issue、Release、Star</span></span><span class="ha-sub">Antruly/uvcat</span></a>' +
+            '<a class="ha-link" href="' + DOCS_URL + '" target="_blank" rel="noopener">' + ico("i-copy") + '<span><b>说明文档（README）</b><br><span style="font-size:11.5px">安装、构建、功能与配置说明</span></span><span class="ha-sub">README.md</span></a>' +
+            '<a class="ha-link" href="' + DOCS_DIR + '" target="_blank" rel="noopener">' + ico("i-tb") + '<span><b>docs 文档目录</b><br><span style="font-size:11.5px">功能清单、备份同步、UVB 格式等</span></span><span class="ha-sub">/docs</span></a>' +
+            '<a class="ha-link" href="' + ISSUES_URL + '" target="_blank" rel="noopener">' + ico("i-edit") + '<span><b>问题反馈 / Issues</b><br><span style="font-size:11.5px">Bug、建议、功能请求</span></span><span class="ha-sub">New Issue</span></a>' +
+          '</div>' +
+        '</div></div>' +
+        '<div class="ha-card" style="grid-column:1/-1"><div class="ha-card-h">' + starSvg() + '给 uvcat 点个 Star</div><div class="ha-card-b">' +
+          '<div class="ha-star">' +
+            '<div class="star-ico">' + starSvg() + '</div>' +
+            '<div class="ha-star-tx"><b>如果 uvcat 对你有帮助，欢迎在 GitHub 点一个 Star ★</b><br>Star 可帮助项目被更多人看到；打开仓库后点击右上角 Star 即可，也可直接点右侧按钮前往。' +
+              '<div id="haStarsWrap" style="margin-top:4px;font-size:11.5px;font-family:var(--font-mono);color:var(--fg-dim)">GitHub 统计：加载中…</div></div>' +
+            '<div class="ha-actions"><a class="btn run" href="' + REPO + '" target="_blank" rel="noopener" style="text-decoration:none">' + starSvg() + '去 GitHub 点 Star</a>' +
+            '<a class="btn ghost" href="' + REPO + '/stargazers" target="_blank" rel="noopener" style="text-decoration:none">查看 Stargazers</a></div>' +
+          '</div>' +
+        '</div></div>' +
+        '<div class="ha-card" style="grid-column:1/-1"><div class="ha-card-h">' + ico("i-refresh") + '版本与检查更新（GitHub）</div><div class="ha-card-b">' +
+          '<div class="ha-update">' +
+            '<div class="ha-kv"><dt>当前版本</dt><dd id="haVerTxt">' + escH(curVersion()) + '</dd><dt>仓库</dt><dd><a href="' + REPO + '" target="_blank" rel="noopener" style="color:var(--accent)">Antruly/uvcat</a></dd><dt>协议</dt><dd>MIT License · C++20 / libuvcpp</dd></div>' +
+            '<div class="ha-update-row"><button class="btn run" id="haCheckUpdate">' + ico("i-refresh") + '检查更新</button>' +
+              '<a class="btn ghost" href="' + RELEASES_URL + '" target="_blank" rel="noopener" style="text-decoration:none">' + ico("i-plus-tab") + 'GitHub Releases</a></div>' +
+            '<div class="ha-status" id="haUpdateStatus">点击「检查更新」访问 GitHub Releases API 检查是否有新版本。</div>' +
+          '</div>' +
+        '</div></div>' +
+      '</div>' +
+      '<div class="muted" style="font-size:11.5px;margin-top:10px;line-height:1.7">帮助入口：桌面端顶栏「?」按钮 / 系统功能「帮助与关于」卡片；移动端底部「菜单」→「帮助与关于」。版本与更新均读取 GitHub：<span style="font-family:var(--font-mono)">github.com/Antruly/uvcat</span></div>' +
+      '</div>'
+    );
+    // GitHub 仓库统计（Star 数）
+    ghFetch(API_REPO, 6000).then(function(repo){
+      var el = p.querySelector("#haStarsWrap");
+      if(el && repo){
+        el.textContent = "GitHub 统计：★ " + (repo.stargazers_count || 0) + " Stars · Forks " + (repo.forks_count || 0) + " · 最近更新 " + String(repo.pushed_at || "").slice(0, 10);
+      }
+    }).catch(function(){
+      var el = p.querySelector("#haStarsWrap");
+      if(el) el.textContent = "GitHub 统计：当前离线/无法访问，可在 GitHub 仓库查看 Star 数";
+    });
+    // 检查更新：GitHub Releases API（失败时退回 tags）
+    p.querySelector("#haCheckUpdate").addEventListener("click", function(){
+      var st = p.querySelector("#haUpdateStatus");
+      var btn = p.querySelector("#haCheckUpdate");
+      var cur = curVersion();
+      btn.disabled = true;
+      st.className = "ha-status"; st.textContent = "正在向 GitHub 检查更新…";
+      function done(className, html){ st.className = "ha-status " + className; st.innerHTML = html; btn.disabled = false; }
+      ghFetch(API_REL, 7000).then(function(rel){
+        var tag = String(rel.tag_name || rel.name || "").trim();
+        var url = rel.html_url || RELEASES_URL;
+        var pub = String(rel.published_at || "").slice(0, 10);
+        if(!tag) throw new Error("empty release");
+        var cmp = cmpVer(tag, cur);
+        if(cmp > 0){
+          done("warn", '发现新版本 <b>' + escH(tag) + '</b>（当前 ' + escH(cur) + '）' + (pub ? ' · 发布于 ' + pub : '') +
+            ' · <a href="' + escH(url) + '" target="_blank" rel="noopener" style="color:var(--accent)">查看 Release / 下载更新</a>');
+        } else {
+          done("ok", '已是最新版本（当前 <b>' + escH(cur) + '</b>，GitHub 最新 Release：' + escH(tag) + (pub ? ' · ' + pub : '') + '） · ' +
+            '<a href="' + escH(url) + '" target="_blank" rel="noopener" style="color:var(--accent)">Release 页面</a>');
+        }
+      }).catch(function(){
+        ghFetch(API_TAGS, 6000).then(function(tags){
+          var tag = (Array.isArray(tags) && tags[0] && tags[0].name) ? tags[0].name : "";
+          if(tag){
+            var cmp = cmpVer(tag, cur);
+            done(cmp > 0 ? "warn" : "ok", (cmp > 0 ? "GitHub 最新标签 <b>" + escH(tag) + "</b> 可能比当前 " + escH(cur) + " 新" : "已是最新（当前 " + escH(cur) + "，GitHub 最新标签：" + escH(tag) + "）") +
+              ' · <a href="' + RELEASES_URL + '" target="_blank" rel="noopener" style="color:var(--accent)">前往 GitHub Releases 查看</a>');
+          } else {
+            done("warn", 'GitHub 暂未发布 Release/Tag · <a href="' + RELEASES_URL + '" target="_blank" rel="noopener" style="color:var(--accent)">前往 Releases 页面</a>');
+          }
+        }).catch(function(){
+          done("err", '无法连接 GitHub 检查更新（当前网络未访问到 api.github.com）· 当前版本 <b>' + escH(cur) + '</b> · <a href="' + RELEASES_URL + '" target="_blank" rel="noopener" style="color:var(--accent)">手动打开 GitHub Releases</a>');
+        });
+      });
+    });
+    return p;
+  }
+
+  if(typeof MODULE_RENDER !== "undefined"){
+    MODULE_RENDER["help-about"] = function(){ return renderHelp(); };
+  }
+  if(typeof MODS !== "undefined" && !MODS.some(function(m){ return m[0] === "help-about"; })){
+    MODS.push(["help-about","帮助与关于","i-cat","#8ea2ff"]);
+  }
+  try{
+    if(typeof MOD_ICON !== "undefined") MOD_ICON["help-about"] = "i-cat";
+    if(typeof MOD_TITLE !== "undefined") MOD_TITLE["help-about"] = "帮助与关于";
+  }catch(e){}
+  window.__uvOpenHelp = function(){
+    try{ if(window.__mobCloseSheets) window.__mobCloseSheets(); }catch(e){}
+    if(typeof openModule === "function") openModule("help-about");
+  };
+  // 桌面顶栏 ? 按钮
+  try{
+    var themeBtn = document.getElementById("btnTheme");
+    if(themeBtn && themeBtn.parentNode && !document.getElementById("btnHelpAbout")){
+      var hb = document.createElement("button");
+      hb.type = "button"; hb.id = "btnHelpAbout"; hb.className = "tb-btn";
+      hb.title = "帮助与关于（说明文档 · GitHub · Star · 版本更新）";
+      hb.setAttribute("aria-label", "帮助与关于");
+      hb.style.cssText = "width:32px;padding:0;justify-content:center;flex:0 0 auto";
+      hb.innerHTML = '<span style="font-weight:700;font-size:14px;line-height:1">?</span>';
+      hb.addEventListener("click", function(){ window.openModule("help-about"); });
+      themeBtn.parentNode.insertBefore(hb, themeBtn);
+    }
+  }catch(e){}
 })();
 </script>
 
