@@ -504,7 +504,7 @@ td.pendcell{padding:3px 5px}
 .fp-add .btn:hover{border-color:var(--accent);color:var(--fg)}
 .fp-sql{display:flex;align-items:center;gap:8px;padding:6px 10px;border-top:1px solid var(--border-soft);background:var(--muted-2)}
 .fp-sql-label{font:600 10px var(--font-mono);letter-spacing:.08em;color:var(--fg-dim);text-transform:uppercase;flex:none}
-.fp-sql code{flex:1;min-width:0;overflow:auto;white-space:pre;color:var(--fg);font:11.5px/1.5 var(--font-mono)}
+.fp-sql code{flex:1;min-width:0;overflow-x:auto;overflow-y:hidden;white-space:nowrap;color:var(--fg);font:11.5px/1.5 var(--font-mono)}
 .fp-sql .btn{height:24px;font-size:11.5px;flex:none}
 
 
@@ -1094,6 +1094,18 @@ table.grid.editable-grid thead th{position:relative;padding-right:20px!important
 table.grid.editable-grid thead th .sort-badge:hover{opacity:1;background:var(--muted);color:var(--accent)}
 table.grid.editable-grid thead th .sort-badge.on{opacity:1;color:var(--accent);font-weight:700}
 table.grid.editable-grid thead th.sorted{color:var(--accent)}
+
+/* SQL 编辑模式：可换行 + 语法高亮叠加层 */
+.sm-editor-wrap{position:relative;height:150px;min-height:100px;max-height:300px;background:var(--muted-2);overflow:hidden;resize:vertical;border-bottom:1px solid var(--border-soft)}
+.sm-editor-wrap .sm-hl{position:absolute;inset:0;margin:0;padding:8px 10px;font:12px/1.6 var(--font-mono);white-space:pre-wrap;word-break:break-word;overflow:auto;pointer-events:none;background:transparent;color:var(--fg);box-sizing:border-box;scrollbar-width:none}
+.sm-editor-wrap .sm-hl::-webkit-scrollbar{display:none}
+.sm-editor-wrap .sm-input{position:absolute;inset:0;z-index:1;width:100%;height:100%;min-height:0;max-height:none;resize:none;margin:0;border:0;outline:none;background:transparent;color:transparent;-webkit-text-fill-color:transparent;caret-color:var(--fg);font:12px/1.6 var(--font-mono);padding:8px 10px;white-space:pre-wrap;word-break:break-word;overflow:auto;box-sizing:border-box}
+.sm-editor-wrap .sm-input::selection{background:var(--sel);color:transparent}
+.sm-hl .t-com{color:var(--com);font-style:italic}
+.sm-hl .t-str{color:var(--str)}
+.sm-hl .t-num{color:var(--num)}
+.sm-hl .t-kw{color:var(--kw);font-weight:600}
+.sm-hl .t-fn{color:var(--fn)}
 </style>
 </head>
 <body>
@@ -2146,7 +2158,10 @@ function renderTablePane(t){
         <button class="btn ghost" id="smCopy">${ico("i-copy")}复制</button>
         <button class="btn run" id="smRun">${ico("i-play")}运行 <span class="kbd">Ctrl+Enter</span></button>
       </div>
-      <textarea id="smInput" class="sm-input" spellcheck="false" autocomplete="off" aria-label="SQL 编辑器"></textarea>
+      <div class="sm-editor-wrap">
+        <pre id="smHL" class="sm-hl" aria-hidden="true"></pre>
+        <textarea id="smInput" class="sm-input" spellcheck="false" autocomplete="off" aria-label="SQL 编辑器"></textarea>
+      </div>
       <div class="sm-foot"><span id="smInfo"></span><span class="spacer"></span><span class="dim" id="smSel"></span></div>
     </div>
     <div class="formula-bar"><span class="tag">${esc(ds.schema||"devdb")}.${esc(t.name)}</span><span class="tag">列 ${ds.columns.length}</span><span class="val" id="formulaVal">点击单元格选择</span></div>
@@ -2413,6 +2428,13 @@ function renderTablePane(t){
   const fpEl = pane.querySelector("#fp");
   const smEl = pane.querySelector("#sqlMode");
   const smInput = pane.querySelector("#smInput");
+  const smHL = pane.querySelector("#smHL");
+  function syncHL(){
+    if(!smHL || !smInput) return;
+    smHL.innerHTML = (typeof highlightSQL === "function" ? highlightSQL(smInput.value || "") : esc(smInput.value || "")) + "\n";
+    smHL.scrollTop = smInput.scrollTop;
+    smHL.scrollLeft = smInput.scrollLeft;
+  }
   const smInfo = pane.querySelector("#smInfo");
   const smSel = pane.querySelector("#smSel");
   const mFilter = pane.querySelector("#modeFilter");
@@ -2437,12 +2459,14 @@ function renderTablePane(t){
     if(m === "sql"){
       if(!t.sql) t.sql = fullSQL();
       smInput.value = t.sql;
+      syncHL();
       updateSelInfo();
       smInput.focus();
     }
     if(ann) toast(m === "sql" ? "已切换到 SQL 模式（可编辑 / 选中执行）" : m === "filter" ? "已切换到筛选构建器" : "已收起筛选/SQL 面板");
   }
-  smInput.addEventListener("input",()=>{ t.sql = smInput.value; updateSelInfo(); });
+  smInput.addEventListener("input",()=>{ t.sql = smInput.value; updateSelInfo(); syncHL(); });
+  smInput.addEventListener("scroll",()=>{ if(smHL){ smHL.scrollTop = smInput.scrollTop; smHL.scrollLeft = smInput.scrollLeft; } });
   smInput.addEventListener("keyup", updateSelInfo);
   smInput.addEventListener("click", updateSelInfo);
   smInput.addEventListener("select", updateSelInfo);
@@ -2452,7 +2476,7 @@ function renderTablePane(t){
     if((e.ctrlKey||e.metaKey)&&e.key==="Enter"){ e.preventDefault(); runSqlMode(); }
     if(e.key==="Tab"){ e.preventDefault(); const s0=smInput.selectionStart, s1=smInput.selectionEnd;
       smInput.value = smInput.value.slice(0,s0) + "  " + smInput.value.slice(s1);
-      smInput.selectionStart = smInput.selectionEnd = s0+2; t.sql = smInput.value; }
+      smInput.selectionStart = smInput.selectionEnd = s0+2; t.sql = smInput.value; syncHL(); }
   });
   mFilter.addEventListener("click",()=>setMode(t.mode === "filter" ? null : "filter", true));
   mSql.addEventListener("click",()=>setMode(t.mode === "sql" ? null : "sql", true));
