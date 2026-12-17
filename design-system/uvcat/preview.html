@@ -1106,6 +1106,35 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
 .sm-hl .t-num{color:var(--num)}
 .sm-hl .t-kw{color:var(--kw);font-weight:600}
 .sm-hl .t-fn{color:var(--fn)}
+
+/* 查询编辑器：查找 / 替换栏与高亮 */
+.qfind{flex:none;background:var(--card);border-bottom:1px solid var(--border-soft);padding:5px 8px;display:flex;flex-direction:column;gap:5px}
+.qfind[hidden]{display:none}
+.qfind-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.qfind-row[hidden]{display:none}
+.qfind .inp{height:26px;flex:1;min-width:120px;font-size:12px;padding:2px 8px}
+.qfind-cnt{font:11.5px var(--font-mono);color:var(--fg-muted);min-width:44px;text-align:center}
+.qfind-cnt.none{color:var(--red)}
+.qfind-opt{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--fg-muted);white-space:nowrap;cursor:pointer}
+.qfind .icon-btn{width:24px;height:24px}
+.qfind-btn{height:24px;padding:0 8px;font-size:11.5px}
+.qfind-hint{font-size:11px;color:var(--fg-muted);margin-left:auto}
+.qfind-mark{background:rgba(255,214,0,.42);color:inherit;border-radius:2px;padding:0}
+.qfind-mark.qfind-cur{background:rgba(255,122,0,.68);outline:1px solid rgba(255,122,0,.9)}
+
+/* 查询执行中：实时耗时 / 停止查询 / 最后执行时间 */
+.exec-stat{display:inline-flex;align-items:center;gap:6px;font:11.5px var(--font-mono);color:var(--fg-muted);margin-left:4px;white-space:nowrap}
+.exec-stat.running{color:var(--accent)}
+.exec-stat.stopped{color:var(--red)}
+.exec-stat .live-dot{width:6px;height:6px;border-radius:50%;background:currentColor;display:inline-block;animation:execPulse 1s ease-in-out infinite}
+@keyframes execPulse{0%,100%{opacity:1}50%{opacity:.3}}
+.exec-stat .cancel-tag{margin-left:4px;font-size:10.5px;border:1px solid currentColor;border-radius:99px;padding:0 6px}
+.btn.stop-btn{color:var(--red)}
+.btn.is-running{pointer-events:none;opacity:.78}
+.btn.stop-btn:disabled{opacity:.42;color:var(--fg-muted)}
+.res-bar .fail{color:var(--red);display:inline-flex;align-items:center;gap:4px}
+.res-bar .run-tag{color:var(--accent);display:inline-flex;align-items:center;gap:4px}
+.res-bar .last-run{color:var(--fg-muted)}
 </style>
 </head>
 <body>
@@ -1859,10 +1888,30 @@ function renderQueryPane(t){
     <div class="editor-wrap">
       <div class="editor-bar">
         <button class="btn run" id="btnRun">${ico("i-play")}运行 <span class="kbd">Ctrl+Enter</span></button>
+        <button class="btn ghost stop-btn" id="btnStop" title="停止当前查询（Esc）" disabled>■ 停止</button>
+        <span class="exec-stat" id="execStat"></span>
         <button class="btn ghost" id="btnExplain">${ico("i-plan")}解释</button>
         <button class="btn ghost" id="btnFormat">格式化</button>
+        <button class="btn ghost" id="btnFind" title="查找与替换（Ctrl+F / Ctrl+H）">${ico("i-search")}查找替换</button>
         <span class="spacer"></span>
         <button class="btn ghost" id="btnSaveSnip">${ico("i-copy")}保存为片段</button>
+      </div>
+      <div class="qfind" id="qfind" hidden>
+        <div class="qfind-row">
+          <input class="inp mono" id="qfindInp" placeholder="查找…" aria-label="查找" spellcheck="false" autocomplete="off">
+          <span class="qfind-cnt" id="qfindCnt"></span>
+          <button class="icon-btn" id="qfindPrev" title="上一个匹配 (Shift+Enter)">↑</button>
+          <button class="icon-btn" id="qfindNext" title="下一个匹配 (Enter)">↓</button>
+          <label class="qfind-opt"><input type="checkbox" id="qfindCase"><span>区分大小写</span></label>
+          <button class="icon-btn" id="qfindToggleRep" title="显示/隐藏替换">${ico("i-edit")}</button>
+          <button class="icon-btn" id="qfindClose" title="关闭 (Esc)">${ico("i-x")}</button>
+        </div>
+        <div class="qfind-row qrep-row" id="qrepRow" hidden>
+          <input class="inp mono" id="qrepInp" placeholder="替换为…" aria-label="替换为" spellcheck="false" autocomplete="off">
+          <button class="btn ghost qfind-btn" id="qrepOne">替换</button>
+          <button class="btn ghost qfind-btn" id="qrepAll">全部替换</button>
+          <span class="qfind-hint">Enter 下一个 · Shift+Enter 上一个 · Esc 关闭</span>
+        </div>
       </div>
       <div class="editor-main">
         <div class="gutter" id="gutter">1</div>
@@ -1876,18 +1925,229 @@ function renderQueryPane(t){
   </div>`);
 
   const ta=pane.querySelector("#sqlInput"), hl=pane.querySelector("#hl"), gutter=pane.querySelector("#gutter");
-  ta.value = t.sql ?? "";
+  const qfind=pane.querySelector("#qfind"), qrepRow=pane.querySelector("#qrepRow");
+  const findInp=pane.querySelector("#qfindInp"), repInp=pane.querySelector("#qrepInp"), findCnt=pane.querySelector("#qfindCnt"), findCase=pane.querySelector("#qfindCase");
+  const find={q:"", cs:false, matches:[], idx:-1};
+  const btnRun = pane.querySelector("#btnRun"), btnStop = pane.querySelector("#btnStop"), execStat = pane.querySelector("#execStat");
+  let running = false, runStart = 0, runTimer = null, tickTimer = null;
+  function fmtElapsed(ms){
+    ms = Math.max(0, Math.round(ms || 0));
+    if(ms < 1000) return ms + " ms";
+    return (ms / 1000).toFixed(2) + " s";
+  }
+  function fmtClock(ts){
+    var d = new Date(ts || Date.now()), p = function(n){ return String(n).padStart(2, "0"); };
+    return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  function fmtFull(ts){
+    var d = new Date(ts || Date.now()), p = function(n){ return String(n).padStart(2, "0"); };
+    return d.getFullYear() + "-" + p(d.getMonth()+1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  function paintExecStat(){
+    if(!execStat) return;
+    if(running){
+      execStat.className = "exec-stat running";
+      execStat.innerHTML = '<span class="live-dot"></span>执行中 <b id="execT">' + fmtElapsed(Date.now() - runStart) + '</b>';
+      execStat.title = "查询执行中，可点击停止或按 Esc 取消";
+      return;
+    }
+    if(t.lastRun){
+      execStat.className = "exec-stat" + (t.lastRun.canceled ? " stopped" : "");
+      execStat.innerHTML = '最后执行 ' + fmtClock(t.lastRun.at) + ' · 用时 ' + fmtElapsed(t.lastRun.ms) + (t.lastRun.canceled ? '<span class="cancel-tag">已停止</span>' : '');
+      execStat.title = '最后执行：' + fmtFull(t.lastRun.at) + '（用时 ' + fmtElapsed(t.lastRun.ms) + '）';
+      return;
+    }
+    execStat.className = "exec-stat"; execStat.textContent = ""; execStat.title = "";
+  }
+  function tick(){
+    if(!running) return;
+    var txt = fmtElapsed(Date.now() - runStart);
+    var e1 = pane.querySelector("#execT"); if(e1) e1.textContent = txt;
+    var e2 = resHost.querySelector("#resElapsed"); if(e2) e2.textContent = txt;
+  }
+  function paintRunning(){
+    resHost.innerHTML = '<div class="res-bar"><span class="run-tag"><span class="spin"></span> 执行中</span><span>已用时 <b id="resElapsed">0 ms</b></span><span class="spacer"></span><button class="btn ghost" id="resStopBtn" style="height:22px">■ 停止查询</button></div>' +
+      '<div class="empty">' + ico("i-play") + '<b>正在执行 SQL…</b><span>实时显示执行耗时；可点击停止查询或按 Esc 取消；完成后显示最后执行时间</span></div>';
+    var rb = resHost.querySelector("#resStopBtn"); if(rb) rb.addEventListener("click", stop);
+    tick();
+  }
+  function computeMatches(){
+    if(!find.q) return [];
+    var hay = find.cs ? ta.value : ta.value.toLowerCase();
+    var needle = find.cs ? find.q : find.q.toLowerCase();
+    var out = [], from = 0, p;
+    while(needle && (p = hay.indexOf(needle, from)) >= 0){
+      out.push({ s:p, e:p + needle.length });
+      from = p + Math.max(1, needle.length);
+    }
+    return out;
+  }
+  function paintFindCnt(){
+    if(!findCnt) return;
+    if(!find.q){ findCnt.textContent = ""; findCnt.classList.remove("none"); return; }
+    if(find.matches.length){ findCnt.textContent = ((find.idx >= 0 ? find.idx : 0) + 1) + "/" + find.matches.length; findCnt.classList.remove("none"); }
+    else { findCnt.textContent = "0/0"; findCnt.classList.add("none"); }
+  }
+  function markFindMatches(host){
+    if(!find.q || !find.matches.length) return;
+    var walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT, null);
+    var nodes = [], pos = 0, n;
+    while((n = walker.nextNode())){ nodes.push({ node:n, s:pos, e:pos + n.nodeValue.length }); pos += n.nodeValue.length; }
+    nodes.forEach(function(info){
+      var node = info.node, text = node.nodeValue;
+      if(!node.parentNode) return;
+      var hits = [];
+      find.matches.forEach(function(m, mi){
+        var os = Math.max(m.s, info.s), oe = Math.min(m.e, info.e);
+        if(os < oe) hits.push({ ns:os - info.s, ne:oe - info.s, mi:mi });
+      });
+      if(!hits.length) return;
+      var frag = document.createDocumentFragment(), cur = 0;
+      hits.forEach(function(h){
+        if(h.ns > cur) frag.appendChild(document.createTextNode(text.slice(cur, h.ns)));
+        var mk = document.createElement("mark");
+        mk.className = "qfind-mark" + (h.mi === find.idx ? " qfind-cur" : "");
+        mk.textContent = text.slice(h.ns, h.ne);
+        frag.appendChild(mk);
+        cur = h.ne;
+      });
+      if(cur < text.length) frag.appendChild(document.createTextNode(text.slice(cur)));
+      node.parentNode.replaceChild(frag, node);
+    });
+  }
   const sync=()=>{
     const v=ta.value;
     hl.innerHTML = highlightSQL(v)+"\n";
+    if(find.q){
+      find.matches = computeMatches();
+      if(find.idx >= find.matches.length) find.idx = find.matches.length - 1;
+      if(find.idx < 0 && find.matches.length) find.idx = 0;
+      if(find.idx < 0) find.idx = -1;
+      markFindMatches(hl);
+      paintFindCnt();
+    } else {
+      find.matches = []; find.idx = -1;
+      paintFindCnt();
+    }
     const n=v.split("\n").length;
     gutter.innerHTML = Array.from({length:Math.max(n,1)},(_,i)=>i+1).join("<br>");
     hl.scrollTop=ta.scrollTop; hl.scrollLeft=ta.scrollLeft;
   };
+  function scrollToCurMatch(){
+    var m = find.matches[find.idx]; if(!m) return;
+    var lh = parseFloat(getComputedStyle(ta).lineHeight) || 20;
+    var line = ta.value.slice(0, m.s).split("\n").length - 1;
+    var top = line * lh;
+    if(top < ta.scrollTop || top > ta.scrollTop + ta.clientHeight - lh){
+      ta.scrollTop = Math.max(0, top - ta.clientHeight / 2 + lh / 2);
+    }
+    hl.scrollTop = ta.scrollTop; hl.scrollLeft = ta.scrollLeft;
+  }
+  function openFind(showRep){
+    qfind.hidden = false;
+    qrepRow.hidden = !showRep;
+    var ss = ta.selectionStart, se = ta.selectionEnd;
+    var sel = se > ss ? ta.value.slice(ss, se) : "";
+    if(sel && sel.indexOf("\n") < 0){ findInp.value = sel; find.q = sel; }
+    else if(findInp.value && !find.q){ find.q = findInp.value; }
+    find.idx = 0;
+    sync();
+    if(find.q && find.matches.length){
+      var des = 0;
+      if(sel) { var k = find.matches.findIndex(function(m){ return m.s === ss; }); if(k >= 0) des = k; }
+      else { var k2 = find.matches.findIndex(function(m){ return m.s >= ss; }); if(k2 >= 0) des = k2; }
+      if(des !== find.idx){ find.idx = des; paintFindCnt(); sync(); }
+      scrollToCurMatch();
+    }
+    findInp.focus(); findInp.select();
+  }
+  function closeFind(){
+    qfind.hidden = true;
+    find.q = ""; find.matches = []; find.idx = -1;
+    sync(); ta.focus(); updCursor();
+  }
+  function nextMatch(dir){
+    if(!find.q){ toast("请输入查找内容", "i-x"); findInp.focus(); return; }
+    sync();
+    if(!find.matches.length){ toast("未找到匹配：" + find.q, "i-x"); return; }
+    find.idx = (find.idx + dir + find.matches.length) % find.matches.length;
+    sync(); scrollToCurMatch();
+  }
+  function replaceOne(){
+    if(!find.q) return;
+    sync();
+    if(!find.matches.length){ toast("没有可替换的匹配项", "i-x"); return; }
+    var k = find.idx >= 0 ? find.idx : 0;
+    var m = find.matches[k], rep = repInp.value, v = ta.value;
+    ta.value = v.slice(0, m.s) + rep + v.slice(m.e);
+    t.sql = ta.value; t.ran = false;
+    var caret = m.s + rep.length;
+    find.idx = 0; sync();
+    if(find.matches.length){
+      var nk = find.matches.findIndex(function(mm){ return mm.s >= caret; });
+      find.idx = nk >= 0 ? nk : 0;
+      paintFindCnt(); sync();
+    }
+    scrollToCurMatch(); updCursor(); updSelBtn();
+    toast("已替换 1 处" + (find.matches.length ? ("，剩余 " + find.matches.length + " 处匹配") : "，没有更多匹配"));
+  }
+  function replaceAll(){
+    if(!find.q) return;
+    sync();
+    var n = find.matches.length;
+    if(!n){ toast("没有可替换的匹配项", "i-x"); return; }
+    var rep = repInp.value, v = ta.value, out = "", last = 0;
+    find.matches.forEach(function(m){ out += v.slice(last, m.s) + rep; last = m.e; });
+    out += v.slice(last);
+    ta.value = out; t.sql = ta.value; t.ran = false;
+    find.idx = 0; sync(); scrollToCurMatch(); updCursor(); updSelBtn();
+    toast("已全部替换 " + n + " 处");
+  }
+  /* 查找 / 替换 绑定 */
+  pane.querySelector("#btnFind").addEventListener("click", ()=>openFind(true));
+  pane.querySelector("#qfindClose").addEventListener("click", closeFind);
+  pane.querySelector("#qfindPrev").addEventListener("click", ()=>nextMatch(-1));
+  pane.querySelector("#qfindNext").addEventListener("click", ()=>nextMatch(1));
+  pane.querySelector("#qfindToggleRep").addEventListener("click", ()=>{
+    qrepRow.hidden = !qrepRow.hidden;
+    if(!qrepRow.hidden) repInp.focus(); else findInp.focus();
+  });
+  findInp.addEventListener("input", ()=>{ find.q = findInp.value; find.idx = 0; sync(); if(find.matches.length) scrollToCurMatch(); });
+  findInp.addEventListener("keydown", function(e){
+    if(e.key === "Enter"){ e.preventDefault(); nextMatch(e.shiftKey ? -1 : 1); }
+    else if(e.key === "Escape"){ e.preventDefault(); closeFind(); }
+  });
+  repInp.addEventListener("keydown", function(e){
+    if(e.key === "Enter"){ e.preventDefault(); if(e.ctrlKey || e.metaKey) replaceAll(); else replaceOne(); }
+    else if(e.key === "Escape"){ e.preventDefault(); closeFind(); }
+  });
+  findCase.addEventListener("change", ()=>{ find.cs = findCase.checked; find.idx = 0; sync(); scrollToCurMatch(); });
+  pane.querySelector("#qrepOne").addEventListener("click", replaceOne);
+  pane.querySelector("#qrepAll").addEventListener("click", replaceAll);
+  pane.addEventListener("keydown", function(e){
+    if(e.key === "Escape" && running && qfind.hidden){ e.preventDefault(); stop(); return; }
+    if(!e.ctrlKey && !e.metaKey) return;
+    var k = String(e.key || "").toLowerCase();
+    if(k === "f"){ e.preventDefault(); e.stopPropagation(); openFind(false); }
+    else if(k === "h"){ e.preventDefault(); e.stopPropagation(); openFind(true); }
+  });
   sync(); t.sql=ta.value;
   const resHost=pane.querySelector("#results");
 
   function paintResult(){
+    if(!resHost) return;
+    if(t.canceled && t.lastRun){
+      resHost.innerHTML=`<div class="res-bar">
+        <span class="fail">${ico("i-x")} 已停止</span>
+        <span>用时 ${fmtElapsed(t.lastRun.ms)}</span>
+        <span class="last-run" title="最后执行：${fmtFull(t.lastRun.at)}">最后执行 ${fmtClock(t.lastRun.at)}</span>
+        <span class="spacer"></span>
+        <button class="btn ghost" id="btnRerun" style="height:22px">${ico("i-play")}重新运行</button>
+      </div>
+      <div class="empty">${ico("i-x")}<b>查询已停止</b><span>SQL 保留在编辑器中，可修改后重新运行（Ctrl+Enter）</span></div>`;
+      resHost.querySelector("#btnRerun")?.addEventListener("click", run);
+      return;
+    }
     if(!t.result && !t.ran){
       resHost.innerHTML=`<div class="empty">${ico("i-play")}<b>等待执行</b><span>Ctrl+Enter 运行当前 SQL</span></div>`;
       return;
@@ -1905,7 +2165,8 @@ function renderQueryPane(t){
     resHost.innerHTML=`
       <div class="res-bar">
         <span class="ok">${ico("i-check")} 执行成功</span>
-        <span>${rows.length} 行</span><span>8 ms</span>
+        <span>${rows.length} 行</span><span>${fmtElapsed(meta.ms || 0)}</span>
+        <span class="last-run" title="最后执行：${fmtFull(meta.at || Date.now())}">最后执行 ${fmtClock(meta.at || Date.now())}</span>
         <span class="pill">未截断</span>
         ${meta.selected? `<span class="pill" style="color:var(--accent);border-color:var(--accent)">选中片段 ${meta.len} 字符</span>` : ""}
         <span class="spacer"></span>
@@ -1916,6 +2177,7 @@ function renderQueryPane(t){
     bindGridRows(resHost, rows.length);
   }
   paintResult();
+  paintExecStat();
 
   ta.addEventListener("input",()=>{ t.sql=ta.value; t.ran=false; sync(); updCursor(); });
   ta.addEventListener("scroll",()=>{ hl.scrollTop=ta.scrollTop; hl.scrollLeft=ta.scrollLeft; });
@@ -1923,6 +2185,7 @@ function renderQueryPane(t){
     if(e.key==="Tab"){ e.preventDefault(); const s=ta.selectionStart, en=ta.selectionEnd;
       ta.value=ta.value.slice(0,s)+"  "+ta.value.slice(en); ta.selectionStart=ta.selectionEnd=s+2; sync(); }
     if((e.ctrlKey||e.metaKey)&&e.key==="Enter"){ e.preventDefault(); run(); }
+    if(e.key==="Escape"){ if(running){ e.preventDefault(); stop(); } else if(!qfind.hidden){ e.preventDefault(); closeFind(); } }
   });
   ta.addEventListener("keyup",updCursor);
   ta.addEventListener("click",updCursor);
@@ -1934,6 +2197,7 @@ function renderQueryPane(t){
     $("#stCursor").textContent = `Ln ${lines.length}, Col ${lines[lines.length-1].length+1}`;
   }
   function updSelBtn(){
+    if(running) return;
     const n = Math.max(0, ta.selectionEnd - ta.selectionStart);
     const btn = pane.querySelector("#btnRun");
     if(!btn || btn.disabled) return;
@@ -1943,26 +2207,53 @@ function renderQueryPane(t){
       : ico("i-play") + '运行 <span class="kbd">Ctrl+Enter</span>';
     btn.classList.toggle("has-sel", n > 0);
   }
+  function stop(){
+    if(!running) return;
+    if(runTimer){ clearTimeout(runTimer); runTimer = null; }
+    if(tickTimer){ clearInterval(tickTimer); tickTimer = null; }
+    var ms = Date.now() - runStart;
+    running = false; t._running = false;
+    btnRun.disabled = false; btnRun.classList.remove("is-running"); btnStop.disabled = true; updSelBtn();
+    t.ran = false; t.canceled = true;
+    t.lastRun = { at: Date.now(), ms: ms, ok: false, canceled: true };
+    paintExecStat(); paintResult();
+    var ex = (t.sql || ta.value || "").replace(/\s+/g, " ").trim().slice(0, 140);
+    if(ex){ HISTORY.unshift({sql: ex, ok: false, ms: ms, rows: 0, ago: "刚刚"}); renderHistory(); }
+    toast("已停止查询 · 用时 " + fmtElapsed(ms));
+  }
   function run(){
-    const btn=pane.querySelector("#btnRun");
+    if(running) return;
+    const btn=btnRun;
     const ss=ta.selectionStart, se=ta.selectionEnd;
     const sel = se>ss ? ta.value.slice(ss,se) : "";
     const exec = (sel.trim()? sel : (t.sql||ta.value)).trim();
     if(!exec){ toast("SQL 为空","i-x"); return; }
-    btn.innerHTML=`<span class="spin"></span>执行中…`; btn.disabled=true;
-    setTimeout(()=>{
-      btn.disabled=false;
+    t.canceled = false; t.ran = false; t.result = null;
+    running = true; runStart = Date.now(); t._running = true;
+    btn.disabled=true; btn.classList.add("is-running"); btn.innerHTML=`<span class="spin"></span>执行中…`;
+    btnStop.disabled = false; paintExecStat(); paintRunning();
+    tickTimer = setInterval(tick, 100);
+    var dur = 950 + Math.floor(Math.random() * 900);
+    runTimer = setTimeout(function(){
+      runTimer = null;
+      if(tickTimer){ clearInterval(tickTimer); tickTimer = null; }
+      if(!running) return;
+      var ms = Date.now() - runStart;
+      running = false; t._running = false;
+      btn.disabled=false; btn.classList.remove("is-running"); btnStop.disabled = true;
       const tm=/from\s+(?:`?(\w+)`?\.)?`?(\w+)`?/i.exec(exec);
       const tname = tm && TABLES[tm[2]||tm[1]] ? (tm[2]||tm[1]) : "users";
-      t.ran=true; t.result={at:Date.now(), table:tname, sql:exec, selected:!!sel.trim(), len:sel.length};
-      paintResult();
+      t.ran=true; t.result={at:Date.now(), ms:ms, table:tname, sql:exec, selected:!!sel.trim(), len:sel.length};
+      t.lastRun = { at: t.result.at, ms: ms, ok: true, canceled: false };
+      paintResult(); paintExecStat();
       const nrows = resHost.querySelectorAll("tbody tr").length;
-      HISTORY.unshift({sql:exec.replace(/\s+/g," ").slice(0,140), ok:true, ms:8+Math.floor(Math.random()*20), rows:nrows, ago:"刚刚"});
+      HISTORY.unshift({sql:exec.replace(/\s+/g," ").slice(0,140), ok:true, ms:ms, rows:nrows, ago:"刚刚"});
       renderHistory();
       updSelBtn();
-      toast((sel.trim()? "已执行选中片段" : "查询完成") + " · " + exec.split(/\s+/)[0].toUpperCase() + " 成功");
-    },520);
+      toast((sel.trim()? "已执行选中片段" : "查询完成") + " · " + exec.split(/\s+/)[0].toUpperCase() + " 成功 · " + fmtElapsed(ms));
+    }, dur);
   }
+  btnStop.addEventListener("click", stop);
   pane.querySelector("#btnRun").addEventListener("click",run);
   pane.querySelector("#btnExplain").addEventListener("click",()=>toast("执行计划：Nested Loop → Index Scan (users)",  "i-flask"));
   pane.querySelector("#btnFormat").addEventListener("click",()=>{
