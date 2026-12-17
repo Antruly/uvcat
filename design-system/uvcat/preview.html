@@ -1539,6 +1539,13 @@ body.col-resizing,body.col-resizing *{cursor:col-resize!important;user-select:no
   .col-defs .col-ops .btn{height:32px;padding:0 8px}
 }
 
+
+.type-src{font-size:10.5px;color:var(--fg-dim);white-space:nowrap}
+.type-src.api{color:var(--accent)}
+.type-src.builtin{color:var(--warn)}
+.col-defs select.col-inp{padding-right:18px;cursor:pointer;appearance:auto}
+.col-defs .col-inp[data-cf="type"]{font-family:var(--font-mono)}
+
 </style>
 </head>
 <body>
@@ -3511,6 +3518,61 @@ var DESIGN_INDEX_DEFAULTS = {
   sessions: [{name:"PRIMARY",cols:["token"],unique:true,primary:true},{name:"idx_user_id",cols:["user_id"],unique:false},{name:"idx_expires",cols:["expires_at"],unique:false}],
   events: [{name:"PRIMARY",cols:["id"],unique:true,primary:true},{name:"idx_kind_time",cols:["kind","created_at"],unique:false}]
 };
+/* ---------- 字段类型 / 索引类型目录：后台接口获取 + 各数据库内置回退 ---------- */
+var TYPE_BUILTIN = {
+  mysql: { column_types:["INT","BIGINT","SMALLINT","TINYINT","MEDIUMINT","DECIMAL(12,2)","DECIMAL(10,2)","FLOAT","DOUBLE","CHAR(12)","VARCHAR(32)","VARCHAR(64)","VARCHAR(128)","VARCHAR(255)","TEXT","MEDIUMTEXT","LONGTEXT","DATE","DATETIME","TIMESTAMP","TIME","YEAR","BOOLEAN","JSON","ENUM('a','b')","BINARY(16)","VARBINARY(255)","BLOB","BIT(1)"], index_types:["BTREE","HASH","FULLTEXT"] },
+  mariadb: { column_types:["INT","BIGINT","SMALLINT","TINYINT","MEDIUMINT","DECIMAL(12,2)","DECIMAL(10,2)","FLOAT","DOUBLE","CHAR(12)","VARCHAR(32)","VARCHAR(64)","VARCHAR(128)","VARCHAR(255)","TEXT","MEDIUMTEXT","LONGTEXT","DATE","DATETIME","TIMESTAMP","TIME","YEAR","BOOLEAN","JSON","ENUM('a','b')","BINARY(16)","VARBINARY(255)","BLOB","BIT(1)"], index_types:["BTREE","HASH","FULLTEXT"] },
+  postgres: { column_types:["SMALLINT","INTEGER","BIGINT","SERIAL","BIGSERIAL","NUMERIC(12,2)","REAL","DOUBLE PRECISION","CHAR(12)","VARCHAR(32)","VARCHAR(64)","VARCHAR(128)","VARCHAR(255)","TEXT","BOOLEAN","DATE","TIME","TIMESTAMP","TIMESTAMPTZ","UUID","JSON","JSONB","BYTEA","INET","CIDR"], index_types:["BTREE","HASH","GIN","GiST","BRIN","SP-GiST"] },
+  oracle: { column_types:["NUMBER(10)","NUMBER(12,2)","FLOAT","BINARY_FLOAT","BINARY_DOUBLE","CHAR(12)","VARCHAR2(32)","VARCHAR2(64)","VARCHAR2(128)","VARCHAR2(255)","VARCHAR2(4000)","CLOB","NCLOB","BLOB","RAW(16)","DATE","TIMESTAMP","TIMESTAMP WITH TIME ZONE","INTERVAL DAY TO SECOND","ROWID"], index_types:["BTREE","BITMAP"] },
+  sqlserver: { column_types:["BIT","TINYINT","SMALLINT","INT","BIGINT","DECIMAL(12,2)","NUMERIC(12,2)","MONEY","FLOAT","REAL","CHAR(12)","VARCHAR(32)","VARCHAR(64)","VARCHAR(128)","VARCHAR(255)","NVARCHAR(64)","NVARCHAR(128)","NVARCHAR(255)","NVARCHAR(MAX)","TEXT","NTEXT","DATE","TIME","DATETIME","DATETIME2","DATETIMEOFFSET","UNIQUEIDENTIFIER","VARBINARY(MAX)","XML"], index_types:["NONCLUSTERED","CLUSTERED","COLUMNSTORE"] },
+  sqlite: { column_types:["INTEGER","BIGINT","SMALLINT","REAL","DOUBLE","NUMERIC","DECIMAL(12,2)","TEXT","VARCHAR(32)","VARCHAR(64)","VARCHAR(128)","VARCHAR(255)","CHAR(12)","BLOB","BOOLEAN","DATE","DATETIME","TIMESTAMP","JSON"], index_types:["BTREE"] },
+  mongo: { column_types:["String","Int32","Int64","Double","Decimal128","Boolean","Date","ObjectId","Array","Object","Binary","Regex","Timestamp","Null"], index_types:["ASC","DESC","HASHED","TEXT","2DSPHERE"] }
+};
+window.__uvTypeCatalog = window.__uvTypeCatalog || {};
+function typeCatalog(eng, cb){
+  var builtin = TYPE_BUILTIN[eng] || TYPE_BUILTIN.mysql;
+  var c = window.__uvTypeCatalog[eng];
+  if(!c){
+    c = window.__uvTypeCatalog[eng] = {
+      engine: eng,
+      column_types: builtin.column_types.slice(),
+      index_types: builtin.index_types.slice(),
+      source: "builtin", status: "loading", endpoint: "",
+      _started: false, _cbs: []
+    };
+  }
+  if(cb && c._cbs.indexOf(cb) < 0) c._cbs.push(cb);
+  if(!c._started){
+    c._started = true;
+    var endpoint = "/api/meta/datatypes?engine=" + encodeURIComponent(eng);
+    var ctl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    var tm = setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} finish(null); }, 2800);
+    var done = false;
+    function finish(res){
+      if(done) return; done = true; clearTimeout(tm);
+      if(res && res.column_types && res.column_types.length){
+        c.column_types = res.column_types.slice();
+        if(res.index_types && res.index_types.length) c.index_types = res.index_types.slice();
+        c.source = "api"; c.endpoint = endpoint; c.status = "ready";
+      } else {
+        c.source = "builtin"; c.status = "ready";
+      }
+      (c._cbs || []).forEach(function(fn){ try{ fn(c); }catch(e){} });
+    }
+    try{
+      fetch(endpoint, { signal: ctl ? ctl.signal : undefined, headers:{ "Accept":"application/json" }, cache:"no-store" }).then(function(r){
+        if(!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      }).then(function(j){
+        var cols = j && (j.column_types || j.data_types || j.types || (Array.isArray(j) ? j : null));
+        var idxs = j && (j.index_types || j.indexes || null);
+        if(!cols || !cols.length) throw new Error("empty");
+        finish({ column_types: cols.map(String), index_types: (idxs && idxs.length) ? idxs.map(String) : null });
+      }).catch(function(){ finish(null); });
+    }catch(e){ finish(null); }
+  }
+  return c;
+}
 window.__uvDesignIdx = window.__uvDesignIdx || {};
 function designEngineOf(t){
   var e = (t && (t.engine || "")) || "";
@@ -3547,7 +3609,7 @@ function designIndexCreateSQL(eng, schema, table, idx){
   var m = String(idx.method || "").toUpperCase();
   var u = idx.unique ? "UNIQUE " : "";
   if(eng === "mongo"){
-    var dir = (m === "DESC") ? "-1" : (m === "HASHED") ? "'hashed'" : (m === "TEXT") ? "'text'" : "1";
+    var dir = (m === "DESC") ? "-1" : (m === "HASHED") ? "'hashed'" : (m === "TEXT") ? "'text'" : (m === "2DSPHERE") ? "'2dsphere'" : "1";
     var keyObj = cols.map(function(c){ return JSON.stringify(c) + ": " + dir; }).join(", ");
     return designQTable(eng, schema, table) + ".createIndex({ " + keyObj + " }, { name: " + JSON.stringify(idx.name) + (idx.unique ? ", unique: true" : "") + " });";
   }
@@ -3816,7 +3878,8 @@ function renderDesignPane(t){
   const eng=designEngineOf(t);
   const engName=DESIGN_ENGINE_NAMES[eng]||eng;
   const schema=designSchemaOf(t, ds);
-  const methods=DESIGN_INDEX_METHODS[eng]||["BTREE"];
+  const catalog=typeCatalog(eng);
+  let methods=(catalog.index_types && catalog.index_types.length ? catalog.index_types : (DESIGN_INDEX_METHODS[eng]||["BTREE"])).slice();
   const stateKey=eng+"|"+schema+"|"+t.name;
   const st=designIdxState(t, ds, eng, schema);
   if(!window.__uvDesignCols) window.__uvDesignCols = {};
@@ -3837,7 +3900,7 @@ function renderDesignPane(t){
       if(editingCol === idx){
         var d = editDraft || c;
         html += '<div class="col-editing"><input class="col-inp" data-cf="name" value="' + esc(d.name) + '" placeholder="字段名" autocomplete="off" spellcheck="false"></div>' +
-          '<div class="col-editing"><input class="col-inp" data-cf="type" value="' + esc(d.type) + '" placeholder="类型，如 VARCHAR(64)" autocomplete="off" spellcheck="false"></div>' +
+          '<div class="col-editing"><select class="col-inp" data-cf="type" title="' + esc(d.type) + '">' + colTypeOptions(d.type) + '</select></div>' +
           '<div class="col-editing"><select class="col-inp" data-cf="notNull"><option value="NULL"' + (d.notNull ? '' : ' selected') + '>NULL</option><option value="NOT NULL"' + (d.notNull ? ' selected' : '') + '>NOT NULL</option></select></div>' +
           '<div class="col-editing"><input class="col-inp" data-cf="def" value="' + esc(d.def || '') + '" placeholder="默认值" autocomplete="off" spellcheck="false"></div>' +
           '<div class="col-editing"><input class="col-inp" data-cf="comment" value="' + esc(d.comment || '') + '" placeholder="字段注释" autocomplete="off"></div>' +
@@ -3856,7 +3919,7 @@ function renderDesignPane(t){
     if(editingCol === "new"){
       var nd = editDraft || { name:"", type:"VARCHAR(64)", notNull:false, def:"", comment:"" };
       html += '<div class="col-editing"><input class="col-inp" data-cf="name" value="' + esc(nd.name || '') + '" placeholder="新字段名，如 remark" autocomplete="off" spellcheck="false"></div>' +
-        '<div class="col-editing"><input class="col-inp" data-cf="type" value="' + esc(nd.type || 'VARCHAR(64)') + '" placeholder="VARCHAR(64)" autocomplete="off" spellcheck="false"></div>' +
+        '<div class="col-editing"><select class="col-inp" data-cf="type" title="' + esc(nd.type || '') + '">' + colTypeOptions(nd.type || defaultNewColType()) + '</select></div>' +
         '<div class="col-editing"><select class="col-inp" data-cf="notNull"><option value="NULL"' + (nd.notNull ? '' : ' selected') + '>NULL</option><option value="NOT NULL"' + (nd.notNull ? ' selected' : '') + '>NOT NULL</option></select></div>' +
         '<div class="col-editing"><input class="col-inp" data-cf="def" value="' + esc(nd.def || '') + '" placeholder="默认值" autocomplete="off" spellcheck="false"></div>' +
         '<div class="col-editing"><input class="col-inp" data-cf="comment" value="' + esc(nd.comment || '') + '" placeholder="字段注释" autocomplete="off"></div>' +
@@ -3865,6 +3928,16 @@ function renderDesignPane(t){
     }
     if(colErr) html += '<div class="col-err">' + esc(colErr) + '</div>';
     host.innerHTML = html;
+  }
+  function colTypeOptions(cur){
+    var list = (catalog.column_types || []).slice();
+    var c = String(cur == null ? "" : cur);
+    if(c && !list.some(function(t){ return t.toLowerCase() === c.toLowerCase(); })) list.unshift(c);
+    return list.map(function(t){ return '<option value="' + esc(t) + '"' + (t === c ? ' selected' : '') + '>' + esc(t) + '</option>'; }).join("");
+  }
+  function defaultNewColType(){
+    var list = catalog.column_types || [];
+    return list.filter(function(t){ return /^VARCHAR\(64\)$/i.test(t); })[0] || list[0] || "VARCHAR(64)";
   }
   function colDraftValid(){
     colErr = "";
@@ -3953,7 +4026,7 @@ function renderDesignPane(t){
   const pane=el(`<div class="pane active" role="tabpanel">
     <div class="pane-body">
       <div class="card">
-        <div class="card-h idx-head"><svg class="ic" style="color:var(--warn)"><use href="#i-edit"/></svg>设计表 <span class="muted dsg-sum">${esc(t.name)} · ${cst.current.length} 列 · ${st.current.length} 索引 · 1 外键</span><span class="spacer"></span><button class="btn ghost" id="dsgAddCol" type="button" data-cact="add">${ico("i-plus")}添加字段</button><span class="idx-engine">${esc(engName)}</span></div>
+        <div class="card-h idx-head"><svg class="ic" style="color:var(--warn)"><use href="#i-edit"/></svg>设计表 <span class="muted dsg-sum">${esc(t.name)} · ${cst.current.length} 列 · ${st.current.length} 索引 · 1 外键</span><span class="spacer"></span><button class="btn ghost" id="dsgAddCol" type="button" data-cact="add">${ico("i-plus")}添加字段</button><span class="idx-engine">${esc(engName)}</span><span class="type-src ${catalog.source === "api" ? "api" : "builtin"}" id="dsgTypeSrc" title="GET /api/meta/datatypes?engine=${esc(eng)}">${catalog.source === "api" ? "类型：后台接口" : (catalog.status === "loading" ? "类型：加载中…" : "类型：内置（接口不可用）")}</span></div>
         <div class="card-b" style="padding:0">
           <div class="col-defs-wrap"><div class="col-defs" id="dsgColDefs"></div></div>
         </div>
@@ -3973,6 +4046,23 @@ function renderDesignPane(t){
       </div>
     </div>
   </div>`);
+  function syncTypeSource(){
+    var b = pane.querySelector("#dsgTypeSrc"); if(!b) return;
+    if(catalog.source === "api"){ b.className = "type-src api"; b.textContent = "类型：后台接口"; b.title = "GET " + catalog.endpoint; }
+    else { b.className = "type-src builtin"; b.textContent = "类型：内置（接口不可用）"; b.title = "后台 /api/meta/datatypes 不可用，当前使用内置类型表"; }
+    if(modalOpen()){ /* modal body rebuilt below */ }
+    methods = (catalog.index_types && catalog.index_types.length ? catalog.index_types : methods).slice();
+    var ms = document.getElementById("dsgIdxMethod");
+    if(ms){
+      var cur = ms.value || (form && form.method) || methods[0];
+      ms.innerHTML = methodOptions(cur);
+      if(form) form.method = ms.value;
+    }
+    if(editingCol !== null && editingCol !== undefined) renderColDefs();
+    syncTypeSrc._ready = true;
+  }
+  function modalOpen(){ return !!document.getElementById("dsgIdxModal"); }
+  typeCatalog(eng, function(){ syncTypeSource(); });
   const idxBody=pane.querySelector("#dsgIdxBody");
   const sqlEl=pane.querySelector("#dsgSqlPreview");
   const addBtn=pane.querySelector("#dsgIdxAdd");
@@ -3987,7 +4077,7 @@ function renderDesignPane(t){
     var hint = designIndexCreateSQL(eng, schema, t.name, previewIdx);
     return '<div class="idx-form-row">' +
         '<label class="fld">索引名称<input class="inp mono" id="dsgIdxName" value="' + esc(form.name) + '" placeholder="idx_' + esc((orderedCols[0] || (cst.current[1] && cst.current[1].name) || "col")) + '" autocomplete="off" spellcheck="false"></label>' +
-        '<label class="fld">' + (eng === "mongo" ? "方向 / 类型" : "索引方式") + '<select class="inp" id="dsgIdxMethod">' + methodOptions(form.method) + '</select></label>' +
+        '<label class="fld">' + (eng === "mongo" ? "索引类型 / 方向" : "索引类型") + '<select class="inp" id="dsgIdxMethod">' + methodOptions(form.method) + '</select></label>' +
         '<label class="sw"><input type="checkbox" id="dsgIdxUnique"' + (form.unique ? " checked" : "") + '><span>' + (eng === "mongo" ? "唯一索引 unique" : "唯一索引 UNIQUE") + '</span></label>' +
       '</div>' +
       '<div class="idx-col-pick"><span>索引列（表字段可多选，按表字段顺序生成）</span><div class="idx-col-chks">' +
@@ -4048,7 +4138,7 @@ function renderDesignPane(t){
     var act = b.getAttribute("data-cact"), ci = b.getAttribute("data-ci");
     if(act === "add"){
       if(editingCol !== null && editingCol !== undefined){ editingCol = null; editDraft = null; }
-      editingCol = "new"; editDraft = { name:"", type:"VARCHAR(64)", notNull:false, def:"", comment:"" }; colErr = "";
+      editingCol = "new"; editDraft = { name:"", type:defaultNewColType(), notNull:false, def:"", comment:"" }; colErr = "";
       renderColDefs();
       var ni = pane.querySelector('#dsgColDefs input[data-cf="name"]'); if(ni) try{ ni.focus(); }catch(_){ }
     } else if(act === "edit"){
@@ -4080,6 +4170,7 @@ function renderDesignPane(t){
     if(editingCol === null || editingCol === undefined || !editDraft || !e.target) return;
     var f = e.target.getAttribute && e.target.getAttribute("data-cf");
     if(f === "notNull"){ editDraft.notNull = e.target.value === "NOT NULL"; }
+    else if(f === "type"){ editDraft.type = e.target.value; }
   });
   pane.addEventListener("keydown", function(e){
     if(editingCol === null || editingCol === undefined) return;
@@ -4109,7 +4200,7 @@ function renderDesignPane(t){
       '<div class="idx-modal-card" role="dialog" aria-modal="true" aria-label="' + (form.mode === "add" ? "添加索引" : "编辑索引") + '">' +
         '<div class="idx-modal-hd">' + ico(form.mode === "add" ? "i-plus" : "i-edit") +
           '<span>' + (form.mode === "add" ? "添加索引" : '编辑索引：' + esc(form.origName)) + '</span>' +
-          '<span class="muted" style="font-weight:400;font-size:11.5px">' + esc(engName) + ' · ' + (eng === "mongo" ? "字段方向" : "索引方式") + '</span>' +
+          '<span class="muted" style="font-weight:400;font-size:11.5px">' + esc(engName) + ' · ' + (eng === "mongo" ? "索引类型 / 方向" : "索引类型") + '</span>' +
           '<button class="dm-close" type="button" id="dsgIdxModalClose" aria-label="关闭">' + ico("i-x") + '</button>' +
         '</div>' +
         '<div class="idx-modal-b" id="dsgIdxForm">' + formFieldsHTML() + '</div>' +
