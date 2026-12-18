@@ -9506,7 +9506,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var btn = e.target.closest && e.target.closest("button");
     if(!btn || btn.disabled) return;
     if(btn.closest("#confirmModal")) return;
-    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody, #gnProfDel")) return;
+    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody, #gnProfDel, #mdList, #mdDetail")) return;
     if(btn.dataset.confirmed === "1"){ delete btn.dataset.confirmed; return; }
     var label = (btn.textContent || "").replace(/无权限/g, "").replace(/\s+/g, " ").trim();
     if(!label || !SENS.test(label)) return;
@@ -27612,6 +27612,1159 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 
   MODULE_RENDER["generate"] = function(t){
     if(window.__uvBackend && sqlConns().length) return renderRealGenerate(t);
+    if(window.__uvBackend) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+  };
+})();
+</script>
+
+<script>
+/* ===== 数据模型（models）：真实后端 /api/models/*（列表 / 新建 / 逆向 / 正向预览与执行 / 保存 / 删除） ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["models"];
+  var MD_LIVE = {};
+  var SQL_KINDS = ["mysql","mariadb","postgres","oracle","sqlserver","sqlite"];
+  var TYPE_NAME = {mysql:"MySQL",mariadb:"MariaDB",postgres:"PostgreSQL",oracle:"Oracle",sqlserver:"SQL Server",sqlite:"SQLite",redis:"Redis",mongo:"MongoDB"};
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function enc(o){
+    var parts = [];
+    Object.keys(o || {}).forEach(function(k){
+      if(o[k] === undefined || o[k] === null) return;
+      parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(o[k]));
+    });
+    return parts.join("&");
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function pad2(n){ n = Number(n) || 0; return (n < 10 ? "0" : "") + n; }
+  function fmtTime(ms){
+    var n = Number(ms);
+    if(!isFinite(n) || n <= 0) return "—";
+    var d = new Date(n);
+    if(isNaN(d.getTime())) return "—";
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+      pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  }
+  function rawErr(j, fallback){
+    var status = (j && j.__status) ? j.__status : 0;
+    if(j && j.error != null && j.error !== ""){
+      var e = String(j.error);
+      if(status >= 400 && e.indexOf("HTTP") < 0) e += "（HTTP " + status + "）";
+      return e;
+    }
+    if(status) return fallback + "（HTTP " + status + "）";
+    return fallback;
+  }
+  function fmtErr(e){
+    if(e && e.message) return e.message;
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function apiCall(path, opts){
+    var fn = window.__uvApiCall;
+    if(typeof fn !== "function") return Promise.reject(new Error("后台接口未就绪"));
+    try{ return Promise.resolve(fn(path, opts)); }catch(e){ return Promise.reject(e); }
+  }
+  function cidOf(conn){
+    if(!conn) return Promise.reject(new Error("缺少连接"));
+    if(typeof window.__uvRealConnId !== "function") return Promise.reject(new Error("后台连接未就绪"));
+    try{ return Promise.resolve(window.__uvRealConnId(conn)); }catch(e){ return Promise.reject(e); }
+  }
+  function engineOf(c){ return String((c && c.db) || "").toLowerCase(); }
+  function allConns(){
+    try{ return (typeof TREE !== "undefined" && TREE && TREE.connections) ? TREE.connections : []; }
+    catch(e){ return []; }
+  }
+  function sqlConns(){
+    return allConns().filter(function(c){ return c && c._real && SQL_KINDS.indexOf(engineOf(c)) >= 0; });
+  }
+  function findConn(id, list){
+    list = list || sqlConns();
+    for(var i = 0; i < list.length; i++){ if(list[i] && list[i].id === id) return list[i]; }
+    return null;
+  }
+  function schemaNames(list){
+    var out = [];
+    (list || []).forEach(function(s){
+      var n = (s && typeof s === "object") ? txt(s.name || s.schema || s.database) : txt(s);
+      if(n) out.push(n);
+    });
+    return out;
+  }
+  function defaultSchema(conn, schemas){
+    var names = schemaNames(schemas);
+    if(!names.length) return "";
+    try{
+      if(window.__treeCurDb && window.__treeCurDb.connId === conn.id && window.__treeCurDb.name &&
+         names.indexOf(window.__treeCurDb.name) >= 0) return window.__treeCurDb.name;
+    }catch(e){}
+    var def = txt(conn.dbname || (conn._saved && conn._saved.database));
+    if(def && names.indexOf(def) >= 0) return def;
+    return names[0];
+  }
+  function confirmDlg(opts){
+    if(typeof window.uvConfirm === "function"){
+      try{ return Promise.resolve(window.uvConfirm(opts)).catch(function(e){ return false; }); }catch(e){ return Promise.resolve(false); }
+    }
+    try{ return Promise.resolve(window.confirm(opts.title + "\n\n" + (opts.target || "") + "\n\n" + (opts.message || ""))); }
+    catch(e){ return Promise.resolve(false); }
+  }
+  function normalizeModel(m){
+    if(typeof m === "string"){
+      try{ m = JSON.parse(m); }catch(e){ m = {}; }
+    }
+    if(!m || typeof m !== "object" || Array.isArray(m)) m = {};
+    if(!Array.isArray(m.tables)) m.tables = [];
+    return m;
+  }
+  function normalizeItem(it){
+    it = it || {};
+    return {
+      name: txt(it.name),
+      model: normalizeModel(it.model),
+      updated_at_ms: Number(it.updated_at_ms) || 0
+    };
+  }
+  function modelSchemaOf(model){
+    var m = model || {};
+    if(m.schema) return txt(m.schema);
+    var tables = Array.isArray(m.tables) ? m.tables : [];
+    for(var i = 0; i < tables.length; i++){
+      if(tables[i] && tables[i].schema) return txt(tables[i].schema);
+    }
+    return "";
+  }
+  function statsOf(model){
+    var tables = (model && Array.isArray(model.tables)) ? model.tables : [];
+    var cols = 0, indexes = 0, fks = 0;
+    tables.forEach(function(tb){
+      tb = tb || {};
+      if(Array.isArray(tb.columns)) cols += tb.columns.length;
+      if(Array.isArray(tb.indexes)) indexes += tb.indexes.length;
+      if(Array.isArray(tb.foreign_keys)) fks += tb.foreign_keys.length;
+    });
+    return { tables: tables.length, cols: cols, indexes: indexes, fks: fks };
+  }
+
+  function renderTableCard(tb, idx){
+    tb = tb || {};
+    var name = txt(tb.name) || ("（未命名表 #" + (idx + 1) + "）");
+    var cols = Array.isArray(tb.columns) ? tb.columns : [];
+    var indexes = Array.isArray(tb.indexes) ? tb.indexes : [];
+    var fks = Array.isArray(tb.foreign_keys) ? tb.foreign_keys : [];
+    var pkSet = {};
+    if(Array.isArray(tb.primary_key)){
+      tb.primary_key.forEach(function(x){ pkSet[String(x).toUpperCase()] = true; });
+    }
+    var shownCols = cols.length > 300 ? cols.slice(0, 300) : cols;
+    var rows = shownCols.map(function(c){
+      c = c || {};
+      var cn = txt(c.name);
+      var isPk = !!c.primary_key || !!pkSet[cn.toUpperCase()];
+      var isNotNull = (c.nullable === false);
+      var def = (c.default !== undefined && c.default !== null && String(c.default) !== "")
+        ? escH(txt(c.default)) : '<span class="dim">—</span>';
+      var comment = (c.comment !== undefined && c.comment !== null && String(c.comment) !== "")
+        ? escH(txt(c.comment)) : '<span class="dim">—</span>';
+      return '<tr>' +
+        '<td class="mono">' + escH(cn) +
+          (isPk ? ' ' + bdg("PK", "y") : '') +
+          (c.auto_increment ? ' ' + bdg("AUTO_INCREMENT", "g") : '') +
+        '</td>' +
+        '<td class="mono dim">' + escH(txt(c.type)) + '</td>' +
+        '<td>' + (isNotNull ? bdg("NOT NULL", "n") : '<span class="muted">NULL</span>') + '</td>' +
+        '<td class="mono">' + def + '</td>' +
+        '<td>' + comment + '</td>' +
+      '</tr>';
+    }).join("");
+    if(!rows) rows = '<tr><td colspan="5" class="muted">该表没有列</td></tr>';
+
+    var idxHtml = "";
+    if(indexes.length){
+      idxHtml = '<div class="md-sec">索引（' + indexes.length + '）</div>' +
+        '<div style="overflow:auto"><table class="mini md-cols"><thead><tr>' +
+          '<th>名称</th><th>列</th><th>UNIQUE</th>' +
+        '</tr></thead><tbody>' +
+        indexes.map(function(ix){
+          ix = ix || {};
+          var ixc = Array.isArray(ix.columns) ? ix.columns.map(txt) : [];
+          return '<tr>' +
+            '<td class="mono">' + escH(txt(ix.name)) + '</td>' +
+            '<td class="mono">' + escH(ixc.join(", ")) + '</td>' +
+            '<td>' + (ix.unique ? bdg("UNIQUE", "g") : '<span class="muted">—</span>') + '</td>' +
+          '</tr>';
+        }).join("") +
+        '</tbody></table></div>';
+    }
+    var fkHtml = "";
+    if(fks.length){
+      fkHtml = '<div class="md-sec">外键（' + fks.length + '）</div>' +
+        '<div style="overflow:auto"><table class="mini md-cols"><thead><tr>' +
+          '<th>名称</th><th>列 → 引用</th><th>ON DELETE</th>' +
+        '</tr></thead><tbody>' +
+        fks.map(function(fk){
+          fk = fk || {};
+          var fc = Array.isArray(fk.columns) ? fk.columns.map(txt) : [];
+          var rc = Array.isArray(fk.ref_columns) ? fk.ref_columns.map(txt) : [];
+          var ref = (fk.ref_schema ? txt(fk.ref_schema) + "." : "") + txt(fk.ref_table) + "(" + rc.join(", ") + ")";
+          return '<tr>' +
+            '<td class="mono">' + escH(txt(fk.name)) + '</td>' +
+            '<td class="mono">' + escH(fc.join(", ")) + ' → ' + escH(ref) + '</td>' +
+            '<td class="mono">' + escH(txt(fk.on_delete) || "—") + '</td>' +
+          '</tr>';
+        }).join("") +
+        '</tbody></table></div>';
+    }
+    return '<div class="md-tbcard">' +
+      '<div class="md-tbhead">' + ico("i-tb") +
+        '<span class="mono">' + escH(name) + '</span>' +
+        '<span class="muted" style="font-size:11px">' + cols.length + ' 列</span>' +
+        (tb.schema ? '<span class="muted" style="font-size:11px">' + escH(txt(tb.schema)) + '</span>' : '') +
+        (tb.comment ? '<span class="muted" style="font-size:11px">' + escH(txt(tb.comment)) + '</span>' : '') +
+      '</div>' +
+      '<div class="md-tbbody">' +
+        '<table class="mini md-cols"><thead><tr>' +
+          '<th>列名</th><th>类型</th><th>NULL</th><th>默认值</th><th>注释</th>' +
+        '</tr></thead><tbody>' + rows + '</tbody></table>' +
+        (cols.length > 300 ? '<div class="muted" style="font-size:11px;margin-top:4px">仅显示前 300 列（共 ' + cols.length + ' 列）</div>' : '') +
+        idxHtml + fkHtml +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderRealModels(t){
+    var conns = sqlConns();
+    if(!conns.length) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    var S = t._mdReal;
+    if(!S || S._live !== MD_LIVE){
+      S = t._mdReal = {
+        _live: MD_LIVE,
+        connId: "", schema: "", schemas: [], schemaLoadedFor: "", schemaBusy: false, schemaErr: "",
+        seqSchema: 0, seqList: 0, seqDetail: 0, seqFwd: 0, seqRev: 0, seqSave: 0, seqDel: 0, seqNew: 0,
+        models: [], modelsLoaded: false, modelsBusy: false, modelsErr: "",
+        filter: "", filterTimer: null,
+        selName: "", current: null, currentName: "", currentIsPreview: false, _previewModel: null,
+        detailBusy: false, detailErr: "",
+        reverseBusy: false,
+        fwdBusy: false, applyBusy: false, saveBusy: false, delBusy: false, delName: "", newBusy: false,
+        editName: "", editNameFor: "",
+        fwd: null,
+        errMsg: "",
+        mount: null, modalEl: null
+      };
+    }
+    if(!Array.isArray(S.models)) S.models = [];
+    if(!Array.isArray(S.schemas)) S.schemas = [];
+
+    var chosen = null;
+    try{
+      if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN._real){
+        for(var ci = 0; ci < conns.length; ci++){
+          if(conns[ci].id === CUUR_CONN.id){ chosen = conns[ci]; break; }
+        }
+      }
+    }catch(e){}
+    if(!chosen) chosen = conns[0];
+    if(!S.connId || !findConn(S.connId, conns)){ S.connId = chosen.id; S.schema = ""; S.schemaLoadedFor = ""; S.schemas = []; }
+
+    var styleHtml =
+      '<style>' +
+        '.md-grid{display:grid;grid-template-columns:minmax(240px,300px) minmax(0,1fr);gap:12px;align-items:start}' +
+        '@media(max-width:820px){.md-grid{grid-template-columns:1fr}}' +
+        '.md-row{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}' +
+        '.md-row .field{min-width:120px}' +
+        '.md-err{color:var(--bad);font-size:12px;white-space:pre-wrap;word-break:break-word;display:none;margin:8px 0}' +
+        '.md-err.on{display:block}' +
+        '.md-item{display:flex;gap:6px;align-items:stretch;margin-bottom:6px;border:1px solid var(--border-soft);border-radius:8px;padding:4px;background:var(--bg)}' +
+        '.md-item.active{border-color:var(--accent);background:var(--accent-soft)}' +
+        '.md-item-main{flex:1;min-width:0;text-align:left;border:0;background:transparent;color:inherit;cursor:pointer;padding:6px 8px;display:flex;flex-direction:column;gap:3px;font:inherit}' +
+        '.md-item-name{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+        '.md-item-meta{font-size:11px;color:var(--fg-muted)}' +
+        '.md-item-del{flex:none;align-self:center;font-size:11px;padding:4px 8px}' +
+        '.md-detail-h{display:flex;flex-wrap:wrap;gap:6px;align-items:center}' +
+        '.md-meta{display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:12px;margin-bottom:6px}' +
+        '.md-stats{color:var(--fg);font-weight:500}' +
+        '.md-tblgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px;margin-top:10px}' +
+        '.md-tbcard{border:1px solid var(--border-soft);border-radius:8px;overflow:hidden;background:var(--bg);min-width:0}' +
+        '.md-tbhead{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:6px 8px;border-bottom:1px solid var(--border-soft);font-size:12px}' +
+        '.md-tbbody{padding:6px 8px;overflow:auto;max-width:100%}' +
+        '.md-cols{width:100%;font-size:11px}' +
+        '.md-cols th,.md-cols td{white-space:nowrap}' +
+        '.md-sec{margin-top:8px;font-size:11px;color:var(--fg-muted);font-weight:600}' +
+        '.md-fwdout{margin-top:14px;padding-top:10px;border-top:1px solid var(--border-soft)}' +
+        '.md-sqlwrap{display:flex;flex-direction:column;gap:8px}' +
+        '.md-sqlstmt{margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px}' +
+      '</style>';
+
+    var html = styleHtml +
+      '<div class="muted" style="font-size:12px;margin-bottom:8px">真实 /api/models · /api/models/reverse · /api/models/forward · 仅 SQL 连接（Redis / MongoDB 不进模型列表）</div>' +
+      '<div class="card">' +
+        '<div class="card-h">' + ico("i-db") + '数据模型 <span class="muted">GET/POST /api/models</span><span class="spacer"></span><span class="muted">模型逆向 / 正向工程</span></div>' +
+        '<div class="card-b">' +
+          '<div class="md-row">' +
+            '<label class="field">连接<select id="mdConn" class="inp" style="min-width:190px;max-width:100%">' +
+              conns.map(function(c){
+                return '<option value="' + escH(c.id) + '"' + (c.id === S.connId ? ' selected' : '') + '>' + escH(c.name) + ' · ' + escH(TYPE_NAME[engineOf(c)] || engineOf(c)) + '</option>';
+              }).join("") +
+            '</select></label>' +
+            '<label class="field">数据库 / 模式<select id="mdSchema" class="inp" style="min-width:150px;max-width:100%"><option value="">加载中…</option></select></label>' +
+            '<button type="button" class="btn ghost" id="mdRefreshList" data-act="ref-list">' + ico("i-refresh") + '刷新列表</button>' +
+            '<span class="spacer"></span>' +
+            '<label class="field">保存为模型名称<input class="inp" id="mdRevName" placeholder="留空则只生成不保存" autocomplete="off" style="min-width:190px"></label>' +
+            '<button type="button" class="btn run" id="mdRev" data-act="reverse">' + ico("i-refresh") + '逆向生成</button>' +
+          '</div>' +
+          '<div id="mdErr" class="md-err"></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="md-grid" style="margin-top:12px">' +
+        '<div class="card" id="mdListCard">' +
+          '<div class="card-h">' + ico("i-tb") + '模型列表 <span id="mdListCount" class="muted"></span><span class="spacer"></span><button type="button" class="btn ghost" id="mdNew" data-act="new">' + ico("i-plus") + '新建模型</button></div>' +
+          '<div class="card-b">' +
+            '<input class="inp" id="mdFilter" value="' + escH(S.filter || "") + '" placeholder="筛选模型名称…" autocomplete="off" style="width:100%;margin-bottom:8px">' +
+            '<div id="mdList"><div class="muted" style="padding:10px 4px">加载中…</div></div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="card" id="mdDetail"></div>' +
+      '</div>';
+
+    var p = paneWrap(html);
+    var q = function(sel){ return p.querySelector(sel); };
+    S.mount = { p: p };
+
+    var connSel = q("#mdConn");
+    var schemaSel = q("#mdSchema");
+    var filterInp = q("#mdFilter");
+
+    function currentKey(){
+      return S.currentIsPreview ? "__preview" : ("saved:" + S.currentName);
+    }
+    function renderErr(){
+      if(!S.mount) return;
+      var el = q("#mdErr");
+      if(!el) return;
+      el.textContent = S.errMsg || "";
+      if(S.errMsg) el.classList.add("on"); else el.classList.remove("on");
+    }
+    function updateReverseBtn(){
+      if(!S.mount) return;
+      var b = q("#mdRev");
+      if(!b) return;
+      b.disabled = !!S.reverseBusy;
+      b.innerHTML = S.reverseBusy ? '<span class="spin"></span>逆向中…' : ico("i-refresh") + '逆向生成';
+    }
+    function updateSchemaSelect(){
+      if(!S.mount) return;
+      var el = q("#mdSchema");
+      if(!el) return;
+      if(S.schemaBusy){
+        el.disabled = true;
+        el.innerHTML = '<option value="">加载中…</option>';
+        return;
+      }
+      el.disabled = false;
+      if(S.schemaErr && !S.schemas.length){
+        el.innerHTML = '<option value="">加载失败</option>';
+        el.value = "";
+        return;
+      }
+      if(!S.schemas.length){
+        el.innerHTML = '<option value="">（无）</option>';
+        el.value = "";
+        return;
+      }
+      el.innerHTML = S.schemas.map(function(s){
+        return '<option value="' + escH(s) + '"' + (s === S.schema ? ' selected' : '') + '>' + escH(s) + '</option>';
+      }).join("");
+      if(S.schema && S.schemas.indexOf(S.schema) >= 0) el.value = S.schema;
+    }
+
+    function renderList(){
+      if(!S.mount) return;
+      var wrap = q("#mdList");
+      if(!wrap) return;
+      var cnt = q("#mdListCount");
+      if(cnt){
+        if(S.modelsLoaded){
+          cnt.textContent = S.models.length + " 个模型" + (S.models.length > 200 ? "（仅显示前 200 个）" : "");
+        } else {
+          cnt.textContent = "";
+        }
+      }
+      var refreshBtn = q("#mdRefreshList");
+      if(refreshBtn){
+        refreshBtn.disabled = !!S.modelsBusy;
+        refreshBtn.innerHTML = S.modelsBusy ? '<span class="spin"></span>加载中…' : ico("i-refresh") + '刷新列表';
+      }
+      if(S.modelsBusy && !S.modelsLoaded){
+        wrap.innerHTML = '<div class="muted" style="padding:10px 4px">加载中…</div>';
+        return;
+      }
+      if(S.modelsErr && !S.modelsLoaded){
+        wrap.innerHTML = '<div class="md-err on" style="margin:0">' + escH(S.modelsErr) + '</div>';
+        return;
+      }
+      if(!S.models.length){
+        wrap.innerHTML = '<div class="muted" style="padding:10px 4px;line-height:1.6">暂无模型，点击『逆向工程』从数据库生成并保存，或新建空白模型</div>';
+        return;
+      }
+      var filter = txt(S.filter).trim().toLowerCase();
+      var list = S.models.filter(function(it){
+        return !filter || it.name.toLowerCase().indexOf(filter) >= 0;
+      });
+      if(!list.length){
+        wrap.innerHTML = '<div class="muted" style="padding:10px 4px">没有匹配「' + escH(S.filter) + '」的模型</div>';
+        return;
+      }
+      var shown = list.slice(0, 200);
+      var out = shown.map(function(it){
+        var active = (it.name === S.selName);
+        var tcount = (it.model && Array.isArray(it.model.tables)) ? it.model.tables.length : 0;
+        var deleting = S.delBusy && S.delName === it.name;
+        return '<div class="md-item' + (active ? ' active' : '') + '">' +
+          '<button type="button" class="md-item-main" data-act="select" data-name="' + escH(it.name) + '" title="' + escH(it.name) + '">' +
+            '<span class="md-item-name">' + escH(it.name) + '</span>' +
+            '<span class="md-item-meta">' + tcount + ' 表 · ' + escH(fmtTime(it.updated_at_ms)) + '</span>' +
+          '</button>' +
+          '<button type="button" class="btn ghost md-item-del" data-act="del-list" data-name="' + escH(it.name) + '"' + (deleting ? ' disabled' : '') + '>' + (deleting ? '删除中…' : '删除模型') + '</button>' +
+        '</div>';
+      }).join("");
+      if(list.length > 200){
+        out += '<div class="muted" style="font-size:11px;margin-top:6px">仅显示前 200 个模型（共 ' + list.length + ' 个）</div>';
+      }
+      wrap.innerHTML = out;
+    }
+
+    function renderFwdOutHtml(){
+      if(S.fwdBusy || S.applyBusy){
+        return '<div class="md-sec" style="font-size:12px">正向 SQL</div>' +
+          '<div class="muted" style="font-size:12px">' + (S.applyBusy ? "执行中…" : "生成中…") + '</div>';
+      }
+      var f = S.fwd;
+      if(!f){
+        return '<div class="md-sec" style="font-size:12px">正向 SQL</div>' +
+          '<div class="muted" style="font-size:12px">尚未生成正向 SQL。点击「正向 SQL 预览」或「执行 DDL / 应用」。</div>';
+      }
+      var sql = Array.isArray(f.sql) ? f.sql : [];
+      var html = '<div class="md-sec" style="font-size:12px">' + (f.mode === "apply" ? "执行 DDL / 应用" : "正向 SQL 预览") + '</div>';
+      if(f.ok){
+        var head = f.mode === "apply"
+          ? ("已执行 " + sql.length + " 条 SQL")
+          : ("预览成功：共 " + sql.length + " 条 SQL（未执行）");
+        html += '<div style="font-size:12px;margin-bottom:6px">' + escH(head) + '</div>';
+      } else {
+        html += '<div class="md-err on" style="margin:6px 0">' + escH(txt(f.error) || "操作失败") + '</div>';
+        if(f.code) html += '<div class="muted" style="font-size:11px;margin-bottom:6px">code: ' + escH(txt(f.code)) + '</div>';
+        if(sql.length) html += '<div class="muted" style="font-size:12px;margin-bottom:4px">后端返回的部分 SQL（' + sql.length + ' 条）：</div>';
+      }
+      if(sql.length){
+        html += '<div class="md-sqlwrap">' + sql.map(function(stmt, i){
+          return '<div><div class="muted" style="font-size:11px;margin-bottom:2px">#' + (i + 1) + '</div>' +
+            '<pre class="mono md-sqlstmt">' + escH(txt(stmt)) + '</pre></div>';
+        }).join("") + '</div>';
+      } else if(f.ok){
+        html += '<div class="muted" style="font-size:12px">后端返回 0 条 SQL。</div>';
+      }
+      return html;
+    }
+
+    function renderTableCards(tables){
+      if(!tables.length){
+        return '<div class="muted" style="font-size:12px;margin:10px 0">该模型暂无表（空模型）。</div>';
+      }
+      var out = "";
+      if(tables.length > 200){
+        out += '<div class="muted" style="font-size:11px;margin:6px 0">仅显示前 200 张表（共 ' + tables.length + ' 张）</div>';
+      }
+      out += '<div class="md-tblgrid">' + tables.slice(0, 200).map(renderTableCard).join("") + '</div>';
+      return out;
+    }
+
+    function renderDetailHtml(){
+      if(!S.current){
+        return '<div class="card-h">' + ico("i-tb") + '<span>模型详情</span></div>' +
+          '<div class="card-b">' +
+            '<div id="mdDetailErr" class="md-err' + (S.detailErr ? ' on' : '') + '">' + escH(S.detailErr || "") + '</div>' +
+            '<div class="muted" style="font-size:12px">' + (S.detailBusy ? "加载中…" : "请选择左侧模型，或点击「逆向生成」/「新建模型」。") + '</div>' +
+          '</div>';
+      }
+      var cur = S.current || {};
+      var model = (cur.model && typeof cur.model === "object") ? cur.model : { schema: "", tables: [] };
+      if(!Array.isArray(model.tables)) model.tables = [];
+      var tables = model.tables;
+      var stats = statsOf(model);
+      var title = S.currentIsPreview ? "临时逆向模型" : (txt(cur.name) || txt(S.currentName) || "（未命名模型）");
+      var schema = modelSchemaOf(model);
+      var upd = fmtTime(cur.updated_at_ms);
+      var key = currentKey();
+      if(S.editNameFor !== key){
+        S.editName = S.currentIsPreview ? "" : txt(S.currentName || cur.name);
+        S.editNameFor = key;
+      }
+      var fwdDisabled = !!(S.fwdBusy || S.applyBusy);
+      var busyDel = S.delBusy && S.delName === S.currentName;
+      var buttons =
+        '<button type="button" class="btn ghost" id="mdFwd" data-act="preview"' + (fwdDisabled ? ' disabled' : '') + '>' +
+          (S.fwdBusy ? '<span class="spin"></span>生成中…' : ico("i-copy") + '正向 SQL 预览') +
+        '</button>' +
+        '<button type="button" class="btn run" id="mdApply" data-act="apply"' + (fwdDisabled ? ' disabled' : '') + '>' +
+          (S.applyBusy ? '<span class="spin"></span>执行中…' : ico("i-play") + '执行 DDL / 应用') +
+        '</button>' +
+        '<button type="button" class="btn ghost" id="mdSave" data-act="save"' + (S.saveBusy ? ' disabled' : '') + '>' +
+          (S.saveBusy ? '<span class="spin"></span>保存中…' : ico("i-copy") + '保存到存储') +
+        '</button>' +
+        ((!S.currentIsPreview && txt(S.currentName)) ?
+          '<button type="button" class="btn ghost" id="mdDel" data-act="del-detail"' + (busyDel ? ' disabled' : '') + '>' +
+            (busyDel ? '删除中…' : ico("i-x") + '删除模型') +
+          '</button>' : '');
+
+      return '<div class="card-h md-detail-h">' + ico("i-tb") +
+          '<span class="mono" id="mdDetailTitle">' + escH(title) + '</span>' +
+          (S.currentIsPreview
+            ? bdg("临时预览", "y")
+            : (S.detailBusy
+              ? '<span class="muted" style="font-size:11px"><span class="spin"></span>加载中…</span>'
+              : bdg("已保存", "g"))) +
+          '<span class="spacer"></span>' + buttons +
+        '</div>' +
+        '<div class="card-b">' +
+          '<div class="md-meta">' +
+            '<span class="md-stats">' + stats.tables + ' 张表 / ' + stats.cols + ' 列 / ' + stats.indexes + ' 索引 / ' + stats.fks + ' 外键</span>' +
+            '<span class="muted">schema: ' + escH(schema || "—") + '</span>' +
+            '<span class="muted">更新时间: ' + escH(upd) + '</span>' +
+          '</div>' +
+          '<div class="md-row" style="margin:8px 0">' +
+            '<label class="field">模型名称<input class="inp" id="mdSaveName" value="' + escH(S.editName || "") + '" placeholder="保存为模型名称" autocomplete="off" style="min-width:220px"></label>' +
+          '</div>' +
+          '<div id="mdDetailErr" class="md-err' + (S.detailErr ? ' on' : '') + '">' + escH(S.detailErr || "") + '</div>' +
+          renderTableCards(tables) +
+          '<div id="mdFwdOut" class="md-fwdout">' + renderFwdOutHtml() + '</div>' +
+        '</div>';
+    }
+    function renderDetail(){
+      if(!S.mount) return;
+      var host = q("#mdDetail");
+      if(!host) return;
+      host.innerHTML = renderDetailHtml();
+    }
+
+    function loadSchemas(){
+      if(!S.mount) return;
+      var conn = findConn(S.connId, conns);
+      if(!conn){
+        S.schemas = []; S.schema = ""; S.schemaLoadedFor = "";
+        updateSchemaSelect();
+        return;
+      }
+      var seq = ++S.seqSchema;
+      S.schemaBusy = true;
+      S.schemaErr = "";
+      updateSchemaSelect();
+      cidOf(conn).then(function(cid){
+        if(seq !== S.seqSchema) return null;
+        return apiCall("/api/meta/schemas?" + enc({ connection_id: cid }));
+      }).then(function(j){
+        if(seq !== S.seqSchema || j === null) return;
+        S.schemaBusy = false;
+        var names = [];
+        var ok = true, errMsg = "";
+        if(Array.isArray(j)){
+          names = schemaNames(j);
+        } else if(j && j.ok === false){
+          ok = false;
+          errMsg = rawErr(j, "加载数据库列表失败");
+        } else if(j && j.ok === true){
+          names = schemaNames(j.schemas || j.items || []);
+        } else {
+          ok = false;
+          errMsg = rawErr(j, "加载数据库列表失败");
+        }
+        if(!ok){
+          S.schemas = []; S.schema = ""; S.schemaLoadedFor = ""; S.schemaErr = errMsg;
+          S.errMsg = "加载数据库列表失败：" + errMsg;
+          updateSchemaSelect(); renderErr();
+          return;
+        }
+        S.schemas = names;
+        S.schemaLoadedFor = conn.id;
+        if(S.errMsg && S.errMsg.indexOf("加载数据库列表失败") === 0){ S.errMsg = ""; renderErr(); }
+        var prev = S.schema;
+        S.schema = (prev && names.indexOf(prev) >= 0) ? prev : defaultSchema(conn, names);
+        updateSchemaSelect();
+        renderDetail();
+      }, function(e){
+        if(seq !== S.seqSchema) return;
+        S.schemaBusy = false;
+        S.schemas = []; S.schema = ""; S.schemaLoadedFor = "";
+        S.schemaErr = fmtErr(e);
+        S.errMsg = "加载数据库列表失败：" + S.schemaErr;
+        updateSchemaSelect(); renderErr();
+      });
+    }
+
+    function selectModel(name){
+      name = txt(name);
+      if(!name) return;
+      var keep = !!(S.current && S.currentName === name && !S.currentIsPreview);
+      S.selName = name;
+      S.detailBusy = true;
+      S.detailErr = "";
+      if(!keep){
+        S.current = null;
+        S.currentIsPreview = false;
+        S._previewModel = null;
+      }
+      S.fwd = null;
+      S.errMsg = "";
+      renderErr();
+      renderList();
+      renderDetail();
+      var seq = ++S.seqDetail;
+      apiCall("/api/models?" + enc({ name: name })).then(function(j){
+        if(seq !== S.seqDetail) return;
+        S.detailBusy = false;
+        if(!j || j.ok !== true || !j.item){
+          var msg = rawErr(j, "加载模型失败");
+          S.detailErr = msg;
+          if(!keep) S.current = null;
+          renderDetail();
+          return;
+        }
+        var item = normalizeItem(j.item);
+        S.current = item;
+        S.currentName = item.name || name;
+        S.selName = S.currentName;
+        S.currentIsPreview = false;
+        S._previewModel = null;
+        S.editName = S.currentName;
+        S.editNameFor = currentKey();
+        S.fwd = null;
+        S.detailErr = "";
+        renderList();
+        renderDetail();
+      }, function(e){
+        if(seq !== S.seqDetail) return;
+        S.detailBusy = false;
+        S.detailErr = fmtErr(e);
+        if(!keep) S.current = null;
+        renderDetail();
+      });
+    }
+
+    function loadModels(opts){
+      opts = opts || {};
+      if(!S.mount) return;
+      var record = !opts.skipRecord;
+      var seq = ++S.seqList;
+      S.modelsBusy = true;
+      S.modelsErr = "";
+      renderList();
+      apiCall("/api/models").then(function(j){
+        if(seq !== S.seqList) return;
+        S.modelsBusy = false;
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, "加载模型列表失败");
+          S.modelsErr = msg;
+          S.modelsLoaded = false;
+          if(record) window.__uvLastModel = { op: "list", ok: false, error: msg, at: Date.now() };
+          try{ toast("加载模型列表失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+          renderList();
+          return;
+        }
+        var arr = Array.isArray(j.items) ? j.items : [];
+        S.models = arr.map(normalizeItem).filter(function(x){ return x && x.name; });
+        S.modelsLoaded = true;
+        if(record) window.__uvLastModel = { op: "list", ok: true, count: S.models.length, at: Date.now() };
+        var exists = function(n){
+          for(var i = 0; i < S.models.length; i++){ if(S.models[i].name === n) return true; }
+          return false;
+        };
+        var target = "", doSelect = false;
+        if(opts.select){
+          target = opts.select;
+          doSelect = true;
+          S.selName = target;
+        } else if(S.currentIsPreview && S.current){
+          doSelect = false;
+        } else if(S.selName && exists(S.selName)){
+          if(!S.current || S.currentName !== S.selName || S.currentIsPreview){
+            target = S.selName;
+            doSelect = true;
+          }
+        } else if(S.selName && !exists(S.selName)){
+          S.current = null; S.currentName = ""; S.selName = ""; S.currentIsPreview = false;
+          S._previewModel = null; S.fwd = null; S.editName = ""; S.editNameFor = "";
+          if(S.models.length){
+            target = S.models[0].name;
+            doSelect = true;
+          }
+        } else if(!S.selName && S.models.length && !S.current){
+          target = S.models[0].name;
+          doSelect = true;
+        }
+        renderList();
+        renderDetail();
+        if(doSelect) selectModel(target);
+      }, function(e){
+        if(seq !== S.seqList) return;
+        S.modelsBusy = false;
+        var msg = fmtErr(e);
+        S.modelsErr = msg;
+        if(record) window.__uvLastModel = { op: "list", ok: false, error: msg, at: Date.now() };
+        try{ toast("加载模型列表失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+        renderList();
+      });
+    }
+
+    function doReverse(){
+      if(S.reverseBusy) return;
+      var conn = findConn(S.connId, conns);
+      if(!conn){ S.errMsg = "未找到连接"; renderErr(); return; }
+      if(!S.schema){ S.errMsg = "请先选择数据库 / 模式"; renderErr(); return; }
+      var nameInp = q("#mdRevName");
+      var saveName = txt(nameInp ? nameInp.value : "").trim();
+      var seq = ++S.seqRev;
+      S.reverseBusy = true;
+      S.errMsg = "";
+      S.detailErr = "";
+      renderErr();
+      updateReverseBtn();
+      renderDetail();
+      cidOf(conn).then(function(cid){
+        if(seq !== S.seqRev) return null;
+        var body = { connection_id: txt(cid), schema: S.schema };
+        if(saveName) body.name = saveName;
+        return apiCall("/api/models/reverse", { method: "POST", body: body });
+      }).then(function(j){
+        if(seq !== S.seqRev || j === null) return;
+        S.reverseBusy = false;
+        updateReverseBtn();
+        if(!j || j.ok !== true){
+          var code = (j && j.code) ? txt(j.code) : "";
+          var msg = rawErr(j, "逆向工程失败");
+          S.errMsg = msg;
+          window.__uvLastModel = { op: "reverse", ok: false, error: msg, code: code, at: Date.now() };
+          try{ toast("逆向工程失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+          renderErr();
+          renderDetail();
+          return;
+        }
+        var model = normalizeModel(j.model);
+        if(!model.schema && j.schema) model.schema = txt(j.schema);
+        var tablesN = Array.isArray(model.tables) ? model.tables.length : 0;
+        var saved = (j.saved === true);
+        var savedName = txt(j.name || saveName).trim();
+        S.fwd = null;
+        S.detailErr = "";
+        S.errMsg = "";
+        if(saved && savedName){
+          S.current = { name: savedName, model: model, updated_at_ms: Date.now() };
+          S.currentName = savedName;
+          S.selName = savedName;
+          S.currentIsPreview = false;
+          S._previewModel = null;
+          S.editName = savedName;
+          S.editNameFor = currentKey();
+          window.__uvLastModel = { op: "reverse", ok: true, saved: true, name: savedName, tables: tablesN, at: Date.now() };
+          try{ toast("已逆向并保存为模型：" + savedName + "（" + tablesN + " 张表）", "i-check"); }catch(_e){}
+          renderErr(); renderList(); renderDetail();
+          loadModels({ select: savedName, skipRecord: true });
+        } else {
+          S.current = { name: "", model: model, updated_at_ms: 0 };
+          S.currentName = "";
+          S.selName = "";
+          S.currentIsPreview = true;
+          S._previewModel = model;
+          S.editName = saveName || "";
+          S.editNameFor = currentKey();
+          if(saveName && j.saved === false){
+            var se = (j.save_error != null && j.save_error !== "") ? txt(j.save_error) : "保存模型失败";
+            S.detailErr = se;
+            window.__uvLastModel = { op: "reverse", ok: false, saved: false, name: saveName, error: se, tables: tablesN, at: Date.now() };
+            try{ toast("逆向完成，但保存失败：" + se.slice(0, 120), "i-x"); }catch(_e){}
+          } else {
+            S.detailErr = "";
+            window.__uvLastModel = { op: "reverse", ok: true, saved: false, tables: tablesN, at: Date.now() };
+            try{ toast("逆向生成完成：" + tablesN + " 张表（未保存）", "i-check"); }catch(_e){}
+          }
+          renderErr(); renderList(); renderDetail();
+        }
+      }, function(e){
+        if(seq !== S.seqRev) return;
+        S.reverseBusy = false;
+        updateReverseBtn();
+        var msg = fmtErr(e);
+        S.errMsg = msg;
+        window.__uvLastModel = { op: "reverse", ok: false, error: msg, code: "", at: Date.now() };
+        try{ toast("逆向工程失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+        renderErr();
+        renderDetail();
+      });
+    }
+
+    function doForward(isApply){
+      if(S.fwdBusy || S.applyBusy) return;
+      var cur = S.current;
+      if(!cur || !cur.model){
+        S.detailErr = "请先选择或生成模型";
+        renderDetail();
+        return;
+      }
+      var conn = findConn(S.connId, conns);
+      if(!conn){ S.detailErr = "未找到连接"; renderDetail(); return; }
+      var isPreviewModel = !!S.currentIsPreview || !txt(S.currentName);
+      var modelName = txt(S.currentName);
+      var modelPayload = S._previewModel || normalizeModel(cur.model);
+      if(!isPreviewModel && !modelName){
+        S.detailErr = "模型名称不能为空";
+        renderDetail();
+        return;
+      }
+      function send(){
+        if(!S.mount) return;
+        var seq = ++S.seqFwd;
+        if(isApply){ S.applyBusy = true; } else { S.fwdBusy = true; }
+        S.fwd = { mode: isApply ? "apply" : "preview", pending: true, sql: [], at: Date.now() };
+        S.detailErr = "";
+        renderDetail();
+        cidOf(conn).then(function(cid){
+          if(seq !== S.seqFwd) return null;
+          var body = { connection_id: txt(cid) };
+          if(isPreviewModel) body.model = modelPayload;
+          else body.name = modelName;
+          if(!isApply) body.preview = true;
+          return apiCall("/api/models/forward", { method: "POST", body: body });
+        }).then(function(j){
+          if(seq !== S.seqFwd || j === null) return;
+          if(isApply) S.applyBusy = false; else S.fwdBusy = false;
+          var sql = (j && Array.isArray(j.sql)) ? j.sql : [];
+          var mode = isApply ? "apply" : "preview";
+          if(j && j.ok === true){
+            S.fwd = { mode: mode, ok: true, sql: sql, at: Date.now() };
+            window.__uvLastModelForward = { mode: mode, ok: true, count: sql.length, sql: sql, at: Date.now() };
+            try{
+              toast(isApply ? ("已执行 " + sql.length + " 条 SQL") : ("已生成正向 SQL 预览：" + sql.length + " 条"), "i-check");
+            }catch(_e){}
+          } else {
+            var error = rawErr(j, isApply ? "执行 DDL 失败" : "正向 SQL 生成失败");
+            var code = (j && j.code) ? txt(j.code) : "";
+            S.fwd = { mode: mode, ok: false, error: error, code: code, sql: sql, at: Date.now() };
+            window.__uvLastModelForward = { mode: mode, ok: false, error: error, code: code, sql: sql, at: Date.now() };
+            try{ toast((isApply ? "执行 DDL 失败：" : "正向 SQL 生成失败：") + error.slice(0, 120), "i-x"); }catch(_e){}
+          }
+          renderDetail();
+        }, function(e){
+          if(seq !== S.seqFwd) return;
+          if(isApply) S.applyBusy = false; else S.fwdBusy = false;
+          var error = fmtErr(e);
+          var mode = isApply ? "apply" : "preview";
+          S.fwd = { mode: mode, ok: false, error: error, code: "", sql: [], at: Date.now() };
+          window.__uvLastModelForward = { mode: mode, ok: false, error: error, code: "", sql: [], at: Date.now() };
+          try{ toast((isApply ? "执行 DDL 失败：" : "正向 SQL 生成失败：") + error.slice(0, 120), "i-x"); }catch(_e){}
+          renderDetail();
+        });
+      }
+      if(isApply){
+        var connName = txt(conn.name || S.connId);
+        var schemaName = txt(S.schema || modelSchemaOf(modelPayload) || "—");
+        var label = isPreviewModel ? "临时逆向模型" : modelName;
+        confirmDlg({
+          action: "执行 DDL / 应用",
+          title: "确认执行 DDL？",
+          target: label,
+          message: "将在连接 " + connName + " / schema " + schemaName + " 上执行模型「" + label + "」的建表 SQL（CREATE TABLE / INDEX / FK）。目标表已存在时会失败，操作不可撤销。",
+          okText: "确认执行",
+          danger: true
+        }).then(function(yes){ if(yes && S.mount) send(); });
+      } else {
+        send();
+      }
+    }
+
+    function doSave(){
+      if(S.saveBusy) return;
+      var cur = S.current;
+      if(!cur || !cur.model){
+        S.detailErr = "请先选择或生成模型";
+        renderDetail();
+        return;
+      }
+      var inp = q("#mdSaveName");
+      var rawName = inp ? inp.value : S.editName;
+      S.editName = txt(rawName);
+      var name = txt(rawName).trim();
+      if(!name){
+        var em = "请输入模型名称";
+        S.detailErr = em;
+        window.__uvLastModel = { op: "save", ok: false, error: em, at: Date.now() };
+        renderDetail();
+        return;
+      }
+      var seq = ++S.seqSave;
+      S.saveBusy = true;
+      S.detailErr = "";
+      renderDetail();
+      apiCall("/api/models", { method: "POST", body: { name: name, model: cur.model } }).then(function(j){
+        if(seq !== S.seqSave) return;
+        S.saveBusy = false;
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, "保存模型失败");
+          S.detailErr = msg;
+          window.__uvLastModel = { op: "save", ok: false, name: name, error: msg, at: Date.now() };
+          try{ toast("保存模型失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+          renderDetail();
+          return;
+        }
+        var savedName = txt(j.name || name).trim() || name;
+        S.current = { name: savedName, model: cur.model, updated_at_ms: Date.now() };
+        S.currentName = savedName;
+        S.selName = savedName;
+        S.currentIsPreview = false;
+        S._previewModel = null;
+        S.editName = savedName;
+        S.editNameFor = currentKey();
+        S.detailErr = "";
+        S.errMsg = "";
+        window.__uvLastModel = { op: "save", ok: true, name: savedName, at: Date.now() };
+        try{ toast("已保存模型：" + savedName, "i-check"); }catch(_e){}
+        renderErr(); renderList(); renderDetail();
+        loadModels({ select: savedName, skipRecord: true });
+      }, function(e){
+        if(seq !== S.seqSave) return;
+        S.saveBusy = false;
+        var msg = fmtErr(e);
+        S.detailErr = msg;
+        window.__uvLastModel = { op: "save", ok: false, name: name, error: msg, at: Date.now() };
+        try{ toast("保存模型失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+        renderDetail();
+      });
+    }
+
+    function confirmDelete(name){
+      name = txt(name).trim();
+      if(!name || S.delBusy) return;
+      confirmDlg({
+        action: "删除模型",
+        title: "删除模型",
+        target: name,
+        message: "将删除已保存的模型：" + name + "，此操作不可撤销。",
+        okText: "确认删除",
+        danger: true
+      }).then(function(yes){
+        if(!yes || !S.mount || S.delBusy) return;
+        var seq = ++S.seqDel;
+        S.delBusy = true;
+        S.delName = name;
+        S.errMsg = "";
+        renderErr(); renderList(); renderDetail();
+        apiCall("/api/models/delete", { method: "POST", body: { name: name } }).then(function(j){
+          if(seq !== S.seqDel) return;
+          S.delBusy = false;
+          S.delName = "";
+          if(!j || j.ok !== true){
+            var msg = rawErr(j, "删除模型失败");
+            S.errMsg = msg;
+            window.__uvLastModel = { op: "delete", ok: false, name: name, error: msg, at: Date.now() };
+            try{ toast("删除模型失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+            renderErr(); renderList(); renderDetail();
+            return;
+          }
+          var removed = !!j.removed;
+          window.__uvLastModel = { op: "delete", ok: true, name: name, removed: removed, at: Date.now() };
+          try{ toast("已删除模型：" + name + "（removed=" + (removed ? "true" : "false") + "）", "i-check"); }catch(_e){}
+          var wasCurrent = (S.selName === name) || (!S.currentIsPreview && S.currentName === name);
+          if(wasCurrent){
+            S.current = null; S.currentName = ""; S.selName = "";
+            S.currentIsPreview = false; S._previewModel = null;
+            S.fwd = null; S.editName = ""; S.editNameFor = ""; S.detailErr = "";
+          }
+          renderList(); renderDetail();
+          loadModels(wasCurrent ? { skipRecord: true } : { keepCurrent: true, skipRecord: true });
+        }, function(e){
+          if(seq !== S.seqDel) return;
+          S.delBusy = false;
+          S.delName = "";
+          var msg = fmtErr(e);
+          S.errMsg = msg;
+          window.__uvLastModel = { op: "delete", ok: false, name: name, error: msg, at: Date.now() };
+          try{ toast("删除模型失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+          renderErr(); renderList(); renderDetail();
+        });
+      });
+    }
+
+    function openNewModal(){
+      var old = document.getElementById("mdNewModal");
+      if(old) old.remove();
+      var back = document.createElement("div");
+      back.className = "modal-backdrop";
+      back.id = "mdNewModal";
+      back.style.zIndex = "120";
+      back.innerHTML = '<div class="modal" style="width:440px" role="dialog" aria-modal="true">' +
+        '<div class="modal-h"><span>' + ico("i-plus") + '新建模型</span><span class="spacer"></span><button type="button" class="icon-btn" id="mdNewClose">' + ico("i-x") + '</button></div>' +
+        '<div class="modal-b">' +
+          '<label class="field">模型名称<input class="inp" id="mdNewName" placeholder="必填，如 orders_model" autocomplete="off"></label>' +
+          '<label class="field" style="margin-top:8px">schema（可选）<input class="inp" id="mdNewSchema" value="' + escH(S.schema || "") + '" placeholder="留空则使用空 schema" autocomplete="off"></label>' +
+          '<div id="mdNewErr" class="md-err" style="margin-top:8px"></div>' +
+          '<div class="muted" style="font-size:11px;margin-top:8px">POST /api/models：创建空白模型（schema + 空 tables），创建后可在详情区保存或逆向填充。</div>' +
+        '</div>' +
+        '<div class="modal-f"><button type="button" class="btn ghost" id="mdNewCancel">取消</button><span class="spacer"></span><button type="button" class="btn run" id="mdNewSubmit">' + ico("i-check") + '保存模型</button></div>' +
+      '</div>';
+      document.body.appendChild(back);
+      S.modalEl = back;
+      function close(){
+        if(S.modalEl === back) S.modalEl = null;
+        if(back.parentNode) back.parentNode.removeChild(back);
+      }
+      var nameInp = back.querySelector("#mdNewName");
+      var schemaInp = back.querySelector("#mdNewSchema");
+      var errEl = back.querySelector("#mdNewErr");
+      var submitBtn = back.querySelector("#mdNewSubmit");
+      function showErr(m){
+        errEl.textContent = m || "";
+        if(m) errEl.classList.add("on"); else errEl.classList.remove("on");
+      }
+      back.querySelector("#mdNewCancel").onclick = close;
+      back.querySelector("#mdNewClose").onclick = close;
+      back.addEventListener("click", function(e){ if(e.target === back) close(); });
+      nameInp.addEventListener("keydown", function(e){
+        if(e.key === "Enter"){ e.preventDefault(); submitBtn.click(); }
+      });
+      submitBtn.onclick = function(){
+        if(S.newBusy) return;
+        var name = txt(nameInp.value).trim();
+        var schema = txt(schemaInp.value).trim();
+        showErr("");
+        if(!name){
+          showErr("请输入模型名称（trim 后非空）");
+          try{ nameInp.focus(); }catch(_e){}
+          return;
+        }
+        S.newBusy = true;
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = '<span class="spin"></span>保存中…';
+        var seq = ++S.seqNew;
+        var model = { schema: schema, tables: [] };
+        apiCall("/api/models", { method: "POST", body: { name: name, model: model } }).then(function(j){
+          if(seq !== S.seqNew) return;
+          S.newBusy = false;
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = ico("i-check") + '保存模型';
+          if(!j || j.ok !== true){
+            var msg = rawErr(j, "保存模型失败");
+            showErr(msg);
+            window.__uvLastModel = { op: "save", ok: false, name: name, error: msg, at: Date.now() };
+            return;
+          }
+          var savedName = txt(j.name || name).trim() || name;
+          window.__uvLastModel = { op: "save", ok: true, name: savedName, at: Date.now() };
+          close();
+          S.currentIsPreview = false;
+          S._previewModel = null;
+          S.selName = savedName;
+          S.currentName = savedName;
+          S.current = null;
+          S.fwd = null;
+          S.detailErr = "";
+          S.errMsg = "";
+          try{ toast("已新建模型：" + savedName, "i-check"); }catch(_e){}
+          renderErr(); renderList(); renderDetail();
+          if(S.mount) loadModels({ select: savedName, skipRecord: true });
+        }, function(e){
+          if(seq !== S.seqNew) return;
+          S.newBusy = false;
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = ico("i-check") + '保存模型';
+          var msg = fmtErr(e);
+          showErr(msg);
+          window.__uvLastModel = { op: "save", ok: false, name: name, error: msg, at: Date.now() };
+        });
+      };
+      try{ nameInp.focus(); }catch(_e){}
+    }
+
+    /* ---------- 事件绑定（每个新 pane 只绑一次，委托到 pane 内） ---------- */
+    p.addEventListener("click", function(ev){
+      var btn = ev.target && ev.target.closest ? ev.target.closest("[data-act]") : null;
+      if(!btn || !p.contains(btn) || btn.disabled) return;
+      var act = btn.getAttribute("data-act");
+      var name = btn.getAttribute("data-name") || "";
+      if(act === "select") selectModel(name);
+      else if(act === "del-list") confirmDelete(name);
+      else if(act === "new") openNewModal();
+      else if(act === "ref-list") loadModels({});
+      else if(act === "reverse") doReverse();
+      else if(act === "preview") doForward(false);
+      else if(act === "apply") doForward(true);
+      else if(act === "save") doSave();
+      else if(act === "del-detail"){
+        if(!S.currentIsPreview && txt(S.currentName)) confirmDelete(S.currentName);
+      }
+    });
+    p.addEventListener("input", function(ev){
+      var tgt = ev.target;
+      if(tgt && tgt.id === "mdSaveName") S.editName = tgt.value;
+    });
+    connSel.addEventListener("change", function(){
+      var v = connSel.value;
+      if(v === S.connId) return;
+      S.connId = v;
+      S.schema = "";
+      S.schemas = [];
+      S.schemaLoadedFor = "";
+      S.schemaErr = "";
+      S.errMsg = "";
+      renderErr();
+      updateSchemaSelect();
+      loadSchemas();
+    });
+    schemaSel.addEventListener("change", function(){
+      S.schema = schemaSel.value;
+    });
+    filterInp.addEventListener("input", function(){
+      S.filter = filterInp.value;
+      if(S.filterTimer) clearTimeout(S.filterTimer);
+      S.filterTimer = setTimeout(function(){
+        S.filterTimer = null;
+        renderList();
+      }, 200);
+    });
+
+    p.addEventListener("uvcat:dispose", function(){
+      if(S.mount && S.mount.p === p){
+        S.mount = null;
+        S.seqList++; S.seqSchema++; S.seqDetail++; S.seqFwd++;
+        S.seqRev++; S.seqSave++; S.seqDel++; S.seqNew++;
+        S.modelsBusy = false; S.schemaBusy = false; S.detailBusy = false;
+        S.reverseBusy = false; S.fwdBusy = false; S.applyBusy = false;
+        S.saveBusy = false; S.delBusy = false; S.newBusy = false;
+        if(S.filterTimer){ clearTimeout(S.filterTimer); S.filterTimer = null; }
+        if(S.modalEl && S.modalEl.parentNode) S.modalEl.parentNode.removeChild(S.modalEl);
+        S.modalEl = null;
+      }
+    });
+
+    /* ---------- 启动 ---------- */
+    updateSchemaSelect();
+    updateReverseBtn();
+    renderErr();
+    renderList();
+    renderDetail();
+    if(S.schemaLoadedFor !== S.connId && !S.schemaBusy) loadSchemas();
+    if(!S.modelsLoaded && !S.modelsBusy){
+      loadModels();
+    } else if(S.modelsLoaded && S.selName && !S.current && !S.currentIsPreview && !S.detailBusy){
+      selectModel(S.selName);
+    }
+    return p;
+  }
+
+  MODULE_RENDER["models"] = function(t){
+    if(window.__uvBackend && sqlConns().length) return renderRealModels(t);
     if(window.__uvBackend) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
     return orig ? orig.call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
   };
