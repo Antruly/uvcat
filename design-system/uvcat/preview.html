@@ -1800,6 +1800,20 @@ const TABLES = {
       ["b1e4d7c0a3f6...","2","10.0.0.7","2026-03-09 11:30:00"],
     ],
   },
+  attachments: {
+    kind:"table", schema:"devdb", rows:3, noDefaultFilter:true,
+    columns:[
+      {name:"id",type:"INT",pk:true,comment:"附件主键 ID"},
+      {name:"filename",type:"VARCHAR(120)",comment:"文件名"},
+      {name:"content",type:"LONGBLOB",comment:"二进制内容（网格以占位符显示，点开扩展框看 HEX）"},
+      {name:"meta",type:"JSON",comment:"JSON 元数据（扩展框自动 JSON 高亮）"},
+    ],
+    data:[
+      [1,"logo.png","\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x06\x00\x00\x00\x1f\xf3\xffa\x00\x00\x00\rIDATx\x9cc\xf8\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99=\x1d\x00\x00\x00\x00IEND\xaeB`\x82",'{"width":16,"height":16,"format":"png","tags":["icon","logo"]}'],
+      [2,"readme.bin","Hello uvcat binary demo!\n\x00\x01\x02\x03\x04\x05\x06\x07\x08",'{"purpose":"binary demo","size_class":"tiny"}'],
+      [3,"config.dat","\x00\xff\x10 0@P`p\x80\x90\xa0\xb0\xc0\xd0\xe0\xf0",'{"debug":true,"version":2,"owners":["db","ops"]}'],
+    ],
+  },
   v_active_users: {kind:"view", schema:"devdb", rows:12, columns:[{name:"id",type:"INT",comment:"用户 ID（来自 users.id）"},{name:"name",type:"VARCHAR(64)",comment:"用户姓名"},{name:"orders",type:"BIGINT",comment:"近 30 天订单数量"}], data:[[1,"张伟",42],[2,"李娜",7],[4,"刘洋",105]]},
 };
 
@@ -1807,9 +1821,9 @@ const TREE = {
   connections:[
     {id:"c1",name:"devdb-mysql",db:"mysql",kind:"MySQL 8.4 · 192.168.2.112:3306",host:"192.168.2.112",port:3306,user:"dev",pass:"devpass",dbname:"devdb",remember:true,status:"ok",open:true,children:[
       {type:"db",name:"devdb",open:true,badge:"非系统库",children:[
-        {type:"group",name:"表",count:5,open:true,children:[
+        {type:"group",name:"表",count:6,open:true,children:[
           {type:"table",name:"users"}, {type:"table",name:"orders"}, {type:"table",name:"products"},
-          {type:"table",name:"sessions"}, {type:"table",name:"events"},
+          {type:"table",name:"sessions"}, {type:"table",name:"events"}, {type:"table",name:"attachments"},
         ]},
         {type:"group",name:"视图",count:2,open:false,children:[
           {type:"view",name:"v_active_users"}, {type:"view",name:"v_order_totals"},
@@ -2741,7 +2755,23 @@ function renderQueryPane(t){
 }
 
 /* ---------- grid builder ---------- */
+
+/* ---------- binary cell helpers (extension layer) ---------- */
+function uvIsBinType(t){ return /BLOB|BINARY|BYTEA|VARBINARY|LONGBLOB|MEDIUMBLOB|TINYBLOB|RAW|IMAGE|GEOMETRY/i.test(String(t||"")); }
+function uvBinLen(s){
+  if(s===null||s===undefined) return 0;
+  var str=typeof s==="string"?s:String(s);
+  if(/^0x[0-9a-f]+$/i.test(str)) return Math.floor((str.length-2)/2);
+  return str.length;
+}
+function uvBinFmt(n){ n=Number(n)||0; if(n<1024) return n+" B"; if(n<1024*1024) return (n/1024).toFixed(n<10240?1:0)+" KB"; return (n/1024/1024).toFixed(1)+" MB"; }
+function uvBinStash(v){ window.__uvBinRawStore = window.__uvBinRawStore || new Map(); var id="b"+(window.__uvBinSeq=(window.__uvBinSeq||0)+1); window.__uvBinRawStore.set(id,v); return id; }
+
 function fmtCell(col, v){
+  if(uvIsBinType(col && col.type)){
+    var bn=uvBinLen(v), bid=uvBinStash(v);
+    return `<td class="bin" data-bin-id="${bid}" title="二进制数据（${uvBinFmt(bn)}）· 点击在扩展框中查看 / 编辑 HEX"><span class="bin-ph">◧ BLOB · ${uvBinFmt(bn)}</span></td>`;
+  }
   if(v===null||v===undefined) return `<td class="nul">NULL</td>`;
   if(typeof v==="number") return `<td class="num">${Number.isInteger(v)?v:v.toFixed(2)}</td>`;
   if(col.name==="status") { const cls=v==="active"||v==="paid"?"g":(v==="pending"?"y":"n"); return `<td><span class="badge ${cls}">${esc(v)}</span></td>`; }
@@ -2872,7 +2902,7 @@ function evalTree(node, cols, row){
 
 function renderTablePane(t){
   const ds = TABLES[t.name] || {columns:TABLES.users.columns, data:TABLES.users.data, rows:TABLES.users.data.length};
-  if(!t.filter) t.filter = ds._real ? { items: [] } : defaultFilter();
+  if(!t.filter) t.filter = (ds._real || ds.noDefaultFilter) ? { items: [] } : defaultFilter();
   if(t.filterOpen === undefined) t.filterOpen = false;
   if(t.limit === undefined || t.limit === null) t.limit = 1000;
   if(t.mode === undefined) t.mode = null;
@@ -12447,6 +12477,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   function cellInner(c, v){
     if(v === null || v === undefined) return { cls:"nul", html:"NULL" };
     if(typeof v === "number") return { cls:"num", html: Number.isInteger(v) ? String(v) : v.toFixed(2) };
+    if(uvIsBinType(c && c.type)){ var bn=uvBinLen(v), bid=uvBinStash(v); return { cls:"bin", html:'<span class="bin-ph" data-bin-id="' + bid + '" title="二进制数据（' + uvBinFmt(bn) + '）· 点击在扩展框中查看 / 编辑 HEX">◧ BLOB · ' + uvBinFmt(bn) + '</span>' }; }
     if(c.name === "status"){ var cl = (v === "active" || v === "paid") ? "g" : (v === "pending" ? "y" : "n"); return { cls:"", html:'<span class="badge ' + cl + '">' + esc(v) + '</span>' }; }
     return { cls:"", html:esc(String(v)) };
   }
@@ -13178,6 +13209,42 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   window.__uvTableState = function(){
     var t = activeTab(); if(!isTableTab(t)) return null;
     return { editUnlocked: !!t._editUnlocked, pending:(t.pending || []).length, edits: editsMap(t).size, deleted: delSet(t).size, rows: ((t._rows || dsOf(t).data).length) };
+  };
+  window.__uvTableExtHooks = {
+    editsCount: function(t){ return editsMap(t).size; },
+    isCellDirty: function(t,row,j){
+      var em = editsMap(t); if(!em.has(row)) return false;
+      var o = em.get(row); var a=o[j], b=row[j];
+      return String(a===null||a===undefined?'\u0000NULL':a) !== String(b===null||b===undefined?'\u0000NULL':b);
+    },
+    setCell: function(t, pane, ds, row, j, nv){
+      if(!t || !t._editUnlocked){ if(typeof toast==='function') toast('编辑已锁定：请先解锁编辑','i-x'); return false; }
+      if(delSet(t).has(row)){ if(typeof toast==='function') toast('该行已标记删除，请回滚后再编辑','i-x'); return false; }
+      var c = ds.columns[j]; if(!c) return false;
+      var old = row[j] === undefined ? '' : row[j];
+      if(isNumCol(c) && nv !== '' && nv !== null && nv !== undefined && !isNaN(Number(nv))) nv = Number(nv);
+      if(String(nv) === String(old)) return false;
+      var em = editsMap(t);
+      if(!em.has(row)) em.set(row, Array.prototype.slice.call(row));
+      row[j] = nv;
+      renderEnhanced(t, pane, ds);
+      return true;
+    },
+    setRow: function(t, pane, ds, row, map){
+      if(!t || !t._editUnlocked){ if(typeof toast==='function') toast('编辑已锁定：请先解锁编辑','i-x'); return false; }
+      if(delSet(t).has(row)){ if(typeof toast==='function') toast('该行已标记删除，请回滚后再编辑','i-x'); return false; }
+      var em = editsMap(t); var changed = false;
+      Object.keys(map || {}).forEach(function(k){
+        var j = +k; var c = ds.columns[j]; if(!c) return;
+        var nv = map[k];
+        if(nv !== null && nv !== undefined && typeof nv === 'object') nv = JSON.stringify(nv);
+        if(String(nv) === String(row[j])) return;
+        if(!em.has(row)) em.set(row, Array.prototype.slice.call(em.has(row) ? em.get(row) : row));
+        row[j] = nv; changed = true;
+      });
+      if(changed) renderEnhanced(t, pane, ds);
+      return changed;
+    }
   };
   window.__uvRealHook = function(t){
     if(!t) return null;
@@ -37779,6 +37846,949 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     render();
     return p;
   };
+})();
+
+</script>
+
+<script id="uv-ext-feature">
+/* ================= 扩展框 / 表单视图 / 单元格扩展编辑 ================= */
+(function(){
+  if (window.__uvExtLoaded) return;
+  window.__uvExtLoaded = true;
+
+  var CSS = [
+    /* formula bar: single line ellipsis, never cover table */
+    ".formula-bar{flex-wrap:nowrap!important;height:30px!important;min-height:30px!important;overflow:hidden}",
+    ".formula-bar>.tag{flex:none}",
+    ".formula-bar>.val{flex:1 1 0;min-width:0;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:default}",
+    /* binary cell placeholder */
+    "td.bin .bin-ph,.uv-bin-ph{display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border-radius:99px;border:1px solid var(--border);background:var(--muted-2);color:var(--fg-muted);font:500 10.5px var(--font-mono);white-space:nowrap}",
+    "td.bin{cursor:pointer}",
+    "td.bin .bin-ph{color:#8fb7ff;border-color:rgba(126,145,255,.45);background:rgba(126,145,255,.10)}",
+    /* view switch */
+    ".uv-view-switch{display:inline-flex;flex:none;border:1px solid var(--border);border-radius:var(--r-sm);overflow:hidden;background:var(--muted-2);height:26px}",
+    ".uv-view-switch button{height:100%;border:0;background:transparent;color:var(--fg-muted);padding:0 10px;font-size:11.5px;line-height:24px;white-space:nowrap}",
+    ".uv-view-switch button:hover{color:var(--fg)}",
+    ".uv-view-switch button.on{background:var(--accent);color:#fff;font-weight:600}",
+    ".res-bar .uv-view-switch{height:22px;margin-left:2px}",
+    ".res-bar .uv-view-switch button{font-size:11px;padding:0 8px;line-height:20px}",
+    /* table pane layout with form + ext */
+    ".pane.uv-form-mode #tbGrid{display:none}",
+    "#uvTbForm,#uvQForm{display:none;flex:0 0 auto;min-height:0;overflow:visible;background:var(--card)}",
+    ".pane.uv-form-mode,.results.uv-form-mode{overflow-y:auto}",
+    ".pane.uv-form-mode #uvTbForm,.results.uv-form-mode #uvQForm{display:block}",
+    ".uv-form-head{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border-soft);background:var(--muted-2);font-size:12px;color:var(--fg-muted);position:sticky;top:0;z-index:2;flex-wrap:wrap;row-gap:4px}",
+    ".uv-form-head>span:first-child,.uv-form-head .badge,.uv-form-head .btn{white-space:nowrap}",
+    ".uv-form-head b{color:var(--fg)}",
+    ".uv-form-head .spacer{flex:1}",
+    ".uv-form-body{padding:10px 12px 14px}",
+    ".uv-form-item{display:grid;grid-template-columns:210px minmax(0,1fr);gap:10px;align-items:start;padding:6px 0;border-bottom:1px solid var(--border-soft)}",
+    ".uv-ext-resizer{flex:none;height:10px;cursor:ns-resize;display:flex;align-items:center;justify-content:center;background:var(--muted-2);border-top:1px solid var(--border);border-bottom:1px solid var(--border-soft);touch-action:none;user-select:none}",
+    ".uv-ext-resizer:hover,.uv-ext-resizer.dragging{background:var(--accent-soft)}",
+    ".uv-ext-resizer:hover .uv-ext-grip,.uv-ext-resizer.dragging .uv-ext-grip{background:var(--accent);opacity:1}",
+    ".uv-ext-grip{width:56px;height:4px;border-radius:99px;background:var(--fg-dim);opacity:.85;transition:background .12s,opacity .12s}",
+    ".uv-ext-resize-label{font:500 9.5px var(--font-sans);color:var(--fg-dim);white-space:nowrap;pointer-events:none;margin-left:6px}",
+    "#uvExtBox{position:relative}",
+    ".uv-form-item:last-child{border-bottom:0}",
+    ".uv-form-label{display:flex;flex-wrap:wrap;align-items:center;gap:5px;font-size:12px;color:var(--fg);padding-top:5px;min-width:0}",
+    ".uv-form-label b{font-weight:600;word-break:break-all}",
+    ".uv-form-type{font:500 10px var(--font-mono);color:var(--fg-dim);border:1px solid var(--border-soft);border-radius:99px;padding:0 6px}",
+    ".uv-form-dirty{font:600 10px var(--font-sans);color:#ffcf80;border:1px solid rgba(255,184,107,.45);border-radius:99px;padding:0 6px}",
+    ".uv-form-val{font:12px/1.55 var(--font-mono);color:var(--fg);padding:5px 8px;border:1px solid var(--border-soft);border-radius:var(--r-sm);background:var(--muted-2);white-space:pre-wrap;word-break:break-word;min-height:28px;max-height:150px;overflow:auto}",
+    ".uv-form-val.nul,.uv-form-val .nul{color:var(--fg-dim);font-style:italic}",
+    ".uv-form-inp{width:100%;box-sizing:border-box;background:var(--muted-2);border:1px solid var(--border);border-radius:var(--r-sm);color:var(--fg);font:12px/1.5 var(--font-mono);padding:5px 8px;resize:vertical;min-height:30px}",
+    ".uv-form-inp:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}",
+    ".uv-form-inp:disabled{opacity:.65}",
+    ".uv-form-lock{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--fg-dim)}",
+    ".uv-form-empty{padding:28px 16px;text-align:center;color:var(--fg-muted);font-size:12px}",
+    /* extended box */
+    ".results.uv-form-mode>.grid-scroll{display:none}",
+    "#uvExtBox.open{display:flex}",
+    "#uvExtBox{display:none;flex:none;flex-direction:column;height:clamp(150px,24vh,280px);min-height:120px;max-height:72vh;border-top:1px solid var(--border);background:var(--card);overflow:hidden}",
+    ".uv-ext-head{flex:none;display:flex;align-items:center;gap:8px;padding:5px 10px;border-bottom:1px solid var(--border-soft);background:var(--muted-2);min-height:34px;flex-wrap:wrap}",
+    ".uv-ext-title{display:inline-flex;align-items:center;gap:6px;font-weight:600;font-size:12px;color:var(--fg);flex:none}",
+    ".uv-ext-title .ic{width:14px;height:14px;color:var(--accent)}",
+    ".uv-ext-meta{font:11px var(--font-mono);color:var(--fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:42vw}",
+    ".uv-ext-badge{font:600 10px var(--font-mono);border:1px solid var(--border);border-radius:99px;padding:1px 7px;color:var(--fg-muted);background:var(--card);flex:none}",
+    ".uv-ext-badge.m-JSON{color:#ffd166;border-color:rgba(255,209,102,.4)}",
+    ".uv-ext-badge.m-SQL{color:#8ea2ff;border-color:rgba(126,145,255,.45)}",
+    ".uv-ext-badge.m-HEX{color:#7dd3fc;border-color:rgba(125,211,252,.45)}",
+    ".uv-ext-badge.m-XML{color:#c18bff;border-color:rgba(193,139,255,.45)}",
+    ".uv-ext-badge.ro{color:var(--fg-dim)}",
+    ".uv-ext-head .btn{height:23px;font-size:11px;padding:0 8px}",
+    ".uv-ext-body{flex:1;min-height:0;display:flex;overflow:hidden;background:#0b1222}",
+    ".uv-ext-gutter{flex:none;width:38px;padding:8px 6px 8px 0;text-align:right;font:11.5px/1.6 var(--font-mono);color:var(--fg-dim);user-select:none;overflow:hidden;background:rgba(0,0,0,.16);border-right:1px solid rgba(158,177,220,.12);white-space:pre}",
+    ".uv-ext-code{position:relative;flex:1;min-width:0;overflow:hidden}",
+    ".uv-ext-hl,.uv-ext-ta{position:absolute;inset:0;margin:0;padding:8px 12px;font:11.5px/1.6 var(--font-mono);white-space:pre;overflow:auto;tab-size:2;border:0;box-sizing:border-box}",
+    ".uv-ext-hl{pointer-events:none;color:var(--fg)}",
+    ".uv-ext-ta{background:transparent;color:transparent;caret-color:var(--fg);resize:none;outline:none}",
+    ".uv-ext-ta::selection{background:var(--sel,#2d4a8a);color:transparent}",
+    ".uv-ext-ta.uv-readonly{caret-color:transparent}",
+    ".uv-hl-key{color:#ffd166}.uv-hl-str{color:#6ee7a8}.uv-hl-num{color:#ffb86b}.uv-hl-const{color:#c18bff}.uv-hl-punc{color:var(--fg-muted)}",
+    ".uv-hl-com{color:#7b8ba9;font-style:italic}.uv-hl-kw{color:#8ea2ff;font-weight:500}.uv-hl-fn{color:#4ce3d0}",
+    ".uv-hl-tag{color:#c18bff}.uv-hl-attr{color:#ffd166}.uv-hl-off{color:#6f7f9f}.uv-hl-hex{color:#7dd3fc;font-weight:600}.uv-hl-ascii{color:#6ee7a8}",
+    ".uv-ext-foot-bar{flex:none;display:flex;align-items:center;gap:8px;padding:4px 10px;min-height:32px;border-top:1px solid var(--border-soft);background:var(--muted-2);font-size:11px;color:var(--fg-muted);flex-wrap:wrap}",
+    ".uv-ext-toggle{height:23px;font-size:11px;padding:0 8px}",
+    ".uv-ext-toggle.on{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}",
+    ".uv-ext-foot-info{font:11px var(--font-mono);color:var(--fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:42vw}",
+    ".uv-ext-foot-hint{font-size:10.5px;color:var(--fg-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:46vw}",
+    ".uv-ext-status{font:11px var(--font-mono);color:var(--fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+    ".uv-ext-status.err{color:#ff8a8a}",
+    ".uv-ext-err{padding:6px 10px;background:rgba(255,107,107,.12);border-top:1px solid rgba(255,107,107,.35);color:#ffb3b3;font:11px var(--font-mono);flex:none;display:none}",
+    ".uv-ext-err.show{display:block}",
+    ".uv-ext-foot{flex:none;display:flex;align-items:center;gap:8px;padding:3px 10px;border-top:1px solid var(--border-soft);background:rgba(0,0,0,.12);font:10.5px var(--font-mono);color:var(--fg-dim)}",
+    /* query result selection */
+    "#results table.grid td.uv-q-cell-sel{box-shadow:inset 0 0 0 1.5px var(--accent);background:var(--accent-soft)}",
+    "#results table.grid tr.uv-q-row-sel td{background:rgba(126,145,255,.08)}",
+    "#results table.grid td{cursor:cell}",
+    /* raw modal */
+    ".uv-raw-modal{position:fixed;inset:0;background:rgba(3,7,18,.66);z-index:9999;display:flex;align-items:center;justify-content:center;padding:24px}",
+    ".uv-raw-card{width:min(820px,100%);max-height:min(78vh,640px);background:var(--card);border:1px solid var(--border);border-radius:var(--r-lg);box-shadow:0 24px 80px rgba(0,0,0,.5);display:flex;flex-direction:column;overflow:hidden}",
+    ".uv-raw-hd{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--border-soft);font-weight:600;font-size:12.5px}",
+    ".uv-raw-hd .spacer{flex:1}",
+    ".uv-raw-bd{flex:1;min-height:0;overflow:auto;padding:12px;background:#0b1222;font:11.5px/1.65 var(--font-mono);color:var(--fg);white-space:pre-wrap;word-break:break-word;user-select:text}",
+    ".uv-raw-ft{display:flex;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid var(--border-soft);font-size:11px;color:var(--fg-muted)}",
+    "@media(max-width:820px){.formula-bar{flex-wrap:nowrap!important;height:32px!important;min-height:32px!important;font-size:11.5px}.formula-bar>.tag:nth-of-type(2){display:none}#uvExtBox{height:clamp(150px,36vh,300px);max-height:60vh}.uv-form-item{grid-template-columns:1fr;gap:4px}.uv-ext-foot-hint{display:none}.uv-ext-meta{max-width:46vw}.uv-ext-head{gap:5px}.uv-ext-head .btn{padding:0 6px}}"
+  ].join("\n");
+  var style = document.createElement('style'); style.id = 'uvExtCss'; style.textContent = CSS; document.head.appendChild(style);
+
+  var TABSTATE = new WeakMap();
+  function stOf(t){
+    if (!t) return null;
+    var s = TABSTATE.get(t);
+    if (!s){ s = { view:'grid', extOpen:false, sel:null, mode:'cell', docMode:false, extHeight:null }; TABSTATE.set(t, s); }
+    return s;
+  }
+  function activeTab(){
+    try { var arr = state.tabs || []; for (var i=0;i<arr.length;i++){ if (arr[i].id === state.activeTab) return arr[i]; } } catch(e){}
+    return null;
+  }
+  function activePane(){ return document.querySelector('#panes .pane.active'); }
+  function escH(s){ s = (s===null||s===undefined) ? '' : String(s); try { if (typeof esc === 'function') return esc(s); } catch(e){} return s.replace(/[&<>"']/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]; }); }
+  function icoH(n){ try { if (typeof ico === 'function') return ico(n); } catch(e){} return ''; }
+  function toastH(msg, ic){ try { if (typeof toast === 'function') toast(msg, ic); } catch(e){} }
+
+  /* ---------- binary helpers ---------- */
+  function isBinType(ty){ return /BLOB|BINARY|BYTEA|VARBINARY|LONGBLOB|MEDIUMBLOB|TINYBLOB|RAW|IMAGE|GEOMETRY/i.test(String(ty || "")); }
+  function byteLen(s){
+    if (s === null || s === undefined) return 0;
+    var str = typeof s === 'string' ? s : String(s);
+    if (/^0x[0-9a-f]+$/i.test(str)) return Math.floor((str.length - 2) / 2);
+    return str.length;
+  }
+  function fmtBytes(n){ n = Number(n) || 0; if (n < 1024) return n + " B"; if (n < 1024*1024) return (n/1024).toFixed(n<10240 ? 1 : 0) + " KB"; return (n/1024/1024).toFixed(1) + " MB"; }
+  function bytesOf(v){
+    if (v === null || v === undefined) return new Uint8Array(0);
+    if (v instanceof Uint8Array) return v;
+    var s = typeof v === 'string' ? v : String(v);
+    if (/^0x[0-9a-f]+$/i.test(s)){
+      var h = s.slice(2); if (h.length % 2) h = '0' + h;
+      var a = new Uint8Array(h.length/2);
+      for (var i=0;i<a.length;i++) a[i] = parseInt(h.substr(i*2,2),16);
+      return a;
+    }
+    var a = new Uint8Array(s.length);
+    for (var k=0;k<s.length;k++) a[k] = s.charCodeAt(k) & 255;
+    return a;
+  }
+  function bytesToBinStr(bytes){
+    var out = '', chunk = 0x2000;
+    for (var i=0;i<bytes.length;i+=chunk){ out += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i+chunk))); }
+    return out;
+  }
+  function hexDump(bytes){
+    var lines = [];
+    for (var off=0; off<bytes.length; off+=16){
+      var chunk = bytes.subarray(off, Math.min(bytes.length, off+16));
+      var hex = [], ascii = '';
+      for (var i=0;i<16;i++){
+        if (i<chunk.length){ var b=chunk[i]; hex.push((b<16?'0':'') + b.toString(16).toUpperCase()); ascii += (b>=32 && b<127) ? String.fromCharCode(b) : '.'; }
+        else hex.push('  ');
+      }
+      var hx = hex.slice(0,8).join(' ') + '  ' + hex.slice(8).join(' ');
+      lines.push(('00000000' + off.toString(16).toUpperCase()).slice(-8) + '  ' + hx + '  |' + ascii + '|');
+    }
+    return lines.join('\n');
+  }
+  function parseHexDump(text){
+    var out = [];
+    var lines = String(text || '').split(/\r?\n/);
+    for (var li=0; li<lines.length; li++){
+      var line = lines[li];
+      if (!line.trim()) continue;
+      var bar = line.indexOf('|');
+      var main = bar >= 0 ? line.slice(0, bar) : line;
+      main = main.replace(/^\s*[0-9a-fA-F]{4,16}\s{2}/, '');
+      var toks = main.match(/[0-9a-fA-F]{2}(?=\s|$)/g);
+      if (!toks && /^\s*[0-9a-fA-F]+\s*$/.test(main)){
+        var flat = main.trim();
+        if (flat.length % 2) throw new Error('第 ' + (li+1) + ' 行十六进制长度为奇数');
+        toks = flat.match(/.{2}/g) || [];
+      }
+      if (toks) toks.forEach(function(t){ if (/^[0-9a-fA-F]{2}$/.test(t)) out.push(parseInt(t,16)); });
+    }
+    return Uint8Array.from(out);
+  }
+
+  /* ---------- syntax highlight ---------- */
+  function hlJSON(text){
+    var re = /("(?:\\u[0-9a-fA-F]{4}|\\[^u]|[^\\"])*"(\s*:)?)|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|\b(true|false|null)\b|([{}\[\],:])/g;
+    var out = '', last = 0, m;
+    while ((m = re.exec(text))){
+      out += escH(text.slice(last, m.index));
+      if (m[1]){
+        if (m[2]) out += '<span class="uv-hl-key">' + escH(m[1]) + '</span>';
+        else out += '<span class="uv-hl-str">' + escH(m[1]) + '</span>';
+      } else if (m[3]) out += '<span class="uv-hl-num">' + escH(m[3]) + '</span>';
+      else if (m[4]) out += '<span class="uv-hl-const">' + escH(m[4]) + '</span>';
+      else out += '<span class="uv-hl-punc">' + escH(m[5]) + '</span>';
+      last = m.index + m[0].length;
+    }
+    out += escH(text.slice(last));
+    return out;
+  }
+  var SQL_KW = /^(SELECT|FROM|WHERE|ORDER|BY|GROUP|HAVING|LIMIT|OFFSET|INSERT|INTO|VALUES|UPDATE|SET|DELETE|JOIN|LEFT|RIGHT|INNER|OUTER|FULL|CROSS|ON|AND|OR|NOT|NULL|IS|AS|IN|EXISTS|LIKE|BETWEEN|CASE|WHEN|THEN|ELSE|END|UNION|ALL|DISTINCT|CREATE|TABLE|VIEW|INDEX|PRIMARY|KEY|FOREIGN|REFERENCES|ALTER|ADD|DROP|COLUMN|DEFAULT|CONSTRAINT|TRUNCATE|REPLACE|WITH|EXPLAIN|BEGIN|COMMIT|ROLLBACK|GRANT|REVOKE|SHOW|DESC|DESCRIBE|USE|DATABASE|SCHEMA|PROCEDURE|FUNCTION|TRIGGER|EVENT|RETURNS|RETURN|DECLARE|IF|CALL|ASC|DESC|INT|INTEGER|BIGINT|VARCHAR|CHAR|TEXT|DATETIME|TIMESTAMP|DECIMAL|NUMERIC|BOOLEAN|BLOB)$/i;
+  function hlSQL(text){
+    var re = /(--[^\n]*|\/\*[\s\S]*?\*\/)|('(?:[^']|'')*'|"(?:[^"]|"")*")|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+    var out = '', last = 0, m;
+    while ((m = re.exec(text))){
+      out += escH(text.slice(last, m.index));
+      if (m[1]) out += '<span class="uv-hl-com">' + escH(m[1]) + '</span>';
+      else if (m[2]) out += '<span class="uv-hl-str">' + escH(m[2]) + '</span>';
+      else if (m[3]) out += '<span class="uv-hl-num">' + escH(m[3]) + '</span>';
+      else if (m[4]){
+        var w = m[4], rest = text.slice(m.index + w.length);
+        if (SQL_KW.test(w)) out += '<span class="uv-hl-kw">' + escH(w) + '</span>';
+        else if (/^\s*\(/.test(rest)) out += '<span class="uv-hl-fn">' + escH(w) + '</span>';
+        else out += escH(w);
+      }
+      last = m.index + m[0].length;
+    }
+    out += escH(text.slice(last));
+    return out;
+  }
+  function hlHEX(text){
+    return String(text || '').split('\n').map(function(line){
+      var bar = line.lastIndexOf('|');
+      var left = bar >= 0 ? line.slice(0, bar+1) : line;
+      var right = bar >= 0 ? line.slice(bar+1) : '';
+      var s = escH(left);
+      s = s.replace(/^([0-9A-Fa-f]{4,16})/, '<span class="uv-hl-off">$1</span>');
+      s = s.replace(/\b([0-9A-Fa-f]{2})\b/g, '<span class="uv-hl-hex">$1</span>');
+      if (right) s += '<span class="uv-hl-ascii">' + escH(right) + '</span>';
+      return s;
+    }).join('\n');
+  }
+  function hlXML(text){
+    var s = escH(text);
+    s = s.replace(/(&lt;!--[\s\S]*?--&gt;)/g, '<span class="uv-hl-com">$1</span>');
+    s = s.replace(/(&lt;\/?)([A-Za-z_][\w:.-]*)/g, '$1<span class="uv-hl-tag">$2</span>');
+    s = s.replace(/([A-Za-z_][\w:.-]*)(=)(&quot;[^&]*?&quot;)/g, '<span class="uv-hl-attr">$1</span>$2<span class="uv-hl-str">$3</span>');
+    return s;
+  }
+  function highlight(text, mode){
+    if (mode === 'JSON') return hlJSON(text);
+    if (mode === 'SQL') return hlSQL(text);
+    if (mode === 'HEX') return hlHEX(text);
+    if (mode === 'XML') return hlXML(text);
+    return escH(text);
+  }
+  function looksJSON(s){
+    s = String(s == null ? '' : s).trim();
+    if (!s || !/^[\[{]/.test(s)) return false;
+    try { JSON.parse(s); return true; } catch(e){ return false; }
+  }
+  function detectValue(val, col, isBinary){
+    var type = String(col && col.type || '').toUpperCase();
+    if (isBinary || isBinType(type)) {
+      var bytes = bytesOf(val);
+      return { mode:'HEX', text:hexDump(bytes), isBinary:true, bytes:bytes };
+    }
+    var raw = (val === null || val === undefined) ? 'NULL' : (typeof val === 'object' ? JSON.stringify(val, null, 2) : String(val));
+    var s = raw.trim();
+    if (/JSON/i.test(type)) {
+      if (looksJSON(raw)) { try { raw = JSON.stringify(JSON.parse(raw), null, 2); } catch(e){} }
+      return { mode:'JSON', text:raw };
+    }
+    if (looksJSON(raw)) { try { return { mode:'JSON', text:JSON.stringify(JSON.parse(raw), null, 2) }; } catch(e){} }
+    if (/^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH|SHOW|DESC|DESCRIBE|EXPLAIN|PRAGMA|GRANT|REVOKE|TRUNCATE|CALL)\b/i.test(raw)) return { mode:'SQL', text:raw };
+    if (/^<[A-Za-z!?\/]/.test(s) && />/.test(s)) return { mode:'XML', text:raw };
+    return { mode:'TEXT', text:raw };
+  }
+  function valueText(val){ return (val === null || val === undefined) ? 'NULL' : (typeof val === 'object' ? JSON.stringify(val) : String(val)); }
+  function isSQLText(v){ return /^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH|SHOW|EXPLAIN)\b/i.test(String(v || '')); }
+
+  /* ---------- editor DOM ---------- */
+  function lineNums(n){ var a=[]; for (var i=1;i<=n;i++) a.push(i); return a.join('\n'); }
+  function syncEditorScroll(box){
+    var ta = box.querySelector('.uv-ext-ta'), hl = box.querySelector('.uv-ext-hl'), gut = box.querySelector('.uv-ext-gutter');
+    if (!ta || !hl) return;
+    hl.scrollTop = ta.scrollTop; hl.scrollLeft = ta.scrollLeft; if (gut) gut.scrollTop = ta.scrollTop;
+  }
+  function refreshHL(box){
+    var ta = box.querySelector('.uv-ext-ta'), hl = box.querySelector('.uv-ext-hl'), gut = box.querySelector('.uv-ext-gutter');
+    if (!ta || !hl) return;
+    var mode = box.dataset.mode || 'TEXT';
+    hl.innerHTML = highlight(ta.value, mode);
+    if (gut) gut.textContent = lineNums(Math.max(1, ta.value.split('\n').length));
+    syncEditorScroll(box);
+  }
+  function setEditor(box, text, mode, readOnly){
+    var ta = box.querySelector('.uv-ext-ta'), hl = box.querySelector('.uv-ext-hl'), gut = box.querySelector('.uv-ext-gutter');
+    if (!ta) return;
+    box.dataset.mode = mode || 'TEXT';
+    if (ta.value !== text) ta.value = text;
+    hl.innerHTML = highlight(text, box.dataset.mode);
+    if (gut) gut.textContent = lineNums(Math.max(1, text.split('\n').length));
+    ta.readOnly = !!readOnly;
+    ta.classList.toggle('uv-readonly', !!readOnly);
+    syncEditorScroll(box);
+  }
+  function buildExtBox(){
+    var d = document.createElement('div');
+    d.id = 'uvExtBox'; d.className = 'uv-ext-box';
+    d.innerHTML =
+      '<div class="uv-ext-resizer" title="拖动调整扩展框高度（双击恢复默认）"><span class="uv-ext-grip"></span><span class="uv-ext-resize-label">拖动调整高度</span></div>' +
+      '<div class="uv-ext-head">' +
+        '<span class="uv-ext-title">' + icoH('i-edit') + '<span>扩展框</span></span>' +
+        '<span class="uv-ext-meta"></span>' +
+        '<span class="uv-ext-badge">TEXT</span>' +
+        '<span class="spacer"></span>' +
+        '<div class="uv-view-switch uv-doc-switch" style="display:none;height:22px"><button type="button" data-uv-docmode="cell">单元格</button><button type="button" data-uv-docmode="doc">编辑文档</button></div>' +
+        '<button type="button" class="btn ghost uv-ext-copy" title="复制扩展框内容">复制</button>' +
+        '<button type="button" class="btn run uv-ext-save" title="保存修改到单元格（与网格编辑一致，仍需提交）">保存修改</button>' +
+        '<button type="button" class="btn ghost uv-ext-submit" title="提交当前表的未提交修改">提交</button>' +
+        '<button type="button" class="btn ghost uv-ext-close" title="关闭扩展框">×</button>' +
+      '</div>' +
+      '<div class="uv-ext-err"></div>' +
+      '<div class="uv-ext-body">' +
+        '<div class="uv-ext-gutter" aria-hidden="true">1</div>' +
+        '<div class="uv-ext-code">' +
+          '<pre class="uv-ext-hl" aria-hidden="true"></pre>' +
+          '<textarea class="uv-ext-ta" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" aria-label="扩展框编辑器"></textarea>' +
+        '</div>' +
+      '</div>' +
+      '<div class="uv-ext-foot"><span class="uv-ext-status"></span><span class="spacer"></span><span class="uv-ext-foot-hint"></span></div>';
+    d.querySelector('.uv-ext-ta').addEventListener('input', function(){ refreshHL(d); });
+    d.querySelector('.uv-ext-ta').addEventListener('scroll', function(){ syncEditorScroll(d); });
+    d.querySelector('.uv-ext-ta').addEventListener('keydown', function(e){
+      if ((e.ctrlKey || e.metaKey) && String(e.key||'').toLowerCase() === 's'){ e.preventDefault(); e.stopPropagation(); saveExtBox(d); }
+      if (e.key === 'Escape'){ e.stopPropagation(); }
+    });
+    d.querySelector('.uv-ext-copy').addEventListener('click', function(){ var text = d.querySelector('.uv-ext-ta').value; copyClipboard(text, '已复制扩展框内容'); });
+    d.querySelector('.uv-ext-close').addEventListener('click', function(){ closeExtBox(d); });
+    d.querySelector('.uv-ext-save').addEventListener('click', function(){ saveExtBox(d); });
+    d.querySelector('.uv-ext-submit').addEventListener('click', function(){
+      var pane = activePane(); var btn = pane && pane.querySelector('#tbCommit');
+      if (btn && btn.style.display !== 'none' && !btn.disabled){ btn.click(); }
+      else toastH('当前没有可提交的修改', 'i-info');
+    });
+    d.querySelectorAll('[data-uv-docmode]').forEach(function(b){
+      b.addEventListener('click', function(){
+        var t = activeTab(); if (!t) return;
+        var st = stOf(t); st.mode = b.getAttribute('data-uv-docmode'); st.docMode = (st.mode === 'doc');
+        syncNow();
+      });
+    });
+    var rz = d.querySelector('.uv-ext-resizer');
+    if (rz){
+      rz.addEventListener('pointerdown', function(ev){
+        var t = activeTab(); if (!t) return;
+        var st = stOf(t); var paneEl = d.closest('.pane') || activePane(); if (!paneEl) return;
+        ev.preventDefault(); ev.stopPropagation();
+        var startY = ev.clientY;
+        var startH = d.getBoundingClientRect().height;
+        var paneH = paneEl.getBoundingClientRect().height;
+        var maxH = Math.max(150, Math.min(window.innerHeight - 90, paneH - 120));
+        rz.classList.add('dragging');
+        try { rz.setPointerCapture(ev.pointerId); } catch(e){}
+        function onMove(e2){
+          e2.preventDefault && e2.preventDefault();
+          var nh = startH + (startY - e2.clientY);
+          nh = Math.max(120, Math.min(maxH, nh));
+          st.extHeight = Math.round(nh);
+          d.style.height = st.extHeight + 'px';
+        }
+        function onUp(){
+          rz.classList.remove('dragging');
+          document.removeEventListener('pointermove', onMove, true);
+          document.removeEventListener('pointerup', onUp, true);
+          document.removeEventListener('pointercancel', onUp, true);
+          try { rz.releasePointerCapture(ev.pointerId); } catch(e){}
+        }
+        document.addEventListener('pointermove', onMove, true);
+        document.addEventListener('pointerup', onUp, true);
+        document.addEventListener('pointercancel', onUp, true);
+      });
+      rz.addEventListener('dblclick', function(ev){
+        ev.preventDefault(); ev.stopPropagation();
+        var t = activeTab(); if (!t) return;
+        var st = stOf(t); st.extHeight = null; d.style.height = '';
+        scheduleSync();
+      });
+    }
+    return d;
+  }
+  function copyClipboard(text, okMsg){
+    function done(ok){ if (ok) toastH(okMsg || '已复制'); else toastH('复制失败', 'i-x'); }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(text).then(function(){ done(true); }, function(){ fallback(); }); return; }
+    } catch(e){}
+    fallback();
+    function fallback(){
+      try {
+        var ta = document.createElement('textarea'); ta.value = text; ta.style.position='fixed'; ta.style.left='-9999px';
+        document.body.appendChild(ta); ta.select();
+        var ok = document.execCommand('copy'); ta.remove(); done(ok);
+      } catch(e){ done(false); }
+    }
+  }
+  function closeExtBox(box){
+    var t = activeTab(); if (!t) return;
+    var st = stOf(t); st.extOpen = false;
+    syncNow();
+  }
+  function openRawModal(text){
+    var old = document.getElementById('uvRawModal'); if (old) old.remove();
+    var ov = document.createElement('div'); ov.className = 'uv-raw-modal'; ov.id = 'uvRawModal';
+    ov.innerHTML = '<div class="uv-raw-card" role="dialog" aria-modal="true">' +
+      '<div class="uv-raw-hd">' + icoH('i-edit') + '<span>原始行数据</span><span class="uv-raw-sub" style="font:11px var(--font-mono);color:var(--fg-dim);font-weight:400"></span><span class="spacer"></span><button type="button" class="btn ghost uv-raw-close" title="关闭">×</button></div>' +
+      '<pre class="uv-raw-bd"></pre>' +
+      '<div class="uv-raw-ft">双击公式栏可再次打开 · 可直接选中复制下方完整内容<span class="spacer"></span><button type="button" class="btn ghost uv-raw-copy">' + icoH('i-copy') + '复制全部</button></div>' +
+      '</div>';
+    ov.querySelector('.uv-raw-sub').textContent = '完整原始内容（单行公式栏仅截断显示）';
+    ov.querySelector('.uv-raw-bd').textContent = text;
+    function close(){ ov.remove(); document.removeEventListener('keydown', onKey); }
+    function onKey(e){ if (e.key === 'Escape') close(); }
+    ov.querySelector('.uv-raw-close').addEventListener('click', close);
+    ov.querySelector('.uv-raw-copy').addEventListener('click', function(){ copyClipboard(text, '已复制原始行数据'); });
+    ov.addEventListener('click', function(e){ if (e.target === ov) close(); });
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(ov);
+  }
+
+  /* ---------- context helpers ---------- */
+  function engineOf(t, ds, pane){
+    var e = String((t && t.engine) || '').toLowerCase();
+    if (!e && typeof CUUR_CONN !== 'undefined' && CUUR_CONN) e = String(CUUR_CONN.db || '').toLowerCase();
+    if (!e && pane){ var tb = pane.querySelector('#tbGrid table'); var ck = tb && tb.getAttribute('data-colkey') || ''; var m = /^tbl:([^:]+)/.exec(ck); if (m) e = m[1].toLowerCase(); }
+    if (e === 'mongodb') e = 'mongo';
+    return e;
+  }
+  function tableCtx(t, pane){
+    if (!t || t.type !== 'table') return null;
+    var ds = null; try { ds = TABLES[t.name] || TABLES.users; } catch(e){}
+    if (!ds) return null;
+    var rows = (Array.isArray(t._rows) ? t._rows : (ds.data || []));
+    var cols = ds.columns || [];
+    var eng = engineOf(t, ds, pane);
+    return { kind:'table', t:t, pane:pane, ds:ds, cols:cols, rows:rows, engine:eng, isMongo: eng === 'mongo' };
+  }
+  function qCellIndex(td){
+    if (!td || !td.parentElement) return -1;
+    var idx = 0; var kids = td.parentElement.children;
+    for (var i=0;i<kids.length;i++){ var el=kids[i]; if (el.tagName !== 'TD') continue; if (el.classList.contains('rowno')) continue; if (el === td) return idx; idx++; }
+    return -1;
+  }
+  function qParse(pane){
+    var res = pane.querySelector('#results'); if (!res) return null;
+    var table = res.querySelector('table.grid'); if (!table) return null;
+    var cols = [];
+    table.querySelectorAll('thead th').forEach(function(th){
+      if (th.classList.contains('rowno')) return;
+      var name = String(th.childNodes[0] && th.childNodes[0].nodeType === 3 ? th.childNodes[0].nodeValue : th.textContent || '').trim();
+      var tn = th.querySelector('.tname'); if (tn && name.indexOf(tn.textContent) >= 0) name = name.replace(tn.textContent, '').trim();
+      if (!name) name = 'col' + (cols.length + 1);
+      cols.push({ name:name, type: tn ? tn.textContent : '' });
+    });
+    var rows = [];
+    table.querySelectorAll('tbody tr[data-i]').forEach(function(tr){
+      var arr = [];
+      tr.querySelectorAll('td').forEach(function(td){
+        if (td.classList.contains('rowno')) return;
+        var bid = td.getAttribute('data-bin-id');
+        var bspan = td.querySelector('[data-bin-id]'); if (!bid && bspan) bid = bspan.getAttribute('data-bin-id');
+        if (bid && window.__uvBinRawStore && window.__uvBinRawStore.has(bid)){
+          arr.push(window.__uvBinRawStore.get(bid));
+        } else if (td.classList.contains('nul')) {
+          arr.push(null);
+        } else {
+          var ttl = td.getAttribute('title');
+          arr.push(ttl !== null ? ttl : td.textContent);
+        }
+      });
+      rows.push(arr);
+    });
+    return { kind:'query', pane:pane, res:res, table:table, cols:cols, rows:rows };
+  }
+  function fmtBinaryPh(val){
+    var n = byteLen(val);
+    return '<span class="bin-ph">◧ BLOB · ' + fmtBytes(n) + '</span>';
+  }
+
+  /* ---------- ensure UI elements ---------- */
+  function ensureTableUi(pane, t, ctx){
+    var toolbar = pane.querySelector('.toolbar');
+    if (toolbar && !toolbar.querySelector('.uv-view-switch')){
+      var sw = document.createElement('div'); sw.className = 'uv-view-switch'; sw.setAttribute('role','group'); sw.setAttribute('aria-label','结果视图');
+      sw.innerHTML = '<button type="button" data-uv-view="grid">网格视图</button><button type="button" data-uv-view="form">表单视图</button>';
+      var anchor = toolbar.querySelector('#tbStop') || toolbar.querySelector('.spacer');
+      toolbar.insertBefore(sw, anchor || null);
+      sw.querySelectorAll('button').forEach(function(b){
+        b.addEventListener('click', function(e){ e.preventDefault(); e.stopPropagation(); var tt = activeTab(); if (!tt) return; var st = stOf(tt); st.view = b.getAttribute('data-uv-view'); syncNow(); });
+      });
+    }
+    var grid = pane.querySelector('#tbGrid');
+    var form = pane.querySelector('#uvTbForm');
+    if (!form){
+      form = document.createElement('div'); form.id = 'uvTbForm'; form.className = 'uv-form-view';
+      if (grid && grid.parentNode === pane) grid.parentNode.insertBefore(form, grid.nextSibling); else pane.appendChild(form);
+    }
+    var box = pane.querySelector('#uvExtBox');
+    if (!box){
+      box = buildExtBox();
+      var ref = form || grid;
+      if (ref && ref.parentNode === pane) ref.parentNode.insertBefore(box, ref.nextSibling); else pane.appendChild(box);
+    }
+    var foot = pane.querySelector('#uvExtFoot');
+    if (!foot){
+      foot = document.createElement('div'); foot.id = 'uvExtFoot'; foot.className = 'uv-ext-foot-bar';
+      foot.innerHTML = '<button type="button" class="btn ghost uv-ext-toggle" id="uvExtToggle" title="打开/关闭扩展框（点击二进制单元格会自动打开）">' + icoH('i-edit') + '<span>扩展框</span></button>' +
+        '<span class="uv-ext-foot-info"></span><span class="spacer"></span><span class="uv-ext-foot-hint">单击单元格查看；二进制自动以 HEX 打开；双击公式栏查看原始行数据</span>';
+      pane.appendChild(foot);
+      foot.querySelector('.uv-ext-toggle').addEventListener('click', function(e){
+        e.preventDefault(); e.stopPropagation(); var tt = activeTab(); if (!tt) return; var st = stOf(tt); st.extOpen = !st.extOpen; syncNow();
+      });
+    }
+  }
+  function ensureQueryUi(pane, t){
+    var res = pane.querySelector('#results'); if (!res) return false;
+    var gridScroll = res.querySelector('.grid-scroll'); var table = res.querySelector('table.grid');
+    if (!table || !gridScroll) return false;
+    var bar = res.querySelector('.res-bar');
+    if (bar && !bar.querySelector('.uv-view-switch')){
+      var sw = document.createElement('div'); sw.className = 'uv-view-switch'; sw.setAttribute('role','group'); sw.setAttribute('aria-label','结果视图');
+      sw.innerHTML = '<button type="button" data-uv-view="grid">网格视图</button><button type="button" data-uv-view="form">表单视图</button>';
+      var anchor = bar.querySelector('.spacer') || bar.querySelector('#btnExportRes');
+      bar.insertBefore(sw, anchor || null);
+      sw.querySelectorAll('button').forEach(function(b){
+        b.addEventListener('click', function(e){ e.preventDefault(); e.stopPropagation(); var tt = activeTab(); if (!tt) return; var st = stOf(tt); st.view = b.getAttribute('data-uv-view'); syncNow(); });
+      });
+    }
+    var form = res.querySelector('#uvQForm');
+    if (!form){
+      form = document.createElement('div'); form.id = 'uvQForm'; form.className = 'uv-form-view uv-q-form';
+      gridScroll.parentNode.insertBefore(form, gridScroll.nextSibling);
+    }
+    var box = res.querySelector('#uvExtBox');
+    if (!box){
+      box = buildExtBox(); box.classList.add('uv-q-ext');
+      gridScroll.parentNode.insertBefore(box, form.nextSibling);
+    }
+    var foot = res.querySelector('#uvExtFoot');
+    if (!foot){
+      foot = document.createElement('div'); foot.id = 'uvExtFoot'; foot.className = 'uv-ext-foot-bar';
+      foot.innerHTML = '<button type="button" class="btn ghost uv-ext-toggle" id="uvExtToggle" title="打开/关闭扩展框（点击二进制单元格会自动打开）">' + icoH('i-edit') + '<span>扩展框</span></button>' +
+        '<span class="uv-ext-foot-info"></span><span class="spacer"></span><span class="uv-ext-foot-hint">单击结果单元格查看；二进制自动以 HEX 打开；查询结果只读</span>';
+      res.appendChild(foot);
+      foot.querySelector('.uv-ext-toggle').addEventListener('click', function(e){
+        e.preventDefault(); e.stopPropagation(); var tt = activeTab(); if (!tt) return; var st = stOf(tt); st.extOpen = !st.extOpen; syncNow();
+      });
+    }
+    return true;
+  }
+
+  /* ---------- form views ---------- */
+  function selectedRowIndex(ctx){
+    var st = stOf(ctx.t); var i = (st && st.sel && st.sel.i !== null && st.sel.i !== undefined) ? st.sel.i : -1;
+    if (i < 0 || i >= ctx.rows.length) i = ctx.rows.length ? 0 : -1;
+    return i;
+  }
+  function renderTableForm(ctx, pane, force){
+    var form = pane.querySelector('#uvTbForm'); if (!form) return;
+    var t = ctx.t, st = stOf(t), rows = ctx.rows, cols = ctx.cols;
+    var ri = selectedRowIndex(ctx);
+    var locked = !t._editUnlocked;
+    var row = ri >= 0 ? rows[ri] : null;
+    var hooks = window.__uvTableExtHooks;
+    var sig = [t.id, ri, locked?1:0, rows.length, row ? JSON.stringify(row) : '', hooks && hooks.editsCount ? hooks.editsCount(t) : 0].join('|');
+    if (!force && form.__uvSig === sig) return;
+    form.__uvSig = sig;
+    if (!rows.length){ form.innerHTML = '<div class="uv-form-empty">当前结果没有数据行</div>'; return; }
+    if (!row){ form.innerHTML = '<div class="uv-form-empty">请选择一行查看表单</div>'; return; }
+    var h = '<div class="uv-form-head">' +
+      '<span>' + icoH('i-edit') + ' <b>表单视图</b></span>' +
+      '<span class="uv-form-meta" style="font:11px var(--font-mono);color:var(--fg-muted)">' + escH((ctx.ds && ctx.ds.schema) || t.dbName || '') + '.' + escH(t.name) + '</span>' +
+      '<span class="badge" style="font:600 10.5px var(--font-mono);border:1px solid var(--border);border-radius:99px;padding:1px 8px">行 ' + (ri + 1) + ' / ' + rows.length + '</span>' +
+      '<button type="button" class="btn ghost uv-form-prev" title="上一行">↑ 上一行</button>' +
+      '<button type="button" class="btn ghost uv-form-next" title="下一行">↓ 下一行</button>' +
+      (locked ? '<button type="button" class="btn ghost uv-form-unlock" title="解锁编辑">' + icoH('i-edit') + '解锁编辑</button><span class="uv-form-lock">' + icoH('i-lock') + '编辑已锁定（与网格编辑规则一致）</span>' : '<span class="uv-form-lock" style="color:var(--accent)">' + icoH('i-edit') + '编辑已解锁</span>') +
+      (ctx.isMongo ? '<button type="button" class="btn ghost uv-form-doc">编辑文档</button>' : '') +
+      '<span class="spacer"></span>' +
+      '</div><div class="uv-form-body">';
+    cols.forEach(function(c, j){
+      var v = row[j]; var bin = isBinType(c.type); var dirty = !!(hooks && hooks.isCellDirty && hooks.isCellDirty(t, row, j));
+      h += '<div class="uv-form-item"><div class="uv-form-label"><b>' + escH(c.name) + '</b>' +
+        (c.type ? '<span class="uv-form-type">' + escH(c.type) + '</span>' : '') +
+        (c.pk ? '<span class="badge y" style="font-size:10px;padding:0 6px">PK</span>' : '') +
+        (dirty ? '<span class="uv-form-dirty">未提交</span>' : '') + '</div>';
+      if (bin){
+        h += '<div class="uv-form-val"><button type="button" class="btn ghost uv-bin-open" data-j="' + j + '" title="在扩展框查看/编辑 HEX">' + fmtBinaryPh(v) + '<span style="font-size:11px;margin-left:4px">在扩展框中查看 / 编辑 HEX</span></button></div>';
+      } else if (locked){
+        h += '<div class="uv-form-val' + (v===null||v===undefined?' nul':'') + '">' + (v===null||v===undefined ? 'NULL' : escH(valueText(v))) + '</div>';
+      } else {
+        var txt = (v===null||v===undefined) ? '' : valueText(v);
+        h += '<textarea class="uv-form-inp" data-j="' + j + '" rows="' + (String(txt).length > 80 || String(txt).indexOf('\n') >= 0 ? 2 : 1) + '" placeholder="' + (v===null||v===undefined?'NULL':'') + '">' + escH(txt) + '</textarea>';
+      }
+      h += '</div>';
+    });
+    h += '</div>';
+    form.innerHTML = h;
+    form.querySelector('.uv-form-prev').addEventListener('click', function(){ var s=stOf(t); var n=Math.max(0, ri-1); s.sel={i:n, j:null}; s.mode='cell'; syncNow(); });
+    form.querySelector('.uv-form-next').addEventListener('click', function(){ var s=stOf(t); var n=Math.min(rows.length-1, ri+1); s.sel={i:n, j:null}; s.mode='cell'; syncNow(); });
+    var unlock = form.querySelector('.uv-form-unlock'); if (unlock) unlock.addEventListener('click', function(){ var b=pane.querySelector('#tbEditLock'); if (b) b.click(); else toastH('请点击工具栏「编辑已锁定」解锁','i-info'); setTimeout(scheduleSync, 30); });
+    var docBtn = form.querySelector('.uv-form-doc'); if (docBtn) docBtn.addEventListener('click', function(){ var s=stOf(t); s.sel={i:ri, j:null}; s.mode='doc'; s.docMode=true; s.extOpen=true; syncNow(); });
+    form.querySelectorAll('.uv-bin-open').forEach(function(b){ b.addEventListener('click', function(){ var s=stOf(t); s.sel={i:ri, j:+b.dataset.j}; s.mode='cell'; s.docMode=false; s.extOpen=true; syncNow(); }); });
+    form.querySelectorAll('.uv-form-inp').forEach(function(inp){
+      inp.addEventListener('change', function(){
+        var j = +inp.dataset.j; var nv = inp.value; var old = row[j];
+        if (String(nv) === String(old === null || old === undefined ? '' : old)) return;
+        var hk = window.__uvTableExtHooks;
+        if (!hk){ toastH('当前表不支持编辑','i-x'); return; }
+        if (!t._editUnlocked){ toastH('编辑已锁定：请先解锁编辑','i-x'); syncNow(); return; }
+        hk.setCell(t, pane, ctx.ds, row, j, nv);
+        toastH('已修改字段（未提交）：' + cols[j].name);
+        form.__uvSig=''; setTimeout(syncNow, 0);
+      });
+      inp.addEventListener('keydown', function(e){
+        if (e.key === 'Enter' && !e.shiftKey && inp.rows === 1){ e.preventDefault(); inp.blur(); }
+        if (e.key === 'Escape'){ inp.value = (row[+inp.dataset.j] === null || row[+inp.dataset.j] === undefined) ? '' : String(row[+inp.dataset.j]); inp.blur(); }
+      });
+    });
+  }
+  function renderQueryForm(pane, t){
+    var form = pane.querySelector('#uvQForm'); if (!form) return;
+    var q = qParse(pane); if (!q){ form.innerHTML=''; return; }
+    var st = stOf(t); var rows = q.rows, cols = q.cols;
+    var ri = (st.sel && st.sel.i !== null && st.sel.i !== undefined) ? st.sel.i : 0;
+    if (ri < 0 || ri >= rows.length) ri = rows.length ? 0 : -1;
+    var row = ri >= 0 ? rows[ri] : null;
+    var sig = [t.id, ri, rows.length, row ? JSON.stringify(row) : ''].join('|');
+    if (form.__uvSig === sig) return;
+    form.__uvSig = sig;
+    if (!row){ form.innerHTML = '<div class="uv-form-empty">查询结果没有数据行</div>'; return; }
+    var h = '<div class="uv-form-head"><span>' + icoH('i-edit') + ' <b>表单视图</b></span><span class="uv-form-meta" style="font:11px var(--font-mono);color:var(--fg-muted)">查询结果 · 只读</span>' +
+      '<span class="badge" style="font:600 10.5px var(--font-mono);border:1px solid var(--border);border-radius:99px;padding:1px 8px">行 ' + (ri+1) + ' / ' + rows.length + '</span>' +
+      '<button type="button" class="btn ghost uv-q-prev" title="上一行">↑ 上一行</button>' +
+      '<button type="button" class="btn ghost uv-q-next" title="下一行">↓ 下一行</button><span class="spacer"></span></div><div class="uv-form-body">';
+    cols.forEach(function(c, j){
+      var v = row[j]; var bin = isBinType(c.type) || /◧ BLOB/.test(String(v||''));
+      h += '<div class="uv-form-item"><div class="uv-form-label"><b>' + escH(c.name) + '</b>' + (c.type ? '<span class="uv-form-type">' + escH(c.type) + '</span>' : '') + '</div>';
+      if (bin) h += '<div class="uv-form-val"><button type="button" class="btn ghost uv-q-bin" data-j="' + j + '">' + fmtBinaryPh(v) + '</button></div>';
+      else h += '<div class="uv-form-val' + (v===null||v===undefined?' nul':'') + '">' + (v===null||v===undefined ? 'NULL' : escH(valueText(v))) + '</div>';
+      h += '</div>';
+    });
+    h += '</div>';
+    form.innerHTML = h;
+    form.querySelector('.uv-q-prev').addEventListener('click', function(){ var s=stOf(t); s.sel={i:Math.max(0,ri-1),j:null}; syncNow(); });
+    form.querySelector('.uv-q-next').addEventListener('click', function(){ var s=stOf(t); s.sel={i:Math.min(rows.length-1,ri+1),j:null}; syncNow(); });
+    form.querySelectorAll('.uv-q-bin').forEach(function(b){ b.addEventListener('click', function(){ var s=stOf(t); s.sel={i:ri,j:+b.dataset.j}; s.extOpen=true; syncNow(); }); });
+  }
+
+  /* ---------- extended box render ---------- */
+  function rowDocOf(ctx, row){
+    var o = {};
+    ctx.cols.forEach(function(c, j){
+      var v = row[j];
+      if (typeof v === 'string'){
+        var t = v.trim();
+        if ((t.charAt(0) === '{' && t.charAt(t.length-1) === '}') || (t.charAt(0) === '[' && t.charAt(t.length-1) === ']')){
+          try { o[c.name] = JSON.parse(t); return; } catch(e){}
+        }
+      }
+      o[c.name] = (v === undefined) ? null : v;
+    });
+    return o;
+  }
+  function refreshExtBox(ctx, pane, kind){
+    var box = pane.querySelector('#uvExtBox'); if (!box) return;
+    var t = ctx.t || activeTab(); if (!t) return;
+    var st = stOf(t);
+    box.dataset.uvKind = kind;
+    if (st.extHeight) box.style.height = st.extHeight + 'px'; else box.style.height = '';
+    box.classList.toggle('open', !!st.extOpen);
+    pane.classList.toggle('uv-ext-open', !!st.extOpen);
+    var foot = pane.querySelector('#uvExtFoot');
+    var info = foot && foot.querySelector('.uv-ext-foot-info');
+    var toggle = foot && foot.querySelector('.uv-ext-toggle');
+    if (toggle){ toggle.classList.toggle('on', !!st.extOpen); var sp = toggle.querySelector('span'); if (sp) sp.textContent = st.extOpen ? '关闭扩展框' : '扩展框'; }
+    // selection meta for foot
+    var selInfo = '';
+    if (st.sel && st.sel.i !== null && st.sel.i !== undefined){
+      selInfo = '行 ' + (st.sel.i + 1) + (st.sel.j !== null && st.sel.j !== undefined && ctx.cols && ctx.cols[st.sel.j] ? ' · ' + ctx.cols[st.sel.j].name : '');
+    }
+    if (info) info.textContent = selInfo || '未选择单元格';
+    if (!st.extOpen){ box._uvSig = ''; return; }
+
+    var isQuery = kind === 'query';
+    var isTable = kind === 'table';
+    var meta = box.querySelector('.uv-ext-meta'), badge = box.querySelector('.uv-ext-badge');
+    var saveBtn = box.querySelector('.uv-ext-save'), submitBtn = box.querySelector('.uv-ext-submit');
+    var copyBtn = box.querySelector('.uv-ext-copy');
+    var docSw = box.querySelector('.uv-doc-switch');
+    var status = box.querySelector('.uv-ext-status'), hint = box.querySelector('.uv-ext-foot-hint');
+    var errEl = box.querySelector('.uv-ext-err');
+    saveBtn.style.display = isTable ? '' : 'none';
+    submitBtn.style.display = isTable ? '' : 'none';
+    errEl.classList.remove('show'); errEl.textContent = '';
+    docSw.style.display = (isTable && ctx.isMongo) ? '' : 'none';
+    if (docSw.style.display !== 'none'){
+      docSw.querySelectorAll('[data-uv-docmode]').forEach(function(b){ b.classList.toggle('on', b.getAttribute('data-uv-docmode') === (st.mode === 'doc' ? 'doc' : 'cell')); });
+    }
+    var sel = st.sel || {};
+    var i = (sel.i !== null && sel.i !== undefined) ? sel.i : -1;
+    var j = (sel.j !== null && sel.j !== undefined) ? sel.j : -1;
+    if (i < 0 || i >= ctx.rows.length) i = -1;
+    var metaText = '', fmt = null, editorText = '', readOnly = true, row = null, col = null, docMode = false, editable = false, saveNote = '';
+    if (isQuery){
+      if (i >= 0 && j >= 0 && j < ctx.cols.length){
+        var qv = ctx.rows[i][j]; col = ctx.cols[j];
+        fmt = detectValue(qv, col, isBinType(col.type));
+        editorText = fmt.text; readOnly = true;
+        metaText = '查询结果 · 行 ' + (i + 1) + ' · ' + col.name;
+        saveNote = '查询结果只读';
+      } else {
+        metaText = '查询结果';
+        fmt = { mode:'TEXT', text:'' };
+        editorText = '单击结果表中的单元格，在此查看完整内容（只读）';
+        saveNote = '查询结果只读 · 单击单元格查看';
+      }
+    } else if (isTable){
+      editable = !!t._editUnlocked;
+      if (st.mode === 'doc' && ctx.isMongo){
+        if (i < 0) i = selectedRowIndex({ t:t, rows:ctx.rows });
+        if (i >= 0 && ctx.rows[i]){
+          row = ctx.rows[i]; docMode = true;
+          var doc = rowDocOf(ctx, row);
+          fmt = { mode:'JSON', text:JSON.stringify(doc, null, 2) };
+          editorText = fmt.text;
+          metaText = '编辑文档 · 行 ' + (i + 1) + ' · ' + (ctx.ds.schema || t.dbName || '') + '.' + t.name;
+          readOnly = !editable;
+          saveNote = editable ? '可编辑 JSON 文档 · Ctrl+S 保存修改' : '只读 · 编辑已锁定';
+        } else {
+          metaText = '编辑文档'; fmt = { mode:'JSON', text:'' }; editorText = '请选择一行'; saveNote = '请选择一行';
+        }
+      } else if (i >= 0 && j >= 0 && j < ctx.cols.length){
+        row = ctx.rows[i]; col = ctx.cols[j];
+        fmt = detectValue(row[j], col, isBinType(col.type));
+        editorText = fmt.text;
+        metaText = (fmt.isBinary ? 'HEX · ' : '') + '单元格 · 行 ' + (i + 1) + ' · ' + col.name + (col.type ? ' · ' + col.type : '');
+        readOnly = !editable;
+        saveNote = editable ? (fmt.isBinary ? 'HEX 可直接编辑十六进制字节 · Ctrl+S 保存修改' : '可编辑 · Ctrl+S 保存修改') : '只读 · 编辑已锁定（请先在工具栏解锁）';
+      } else if (i >= 0){
+        row = ctx.rows[i];
+        metaText = '行 ' + (i + 1);
+        fmt = { mode:'TEXT', text:'' };
+        editorText = 'SQL 数据库仅支持单元格扩展编辑：请点击一个单元格（MongoDB 集合可点「编辑文档」）';
+        saveNote = '请选择单元格';
+      } else {
+        metaText = '未选择';
+        fmt = { mode:'TEXT', text:'' };
+        editorText = '单击单元格查看或编辑完整内容；点击二进制单元格自动打开 HEX';
+        saveNote = '单击单元格查看';
+      }
+    }
+    if (!fmt) fmt = { mode:'TEXT', text:'' };
+    meta.textContent = metaText || '';
+    badge.textContent = fmt.mode + (fmt.isBinary ? ' · ' + fmtBytes(fmt.bytes.length) : '') + (readOnly && isTable ? ' · 只读' : '');
+    badge.className = 'uv-ext-badge m-' + fmt.mode + ((readOnly && (isTable || isQuery)) ? ' ro' : '');
+    if (hint) hint.textContent = saveNote || '';
+    status.classList.remove('err');
+    status.textContent = fmt.isBinary ? ('HEX · ' + fmt.bytes.length + ' 字节') : (readOnly ? '只读' : '可编辑（未提交修改需点击「提交」写入数据库）');
+    // doc switch active
+    if (docSw.style.display !== 'none'){
+      docSw.querySelectorAll('[data-uv-docmode]').forEach(function(b){ b.classList.toggle('on', b.getAttribute('data-uv-docmode') === (docMode ? 'doc' : 'cell')); });
+    }
+    saveBtn.disabled = !editable || !isTable || (i < 0);
+    submitBtn.disabled = isQuery;
+    var ta = box.querySelector('.uv-ext-ta');
+    if (isTable && !editable) ta.title = '编辑已锁定：请先点击工具栏「编辑已锁定」解锁';
+    else ta.title = '';
+    var sig = [kind, t.id, i, j, docMode ? 1 : 0, fmt.mode, editorText, readOnly ? 1 : 0].join('|');
+    if (box._uvSig !== sig){
+      box._uvSig = sig;
+      setEditor(box, editorText, fmt.mode, readOnly);
+    }
+    box._uvState = { kind:kind, t:t, pane:pane, ds:ctx.ds, cols:ctx.cols, row:row, i:i, j:j, col:col, mode:fmt.mode, isBinary:!!fmt.isBinary, docMode:docMode, editable:editable };
+  }
+  function saveExtBox(box){
+    var s = box._uvState; if (!s || s.kind !== 'table') return;
+    var t = s.t, pane = s.pane;
+    if (!t._editUnlocked){ toastH('编辑已锁定：请先点击工具栏「编辑已锁定」解锁后再编辑', 'i-x'); return; }
+    var ta = box.querySelector('.uv-ext-ta'); var text = ta.value;
+    var errEl = box.querySelector('.uv-ext-err'); var status = box.querySelector('.uv-ext-status');
+    errEl.classList.remove('show'); errEl.textContent = '';
+    var hooks = window.__uvTableExtHooks;
+    if (!hooks){ toastH('当前表不支持扩展编辑', 'i-x'); return; }
+    try {
+      if (s.docMode){
+        var obj = JSON.parse(text);
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('文档必须是 JSON 对象（{...}）');
+        var map = {};
+        s.cols.forEach(function(c, j){
+          if (Object.prototype.hasOwnProperty.call(obj, c.name)){
+            var v = obj[c.name];
+            map[j] = (v !== null && typeof v === 'object') ? JSON.stringify(v) : v;
+          }
+        });
+        var changed = hooks.setRow(t, pane, s.ds, s.row, map);
+        if (!changed){ status.textContent = '内容无变化'; return; }
+        toastH('已保存文档修改（未提交）');
+      } else {
+        if (s.j === null || s.j === undefined || s.j < 0) return;
+        var raw = text;
+        if (s.isBinary){ raw = bytesToBinStr(parseHexDump(text)); }
+        else if (s.mode === 'JSON'){ JSON.parse(text); }
+        var ok = hooks.setCell(t, pane, s.ds, s.row, s.j, raw);
+        if (!ok){ status.textContent = '内容无变化'; return; }
+        toastH('已保存修改（未提交）：' + s.col.name);
+      }
+      box._uvSig = '';
+      syncNow();
+      var stEl = box.querySelector('.uv-ext-status'); if (stEl) stEl.textContent = '已保存到单元格（未提交）';
+    } catch(e){
+      var msg = e && e.message ? e.message : String(e);
+      errEl.textContent = '保存失败：' + msg; errEl.classList.add('show');
+      status.textContent = '保存失败'; status.classList.add('err');
+      toastH('保存失败：' + msg, 'i-x');
+    }
+  }
+
+  /* ---------- sync active pane ---------- */
+  var _syncQueued = false;
+  function scheduleSync(){
+    if (_syncQueued) return;
+    _syncQueued = true;
+    setTimeout(function(){ _syncQueued = false; syncNow(); }, 0);
+  }
+  function syncNow(){
+    try {
+      var pane = activePane(); if (!pane) return;
+      var t = activeTab();
+      var fv = pane.querySelector('#formulaVal');
+      if (fv){ var tx = fv.textContent || ''; if (fv.title !== tx) fv.title = tx; }
+      if (pane.querySelector('#tbGrid')){
+        var ctx = tableCtx(t, pane); if (!ctx) return;
+        ensureTableUi(pane, t, ctx);
+        var st = stOf(t);
+        pane.classList.toggle('uv-form-mode', st.view === 'form');
+        pane.querySelectorAll('.uv-view-switch [data-uv-view]').forEach(function(b){ b.classList.toggle('on', b.getAttribute('data-uv-view') === st.view); });
+        if (st.view === 'form') renderTableForm(ctx, pane); else { var f = pane.querySelector('#uvTbForm'); if (f) f.__uvSig = ''; }
+        refreshExtBox(ctx, pane, 'table');
+      } else if (pane.querySelector('#results')){
+        if (!t) return;
+        var okq = ensureQueryUi(pane, t);
+        if (!okq){
+          // no result grid: hide any leftover our nodes
+          var res = pane.querySelector('#results');
+          if (res){ res.classList.remove('uv-form-mode'); res.querySelectorAll('#uvExtBox.open').forEach(function(b){ b.classList.remove('open'); }); }
+          return;
+        }
+        var qc = qParse(pane); if (!qc){ return; }
+        var st2 = stOf(t);
+        var res2 = pane.querySelector('#results');
+        res2.classList.toggle('uv-form-mode', st2.view === 'form');
+        pane.querySelectorAll('.uv-view-switch [data-uv-view]').forEach(function(b){ b.classList.toggle('on', b.getAttribute('data-uv-view') === st2.view); });
+        if (st2.view === 'form') renderQueryForm(pane, t); else { var qf = pane.querySelector('#uvQForm'); if (qf) qf.__uvSig = ''; }
+        qc.t = t;
+        refreshExtBox(qc, pane, 'query');
+      }
+    } catch(e){ try { console.warn('uvExt sync', e); } catch(_){} }
+  }
+
+  /* ---------- click/dblclick handlers ---------- */
+  document.addEventListener('click', function(e){
+    var pane = e.target && e.target.closest ? e.target.closest('#panes .pane.active') : null;
+    if (!pane) return;
+    if (e.target.closest('#uvExtBox, #uvExtFoot, .uv-view-switch, #uvTbForm, #uvQForm, .uv-raw-modal')) return;
+    if (e.target.closest('input, textarea, select')) return;
+    if (pane.querySelector('#tbGrid') && e.target.closest('#tbGrid')){
+      var td = e.target.closest('td.cell'); var tr = e.target.closest('tr[data-i]');
+      if (!tr) return;
+      var i = +tr.dataset.i; var j = td ? +td.dataset.j : null;
+      setTimeout(function(){
+        if (!document.contains(pane)) return;
+        var t = activeTab(); if (!t) return;
+        var ctx = tableCtx(t, pane); if (!ctx) return;
+        var st = stOf(t);
+        st.sel = { i:i, j:j };
+        if (j !== null && j >= 0 && ctx.cols[j] && isBinType(ctx.cols[j].type)){
+          st.extOpen = true; st.mode = 'cell'; st.docMode = false;
+        } else if (j === null){
+          if (ctx.isMongo){ st.mode = 'doc'; st.docMode = true; st.extOpen = true; }
+          else { st.mode = 'cell'; st.docMode = false; }
+        } else {
+          st.mode = 'cell'; st.docMode = false;
+        }
+        scheduleSync();
+      }, 0);
+      return;
+    }
+    if (pane.querySelector('#results') && e.target.closest('#results table.grid')){
+      var qtr = e.target.closest('tbody tr[data-i]'); if (!qtr) return;
+      var qtd = e.target.closest('td'); var qj = qtd ? qCellIndex(qtd) : -1;
+      var qi = +qtr.dataset.i;
+      setTimeout(function(){
+        if (!document.contains(pane)) return;
+        var t = activeTab(); if (!t) return;
+        var st = stOf(t);
+        st.sel = { i:qi, j:qj >= 0 ? qj : null };
+        pane.querySelectorAll('#results tr.uv-q-row-sel').forEach(function(x){ x.classList.remove('uv-q-row-sel'); });
+        qtr.classList.add('uv-q-row-sel');
+        pane.querySelectorAll('#results td.uv-q-cell-sel').forEach(function(x){ x.classList.remove('uv-q-cell-sel'); });
+        if (qtd && qj >= 0) qtd.classList.add('uv-q-cell-sel');
+        var isBin = qtd && (qtd.classList.contains('bin') || qtd.querySelector('[data-bin-id]'));
+        if (qj >= 0 && isBin){ st.extOpen = true; }
+        scheduleSync();
+      }, 0);
+    }
+  }, true);
+
+  document.addEventListener('dblclick', function(e){
+    var fv = e.target && e.target.closest ? e.target.closest('.formula-bar .val') : null;
+    if (!fv) return;
+    e.preventDefault();
+    openRawModal(fv.textContent || '');
+  }, true);
+
+  window.addEventListener('resize', function(){ scheduleSync(); });
+
+  var _obs = null;
+  function isOwnNode(node){
+    if (!node || !node.closest) return false;
+    return !!node.closest('#uvExtBox, #uvExtFoot, #uvTbForm, #uvQForm, .uv-view-switch, .uv-raw-modal');
+  }
+  function startObserver(){
+    var root = document.querySelector('#panes') || document.body;
+    if (!root || !window.MutationObserver) return;
+    if (_obs) _obs.disconnect();
+    _obs = new MutationObserver(function(muts){
+      for (var i=0;i<muts.length;i++){
+        if (!isOwnNode(muts[i].target)){ scheduleSync(); return; }
+      }
+    });
+    _obs.observe(root, { childList:true, subtree:true, characterData:true });
+    if (root !== document.body) _obs.observe(document.body, { childList:true, subtree:true });
+  }
+  function bootExt(){
+    startObserver();
+    scheduleSync();
+    setTimeout(scheduleSync, 120);
+    setTimeout(scheduleSync, 600);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootExt); else bootExt();
+  window.addEventListener('load', function(){ scheduleSync(); });
+  window.__uvExtRefresh = scheduleSync;
 })();
 
 </script>

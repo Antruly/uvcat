@@ -14,7 +14,7 @@
 5. PR 通过后合并，构建 Vue3 前端与后端，部署到本地服务 `http://127.0.0.1:8730` 供用户随时抽查；
 6. 每轮更新本文件状态与证据，向用户汇报进度。
 
-参考效果 HTML 保持只读：`design-system/uvcat/preview.html`（基准 `6d01732`；运行时 `/static/reference.html`）。真实前端是 `frontend/`（Vue3 + Vite），构建输出 `web/`，CMake 拷到 `build/web/`。
+参考效果 HTML：`design-system/uvcat/preview.html`（基准 `6d01732`；运行时 `/static/reference.html`）。按用户 2026-12-19 要求，HTML 原型已先加入「扩展框 / 表单视图 / 二进制占位 / 公式栏单行」交互用于比对（见「交互原型补充」章节；基线仍可对照 git 历史 `6d01732`）。真实前端是 `frontend/`（Vue3 + Vite），构建输出 `web/`，CMake 拷到 `build/web/`。
 
 ## 并行文件边界（避免冲突）
 
@@ -72,6 +72,23 @@
 - [x] **M9 MongoDB 命令窗口 mongosh + 帮助与关于共享模块（PR #57）**：提交 `10bfc3c`，合并 `19b7b59`，部署到 8730（同上构建 `index-DdVuCzB5.js`）。实测部署后探针：`PASS 14 FAIL 1`（同样仅 longtask 63ms 阈值项）—— 帮助与关于显示当前版本 v0.14、GitHub 链接、检查更新真实返回「GitHub 暂未发布 Release/Tag · 前往 Releases 页面」、Star 统计真实返回；MongoDB 命令窗口（local-mongo/uvcat）：`$ mongosh "mongodb://127.0.0.1:27017/uvcat" --quiet`，`show dbs` 返回 admin/config/local/uvcat/uvdbview，`show collections` 返回 users/cmdprobe，`db.users.find().limit(1)` 返回真实文档（`_id`、name=张三、age=28、city=北京），未知命令给出本地支持命令清单且不发假请求；375px 无溢出、JS 错误 0。截图 `.cc/fidelity/review-{mongosh-help-about,mongosh,sqlcmd,rediscli}.png`、`review-{mysql,pg}-375.png`。
 - [ ] 后续引擎：SQL Server、Oracle、SQLite、MongoDB、Redis 按同样双会话/PR 流程推进。
 - [ ] 全局 Vue3 模块清单继续按 `docs/WEB-VUE3-PLAN.md` 完成 100% 还原。
+
+## 交互原型补充（2026-12-19 用户需求）
+
+- [x] **HTML 原型已实现并真机验证**（`design-system/uvcat/preview.html`、`web/reference.html`、运行时 `/static/reference.html`）：
+  - 公式栏行数据**单行不换行 + 省略号**，不遮表；双击公式栏打开「原始行数据」弹窗，可完整查看/选中/复制。
+  - 表格与查询结果均新增「网格视图 / 表单视图」切换：默认网格视图=看全表（查询结果默认网格）；表单视图=当前选中行竖排全部字段，支持上一行/下一行；编辑规则与网格一致（解锁/未提交/提交/回滚；查询结果只读）。
+  - **扩展框**（表格/查询结果下方，底部常驻开关按钮）：点选单元格/行实时显示完整内容；SQL 仅支持单元格编辑，SQL 行数据不显示/不编辑；MongoDB 集合额外支持行「编辑文档」（JSON 对象显示高亮、可编辑保存，单元格/编辑文档可切换）；保存修改/提交与网格编辑一致；支持复制。
+  - 文本编辑器带语法高亮，自动识别 JSON / SQL / HEX / XML / 文本；二进制单元格在网格/表单以占位符（如 `BLOB · 70 B`）显示，点击**自动打开**扩展框显示 HEX 十六进制+ASCII 视图并支持编辑（保存回单元格，未提交走提交按钮）；非二进制单元格点击默认**不自动打开**扩展框。
+  - 扩展框支持**拖动顶部「拖动调整高度」手柄调整高度**（双击恢复默认），表格/查询结果均有；移动端 375px 无横向溢出。
+  - 原型 mock 新增 `devdb.attachments`（LONGBLOB+JSON）与表树下挂载，便于用户抽查二进制占位/HEX 编辑/JSON 高亮；Mongo mock 行选择自动打开「编辑文档」。
+  - 修复用户反馈的单元格不显示：表单视图采用独立滚动区，窄高窗口下不再被扩展框压成 0 高度；网格单元格与二进制占位正常渲染（真机 1280×800、390×844 验证）。
+- [ ] **Vue3 真实前端任务（下一优先）**：表格/查询结果交互增强——任务卡 `.cc/task-vue3-ext-form.md`；需在当前 `feat/vue3-mysql-design`（`6386996`）、`feat/vue3-shared-query-builder`（`64ab5e1`）合并后由 A 会话开分支 `feat/vue3-ext-form` 实现，B 会话继续 P3 PostgreSQL 设计表方言。
+- 任务队列顺序：
+  1. Hermes 轮训审核合并 `feat/vue3-mysql-design`、`feat/vue3-shared-query-builder` 并部署 8730；
+  2. A（MySQL worktree）切 `feat/vue3-ext-form` 按任务卡实现 Vue3 版本（含真实 MySQL/PG/Mongo 连接验证）；
+  3. B（PG worktree）在 A 设计表方言合并后做 P3 PostgreSQL 设计表方言；
+  4. 之后继续按剩余引擎/模块清单推进，全部合并后跑部署探针并更新本文件。
 
 ## 审核与问题流转记录
 
