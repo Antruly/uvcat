@@ -1,0 +1,986 @@
+import { reactive } from 'vue'
+import { api, enc, rawFetch } from './api'
+import { DB_TYPES, DB_ICONS, TYPE_NAME, dbType } from './dbicons'
+
+export { DB_TYPES, DB_ICONS, TYPE_NAME, dbType }
+
+export const MODS = [
+  ['sync-struct', '结构对比', 'i-copy', '#8ea2ff'],
+  ['sync-data', '数据同步传输', 'i-refresh', '#4ce3d0'],
+  ['backup', '备份与还原', 'i-down', '#ffb86b'],
+  ['import', '导入向导', 'i-plus-tab', '#6ee7a8'],
+  ['export', '导出', 'i-down', '#c18bff'],
+  ['schedule', '任务调度', 'i-hist', '#ffd166'],
+  ['monitor', '服务器监控', 'i-flask', '#ff7b8a'],
+  ['api-keys', 'API Keys', 'i-key', '#f472b6'],
+  ['mcp-skills', 'MCP / Skills', 'i-cat', '#8ea2ff'],
+  ['security', '安全与审计', 'i-key', '#f472b6'],
+  ['bi', 'BI 图表', 'i-tb', '#7dd3fc'],
+  ['dictionary', '数据字典', 'i-tb', '#a3e635'],
+  ['query-builder', '查询构建器', 'i-plan', '#7dd3fc'],
+  ['masking', '数据脱敏', 'i-key', '#f472b6'],
+  ['generate', '数据生成', 'i-plus-tab', '#6ee7a8'],
+  ['profile', '数据剖析', 'i-flask', '#ffd166'],
+  ['snippets', '代码片段', 'i-copy', '#c18bff'],
+  ['models', '数据模型', 'i-db', '#8ea2ff'],
+  ['db-users', '数据库用户', 'i-key', '#9b8cff'],
+  ['user-roles', '用户角色', 'i-key', '#a78bfa'],
+  ['tablespace', '表空间', 'i-db', '#7dd3fc'],
+  ['events', '事件', 'i-ev', '#ffd166'],
+  ['triggers', '触发器', 'i-tr', '#ff7b8a'],
+  ['terminal', '终端命令窗口', 'i-proc', '#4ade80'],
+  ['sqlcmd', 'SQL 命令窗口', 'i-play', '#34d399'],
+  ['rediscli', 'Redis 命令窗口', 'i-db', '#ff7b8a'],
+  ['mongosh', 'MongoDB 命令窗口', 'i-db', '#6ee7a8'],
+  ['help-about', '帮助与关于', 'i-github', '#8ea2ff'],
+  ['sqldump', '导出 SQL 文件', 'i-down', '#f59e0b']
+]
+
+export const SYS_MODS = ['user-roles', 'api-keys', 'mcp-skills', 'security', 'schedule', 'snippets', 'models', 'bi', 'terminal', 'help-about']
+
+export const DB_CAPS = {
+  mysql: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'events', 'triggers', 'sqlcmd', 'help-about'],
+  mariadb: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'events', 'triggers', 'sqlcmd', 'help-about'],
+  postgres: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'triggers', 'sqlcmd', 'help-about'],
+  oracle: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'triggers', 'sqlcmd', 'help-about'],
+  sqlserver: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'triggers', 'sqlcmd', 'help-about'],
+  sqlite: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'triggers', 'sqlcmd', 'help-about'],
+  redis: ['backup', 'import', 'export', 'sqldump', 'monitor', 'db-users', 'sync-data', 'rediscli', 'help-about'],
+  mongo: ['sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'db-users', 'mongosh', 'help-about']
+}
+
+export const MOD_TITLE = {}
+MODS.forEach(m => { MOD_TITLE[m[0]] = m[1] })
+MOD_TITLE.redis = 'Redis 工作台'
+MOD_TITLE.mongo = 'MongoDB 工作台'
+
+const LAYOUT_DEFAULT = { objects: 'left', modules: 'top', history: 'right', details: 'right' }
+const SIZE_DEFAULT = { left: 264, right: 300, top: 0, bottom: 0 }
+const WS_KEY = 'uvcat.ws'
+export const WS_MAX = 5
+export const SYS_ID = '__sys__'
+
+function readJson(key, fallback) {
+  try { const v = JSON.parse(localStorage.getItem(key) || 'null'); return v == null ? fallback : v } catch (e) { return fallback }
+}
+
+function sanitizeTab(tab) {
+  if (!tab || typeof tab !== 'object') return tab
+  const out = {}
+  for (const k of Object.keys(tab)) {
+    if (['_edits', '_delSet', '_selSet', '_cellMap', '_cellAnchor', '_colSels', '_rows'].includes(k)) continue
+    out[k] = tab[k]
+  }
+  if (out.pending !== undefined && !Array.isArray(out.pending)) delete out.pending
+  return out
+}
+
+function normKind(k) {
+  const s = String(k || 'mysql').toLowerCase()
+  if (s === 'mongodb') return 'mongo'
+  if (s === 'postgresql') return 'postgres'
+  if (s === 'mssql' || s === 'sqlserver') return 'sqlserver'
+  if (s === 'mariadb') return 'mariadb'
+  if (s === 'sqlite') return 'sqlite'
+  if (s === 'redis') return 'redis'
+  if (s === 'oracle') return 'oracle'
+  return 'mysql'
+}
+
+export const S = reactive({
+  ready: false,
+  connections: [],
+  curConnId: '',
+  layout: Object.assign({}, LAYOUT_DEFAULT, readJson('uvcat.layout', {})),
+  sizes: Object.assign({}, SIZE_DEFAULT, readJson('uvcat.sizes', {})),
+  theme: localStorage.getItem('uvcat.theme') || 'dark',
+  ws: null,
+  connBarHidden: localStorage.getItem('uvcat.connbar') === '0',
+  hidden: null,
+  treeFilter: '',
+  treeSel: '',
+  treeCurDb: null,
+  previewObj: null,
+  previewCols: {},
+  history: [],
+  historyTotal: 0,
+  connModal: { open: false, conn: null },
+  wsNew: { open: false },
+  toasts: [],
+  connPop: false,
+  wsMenu: false,
+  dockMenu: null,
+  dragName: null,
+  moduleMode: 'db',
+  mobOpen: null,
+  mobSheet: '',
+  globalQuery: '',
+  globalOpen: false,
+  layoutRev: 0
+})
+
+export function toast(msg, icon) {
+  const id = Math.random().toString(36).slice(2)
+  S.toasts.push({ id, msg, icon: icon || 'i-check' })
+  setTimeout(() => { S.toasts = S.toasts.filter(x => x.id !== id) }, 2400)
+}
+
+/* ======================= theme ======================= */
+export function setTheme(t) {
+  S.theme = t === 'light' ? 'light' : 'dark'
+  localStorage.setItem('uvcat.theme', S.theme)
+  document.documentElement.dataset.theme = S.theme
+}
+export function toggleTheme() { setTheme(S.theme === 'dark' ? 'light' : 'dark') }
+
+/* ======================= layout / docking ======================= */
+function persistLayout() {
+  try { localStorage.setItem('uvcat.layout', JSON.stringify(S.layout)) } catch (e) {}
+}
+export function applyLayout() {
+  persistLayout()
+  S.layoutRev++
+}
+export function togglePanel(name) {
+  if (S.layout[name] === 'hidden') {
+    S.layout[name] = S.layout[name + 'Prev'] || LAYOUT_DEFAULT[name] || 'left'
+  } else {
+    S.layout[name + 'Prev'] = S.layout[name]
+    S.layout[name] = 'hidden'
+  }
+  applyLayout()
+}
+export function setPanelZone(name, zone) {
+  if (zone === 'top' && name === 'history') { toast('历史面板不能停靠顶部', 'i-x'); return false }
+  if (zone === 'hidden') { S.layout[name + 'Prev'] = S.layout[name]; S.layout[name] = 'hidden' } else {
+    if (S.layout[name] === 'hidden') delete S.layout[name + 'Prev']
+    S.layout[name] = zone
+  }
+  applyLayout()
+  return true
+}
+export function resetLayout() {
+  Object.keys(LAYOUT_DEFAULT).forEach(k => { S.layout[k] = LAYOUT_DEFAULT[k]; delete S.layout[k + 'Prev'] })
+  applyLayout()
+}
+export function saveSizes() {
+  try { localStorage.setItem('uvcat.sizes', JSON.stringify(S.sizes)) } catch (e) {}
+}
+export function zoneLabel(z) { return { left: '左侧', right: '右侧', top: '顶部', bottom: '底部' }[z] || z }
+export function panelLabel(name) { return { objects: '对象树', modules: '功能菜单', history: '历史面板', details: '预览面板' }[name] || name }
+
+/* ======================= connections ======================= */
+export function connById(id) { return S.connections.find(c => c.id === id) }
+export function activeConn() { return connById(S.curConnId) || S.connections[0] || null }
+
+export async function loadConnections() {
+  const j = await api('/api/connections')
+  if (!j || j.ok === false) throw new Error((j && j.error) || '读取连接失败')
+  const list = j.connections || []
+  const next = list.map(c => {
+    const kind = normKind(c.kind)
+    const old = S.connections.find(o => o.id === c.name)
+    const node = old || { open: false, children: [], _loaded: false, _loading: false, _error: '' }
+    node.id = c.name
+    node.name = c.name
+    node.group = c.group || ''
+    node.color = c.color || ''
+    node.db = kind
+    node.label = TYPE_NAME[kind] || c.kind || kind
+    node.kind = kind === 'sqlite'
+      ? (TYPE_NAME[kind] + (c.database ? ' · ' + c.database : ''))
+      : (TYPE_NAME[kind] + ' · ' + (c.host || '127.0.0.1') + (c.port ? ':' + c.port : ''))
+    node.host = c.host || ''
+    node.port = c.port || ''
+    node.user = c.user || ''
+    node.dbname = c.database || ''
+    node.has_password = !!c.has_password
+    node.auto_reconnect = !!c.auto_reconnect
+    node.status = 'ok'
+    node.type = 'connection'
+    return node
+  })
+  S.connections = next
+  if (!S.curConnId || !connById(S.curConnId)) S.curConnId = next[0] ? next[0].id : ''
+}
+
+export async function ensureOpen(conn) {
+  if (!conn) throw new Error('未选择连接')
+  if (conn._cid) return conn._cid
+  if (conn._opening) return conn._opening
+  conn._opening = (async () => {
+    const body = { name: conn.name }
+    const p = conn._password || localStorage.getItem('uvcat.pass.' + conn.name) || ''
+    if (p) body.password = p
+    const j = await api('/api/connections/open', { method: 'POST', body })
+    if (!j || !j.ok || !j.connection_id) throw new Error((j && j.error) || '打开连接失败')
+    conn._cid = j.connection_id
+    return conn._cid
+  })()
+  try { return await conn._opening } finally { conn._opening = null }
+}
+
+export function closeConnSessions() {
+  S.connections.forEach(c => { c._cid = '' })
+}
+
+export async function testConnection(spec) {
+  const j = await api('/api/connect', { method: 'POST', body: spec })
+  if (j && j.ok && j.connection_id) {
+    try { await api('/api/disconnect', { method: 'POST', body: { connection_id: j.connection_id } }) } catch (e) {}
+  }
+  return j || { ok: false, error: '无响应' }
+}
+
+export async function saveConnection(spec, editingName) {
+  const path = editingName ? '/api/connections/update' : '/api/connections'
+  const j = await api(path, { method: 'POST', body: spec })
+  if (j && j.ok) await loadConnections()
+  return j
+}
+
+export async function deleteConnection(name) {
+  const j = await api('/api/connections/delete', { method: 'POST', body: { name } })
+  if (j && j.ok) {
+    S.connections = S.connections.filter(c => c.id !== name)
+    if (S.curConnId === name) S.curConnId = S.connections[0] ? S.connections[0].id : ''
+    // remove contexts referencing the deleted connection from all workspaces
+    const ws = S.ws
+    if (ws) {
+      ws.list.forEach(w => {
+        const before = w.connTabs.length
+        w.connTabs = w.connTabs.filter(c => c.connId !== name)
+        if (w.activeConn === name) w.activeConn = w.connTabs[0] ? w.connTabs[0].connId : SYS_ID
+        if (w.connTabs.length !== before) ensureSysCtx(w)
+      })
+      if (S.hidden) buildHidden()
+      wsSave()
+    }
+  }
+  return j
+}
+
+/* ======================= object tree ======================= */
+function capNames(kind) {
+  return { mysql: 'MySQL', mariadb: 'MariaDB', postgres: 'PostgreSQL', oracle: 'Oracle', sqlserver: 'SQL Server', sqlite: 'SQLite', redis: 'Redis', mongo: 'MongoDB' }[kind] || kind
+}
+
+export async function toggleConnTree(conn) {
+  if (conn.open) { conn.open = false; return }
+  conn.open = true
+  if (conn._loaded) return
+  conn._loading = true; conn._error = ''
+  try {
+    const cid = await ensureOpen(conn)
+    if (conn.db === 'mongo') {
+      const dbName = conn.dbname || 'admin'
+      conn.children = [{ type: 'db', name: dbName, open: false, children: null, _loaded: false }]
+    } else if (conn.db === 'redis') {
+      const dbName = 'db' + (conn.dbname || '0')
+      conn.children = [{ type: 'db', name: dbName, open: false, children: null, _loaded: false }]
+    } else {
+      const j = await api('/api/meta/schemas?' + enc({ connection_id: cid }))
+      if (!j || j.ok === false) throw new Error((j && j.error) || '读取数据库列表失败')
+      const schemas = (j.schemas || []).map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
+      if (conn.dbname && schemas.includes(conn.dbname)) {
+        schemas.sort((a, b) => (a === conn.dbname ? -1 : (b === conn.dbname ? 1 : 0)))
+      }
+      conn.children = schemas.map(name => ({ type: 'db', name, open: false, children: null, _loaded: false }))
+    }
+    conn._loaded = true
+  } catch (e) {
+    conn._error = e.message || String(e)
+    conn.open = false
+  } finally { conn._loading = false }
+}
+
+function group(name, children) {
+  return { type: 'group', name, count: children.length, open: false, children }
+}
+
+export async function toggleDbNode(conn, dbNode) {
+  if (dbNode.open) { dbNode.open = false; return }
+  if (!dbNode._loaded) {
+    dbNode._loading = true; dbNode._error = ''
+    try {
+      const cid = await ensureOpen(conn)
+      if (conn.db === 'mongo') {
+        const j = await api('/api/mongo/collections?' + enc({ connection_id: cid }))
+        if (!j || j.ok === false) throw new Error((j && j.error) || '读取集合失败')
+        const cols = (j.collections || []).map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
+        dbNode.children = [group('集合', cols.map(n => ({ type: 'table', name: n, mongo: true })))]
+      } else if (conn.db === 'redis') {
+        const j = await api('/api/redis/keys?' + enc({ connection_id: cid, count: 200 }))
+        if (!j || j.ok === false) throw new Error((j && j.error) || '读取键失败')
+        const keys = (j.keys || []).map(x => typeof x === 'string' ? x : x.key).filter(Boolean)
+        dbNode.children = [group('键', keys.map(n => ({ type: 'key', name: n })))]
+      } else {
+        const base = { connection_id: cid, schema: dbNode.name }
+        let eps = ['tables', 'views', 'routines', 'triggers']
+        if (conn.db === 'mysql' || conn.db === 'mariadb') eps.push('events')
+        if (conn.db === 'sqlite') eps = ['tables', 'views', 'triggers']
+        const res = await Promise.all(eps.map(ep => api('/api/meta/' + ep + '?' + enc(base)).catch(e => ({ ok: false, error: e.message }))))
+        const by = {}
+        eps.forEach((ep, i) => { by[ep] = res[i] })
+        const listOf = (ep, rows) => (rows || []).map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
+        const groups = []
+        const tables = listOf('tables', (by.tables && by.tables.tables) || [])
+        const views = listOf('views', (by.views && by.views.views) || [])
+        const routines = listOf('routines', (by.routines && by.routines.routines) || [])
+        const triggers = listOf('triggers', (by.triggers && by.triggers.triggers) || [])
+        const events = listOf('events', (by.events && by.events.events) || [])
+        groups.push(group('表', tables.map(n => ({ type: 'table', name: n }))))
+        groups.push(group('视图', views.map(n => ({ type: 'view', name: n }))))
+        if (conn.db !== 'sqlite') groups.push(group('存储过程', routines.map(n => ({ type: 'fn', name: n }))))
+        groups.push(group('触发器', triggers.map(n => ({ type: 'tr', name: n }))))
+        if (conn.db === 'mysql' || conn.db === 'mariadb') groups.push(group('事件', events.map(n => ({ type: 'ev', name: n }))))
+        dbNode.children = groups
+      }
+      dbNode._loaded = true
+    } catch (e) {
+      dbNode._error = e.message || String(e)
+    } finally { dbNode._loading = false }
+  }
+  dbNode.open = !dbNode.open
+}
+
+export function toggleGroup(node) { node.open = !node.open }
+
+export function selectTreeNode(conn, node, dbName) {
+  S.treeSel = conn.id + '|' + node.type + '|' + node.name
+  if (node.type === 'db') S.treeCurDb = { connId: conn.id, name: node.name }
+  else if (dbName) S.treeCurDb = { connId: conn.id, name: dbName }
+  S.previewObj = { type: node.type === 'connection' ? 'connection' : node.type, name: node.name, connId: conn.id, db: dbName || (node.type === 'db' ? node.name : ''), label: node.label }
+  if (node.type === 'table' || node.type === 'view') loadPreviewColumns(conn, dbName, node.name)
+}
+
+export async function loadPreviewColumns(conn, dbName, name) {
+  const key = conn.id + '|' + dbName + '|' + name
+  if (S.previewCols[key]) return
+  try {
+    const cid = await ensureOpen(conn)
+    const j = await api('/api/meta/columns?' + enc({ connection_id: cid, schema: dbName || '', table: name }))
+    S.previewCols[key] = (j && (j.columns || [])) || []
+  } catch (e) { S.previewCols[key] = [] }
+}
+
+/* ======================= query / table tabs ======================= */
+export function curWs() {
+  if (!S.ws || !S.ws.list.length) return null
+  return S.ws.list.find(w => w.id === S.ws.active) || S.ws.list[0]
+}
+export function ctxOf(w, connId) { return (w.connTabs || []).find(x => x.connId === connId) }
+export function curCtx() {
+  const w = curWs(); if (!w) return null
+  let c = ctxOf(w, w.activeConn)
+  if (!c && w.connTabs.length) { c = w.connTabs[0]; w.activeConn = c.connId }
+  return c || null
+}
+export function ensureCtx(w, connId) {
+  let c = ctxOf(w, connId)
+  if (!c) { c = { connId, tabs: [], activeTab: null }; w.connTabs.push(c) }
+  return c
+}
+export function ensureSysCtx(w) { return ensureCtx(w, SYS_ID) }
+
+function freshQuery(conn) {
+  const id = 'q' + Date.now() + Math.floor(Math.random() * 1000)
+  return {
+    id, type: 'query', title: '查询', sql: '-- ' + (conn ? conn.name : '') + '\n',
+    sqlInit: '-- ' + (conn ? conn.name : '') + '\n', ran: false, result: null, error: '',
+    running: false, elapsed: 0, connId: conn ? conn.id : ''
+  }
+}
+function nextQueryTitle(list) {
+  const n = (list || []).filter(t => t.type === 'query').length + 1
+  return '查询 ' + n
+}
+
+export function connBarHidden() { return S.connBarHidden }
+
+export function buildHidden() {
+  const w = curWs(); if (!w) { S.hidden = { tabs: [], activeTab: null }; return }
+  const all = []
+  w.connTabs.forEach(ctx => (ctx.tabs || []).forEach(t => { t.__owner = ctx.connId; all.push(t) }))
+  const ac = ctxOf(w, w.activeConn)
+  S.hidden = { tabs: all, activeTab: (ac && ac.activeTab && all.some(t => t.id === ac.activeTab)) ? ac.activeTab : (all[0] ? all[0].id : null) }
+}
+
+export function syncHidden() {
+  if (!S.connBarHidden || !S.hidden) return
+  const w = curWs(); if (!w) return
+  const arr = S.hidden.tabs || []
+  const byConn = {}, order = []
+  arr.forEach(t => {
+    const oid = t.__owner || activeConn()?.id || (w.connTabs[0] ? w.connTabs[0].connId : 'c1')
+    if (!byConn[oid]) { byConn[oid] = []; order.push(oid) }
+    byConn[oid].push(t)
+  })
+  const existing = {}
+  w.connTabs.forEach(c => { existing[c.connId] = c })
+  const newList = []
+  w.connTabs.forEach(c => {
+    c.tabs = byConn[c.connId] || []
+    if (S.hidden.activeTab && c.tabs.some(t => t.id === S.hidden.activeTab)) c.activeTab = S.hidden.activeTab
+    else if (!c.activeTab || !c.tabs.some(t => t.id === c.activeTab)) c.activeTab = c.tabs[0] ? c.tabs[0].id : null
+    newList.push(c)
+  })
+  order.forEach(oid => {
+    if (existing[oid]) return
+    const tabs = byConn[oid]
+    const act = (S.hidden.activeTab && tabs.some(t => t.id === S.hidden.activeTab)) ? S.hidden.activeTab : (tabs[0] ? tabs[0].id : null)
+    newList.push({ connId: oid, tabs, activeTab: act })
+  })
+  w.connTabs = newList
+  // keep system ctx last
+  const sysIdx = newList.findIndex(c => c.connId === SYS_ID)
+  if (sysIdx >= 0 && sysIdx !== newList.length - 1) newList.push(newList.splice(sysIdx, 1)[0])
+  if (!ctxOf(w, w.activeConn) && newList.length) w.activeConn = newList[0].connId
+  if (!newList.length) w.activeConn = null
+}
+
+export function activeTabs() {
+  if (S.connBarHidden) { if (!S.hidden) buildHidden(); return S.hidden.tabs || [] }
+  const c = curCtx(); return c ? (c.tabs || (c.tabs = [])) : []
+}
+export function activeTabId() {
+  if (S.connBarHidden) { if (!S.hidden) buildHidden(); return S.hidden.activeTab }
+  const c = curCtx(); return c ? c.activeTab : null
+}
+export function activeTab() {
+  const list = activeTabs()
+  const id = activeTabId()
+  return list.find(t => t.id === id) || null
+}
+
+export function switchConnection(conn) {
+  if (!conn) return
+  S.curConnId = conn.id
+}
+
+export function setActiveTab(id) {
+  const t = activeTabs().find(x => x.id === id)
+  if (!t) return
+  if (S.connBarHidden) {
+    S.hidden.activeTab = id
+    const w = curWs()
+    const owner = t.__owner || (activeConn() ? activeConn().id : SYS_ID)
+    if (owner === SYS_ID) {
+      w.activeConn = SYS_ID
+      ensureSysCtx(w).activeTab = id
+    } else {
+      const ctx = ensureCtx(w, owner)
+      ctx.activeTab = id
+      w.activeConn = owner
+      const c = connById(owner); if (c) switchConnection(c)
+    }
+  } else {
+    const ctx = curCtx(); if (ctx) ctx.activeTab = id
+  }
+  S.tabRev = (S.tabRev || 0) + 1
+}
+
+export function openConnTab(conn) {
+  if (!conn) return
+  const w = curWs(); if (!w) return
+  const ctx = ensureCtx(w, conn.id)
+  if (!ctx.tabs.length) {
+    const q = freshQuery(conn); q.title = nextQueryTitle(ctx.tabs)
+    ctx.tabs.push(q); ctx.activeTab = q.id
+  }
+  ensureSysCtx(w)
+  activateCtx(ctx)
+}
+
+export function activateCtx(ctx) {
+  if (!ctx) return
+  const w = curWs(); w.activeConn = ctx.connId
+  if (ctx.connId !== SYS_ID) {
+    const c = connById(ctx.connId); if (c) switchConnection(c)
+  }
+  if (S.connBarHidden) S.hidden = null
+  S.tabRev = (S.tabRev || 0) + 1
+}
+
+export function closeConnCtx(connId) {
+  const w = curWs(); if (!w) return
+  if (connId === SYS_ID) {
+    const ctx = ctxOf(w, SYS_ID)
+    if (ctx) { ctx.tabs = []; ctx.activeTab = null }
+    if (S.connBarHidden) buildHidden()
+    S.tabRev = (S.tabRev || 0) + 1
+    wsSave()
+    return
+  }
+  const i = w.connTabs.findIndex(c => c.connId === connId)
+  if (i < 0) return
+  w.connTabs = w.connTabs.filter(c => c.connId !== connId)
+  // collapse tree subtree for closed connection
+  const c = connById(connId); if (c) collapseSubtree(c)
+  if (w.activeConn === connId) {
+    const next = w.connTabs[Math.min(i, w.connTabs.length - 1)]
+    if (next) { w.activeConn = next.connId; if (next.connId !== SYS_ID) { const nc = connById(next.connId); if (nc) switchConnection(nc) } }
+    else w.activeConn = null
+  }
+  if (S.connBarHidden) buildHidden()
+  S.tabRev = (S.tabRev || 0) + 1
+  wsSave()
+}
+
+function collapseSubtree(node) {
+  if (!node) return
+  node.open = false
+  ;(node.children || []).forEach(collapseSubtree)
+}
+
+export function openQueryTab(conn, sql) {
+  const w = curWs(); if (!w) return
+  const target = conn || activeConn()
+  let owner
+  if (S.connBarHidden) {
+    ensureSysCtx(w)
+    owner = target ? target.id : (w.activeConn && w.activeConn !== SYS_ID ? w.activeConn : (w.connTabs[0] ? w.connTabs[0].connId : null))
+    if (!owner || owner === SYS_ID) { toast('请先打开一个数据库连接', 'i-x'); return }
+    const ctx = ensureCtx(w, owner)
+    const q = freshQuery(target); q.title = nextQueryTitle(ctx.tabs); q.__owner = owner
+    if (sql != null) { q.sql = sql; q.sqlInit = sql }
+    ctx.tabs.push(q); ctx.activeTab = q.id
+    if (!S.hidden) buildHidden()
+    const t = S.hidden.tabs.find(x => x.id === q.id)
+    if (!t) { S.hidden.tabs.push(q) }
+    S.hidden.activeTab = q.id
+    w.activeConn = owner
+    if (target) switchConnection(target)
+    S.tabRev = (S.tabRev || 0) + 1
+    return q
+  }
+  let ctx
+  if (w.activeConn === SYS_ID || !ctxOf(w, w.activeConn)) {
+    if (!target) { toast('请先打开一个数据库连接', 'i-x'); return }
+    ctx = ensureCtx(w, target.id)
+    w.activeConn = ctx.connId
+    if (target) switchConnection(target)
+  } else {
+    ctx = curCtx()
+  }
+  const q = freshQuery(target); q.title = nextQueryTitle(ctx.tabs)
+  if (sql != null) { q.sql = sql; q.sqlInit = sql }
+  ctx.tabs.push(q); ctx.activeTab = q.id
+  S.tabRev = (S.tabRev || 0) + 1
+  wsSave()
+  return q
+}
+
+export function openTableTab(conn, dbName, name, kind) {
+  const w = curWs(); if (!w) return
+  if (!conn) conn = activeConn()
+  if (!conn) { toast('请先打开一个数据库连接', 'i-x'); return }
+  if (S.connBarHidden) {
+    // open in owner's context
+    const ctx = ensureCtx(w, conn.id)
+    const tab = { id: 'tbl-' + Date.now() + '-' + Math.floor(Math.random() * 1000), type: 'table', title: name, name, connId: conn.id, db: dbName || '', engine: conn.db, kind: kind || 'table', rows: null, columns: [], loading: false, error: '', ran: false, __owner: conn.id }
+    ctx.tabs.push(tab); ctx.activeTab = tab.id
+    if (!S.hidden) buildHidden()
+    if (!S.hidden.tabs.find(x => x.id === tab.id)) S.hidden.tabs.push(tab)
+    S.hidden.activeTab = tab.id
+    w.activeConn = conn.id; switchConnection(conn)
+    S.tabRev = (S.tabRev || 0) + 1
+    wsSave()
+    loadTableTab(tab)
+    return tab
+  }
+  if (w.activeConn === SYS_ID) {
+    const ctx0 = ensureCtx(w, conn.id); w.activeConn = conn.id; switchConnection(conn)
+  }
+  const ctx = curCtx() || ensureCtx(w, conn.id)
+  const exist = ctx.tabs.find(t => t.type === 'table' && t.name === name && t.connId === conn.id && t.db === (dbName || ''))
+  if (exist) { ctx.activeTab = exist.id; S.tabRev = (S.tabRev || 0) + 1; return exist }
+  const tab = { id: 'tbl-' + Date.now() + '-' + Math.floor(Math.random() * 1000), type: 'table', title: name, name, connId: conn.id, db: dbName || '', engine: conn.db, kind: kind || 'table', rows: null, columns: [], loading: false, error: '', ran: false }
+  ctx.tabs.push(tab); ctx.activeTab = tab.id
+  S.tabRev = (S.tabRev || 0) + 1
+  wsSave()
+  loadTableTab(tab)
+  return tab
+}
+
+function quoteIdent(engine, s) {
+  if (engine === 'mysql' || engine === 'mariadb') return '`' + String(s).replace(/`/g, '``') + '`'
+  if (engine === 'sqlserver') return '[' + String(s).replace(/]/g, ']]') + ']'
+  if (engine === 'oracle') return '"' + String(s).replace(/"/g, '""') + '"'
+  return '"' + String(s).replace(/"/g, '""') + '"'
+}
+
+export async function loadTableTab(tab) {
+  tab.loading = true; tab.error = ''
+  try {
+    const conn = connById(tab.connId) || activeConn()
+    if (!conn) throw new Error('连接不存在')
+    const cid = await ensureOpen(conn)
+    const started = performance.now()
+    if (conn.db === 'mongo') {
+      const j = await api('/api/mongo/find', { method: 'POST', body: { connection_id: cid, collection: tab.name, limit: 200 } })
+      if (!j || j.ok === false) throw new Error((j && j.error) || '查询集合失败')
+      const docs = j.documents || j.docs || []
+      const keys = []
+      docs.forEach(d => { if (d && typeof d === 'object') Object.keys(d).forEach(k => { if (!keys.includes(k)) keys.push(k) }) })
+      if (!keys.length) keys.push('_id')
+      tab.columns = keys.map(k => ({ name: k }))
+      tab.rows = docs.map(d => keys.map(k => {
+        const v = d ? d[k] : null
+        if (v === null || v === undefined) return '\\N'
+        if (typeof v === 'object') return JSON.stringify(v)
+        return String(v)
+      }))
+    } else {
+      const tbl = tab.db ? quoteIdent(conn.db, tab.db) + '.' + quoteIdent(conn.db, tab.name) : quoteIdent(conn.db, tab.name)
+      const sql = 'SELECT * FROM ' + tbl + ' LIMIT 500'
+      const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+      if (!j || j.ok === false) throw new Error((j && j.error) || '查询失败')
+      tab.columns = (j.columns || []).map(c => typeof c === 'string' ? { name: c } : c)
+      tab.rows = (j.rows || []).slice(0, 500)
+    }
+    tab.elapsed = Math.round(performance.now() - started)
+    tab.ran = true
+  } catch (e) {
+    tab.error = e.message || String(e)
+  } finally { tab.loading = false }
+}
+
+export async function runQueryTab(tab) {
+  if (!tab || tab.running) return
+  tab.running = true; tab.error = ''; tab.startedAt = performance.now()
+  try {
+    const conn = connById(tab.connId) || activeConn()
+    if (!conn) throw new Error('请选择连接')
+    const cid = await ensureOpen(conn)
+    const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: tab.sql } })
+    tab.elapsed = Math.round(performance.now() - tab.startedAt)
+    if (!j || j.ok === false) { tab.result = null; tab.error = (j && j.error) || '查询失败'; tab.ran = true }
+    else { tab.result = j; tab.ran = true }
+  } catch (e) { tab.error = e.message || String(e); tab.result = null } finally { tab.running = false }
+}
+
+export function openModuleTab(key) {
+  const w = curWs(); if (!w) return
+  const title = MOD_TITLE[key] || key
+  const isSys = SYS_MODS.includes(key)
+  let owner
+  let conn = null
+  if (isSys) {
+    owner = SYS_ID
+  } else {
+    const c = activeConn()
+    if (!c) { toast('请先打开一个数据库连接', 'i-x'); return }
+    conn = c
+    owner = c.id
+  }
+  const ctx = ensureCtx(w, owner)
+  let tab = (ctx.tabs || []).find(t => t.id === 'mod-' + key)
+  if (!tab) {
+    tab = { id: 'mod-' + key, type: 'module', mod: key, title, closable: true }
+    ctx.tabs.push(tab)
+  }
+  ctx.activeTab = tab.id
+  if (S.connBarHidden) {
+    tab.__owner = owner
+    if (!S.hidden) buildHidden()
+    if (!S.hidden.tabs.find(x => x.id === tab.id)) S.hidden.tabs.push(tab)
+    S.hidden.activeTab = tab.id
+    if (conn) { w.activeConn = owner; switchConnection(conn) }
+    else w.activeConn = SYS_ID
+  } else {
+    w.activeConn = owner
+    if (conn) switchConnection(conn)
+  }
+  S.tabRev = (S.tabRev || 0) + 1
+  wsSave()
+}
+
+export function closeTab(id) {
+  const w = curWs(); if (!w) return
+  if (S.connBarHidden) {
+    const arr = S.hidden.tabs
+    const i = arr.findIndex(t => t.id === id)
+    if (i < 0) return
+    arr.splice(i, 1)
+    if (S.hidden.activeTab === id) {
+      const n = arr[Math.min(i, arr.length - 1)]
+      S.hidden.activeTab = n ? n.id : null
+    }
+    syncHidden()
+    if (S.hidden.activeTab) {
+      const cur = arr.find(t => t.id === S.hidden.activeTab)
+      if (cur && cur.__owner && cur.__owner !== SYS_ID) {
+        w.activeConn = cur.__owner
+        const c = connById(cur.__owner); if (c) switchConnection(c)
+      }
+    }
+    S.tabRev = (S.tabRev || 0) + 1
+    wsSave()
+    return
+  }
+  const ctx = curCtx(); if (!ctx) return
+  const i = (ctx.tabs || []).findIndex(t => t.id === id)
+  if (i < 0) return
+  ctx.tabs.splice(i, 1)
+  if (ctx.activeTab === id) {
+    const n = ctx.tabs[Math.min(i, ctx.tabs.length - 1)]
+    ctx.activeTab = n ? n.id : null
+  }
+  S.tabRev = (S.tabRev || 0) + 1
+  wsSave()
+}
+
+export function closeOtherTabs(id) {
+  const w = curWs(); if (!w) return
+  const list = activeTabs()
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].id !== id) closeTab(list[i].id)
+  }
+}
+export function closeTabsSide(id, side) {
+  const list = activeTabs()
+  const idx = list.findIndex(t => t.id === id)
+  if (idx < 0) return
+  const ids = side === 'right' ? list.slice(idx + 1).map(t => t.id) : list.slice(0, idx).map(t => t.id)
+  ids.forEach(cid => closeTab(cid))
+}
+export function closeAllTabs() {
+  const list = activeTabs().slice()
+  list.forEach(t => closeTab(t.id))
+}
+
+/* ======================= workspaces ======================= */
+function normalizeWorkspace(w) {
+  if (!Array.isArray(w.connTabs)) {
+    w.connTabs = [{ connId: w.connId || (activeConn() ? activeConn().id : 'c1'), tabs: w.tabs || [], activeTab: w.activeTab || null }]
+    w.activeConn = w.connTabs[0].connId
+  }
+  delete w.tabs; delete w.activeTab; delete w.connId
+  w.connTabs.forEach(ctx => {
+    ctx.tabs = (ctx.tabs || []).map(sanitizeTab)
+    if (ctx.tabs.length && !ctx.tabs.some(t => t.id === ctx.activeTab)) ctx.activeTab = ctx.tabs[0].id
+  })
+  if (!w.connTabs.some(c => c.connId === SYS_ID)) w.connTabs.push({ connId: SYS_ID, tabs: [], activeTab: null })
+  if (!w.activeConn && w.connTabs.length) w.activeConn = w.connTabs[0].connId
+  return w
+}
+
+export function initWorkspaces() {
+  let saved = readJson(WS_KEY, null)
+  if (!saved || !Array.isArray(saved.list) || !saved.list.length) {
+    const c = activeConn()
+    const q = freshQuery(c); q.title = '查询 1'
+    saved = {
+      active: 'ws-main',
+      list: [{
+        id: 'ws-main', name: '主工作台', group: '默认', pid: 12137,
+        connTabs: [{ connId: c ? c.id : 'c1', tabs: [q], activeTab: q.id }, { connId: SYS_ID, tabs: [], activeTab: null }],
+        activeConn: c ? c.id : 'c1'
+      }]
+    }
+  }
+  saved.list = saved.list.map(normalizeWorkspace)
+  // drop persisted contexts whose connection no longer exists (e.g. stale reference-page state)
+  const known = new Set(S.connections.map(c => c.id))
+  saved.list.forEach(w => {
+    w.connTabs = (w.connTabs || []).filter(c => c.connId === SYS_ID || known.has(c.connId))
+    if (!w.connTabs.some(c => c.connId === SYS_ID)) w.connTabs.push({ connId: SYS_ID, tabs: [], activeTab: null })
+    if (!w.connTabs.some(c => c.connId === w.activeConn)) w.activeConn = w.connTabs[0] ? w.connTabs[0].connId : SYS_ID
+    if (w.id === 'ws-main' && !w.connTabs.some(c => c.connId !== SYS_ID)) {
+      const c = activeConn()
+      if (c) {
+        const q = freshQuery(c); q.title = '查询 1'
+        w.connTabs.unshift({ connId: c.id, tabs: [q], activeTab: q.id })
+        w.activeConn = c.id
+      }
+    }
+  })
+  if (!saved.list.some(w => w.id === 'ws-main')) {
+    const c = activeConn()
+    const q = freshQuery(c); q.title = '查询 1'
+    saved.list.unshift({ id: 'ws-main', name: '主工作台', group: '默认', pid: 12137, connTabs: [{ connId: c ? c.id : 'c1', tabs: [q], activeTab: q.id }, { connId: SYS_ID, tabs: [], activeTab: null }], activeConn: c ? c.id : 'c1' })
+  }
+  if (!saved.list.some(w => w.id === saved.active)) saved.active = saved.list[0].id
+  S.ws = saved
+  if (S.connBarHidden) buildHidden()
+  wsApply(true)
+}
+
+export function wsSave() {
+  if (!S.ws) return
+  if (S.connBarHidden && S.hidden) syncHidden()
+  try {
+    const out = {
+      active: S.ws.active,
+      list: S.ws.list.map(w => {
+        const cw = {}
+        for (const k of Object.keys(w)) { if (k !== 'connTabs') cw[k] = w[k] }
+        cw.connTabs = (w.connTabs || []).map(ctx => {
+          const cc = {}
+          for (const k of Object.keys(ctx)) { if (k !== 'tabs') cc[k] = ctx[k] }
+          cc.tabs = (ctx.tabs || []).map(sanitizeTab)
+          return cc
+        })
+        return cw
+      })
+    }
+    localStorage.setItem(WS_KEY, JSON.stringify(out))
+  } catch (e) {}
+}
+
+export function wsApply(silent) {
+  const w = curWs(); if (!w) return
+  if (S.connBarHidden) buildHidden()
+  const ctx = ctxOf(w, w.activeConn) || w.connTabs[0]
+  if (ctx && ctx.connId !== SYS_ID) {
+    const c = connById(ctx.connId); if (c) switchConnection(c)
+  }
+  S.tabRev = (S.tabRev || 0) + 1
+  if (!silent) wsSave()
+}
+
+export function wsSwitch(id) {
+  if (!S.ws || id === S.ws.active) return
+  if (S.connBarHidden && S.hidden) syncHidden()
+  const next = S.ws.list.find(w => w.id === id)
+  if (!next) return
+  S.ws.active = id
+  wsApply()
+  toast('已切换到工作台：' + next.name + '（工作进程 PID ' + (next.pid || 12137) + '）')
+}
+
+export function wsNew(name, group, connId) {
+  if (!S.ws) return null
+  if (S.ws.list.length >= WS_MAX) { toast('最多只能添加 ' + WS_MAX + ' 个工作台', 'i-x'); return null }
+  const id = 'ws-' + Date.now().toString(36)
+  const conn = connById(connId) || activeConn()
+  const q = freshQuery(conn); q.title = '查询 1'
+  const pid = 21000 + Math.floor(Math.random() * 7000)
+  const w = {
+    id, name: name || ('工作台 ' + (S.ws.list.length + 1)), group: group || '默认', pid,
+    connTabs: [{ connId: conn ? conn.id : connId, tabs: [q], activeTab: q.id }, { connId: SYS_ID, tabs: [], activeTab: null }],
+    activeConn: conn ? conn.id : connId
+  }
+  S.ws.list.push(w)
+  S.ws.active = id
+  wsApply()
+  toast('已创建并切换到工作台：' + w.name + '（已启动独立工作进程 PID ' + pid + '）')
+  return w
+}
+
+export function wsDelete(id) {
+  if (id === 'ws-main') return
+  S.ws.list = S.ws.list.filter(w => w.id !== id)
+  if (S.ws.active === id) { S.ws.active = 'ws-main'; wsApply() }
+  wsSave()
+  toast('已删除工作台', 'i-x')
+}
+
+export function toggleConnBar() {
+  const wasHidden = S.connBarHidden
+  if (!wasHidden) {
+    buildHidden()
+    S.connBarHidden = true
+    try { localStorage.setItem('uvcat.connbar', '0') } catch (e) {}
+    toast('已隐藏连接标签栏：当前工作台合并显示全部查询标签')
+  } else {
+    syncHidden()
+    S.connBarHidden = false
+    try { localStorage.setItem('uvcat.connbar', '1') } catch (e) {}
+    S.hidden = null
+    const w = curWs()
+    const c = w && w.activeConn ? connById(w.activeConn) : null
+    if (c) switchConnection(c)
+    toast('已显示连接标签栏：标签按数据库连接分组')
+  }
+  wsSave()
+  S.tabRev = (S.tabRev || 0) + 1
+}
+
+/* ======================= history / global search ======================= */
+export async function loadHistory() {
+  try {
+    const j = await api('/api/history?limit=50')
+    if (j && j.ok !== false) {
+      S.history = j.items || []
+      S.historyTotal = j.total || S.history.length
+    }
+  } catch (e) {}
+}
+
+export async function clearHistory() {
+  try {
+    const j = await api('/api/history/clear', { method: 'POST', body: {} })
+    if (j && j.ok) { S.history = []; S.historyTotal = 0; toast('历史已清空') } else toast((j && j.error) || '清空失败', 'i-x')
+  } catch (e) { toast('清空失败：' + e.message, 'i-x') }
+}
+
+export function openConnIds() {
+  const w = curWs(); if (!w) return []
+  return (w.connTabs || []).filter(c => c.connId !== SYS_ID).map(c => c.connId)
+}
+
+export function searchIndex() {
+  const out = []
+  const ids = openConnIds()
+  S.connections.forEach(conn => {
+    if (!ids.includes(conn.id)) return
+    ;(conn.children || []).forEach(dbNode => {
+      if (dbNode.type !== 'db') return
+      ;(dbNode.children || []).forEach(g => {
+        if (g.type === 'group') {
+          ;(g.children || []).forEach(k => {
+            if (k.type === 'table' || k.type === 'view' || k.type === 'fn' || k.type === 'tr' || k.type === 'ev') {
+              out.push({ conn, db: dbNode.name, gtype: g.name, type: k.type, name: k.name })
+            }
+          })
+        }
+      })
+    })
+  })
+  return out
+}
+
+export function locateNode(conn, dbName, gtype, name, type) {
+  openConnTab(conn)
+  if (!conn.open) conn.open = true
+  const dbNode = (conn.children || []).find(x => x.type === 'db' && x.name === dbName)
+  if (dbNode) {
+    dbNode.open = true
+    const g = (dbNode.children || []).find(x => x.type === 'group' && x.name === gtype)
+    if (g) g.open = true
+  }
+  S.treeCurDb = { connId: conn.id, name: dbName }
+  S.treeSel = conn.id + '|' + type + '|' + name
+  S.previewObj = { type, name, connId: conn.id, db: dbName }
+  S.treeFilter = ''
+  S.globalQuery = ''
+  if (type === 'table') openTableTab(conn, dbName, name)
+}
+
+/* ======================= boot ======================= */
+export async function boot() {
+  document.documentElement.dataset.theme = S.theme
+  try {
+    await loadConnections()
+  } catch (e) { toast('读取连接失败：' + (e.message || e), 'i-x') }
+  initWorkspaces()
+  loadHistory()
+  S.ready = true
+}
+
+/* ======================= panel head helpers ======================= */
+export function openDockMenuFor(name, ev) {
+  const btn = ev.currentTarget || ev.target
+  const r = btn.getBoundingClientRect()
+  S.dockMenu = { name, top: r.bottom + 4, left: Math.max(8, Math.min(r.left, window.innerWidth - 190)) }
+}
+export function startDrag(name, e) {
+  S.dragName = name
+  if (e && e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    try { e.dataTransfer.setData('text/plain', name) } catch (_) {}
+  }
+}
+export function endDrag() { S.dragName = null }

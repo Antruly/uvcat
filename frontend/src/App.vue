@@ -1,310 +1,569 @@
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
-import { api, enc } from './api'
+import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick, reactive } from 'vue'
+import {
+  S, boot, activeConn, connById, activeTabs, activeTabId, activeTab, setActiveTab, closeTab, closeOtherTabs,
+  closeTabsSide, closeAllTabs, openQueryTab, openConnTab, runQueryTab, loadTableTab, openTableTab, curWs, ctxOf, SYS_ID,
+  activateCtx, closeConnCtx, openModuleTab, setPanelZone, resetLayout, togglePanel, applyLayout, saveSizes,
+  zoneLabel, panelLabel, openDockMenuFor, wsSwitch, wsSave, loadHistory, loadConnections, toast, closeConnSessions,
+  toggleConnTree, toggleDbNode, MOD_TITLE, DB_TYPES, TYPE_NAME
+} from './store'
+import { api } from './api'
+import TopBar from './components/TopBar.vue'
+import ObjectsPanel from './components/ObjectsPanel.vue'
+import ModulesPanel from './components/ModulesPanel.vue'
+import HistoryPanel from './components/HistoryPanel.vue'
+import DetailsPanel from './components/DetailsPanel.vue'
+import ConnModal from './components/ConnModal.vue'
+import DbIcon from './components/DbIcon.vue'
 
-const connections = ref([])
-const expanded = reactive({})
-const children = reactive({})
-const tabs = ref([])
-const activeTab = ref('')
-const activeModuleKey = ref('')
-const showObjects = ref(true)
-const showModules = ref(true)
-const theme = ref('dark')
-const toasts = ref([])
 const clock = ref('--:--:--')
 let clockTimer = null
 
-const MODULES = [
-  ['backup', '备份与还原', 'i-down', '#ffb86b'],
-  ['sync-struct', '结构对比', 'i-copy', '#8ea2ff'],
-  ['sync-data', '数据同步传输', 'i-refresh', '#4ce3d0'],
-  ['import', '导入向导', 'i-plus-tab', '#6ee7a8'],
-  ['export', '导出', 'i-down', '#c18bff'],
-  ['schedule', '任务调度', 'i-hist', '#ffd166'],
-  ['monitor', '服务器监控', 'i-flask', '#ff7b7b'],
-  ['security', '安全与审计', 'i-key', '#f472b6'],
-  ['bi', 'BI 图表', 'i-tb', '#7dd3fc'],
-  ['dictionary', '数据字典', 'i-tb', '#a3e635'],
-  ['query-builder', '查询构建器', 'i-plan', '#7dd3fc'],
-  ['masking', '数据脱敏', 'i-key', '#f472b6'],
-  ['generate', '数据生成', 'i-plus-tab', '#6ee7a8'],
-  ['profile', '数据剖析', 'i-flask', '#ffd166'],
-  ['snippets', '代码片段', 'i-copy', '#c18bff'],
-  ['models', '数据模型', 'i-db', '#8ea2ff'],
-  ['user-roles', '用户角色', 'i-key', '#a78bfa'],
-  ['db-users', '数据库用户', 'i-key', '#9b8cff'],
-  ['redis', 'Redis 工作台', 'i-db', '#ff7b8a'],
-  ['mongo', 'MongoDB 工作台', 'i-db', '#6ee7a8'],
-  ['sqlcmd', 'SQL 命令窗口', 'i-play', '#34d399'],
-  ['rediscli', 'Redis 命令窗口', 'i-db', '#ff7b8a'],
-  ['mongosh', 'MongoDB 命令窗口', 'i-db', '#6ee7a8'],
-  ['api-keys', 'API Keys', 'i-key', '#f472b6'],
-  ['mcp-skills', 'MCP / Skills', 'i-key', '#a78bfa'],
-  ['tablespace', '表空间', 'i-db', '#7dd3fc'],
-  ['events', '事件', 'i-ev', '#ffd166'],
-  ['triggers', '触发器', 'i-tr', '#ff7b8a'],
-  ['sqldump', '导出 SQL 文件', 'i-down', '#f59e0b'],
-  ['terminal', '终端命令窗口', 'i-proc', '#4ade80'],
-  ['help-about', '帮助与关于', 'i-github', '#8ea2ff']
-]
+const ws = computed(() => curWs())
+const tabs = computed(() => { S.tabRev; return activeTabs() })
+const activeId = computed(() => { S.tabRev; return activeTabId() })
+const active = computed(() => { S.tabRev; return activeTab() })
+const curConn = computed(() => activeConn())
 
-const currentConnId = ref('')
-const activeConn = computed(() => connections.value.find(c => c.id === currentConnId.value) || connections.value[0] || null)
-const activeTabObj = computed(() => tabs.value.find(x => x.id === activeTab.value) || null)
-const activeQuery = computed(() => (activeTabObj.value && activeTabObj.value.type === 'query') ? activeTabObj.value : null)
-const connPillText = computed(() => activeConn.value ? activeConn.value.name : '未连接')
-const connPillSub = computed(() => activeConn.value ? `${activeConn.value.db} · ${activeConn.value.host || '127.0.0.1'}:${activeConn.value.port || ''}` : '点击选择连接')
+const TAB_ICONS = { query: 'i-play', table: 'i-tb', module: 'i-proc', design: 'i-edit', er: 'i-plan' }
+function tabIcon(t) { return TAB_ICONS[t.type] || 'i-proc' }
+function tabClosable(t) { return t.closable !== false }
 
-function toast(msg, icon) {
-  const id = Math.random().toString(36).slice(2)
-  toasts.value.push({ id, msg, icon: icon || 'i-check' })
-  setTimeout(() => { toasts.value = toasts.value.filter(x => x.id !== id) }, 2600)
+/* ---------- connection tabs ---------- */
+const compactConn = ref(false)
+const connTabsRef = ref(null)
+const connTabCount = computed(() => (ws.value ? (ws.value.connTabs || []).length : 0))
+function measureCompact() {
+  const bar = connTabsRef.value
+  if (!bar) return
+  compactConn.value = false
+  nextTick(() => {
+    const b = connTabsRef.value
+    if (!b) return
+    const n = b.querySelectorAll('.ctab').length
+    if (!n) { compactConn.value = false; return }
+    compactConn.value = (b.clientWidth / n) < 92
+  })
+}
+watch(() => [S.ws && S.ws.active, connTabCount.value, S.connBarHidden, S.layout.objects, S.layout.modules, S.layout.history, S.layout.details], measureCompact)
+watch(connTabCount, measureCompact)
+
+function closeConnModal() { S.connModal.open = false; S.connModal.conn = null }
+function onConnTabClick(ctx, ev) {
+  if (ev && ev.target.closest('.ct-x')) return
+  activateCtx(ctx)
+}
+function connOfCtx(ctx) { return connById(ctx.connId) || { name: ctx.connId, db: 'mysql', kind: '' } }
+function tabCountOfCtx(ctx) { return (ctx.tabs || []).length }
+
+const ctMenu = reactive({ open: false, x: 0, y: 0, ctx: null })
+function showConnTabMenu(ev, ctx) {
+  if (ctx.connId === SYS_ID) return
+  ctMenu.open = true; ctMenu.x = Math.min(ev.clientX, window.innerWidth - 200); ctMenu.y = ev.clientY; ctMenu.ctx = ctx
+}
+function ctMenuCloseType(type) {
+  const c = ctMenu.ctx; if (!c) return
+  const w = ws.value; if (!w) return
+  const list = (w.connTabs || []).filter(x => x.connId !== SYS_ID)
+  const idx = list.findIndex(x => x.connId === c.connId)
+  const others = list.filter(x => x.connId !== c.connId)
+  let remove = []
+  if (type === 'close') remove = [c.connId]
+  else if (type === 'others') remove = others.map(x => x.connId)
+  else if (type === 'right') remove = list.slice(idx + 1).map(x => x.connId)
+  else if (type === 'left') remove = list.slice(0, idx).map(x => x.connId)
+  else if (type === 'all') remove = list.map(x => x.connId)
+  remove.forEach(id => closeConnCtx(id))
+  ctMenu.open = false
+}
+const ctMenuCounts = computed(() => {
+  const w = ws.value
+  if (!w || !ctMenu.ctx) return { others: 0, right: 0, left: 0, all: 0 }
+  const list = (w.connTabs || []).filter(x => x.connId !== SYS_ID)
+  const i = list.findIndex(x => x.connId === ctMenu.ctx.connId)
+  return { others: list.length - 1, right: list.length - i - 1, left: i, all: list.length }
+})
+
+/* ---------- document tabs ---------- */
+const tabMenu = reactive({ open: false, x: 0, y: 0, tab: null })
+function showTabMenu(ev, t) {
+  tabMenu.open = true; tabMenu.x = Math.min(ev.clientX, window.innerWidth - 210); tabMenu.y = ev.clientY; tabMenu.tab = t
+}
+const tabMenuCounts = computed(() => {
+  const arr = tabs.value || []
+  const t = tabMenu.tab
+  if (!t) return { others: 0, right: 0, left: 0, all: arr.length }
+  const i = arr.findIndex(x => x.id === t.id)
+  return { others: arr.length - 1, right: arr.length - i - 1, left: i, all: arr.length }
+})
+function tabMenuClose(type) {
+  const t = tabMenu.tab; if (!t) return
+  if (type === 'close') closeTab(t.id)
+  else if (type === 'others') closeOtherTabs(t.id)
+  else if (type === 'right') closeTabsSide(t.id, 'right')
+  else if (type === 'left') closeTabsSide(t.id, 'left')
+  else if (type === 'all') closeAllTabs()
+  tabMenu.open = false
 }
 
-async function loadConnections() {
-  try {
-    const j = await api('/api/connections')
-    connections.value = (j && j.connections) || []
-    if (!currentConnId.value && connections.value.length) currentConnId.value = connections.value[0].id
-  } catch (e) { toast('读取连接失败：' + e.message, 'i-x') }
+/* ---------- dock menu ---------- */
+const ZONES = [['left', '停靠左侧'], ['top', '停靠顶部'], ['bottom', '停靠底部'], ['right', '停靠右侧'], ['hidden', '关闭面板']]
+function menuSetZone(z) {
+  const name = S.dockMenu && S.dockMenu.name
+  if (!name) return
+  if (setPanelZone(name, z)) toast('布局已保存')
+  S.dockMenu = null
+}
+function menuReset() { resetLayout(); S.dockMenu = null; toast('已恢复默认布局') }
+function closeMenusOnDoc(e) {
+  if (S.dockMenu && !e.target.closest('.dock-menu') && !e.target.closest('.dock-menu-btn')) S.dockMenu = null
+  if (tabMenu.open && !e.target.closest('.dock-menu')) tabMenu.open = false
+  if (ctMenu.open && !e.target.closest('.dock-menu')) ctMenu.open = false
+}
+function onKey(e) {
+  if (e.key === 'Escape') { S.dockMenu = null; tabMenu.open = false; ctMenu.open = false; S.mobOpen = null; S.mobSheet = ''; S.globalOpen = false }
 }
 
-async function ensureOpen(conn) {
-  if (!conn || conn._cid) return conn && conn._cid
-  const j = await api('/api/connections/open', { method: 'POST', body: { name: conn.name, password: conn._password || '' } })
-  if (!j || !j.ok) throw new Error((j && j.error) || '打开连接失败')
-  conn._cid = j.connection_id
-  return conn._cid
-}
-
-async function toggleConn(conn) {
-  if (expanded[conn.id]) { expanded[conn.id] = false; return }
-  expanded[conn.id] = true
-  if (children[conn.id]) return
-  children[conn.id] = { loading: true, schemas: [] }
-  try {
-    const cid = await ensureOpen(conn)
-    const j = await api('/api/meta/schemas?' + enc({ connection_id: cid }))
-    children[conn.id] = { loading: false, schemas: ((j && j.schemas) || []).map(x => typeof x === 'string' ? x : x.name) }
-  } catch (e) { children[conn.id] = { loading: false, error: e.message || String(e) } }
-}
-
-async function toggleSchema(conn, schema) {
-  const key = conn.id + ':' + schema
-  if (expanded[key]) { expanded[key] = false; return }
-  expanded[key] = true
-  if (children[key]) return
-  children[key] = { loading: true, tables: [] }
-  try {
-    const cid = await ensureOpen(conn)
-    const j = await api('/api/meta/tables?' + enc({ connection_id: cid, schema }))
-    children[key] = { loading: false, tables: (j.tables || []).map(t => t.name || t) }
-  } catch (e) { children[key] = { loading: false, error: e.message || String(e) } }
-}
-
-function selectConn(conn) {
-  currentConnId.value = conn.id
-}
-
-function openModule(key, title, color) {
-  let t = tabs.value.find(x => x.id === 'mod-' + key)
-  if (!t) {
-    t = { id: 'mod-' + key, type: 'module', title, color: color || '#94a3b8' }
-    tabs.value.push(t)
+/* ---------- resize ---------- */
+function startResize(zone, ev) {
+  ev.preventDefault()
+  const el = ev.currentTarget
+  if (el) el.classList.add('dragging')
+  document.body.style.cursor = (zone === 'left' || zone === 'right') ? 'col-resize' : 'row-resize'
+  document.body.style.userSelect = 'none'
+  const sx = ev.clientX, sy = ev.clientY
+  const dk = el && el.parentElement
+  const r = dk ? dk.getBoundingClientRect() : { width: S.sizes[zone], height: S.sizes[zone] }
+  function onMove(e2) {
+    if (zone === 'left') S.sizes.left = Math.max(170, Math.min(560, Math.round(r.width + (e2.clientX - sx))))
+    else if (zone === 'right') S.sizes.right = Math.max(180, Math.min(560, Math.round(r.width - (e2.clientX - sx))))
+    else if (zone === 'top') S.sizes.top = Math.max(42, Math.min(340, Math.round(r.height + (e2.clientY - sy))))
+    else if (zone === 'bottom') S.sizes.bottom = Math.max(42, Math.min(340, Math.round(r.height - (e2.clientY - sy))))
   }
-  activeTab.value = t.id
-  activeModuleKey.value = key
+  function onUp() {
+    document.removeEventListener('mousemove', onMove)
+    document.removeEventListener('mouseup', onUp)
+    if (el) el.classList.remove('dragging')
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    saveSizes()
+    toast('面板尺寸已保存')
+  }
+  document.addEventListener('mousemove', onMove)
+  document.addEventListener('mouseup', onUp)
 }
 
-function openQuery(conn, sql) {
-  const id = 'query-' + Date.now()
-  const t = reactive({ id, type: 'query', title: '查询 ' + (tabs.value.filter(x => x.type === 'query').length + 1), connId: conn ? conn.id : currentConnId.value, sql: sql || 'SELECT 1', result: null, error: '', running: false, elapsed: 0 })
-  tabs.value.push(t)
-  activeTab.value = id
-  return t
+/* ---------- drag guide ---------- */
+const dragOver = ref('')
+function onZoneOver(z, e) { e.preventDefault(); dragOver.value = z }
+function onZoneLeave(z) { if (dragOver.value === z) dragOver.value = '' }
+function dropZone(z) {
+  const name = S.dragName
+  if (!name) return
+  if (setPanelZone(name, z)) toast(panelLabel(name) + '已停靠到' + zoneLabel(z))
+  S.dragName = null; dragOver.value = ''
+}
+function onDockDragOver(z, e) {
+  if (!S.dragName) return
+  if (z === 'top' && S.dragName === 'history') return
+  e.preventDefault(); dragOver.value = z
+}
+function onDockDrop(z, e) {
+  e.preventDefault()
+  if (!S.dragName) return
+  if (z === 'top' && S.dragName === 'history') { toast('历史面板不能停靠顶部', 'i-x'); return }
+  dropZone(z)
+}
+function onDockDragLeave(e) { if (!e.currentTarget.contains(e.relatedTarget)) dragOver.value = '' }
+
+/* ---------- dock zone helpers ---------- */
+function panelsInZone(z) {
+  return ['objects', 'modules', 'history', 'details'].filter(n => S.layout[n] === z)
+}
+function dockHas(z) { return panelsInZone(z).length > 0 }
+function dockMobOpen(z) { return !!S.mobOpen && panelsInZone(z).includes(S.mobOpen) }
+function dockStyle(z) {
+  if (z === 'left') return { width: S.sizes.left + 'px' }
+  if (z === 'right') return { width: S.sizes.right + 'px' }
+  if (z === 'top') return { height: S.sizes.top ? S.sizes.top + 'px' : '' }
+  if (z === 'bottom') return { height: S.sizes.bottom ? S.sizes.bottom + 'px' : '' }
+  return {}
 }
 
-async function runQuery(t) {
-  if (!t || t.running) return
-  t.running = true; t.error = ''
-  try {
-    const conn = connections.value.find(c => c.id === t.connId) || activeConn.value
-    if (!conn) throw new Error('请选择连接')
-    const cid = await ensureOpen(conn)
-    const started = performance.now()
-    const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: t.sql } })
-    t.elapsed = Math.round(performance.now() - started)
-    if (!j || !j.ok) { t.result = null; t.error = (j && j.error) || '查询失败'; return }
-    t.result = j
-  } catch (e) { t.error = e.message || String(e) } finally { t.running = false }
+/* ---------- status bar ---------- */
+const txOn = computed(() => {
+  const c = curConn.value
+  if (!c) return true
+  if (c.autocommit === undefined) c.autocommit = (c.db !== 'oracle')
+  return c.autocommit
+})
+function toggleTx() {
+  const c = curConn.value; if (!c) return
+  c.autocommit = !txOn.value
+  toast('已切换为 ' + (c.autocommit ? '自动提交' : '手动提交（需提交/回滚）'))
+}
+function stamp() {
+  const d = new Date()
+  clock.value = [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
 }
 
-function closeTab(id) {
-  tabs.value = tabs.value.filter(x => x.id !== id)
-  if (activeTab.value === id) activeTab.value = tabs.value.length ? tabs.value[tabs.value.length - 1].id : ''
+/* ---------- query / table helpers ---------- */
+function runActiveTab() {
+  const t = active.value
+  if (t && t.type === 'query') runQueryTab(t)
+  else if (t && t.type === 'table') loadTableTab(t)
 }
-function switchTab(t) { activeTab.value = t.id; activeModuleKey.value = t.type === 'module' ? t.id.replace('mod-', '') : '' }
-function toggleTheme() {
-  theme.value = theme.value === 'dark' ? 'light' : 'dark'
-  document.documentElement.setAttribute('data-theme', theme.value)
+function fmtCell(v) { return v === '\\N' || v === null || v === undefined ? 'NULL' : String(v) }
+function isNull(v) { return v === '\\N' || v === null || v === undefined }
+function switchConnOfTab(t) {
+  // changing the connection on a query tab only updates the tab's connId
 }
-function fmtVal(v) { return v === '\\N' || v === null || v === undefined ? 'NULL' : String(v) }
-function openRef() { window.open('/static/reference.html', '_blank') }
+function moduleTitle(t) { return MOD_TITLE[t.mod] || t.title || t.mod }
+function moduleDesc(t) { return '该功能模块将在后续计划项中按参考前端 100% 迁移；当前已完成真实前端壳层、连接管理与对象树。' }
+
+/* ---------- mobile ---------- */
+function mobNavClick(m) {
+  if (m === 'objects' || m === 'modules') {
+    S.mobSheet = ''
+    S.mobOpen = (S.mobOpen === m) ? null : m
+    return
+  }
+  S.mobOpen = null
+  S.mobSheet = (S.mobSheet === m) ? '' : m
+}
+function closeMobile() { S.mobOpen = null; S.mobSheet = '' }
+function mobTabPick(id) { setActiveTab(id); closeMobile() }
+function mobTabClose(id) { closeTab(id) }
+function mobNewQuery() { closeMobile(); openQueryTab(curConn.value) }
+function mobCloseOthers() {
+  const cur = activeId.value
+  const arr = tabs.value.slice()
+  arr.forEach(t => { if (t.id !== cur) closeTab(t.id) })
+  closeMobile()
+}
+function mobTheme(t) {
+  S.theme = t === 'light' ? 'light' : 'dark'
+  localStorage.setItem('uvcat.theme', S.theme)
+  document.documentElement.dataset.theme = S.theme
+}
+function mobWsSwitch(id) { closeMobile(); wsSwitch(id) }
+function mobOpenHelp() { closeMobile(); openModuleTab('help-about') }
 
 onMounted(async () => {
-  document.documentElement.setAttribute('data-theme', theme.value)
-  await loadConnections()
-  if (connections.value.length) currentConnId.value = connections.value[0].id
-  openQuery(activeConn.value, 'SELECT 1 AS ready;')
-  const upd = () => { const d = new Date(); clock.value = d.toTimeString().slice(0, 8) }
-  upd(); clockTimer = setInterval(upd, 1000)
+  document.addEventListener('click', closeMenusOnDoc)
+  document.addEventListener('keydown', onKey)
+  window.addEventListener('resize', measureCompact)
+  window.addEventListener('beforeunload', wsSave)
+  await boot()
+  stamp()
+  clockTimer = setInterval(stamp, 1000)
+  // periodic snapshot of workspace state
+  window.__uvSaveTimer = setInterval(() => { if (S.ws) wsSave() }, 2000)
+  nextTick(measureCompact)
+  // open the first connection in the object tree with real metadata (lazy load)
+  const c0 = activeConn()
+  if (c0) {
+    toggleConnTree(c0).then(() => {
+      const d0 = (c0.children || []).find(x => x.name === c0.dbname) || (c0.children || [])[0]
+      if (d0 && c0.open) return toggleDbNode(c0, d0).then(() => {
+        const g0 = (d0.children || []).find(x => x.type === 'group' && /^表/.test(x.name))
+        if (g0) g0.open = true
+      })
+    })
+  }
 })
-onBeforeUnmount(() => { if (clockTimer) clearInterval(clockTimer) })
+onBeforeUnmount(() => {
+  document.removeEventListener('click', closeMenusOnDoc)
+  document.removeEventListener('keydown', onKey)
+  window.removeEventListener('resize', measureCompact)
+  window.removeEventListener('beforeunload', wsSave)
+  if (clockTimer) clearInterval(clockTimer)
+  if (window.__uvSaveTimer) clearInterval(window.__uvSaveTimer)
+})
 </script>
 
 <template>
-  <div id="uvcatVueApp">
-    <header class="topbar">
-      <div class="brand">
-        <svg class="brand-svg" role="img" aria-label="uvcat" viewBox="-50 -40 740 620"><use href="#brand-logo"/></svg>
-        <span class="brand-name">uvcat</span>
-        <span class="brand-ver">Vue3</span>
-      </div>
-      <div class="conn-pill" id="connPill" role="button" tabindex="0" @click="selectConn(activeConn)">
-        <span class="db-ico k-mysql"></span>
-        <span class="conn-name">{{ connPillText }}</span>
-        <span class="conn-sub">{{ connPillSub }}</span>
-        <svg class="ic" style="width:12px;height:12px"><use href="#i-chev"/></svg>
-      </div>
-      <div class="search">
-        <svg class="ic" style="width:14px;height:14px"><use href="#i-search"/></svg>
-        <input id="globalSearch" placeholder="搜索表、列、SQL…" aria-label="搜索">
-        <kbd>⌘K</kbd>
-      </div>
-      <button class="tb-btn ws-btn" title="工作台"><svg class="ic"><use href="#i-cat"/></svg><span>主工作台</span><span class="ws-cnt">1/5</span></button>
-      <span class="tb-btn srv-host-pill">服务端托管</span>
-      <button class="tb-btn primary" @click="openQuery(activeConn)"><svg class="ic" style="width:14px;height:14px"><use href="#i-plus"/></svg>新建查询</button>
-      <button class="tb-btn" :class="{ on: showObjects }" @click="showObjects = !showObjects">对象</button>
-      <button class="tb-btn" :class="{ on: showModules }" @click="showModules = !showModules">功能</button>
-      <button class="tb-btn" title="参考效果页" @click="openRef">参考页</button>
-      <button class="tb-btn" aria-label="切换深浅色" @click="toggleTheme"><svg class="ic"><use href="#i-sun"/></svg></button>
-      <span class="avatar" title="zhuweiye">ZW</span>
-    </header>
+  <TopBar />
 
-    <div class="shell">
-      <div class="center">
-        <main class="main">
-          <div class="conn-tabs" id="connTabs" role="tablist">
-            <span class="ctab ctab-sys active">系统</span>
-            <span v-for="c in connections" :key="c.id" class="ctab" :class="{ active: currentConnId === c.id }" @click="selectConn(c)">{{ c.name }}</span>
-          </div>
-          <div class="tabs" id="tabs" role="tablist">
-            <div v-for="t in tabs" :key="t.id" class="tab" :class="{ active: activeTab === t.id }" @click="switchTab(t)">
-              <span>{{ t.title }}</span>
-              <button class="icon-btn" title="关闭" @click.stop="closeTab(t.id)">
-                <svg class="ic" style="width:12px;height:12px"><use href="#i-x"/></svg>
+  <div class="shell">
+    <aside class="dock dock-left" id="dockLeft" data-zone="left" aria-label="左侧停靠区"
+           :class="{ 'no-panel': !dockHas('left'), 'mob-open': dockMobOpen('left') }"
+           :style="dockStyle('left')" @dragover="onDockDragOver('left', $event)" @dragleave="onDockDragLeave" @drop="onDockDrop('left', $event)">
+      <ObjectsPanel v-if="S.layout.objects === 'left'" />
+      <ModulesPanel v-if="S.layout.modules === 'left'" />
+      <HistoryPanel v-if="S.layout.history === 'left'" />
+      <DetailsPanel v-if="S.layout.details === 'left'" />
+      <div class="dock-rz rz-left" title="拖动调整大小（自动保存）" @mousedown="startResize('left', $event)"></div>
+    </aside>
+
+    <div class="center">
+      <div class="dock dock-top" id="dockTop" data-zone="top" aria-label="顶部停靠区"
+           :class="{ 'no-panel': !dockHas('top'), 'mob-open': dockMobOpen('top') }"
+           :style="dockStyle('top')" @dragover="onDockDragOver('top', $event)" @dragleave="onDockDragLeave" @drop="onDockDrop('top', $event)">
+        <ObjectsPanel v-if="S.layout.objects === 'top'" />
+        <ModulesPanel v-if="S.layout.modules === 'top'" />
+        <HistoryPanel v-if="S.layout.history === 'top'" />
+        <DetailsPanel v-if="S.layout.details === 'top'" />
+        <div class="dock-rz rz-top" title="拖动调整大小（自动保存）" @mousedown="startResize('top', $event)"></div>
+      </div>
+
+      <main class="main">
+        <div class="conn-tabs" id="connTabs" ref="connTabsRef" role="tablist" aria-label="数据库连接实例"
+             :class="{ hidden: S.connBarHidden, compact: compactConn }">
+          <template v-if="ws">
+            <template v-for="ctx in ws.connTabs" :key="ctx.connId">
+              <button v-if="ctx.connId === SYS_ID" class="ctab ctab-sys" :class="{ active: ws.activeConn === SYS_ID }" role="tab" :data-ct="SYS_ID" title="系统 · 全局功能"
+                      @click="onConnTabClick(ctx, $event)">
+                <svg class="ic ct-ic"><use href="#i-key"/></svg><span class="ct-name">系统</span>
+                <span class="ct-x" title="关闭系统标签内的全部页面" @click.stop="closeConnCtx(SYS_ID); toast('已关闭全部系统标签')"><svg class="ic"><use href="#i-x"/></svg></span>
               </button>
-            </div>
-          </div>
-          <div class="panes" id="panes">
-            <template v-if="activeQuery">
-              <div class="pane active">
-                <div class="toolbar">
-                  <select class="inp" v-model="activeQuery.connId" style="width:180px">
-                    <option v-for="c in connections" :key="c.id" :value="c.id">{{ c.name }} · {{ c.db }}</option>
-                  </select>
-                  <button class="btn run" :disabled="activeQuery.running" @click="runQuery(activeQuery)">
-                    <svg class="ic"><use href="#i-play"/></svg>{{ activeQuery.running ? '执行中…' : '运行' }}
-                  </button>
-                  <span class="muted" v-if="activeQuery.elapsed">{{ activeQuery.elapsed }} ms</span>
-                </div>
-                <textarea class="sql-editor" v-model="activeQuery.sql" spellcheck="false" style="height:120px;width:100%;font-family:var(--font-mono);background:var(--bg-soft);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:10px"></textarea>
-                <div v-if="activeQuery.error" class="err-box" style="padding:10px;color:var(--bad)">{{ activeQuery.error }}</div>
-                <div v-if="activeQuery.result" style="overflow:auto;margin-top:10px">
-                  <div class="muted" style="margin-bottom:4px">{{ (activeQuery.result.rows || []).length }} 行 · {{ activeQuery.result.elapsed_ms }} ms</div>
-                  <table class="mini">
-                    <thead><tr><th v-for="col in activeQuery.result.columns" :key="col.name">{{ col.name }}</th></tr></thead>
-                    <tbody>
-                      <tr v-for="(row, ri) in (activeQuery.result.rows || []).slice(0, 500)" :key="ri">
-                        <td v-for="(v, ci) in row" :key="ci" :class="{ dim: fmtVal(v) === 'NULL' }">{{ fmtVal(v) }}</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+              <button v-else class="ctab" :class="{ active: ws.activeConn === ctx.connId }" role="tab" :data-ct="ctx.connId"
+                      :title="(connOfCtx(ctx).name || ctx.connId) + ' · 点击切换连接（下方标签随之切换）'"
+                      @click="onConnTabClick(ctx, $event)" @contextmenu.prevent="showConnTabMenu($event, ctx)">
+                <DbIcon :kind="connOfCtx(ctx).db || 'mysql'" cls="ct-ic" />
+                <span class="ct-name">{{ connOfCtx(ctx).name || ctx.connId }}</span>
+                <span class="ct-x" title="关闭连接标签" @click.stop="closeConnCtx(ctx.connId)"><svg class="ic"><use href="#i-x"/></svg></span>
+              </button>
             </template>
-            <template v-else-if="activeModuleKey">
-              <div class="pane active">
-                <div class="card" style="margin:16px">
+          </template>
+        </div>
+
+        <div class="tabs" id="tabs" role="tablist">
+          <button v-for="t in tabs" :key="t.id" class="tab" :class="{ active: activeId === t.id }" role="tab" :data-id="t.id"
+                  @click="setActiveTab(t.id)" @contextmenu.prevent="showTabMenu($event, t)">
+            <svg class="ic"><use :href="'#' + tabIcon(t)"/></svg>
+            <span>{{ t.title || t.name }}</span>
+            <span v-if="tabClosable(t)" class="x" title="关闭" @click.stop="closeTab(t.id)"><svg class="ic"><use href="#i-x"/></svg></span>
+          </button>
+          <button class="tab-new" title="新建查询" id="tabAdd" @click="openQueryTab(curConn)"><svg class="ic"><use href="#i-plus"/></svg></button>
+        </div>
+
+        <div class="panes" id="panes" style="flex:1;min-height:0;display:flex;flex-direction:column">
+          <template v-if="active">
+            <!-- query tab -->
+            <div v-if="active.type === 'query'" class="pane active" :data-tab="active.id">
+              <div class="toolbar">
+                <select class="inp" v-model="active.connId" style="width:200px" title="查询使用的连接">
+                  <option v-for="c in S.connections" :key="c.id" :value="c.id">{{ c.name }}</option>
+                </select>
+                <button class="btn run" :class="{ 'is-running': active.running }" :disabled="active.running" @click="runQueryTab(active)">
+                  <svg class="ic"><use href="#i-play"/></svg>{{ active.running ? '执行中…' : '运行' }}
+                </button>
+                <span class="muted" v-if="active.elapsed">{{ active.elapsed }} ms</span>
+                <span class="spacer"></span>
+                <span class="muted" style="font:11px var(--font-mono)">Ctrl+Enter 运行</span>
+              </div>
+              <textarea id="sqlInput" class="sql-editor" v-model="active.sql" spellcheck="false"
+                        @keydown.ctrl.enter.prevent="runQueryTab(active)" @keydown.meta.enter.prevent="runQueryTab(active)"></textarea>
+              <div v-if="active.error" class="err-box" style="padding:10px;color:var(--bad)">{{ active.error }}</div>
+              <div v-if="active.result" class="q-result" style="overflow:auto;flex:1;min-height:0;margin-top:8px">
+                <div class="muted" style="margin-bottom:4px">{{ (active.result.rows || []).length }} 行 · {{ active.result.elapsed_ms }} ms <span v-if="active.result.truncated">· 已截断</span></div>
+                <table class="grid">
+                  <thead><tr><th v-for="col in active.result.columns" :key="col.name || col">{{ col.name || col }}</th></tr></thead>
+                  <tbody>
+                    <tr v-for="(row, ri) in (active.result.rows || []).slice(0, 500)" :key="ri">
+                      <td v-for="(v, ci) in row" :key="ci" :class="{ dim: isNull(v) }">{{ fmtCell(v) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- table data tab -->
+            <div v-else-if="active.type === 'table'" class="pane active" :data-tab="active.id">
+              <div class="toolbar">
+                <button class="btn ghost" @click="loadTableTab(active)"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+                <span class="muted" style="font-family:var(--font-mono)">{{ active.db ? active.db + '.' : '' }}{{ active.name }}</span>
+                <span class="muted" v-if="active.loading">加载中…</span>
+                <span class="muted" v-else-if="active.rows">共 {{ active.rows.length }} 行 · {{ active.elapsed }} ms</span>
+                <span class="spacer"></span>
+                <button class="btn ghost" @click="openQueryTab(connById(active.connId), 'SELECT * FROM ' + active.name + ' LIMIT 100;')"><svg class="ic"><use href="#i-play"/></svg>在查询页打开</button>
+              </div>
+              <div v-if="active.error" class="err-box" style="padding:10px;color:var(--bad)">{{ active.error }}</div>
+              <div v-if="active.rows" class="tb-grid-wrap" style="overflow:auto;flex:1;min-height:0">
+                <table class="grid editable-grid">
+                  <thead>
+                    <tr>
+                      <th class="rowno">#</th>
+                      <th v-for="col in active.columns" :key="col.name">{{ col.name }}<span class="tname" v-if="col.type">{{ col.type }}</span></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(row, ri) in active.rows.slice(0, 500)" :key="ri">
+                      <td class="rowno">{{ ri + 1 }}</td>
+                      <td v-for="(v, ci) in row" :key="ci" :class="{ dim: isNull(v) }">{{ fmtCell(v) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- module tab placeholder (modules are migrated one by one in later plan items) -->
+            <div v-else class="pane active" :data-tab="active.id">
+              <div style="padding:16px">
+                <div class="card">
                   <div class="card-h">
                     <svg class="ic"><use href="#i-proc"/></svg>
-                    <span class="bk-ttl">{{ (MODULES.find(m => m[0] === activeModuleKey) || [])[1] || activeModuleKey }}</span>
-                    <span class="muted">Vue3 模块迁移中 · 功能以参考页为准</span>
+                    <span class="bk-ttl">{{ moduleTitle(active) }}</span>
+                    <span class="muted">{{ moduleDesc(active) }}</span>
                     <span class="spacer"></span>
-                    <button class="btn ghost" @click="openRef">打开参考页对照</button>
-                  </div>
-                  <div class="card-b">
-                    <p class="muted">当前为 Vue3 真实前端骨架，模块将按 <code>docs/WEB-VUE3-PLAN.md</code> 逐个迁移；参考效果页保留在 <code>design-system/uvcat/preview.html</code>（运行时路径 <code>/reference.html</code>）。</p>
+                    <a class="btn ghost" href="/static/reference.html" target="_blank" rel="noopener">参考页对照</a>
                   </div>
                 </div>
               </div>
-            </template>
+            </div>
+          </template>
+          <div v-else class="pane-empty" style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--fg-muted)">
+            <svg class="ic" style="width:26px;height:26px;color:var(--fg-dim)"><use href="#i-plan"/></svg>
+            <div style="font-size:13px">还没有打开的标签页</div>
+            <div style="font-size:11.5px;color:var(--fg-dim)">点击「新建查询」或从左侧对象树打开表 / 视图</div>
           </div>
-        </main>
+        </div>
+      </main>
+
+      <div class="dock dock-bottom" id="dockBottom" data-zone="bottom" aria-label="底部停靠区"
+           :class="{ 'no-panel': !dockHas('bottom'), 'mob-open': dockMobOpen('bottom') }"
+           :style="dockStyle('bottom')" @dragover="onDockDragOver('bottom', $event)" @dragleave="onDockDragLeave" @drop="onDockDrop('bottom', $event)">
+        <ObjectsPanel v-if="S.layout.objects === 'bottom'" />
+        <ModulesPanel v-if="S.layout.modules === 'bottom'" />
+        <HistoryPanel v-if="S.layout.history === 'bottom'" />
+        <DetailsPanel v-if="S.layout.details === 'bottom'" />
+        <div class="dock-rz rz-bottom" title="拖动调整大小（自动保存）" @mousedown="startResize('bottom', $event)"></div>
       </div>
-      <aside class="dock dock-right" id="dockRight">
-        <section class="panel" v-show="showObjects">
-          <div class="panel-head"><span class="side-title">对象</span><span class="spacer"></span><button class="icon-btn" title="刷新" @click="loadConnections"><svg class="ic" style="width:14px;height:14px"><use href="#i-refresh"/></svg></button></div>
-          <div class="panel-body">
-            <div class="filter"><svg class="ic" style="width:13px;height:13px"><use href="#i-search"/></svg><input placeholder="过滤表 / 视图 / 例程"></div>
-            <div class="tree" id="tree" role="tree">
-              <div v-for="c in connections" :key="c.id">
-                <div class="tree-row" :data-type="'connection'" @click="toggleConn(c)">
-                  <span class="tw">{{ expanded[c.id] ? '▾' : '▸' }}</span>
-                  <span class="db-ico k-mysql"></span>
-                  <span>{{ c.name }}</span>
-                  <span class="muted" style="margin-left:auto;font-size:11px">{{ c.db }}</span>
-                </div>
-                <template v-if="expanded[c.id] && children[c.id]">
-                  <div v-if="children[c.id].loading" class="tree-row muted">加载中…</div>
-                  <div v-else-if="children[c.id].error" class="tree-row" style="color:var(--bad)">{{ children[c.id].error }}</div>
-                  <div v-for="s in children[c.id].schemas" :key="s" class="tree-row" :style="{ paddingLeft: '22px' }" @click="toggleSchema(c, s)">
-                    <span class="tw">{{ expanded[c.id + ':' + s] ? '▾' : '▸' }}</span>
-                    <svg class="ic" style="width:13px;height:13px"><use href="#i-db"/></svg>
-                    <span>{{ s }}</span>
-                  </div>
-                  <template v-if="expanded[c.id + ':' + children[c.id].schemas?.[0]]"></template>
-                  <template v-for="s in children[c.id].schemas" :key="'t-' + s">
-                    <template v-if="expanded[c.id + ':' + s] && children[c.id + ':' + s]">
-                      <div v-for="t in (children[c.id + ':' + s].tables || [])" :key="t" class="tree-row" :style="{ paddingLeft: '42px' }" @click="openQuery(c, 'SELECT * FROM ' + s + '.' + t)">{{ t }}</div>
-                    </template>
-                  </template>
-                </template>
-              </div>
-            </div>
-          </div>
-        </section>
-        <section class="panel" v-show="showModules">
-          <div class="panel-head"><span class="side-title">功能</span></div>
-          <div class="panel-body">
-            <div class="side-mods" id="modList">
-              <button v-for="m in MODULES" :key="m[0]" class="mod-btn" :style="{ '--mc': m[3] }" @click="openModule(m[0], m[1], m[3])">
-                <svg class="ic"><use :href="'#' + m[2]"/></svg><span>{{ m[1] }}</span>
-              </button>
-            </div>
-          </div>
-        </section>
-      </aside>
     </div>
 
-    <footer class="statusbar">
-      <span class="ok">● 已连接</span>
-      <span>{{ activeConn ? activeConn.name + ' / ' + (activeConn.dbname || '') : '未连接' }}</span>
-      <span class="right"><span>UTF-8</span><span id="stClock">{{ clock }}</span></span>
-    </footer>
-    <div class="toasts" id="toasts" aria-live="polite">
-      <div v-for="t in toasts" :key="t.id" class="toast"><svg class="ic"><use :href="'#' + t.icon"/></svg><span>{{ t.msg }}</span></div>
+    <aside class="dock dock-right" id="dockRight" data-zone="right" aria-label="右侧停靠区"
+           :class="{ 'no-panel': !dockHas('right'), 'mob-open': dockMobOpen('right') }"
+           :style="dockStyle('right')" @dragover="onDockDragOver('right', $event)" @dragleave="onDockDragLeave" @drop="onDockDrop('right', $event)">
+      <ObjectsPanel v-if="S.layout.objects === 'right'" />
+      <ModulesPanel v-if="S.layout.modules === 'right'" />
+      <HistoryPanel v-if="S.layout.history === 'right'" />
+      <DetailsPanel v-if="S.layout.details === 'right'" />
+      <div class="dock-rz rz-right" title="拖动调整大小（自动保存）" @mousedown="startResize('right', $event)"></div>
+    </aside>
+  </div>
+
+  <footer class="statusbar">
+    <span class="ok">● 已连接</span>
+    <span id="stConn">{{ curConn ? curConn.name + ' / ' + (curConn.dbname || '') : '未连接' }}</span>
+    <span id="stTx" role="button" tabindex="0" title="点击切换 自动提交 / 手动提交" @click="toggleTx">事务：{{ txOn ? '自动提交' : '手动提交' }}</span>
+    <span id="stTxAct" style="display:none;align-items:center;gap:6px">
+      <button id="stCommit" class="st-btn ok" title="提交暂存的变更">提交</button>
+      <button id="stRollback" class="st-btn no" title="回滚暂存的变更">回滚</button>
+      <span id="stPending" class="dim"></span>
+    </span>
+    <span class="right">
+      <span id="stCursor">Ln 1, Col 1</span>
+      <span>UTF-8</span>
+      <span id="stClock">{{ clock }}</span>
+    </span>
+  </footer>
+
+  <div class="toasts" id="toasts" aria-live="polite">
+    <div v-for="t in S.toasts" :key="t.id" class="toast">
+      <svg class="ic"><use :href="'#' + t.icon"/></svg><span>{{ t.msg }}</span>
     </div>
   </div>
+
+  <!-- drag guide -->
+  <div v-if="S.dragName" id="dragGuide">
+    <div v-if="S.dragName !== 'history'" class="dg-zone dg-top" :class="{ over: dragOver === 'top' }" @dragover="onZoneOver('top', $event)" @dragleave="onZoneLeave('top')" @drop.prevent.stop="dropZone('top')"><span class="dg-lb">停靠到顶部</span></div>
+    <div class="dg-zone dg-bottom" :class="{ over: dragOver === 'bottom' }" @dragover="onZoneOver('bottom', $event)" @dragleave="onZoneLeave('bottom')" @drop.prevent.stop="dropZone('bottom')"><span class="dg-lb">停靠到底部</span></div>
+    <div class="dg-zone dg-left" :class="{ over: dragOver === 'left' }" @dragover="onZoneOver('left', $event)" @dragleave="onZoneLeave('left')" @drop.prevent.stop="dropZone('left')"><span class="dg-lb">停靠到左侧</span></div>
+    <div class="dg-zone dg-right" :class="{ over: dragOver === 'right' }" @dragover="onZoneOver('right', $event)" @dragleave="onZoneLeave('right')" @drop.prevent.stop="dropZone('right')"><span class="dg-lb">停靠到右侧</span></div>
+  </div>
+
+  <!-- dock menu -->
+  <div v-if="S.dockMenu" class="dock-menu" role="menu" :style="{ left: S.dockMenu.left + 'px', top: S.dockMenu.top + 'px' }" @click.stop>
+    <button v-for="z in ZONES" :key="z[0]" role="menuitem" :data-z="z[0]" :class="{ on: S.layout[S.dockMenu.name] === z[0] }" @click="menuSetZone(z[0])">
+      {{ z[1] }}<span class="k">{{ S.layout[S.dockMenu.name] === z[0] ? '✓' : '' }}</span>
+    </button>
+    <hr><button role="menuitem" @click="menuReset">恢复默认布局</button>
+  </div>
+
+  <!-- tab context menu -->
+  <div v-if="tabMenu.open" class="dock-menu" role="menu" :style="{ left: tabMenu.x + 'px', top: tabMenu.y + 'px' }" @click.stop>
+    <div class="menu-title">{{ tabMenu.tab ? (tabMenu.tab.title || tabMenu.tab.name) : '' }}</div>
+    <button @click="tabMenuClose('close')">关闭</button>
+    <button :disabled="!tabMenuCounts.others" @click="tabMenuClose('others')">关闭其他 {{ tabMenuCounts.others }}</button>
+    <button :disabled="!tabMenuCounts.right" @click="tabMenuClose('right')">关闭右侧 {{ tabMenuCounts.right }}</button>
+    <button :disabled="!tabMenuCounts.left" @click="tabMenuClose('left')">关闭左侧 {{ tabMenuCounts.left }}</button>
+    <button @click="tabMenuClose('all')">全部关闭 {{ tabMenuCounts.all }}</button>
+  </div>
+
+  <!-- conn tab context menu -->
+  <div v-if="ctMenu.open" class="dock-menu" role="menu" :style="{ left: ctMenu.x + 'px', top: ctMenu.y + 'px' }" @click.stop>
+    <div class="menu-title">{{ ctMenu.ctx ? (connOfCtx(ctMenu.ctx).name || ctMenu.ctx.connId) : '' }}</div>
+    <button @click="ctMenuCloseType('close')">关闭</button>
+    <button :disabled="!ctMenuCounts.others" @click="ctMenuCloseType('others')">关闭其他 {{ ctMenuCounts.others }}</button>
+    <button :disabled="!ctMenuCounts.right" @click="ctMenuCloseType('right')">关闭右侧 {{ ctMenuCounts.right }}</button>
+    <button :disabled="!ctMenuCounts.left" @click="ctMenuCloseType('left')">关闭左侧 {{ ctMenuCounts.left }}</button>
+    <button @click="ctMenuCloseType('all')">全部关闭 {{ ctMenuCounts.all }}</button>
+  </div>
+
+  <!-- mobile backdrop / sheets -->
+  <div class="mob-backdrop" :class="{ on: !!(S.mobOpen || S.mobSheet) }" @click="closeMobile"></div>
+  <div class="mob-sheet" :class="{ on: !!S.mobSheet }">
+    <div class="mob-sheet-h">
+      <span id="mobSheetTitle">{{ S.mobSheet === 'tabs' ? ('标签页（' + tabs.length + '）') : S.mobSheet === 'snippets' ? '代码片段' : '菜单' }}</span>
+      <button class="mob-close" id="mobSheetClose" @click="closeMobile">×</button>
+    </div>
+    <div class="mob-sheet-b" id="mobSheetBody">
+      <template v-if="S.mobSheet === 'tabs'">
+        <div class="mob-tabs-list">
+          <div v-if="!tabs.length" class="empty">没有打开的标签</div>
+          <div v-for="t in tabs" :key="t.id" class="mob-tab-item" :class="{ on: activeId === t.id }" @click="mobTabPick(t.id)">
+            <svg class="ic"><use :href="'#' + tabIcon(t)"/></svg>
+            <button class="tt" @click.stop="mobTabPick(t.id)">{{ t.title || t.name || t.type }}</button>
+            <span class="ttype">{{ t.type === 'query' ? '查询' : t.type === 'table' ? '表/集合' : '功能' }}</span>
+            <button class="tclose" aria-label="关闭标签" @click.stop="mobTabClose(t.id)"><svg class="ic"><use href="#i-x"/></svg></button>
+          </div>
+        </div>
+        <button class="mob-primary-btn" id="mobNewQ" @click="mobNewQuery"><svg class="ic"><use href="#i-plus"/></svg>新建查询</button>
+        <button v-if="tabs.length > 1" class="mob-ghost-btn" id="mobCloseOthers" @click="mobCloseOthers">关闭其他标签</button>
+      </template>
+      <template v-else-if="S.mobSheet === 'snippets'">
+        <div class="empty" style="padding:18px;text-align:center;color:var(--fg-dim)">还没有保存的片段（代码片段模块将在后续计划项中迁移）</div>
+        <button class="mob-primary-btn" @click="closeMobile(); openModuleTab('snippets')"><svg class="ic"><use href="#i-copy"/></svg>打开代码片段功能</button>
+      </template>
+      <template v-else-if="S.mobSheet === 'menu'">
+        <div class="mob-sec-title">面板与快捷操作</div>
+        <div class="mob-menu-grid">
+          <button @click="closeMobile(); openQueryTab(curConn)"><svg class="ic"><use href="#i-plus"/></svg>新建查询</button>
+          <button @click="mobNavClick('objects')"><svg class="ic"><use href="#i-db"/></svg>数据库对象</button>
+          <button @click="mobNavClick('modules')"><svg class="ic"><use href="#i-proc"/></svg>功能菜单</button>
+          <button @click="closeMobile(); S.mobOpen='history'"><svg class="ic"><use href="#i-hist"/></svg>查询历史</button>
+          <button @click="closeMobile(); S.mobOpen='details'"><svg class="ic"><use href="#i-plan"/></svg>对象预览</button>
+          <button @click="closeMobile(); openConnTab(curConn)"><svg class="ic"><use href="#i-key"/></svg>切换连接</button>
+          <button @click="S.mobSheet='snippets'"><svg class="ic"><use href="#i-copy"/></svg>代码片段</button>
+          <button @click="mobOpenHelp"><svg class="ic"><use href="#i-plan"/></svg>帮助与关于</button>
+        </div>
+        <div class="mob-sec-title">界面主题</div>
+        <div class="mob-theme-chips">
+          <button :class="{ on: S.theme === 'light' }" @click="mobTheme('light')">亮色</button>
+          <button :class="{ on: S.theme === 'dark' }" @click="mobTheme('dark')">暗色</button>
+        </div>
+        <template v-if="S.ws && S.ws.list.length">
+          <div class="mob-sec-title">工作台（{{ S.ws.list.length }}/5）</div>
+          <div class="mob-ws-list">
+            <button v-for="w in S.ws.list" :key="w.id" class="mob-ws-item" :class="{ on: w.id === S.ws.active }" @click="mobWsSwitch(w.id)">
+              <svg class="ic"><use href="#i-cat"/></svg><span>{{ w.name }}</span><span class="ws-pid">PID {{ w.pid || '—' }}</span>
+            </button>
+          </div>
+        </template>
+        <div class="mob-sec-title">说明</div>
+        <div class="muted" style="font-size:12px;line-height:1.7">移动端：底部导航切换「对象 / 功能 / 片段 / 标签 / 菜单」；顶部标签栏可横向滑动，标签页列表也可在「标签」中切换。</div>
+      </template>
+    </div>
+  </div>
+
+  <nav class="mob-nav" id="mobNav" aria-label="移动端快捷导航">
+    <button data-mob="objects" aria-label="对象" :class="{ on: S.mobOpen === 'objects' }" @click="mobNavClick('objects')"><svg class="ic"><use href="#i-db"/></svg><span>对象</span></button>
+    <button data-mob="modules" aria-label="功能" :class="{ on: S.mobOpen === 'modules' }" @click="mobNavClick('modules')"><svg class="ic"><use href="#i-proc"/></svg><span>功能</span></button>
+    <button data-mob="snippets" aria-label="片段" :class="{ on: S.mobSheet === 'snippets' }" @click="mobNavClick('snippets')"><svg class="ic"><use href="#i-copy"/></svg><span>片段</span></button>
+    <button data-mob="tabs" aria-label="标签页" :class="{ on: S.mobSheet === 'tabs' }" @click="mobNavClick('tabs')"><svg class="ic"><use href="#i-tb"/></svg><span>标签</span><span class="mb-badge" v-if="tabs.length">{{ tabs.length }}</span></button>
+    <button data-mob="menu" aria-label="菜单" :class="{ on: S.mobSheet === 'menu' }" @click="mobNavClick('menu')"><svg class="ic"><use href="#i-plan"/></svg><span>菜单</span></button>
+  </nav>
+
+  <ConnModal v-if="S.connModal.open" :conn="S.connModal.conn" @close="closeConnModal" />
 </template>

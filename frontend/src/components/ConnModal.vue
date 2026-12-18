@@ -1,0 +1,225 @@
+<script setup>
+import { reactive, ref, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
+import { DB_TYPES, dbType, S, toast, testConnection, saveConnection, loadConnections, deleteConnection, openConnTab, switchConnection, curWs, ensureCtx, connById } from '../store'
+import DbIcon from './DbIcon.vue'
+
+const props = defineProps({ conn: { type: Object, default: null } })
+const emit = defineEmits(['close'])
+
+const form = reactive({
+  type: props.conn ? props.conn.db : 'mysql',
+  name: props.conn ? props.conn.name : '',
+  db: props.conn ? (props.conn.dbname || '') : '',
+  host: props.conn ? (props.conn.host || '') : '',
+  port: props.conn ? (props.conn.port || '') : '',
+  user: props.conn ? (props.conn.user || '') : '',
+  pass: '',
+  remember: props.conn ? !!props.conn.has_password : true,
+  ssh: false,
+  charset: 'utf8mb4',
+  env: '开发',
+  sshHost: '',
+  sshPort: 22,
+  sshUser: ''
+})
+const testState = reactive({ state: '', text: '' })
+const saving = ref(false)
+const nameEl = ref(null)
+
+const NAME_DEFAULTS = { mysql: 'local-mysql', mariadb: 'local-mariadb', postgres: 'local-postgres', oracle: 'local-oracle', sqlserver: 'local-mssql', sqlite: 'local.db', redis: 'local-redis', mongo: 'local-mongo' }
+const AUTO_NAMES = Object.values(NAME_DEFAULTS)
+const USER_DEFAULTS = { mysql: 'root', mariadb: 'root', postgres: 'postgres', oracle: 'system', sqlserver: 'sa', redis: 'default', mongo: 'admin', sqlite: '' }
+
+function typeInfo(key) { return DB_TYPES.find(t => t.key === key) || DB_TYPES[0] }
+
+function placeholders() {
+  const key = form.type
+  return {
+    db: key === 'redis' ? 'db 编号，如 0' : key === 'mongo' ? 'admin' : key === 'sqlite' ? '文件路径，如 ~/data/local.db' : '数据库名，可留空',
+    user: key === 'redis' ? 'default（可留空）' : '用户名'
+  }
+}
+
+function syncType(key) {
+  form.type = key
+  const t = typeInfo(key)
+  form.port = t.port || ''
+  if (AUTO_NAMES.includes(form.name) || !form.name.trim()) form.name = NAME_DEFAULTS[key]
+  if (key === 'sqlite') {
+    form.host = ''; form.pass = ''; form.remember = false; form.user = ''
+  } else {
+    form.user = USER_DEFAULTS[key] || ''
+    if (!form.host.trim()) form.host = '127.0.0.1'
+  }
+  if (key !== 'sqlite' && !USER_DEFAULTS[key]) form.user = ''
+  testState.state = ''; testState.text = ''
+}
+
+function isSqlite() { return form.type === 'sqlite' }
+
+onMounted(async () => {
+  if (props.conn) {
+    form.type = props.conn.db
+    form.name = props.conn.name
+    form.db = props.conn.dbname || ''
+    form.host = props.conn.host || ''
+    form.port = props.conn.port || typeInfo(props.conn.db).port || ''
+    form.user = props.conn.user || ''
+    form.pass = ''
+    form.remember = !!props.conn.has_password
+  } else {
+    const t = props.conn ? props.conn.db : (form.type || 'mysql')
+    syncType(t)
+  }
+  await nextTick()
+  if (nameEl.value) nameEl.value.focus()
+  document.addEventListener('keydown', onKey)
+})
+onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
+function onKey(e) { if (e.key === 'Escape') close() }
+function close() { emit('close') }
+
+function payload() {
+  const port = isSqlite() ? 0 : (parseInt(form.port, 10) || typeInfo(form.type).port || 0)
+  const remember = !!form.remember && !isSqlite()
+  return {
+    name: form.name.trim(),
+    kind: form.type,
+    group: props.conn ? (props.conn.group || '') : '',
+    color: props.conn ? (props.conn.color || '') : '',
+    host: isSqlite() ? '' : (form.host.trim() || '127.0.0.1'),
+    port,
+    user: isSqlite() ? '' : form.user.trim(),
+    database: form.db.trim(),
+    password: isSqlite() ? '' : form.pass,
+    save_password: remember && !!form.pass
+  }
+}
+
+async function testConn() {
+  if (!form.name.trim()) { testState.state = 'err'; testState.text = '✗ 连接名不能为空'; return }
+  if (!isSqlite() && !form.host.trim()) { testState.state = 'err'; testState.text = '✗ 请填写主机地址'; return }
+  testState.state = ''; testState.text = '测试连接中…'
+  try {
+    const p = payload()
+    const j = await testConnection({ kind: p.kind, host: p.host, port: p.port, user: p.user, password: p.password, database: p.database })
+    const t = typeInfo(form.type)
+    if (j && j.ok) {
+      const addr = isSqlite() ? (form.db.trim() || '~/data/local.db') : (p.host + ':' + (p.port || t.port))
+      testState.state = 'ok'
+      testState.text = '✓ 连接成功 · ' + t.label + ' (' + addr + ')'
+    } else {
+      testState.state = 'err'
+      testState.text = '✗ ' + ((j && (j.error || j.message)) || '连接失败')
+    }
+  } catch (e) { testState.state = 'err'; testState.text = '✗ ' + (e.message || String(e)) }
+}
+
+async function save() {
+  if (saving.value) return
+  const t = typeInfo(form.type)
+  const name = form.name.trim()
+  if (!name) { testState.state = 'err'; testState.text = '✗ 连接名不能为空'; return }
+  const p = payload()
+  const wasEdit = !!props.conn
+  const oldName = props.conn ? props.conn.name : ''
+  saving.value = true
+  try {
+    let j
+    if (wasEdit && oldName !== name) {
+      j = await saveConnection(p, null)
+      if (j && j.ok) {
+        const d = await deleteConnection(oldName)
+        if (d && d.ok === false) console.warn('删除旧连接失败', d.error)
+      }
+    } else {
+      const path = wasEdit ? '/api/connections/update' : '/api/connections'
+      const body = p
+      j = await saveConnection(body, wasEdit ? oldName : null)
+    }
+    if (!j || j.ok === false) {
+      testState.state = 'err'
+      testState.text = '✗ ' + ((j && j.error) || '保存失败')
+      saving.value = false
+      return
+    }
+    // password is used immediately for this session; backend stores it when save_password
+    const saved = connById(name)
+    if (saved) {
+      if (p.password) saved._password = p.password
+      if (p.save_password) { try { localStorage.setItem('uvcat.pass.' + name, 'saved') } catch (e) {} } else { try { localStorage.removeItem('uvcat.pass.' + name) } catch (e) {} }
+      saved.has_password = !!j.has_password
+    }
+    try { localStorage.removeItem('uvcat.pass.' + oldName) } catch (e) {}
+    const shouldSwitch = !wasEdit || S.curConnId === oldName || S.curConnId === name
+    emit('close')
+    if (saved) {
+      if (shouldSwitch) {
+        const w = curWs()
+        if (w && (w.connTabs || []).some(c => c.connId === saved.id)) switchConnection(saved)
+        else openConnTab(saved)
+      }
+    }
+    toast((wasEdit ? '连接已更新：' : '连接已创建：') + name + '（' + t.label + '）' + (p.save_password ? ' · 密码已记住' : ''))
+  } catch (e) {
+    testState.state = 'err'
+    testState.text = '✗ ' + (e.message || String(e))
+  } finally { saving.value = false }
+}
+</script>
+
+<template>
+  <div class="modal-backdrop" id="connModal" @click.self="close">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cmTitle">
+      <div class="modal-h">
+        <span id="cmTitle">{{ conn ? '编辑连接' : '新建连接' }}</span>
+        <span class="spacer"></span>
+        <button class="icon-btn" id="cmClose" title="关闭（Esc）" @click="close"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="modal-b">
+        <div class="cm-types" id="cmTypes" role="radiogroup" aria-label="数据库类型">
+          <button v-for="t in DB_TYPES" :key="t.key" type="button" class="cm-type" :class="{ on: form.type === t.key }" :data-type="t.key" @click="syncType(t.key)">
+            <DbIcon :kind="t.key" cls="lg" /><span>{{ t.label }}</span>
+          </button>
+        </div>
+        <div class="cm-grid">
+          <label class="field">连接名<input id="cmName" ref="nameEl" v-model="form.name" placeholder="例如 local-mysql" autocomplete="off"></label>
+          <label class="field">数据库 / 库名<input id="cmDb" v-model="form.db" :placeholder="placeholders().db" autocomplete="off"></label>
+          <label class="field">主机<input id="cmHost" v-model="form.host" placeholder="127.0.0.1" autocomplete="off" :disabled="isSqlite()"></label>
+          <label class="field">端口<input id="cmPort" v-model="form.port" type="number" :placeholder="typeInfo(form.type).port || '（无需端口）'" autocomplete="off" :disabled="isSqlite()"></label>
+          <label class="field">用户名<input id="cmUser" v-model="form.user" :placeholder="isSqlite() ? '' : (form.type === 'redis' ? 'default（可留空）' : 'root')" autocomplete="off" :disabled="isSqlite()"></label>
+          <label class="field">密码<input id="cmPass" v-model="form.pass" type="password" :placeholder="conn && conn.has_password ? '已保存 · 留空保持不变' : '••••••'" autocomplete="off" :disabled="isSqlite()"></label>
+          <label class="cm-check" :style="{ opacity: isSqlite() ? '.5' : '1' }">
+            <input type="checkbox" id="cmRemember" v-model="form.remember" :disabled="isSqlite()"> 记住密码<span class="dim">（保存到本机配置，下次免输）</span>
+          </label>
+        </div>
+        <details class="cm-adv">
+          <summary>高级选项（SSH 隧道 / 字符集 / 环境）</summary>
+          <div class="cm-grid" style="margin-top:10px">
+            <label class="field" style="flex-direction:row;align-items:center;gap:8px;color:var(--fg)"><input type="checkbox" id="cmSsh" v-model="form.ssh" style="height:auto;width:14px;accent-color:var(--accent)"> 通过 SSH 隧道连接</label>
+            <label class="field">字符集
+              <select id="cmCharset" v-model="form.charset">
+                <option>utf8mb4</option><option>utf8</option><option>gbk</option><option>跟随服务器</option>
+              </select>
+            </label>
+            <label class="field">环境
+              <select id="cmEnv" v-model="form.env">
+                <option>开发</option><option>测试</option><option>预发</option><option>生产（只读建议）</option>
+              </select>
+            </label>
+            <label class="field">SSH 主机<input id="cmSshHost" v-model="form.sshHost" placeholder="10.0.0.5" :disabled="!form.ssh" autocomplete="off"></label>
+            <label class="field">SSH 端口<input id="cmSshPort" v-model="form.sshPort" type="number" value="22" :disabled="!form.ssh" autocomplete="off"></label>
+            <label class="field">SSH 用户<input id="cmSshUser" v-model="form.sshUser" placeholder="tunnel" :disabled="!form.ssh" autocomplete="off"></label>
+          </div>
+        </details>
+        <div class="cm-test" id="cmTest" :class="testState.state">{{ testState.text }}</div>
+      </div>
+      <div class="modal-f">
+        <button class="btn ghost" id="cmTestBtn" @click="testConn"><svg class="ic"><use href="#i-flask"/></svg>测试连接</button>
+        <span class="spacer"></span>
+        <button class="btn ghost" id="cmCancel" @click="close">取消</button>
+        <button class="btn run" id="cmSave" :disabled="saving" @click="save"><svg class="ic"><use href="#i-check"/></svg>保存</button>
+      </div>
+    </div>
+  </div>
+</template>

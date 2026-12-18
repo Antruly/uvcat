@@ -1574,3 +1574,13 @@ body.col-resizing,body.col-resizing *{cursor:col-resize!important;user-select:no
 
 .sql-exp-note{font-size:11px;color:var(--fg-dim);background:var(--muted-2);border:1px dashed var(--border);border-radius:8px;padding:6px 9px;margin-top:10px;line-height:1.55}
 
+
+/* ======== Vue shell additions (query editor / data grid) ======== */
+.pane.active{display:flex;flex-direction:column;min-height:0;flex:1}
+.sql-editor{width:100%;min-height:140px;resize:vertical;font-family:var(--font-mono);font-size:12.5px;line-height:1.65;background:var(--bg-soft);color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;outline:none;margin:8px 0;flex:none}
+.sql-editor:focus{border-color:var(--accent)}
+.tablebar{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--border-soft);flex-wrap:wrap}
+.tb-grid-wrap{overflow:auto;flex:1;min-height:0}
+html,body,#app{height:100%}
+#app{display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.det-kv dt{overflow:hidden;text-overflow:ellipsis}
