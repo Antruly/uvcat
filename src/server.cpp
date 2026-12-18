@@ -17534,6 +17534,7 @@ class UvcatServer::Impl {
               AlterTriggerOptions o;
               o.schema = schema;
               o.name = name;
+              o.action = s("action");
               o.definition = s("definition");
               o.timing = s("timing");
               o.event = s("event");
@@ -18279,7 +18280,8 @@ class UvcatServer::Impl {
             << ",\"event\":\"" << json_escape(v[i].event) << "\""
             << ",\"table\":\"" << json_escape(v[i].table) << "\""
             << ",\"timing\":\"" << json_escape(v[i].timing) << "\""
-            << ",\"statement\":\"" << json_escape(v[i].statement) << "\"}";
+            << ",\"statement\":\"" << json_escape(v[i].statement) << "\""
+            << ",\"ddl\":\"" << json_escape(v[i].ddl) << "\"}";
         }
         o << "]}";
         *out = o.str();

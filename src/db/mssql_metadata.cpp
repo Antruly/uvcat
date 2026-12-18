@@ -289,9 +289,16 @@ class MssqlMetadata final : public MetadataProvider {
     ResultSet rs = sess_.query(sql);
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
-    for (size_t i = 0; i < rs.rows.size(); ++i)
-      out->push_back({cell(rs,i,0), cell(rs,i,1), cell(rs,i,2),
-                      cell(rs,i,3), cell(rs,i,4)});
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      TriggerInfo t;
+      t.name = cell(rs,i,0);
+      t.event = cell(rs,i,1);
+      t.table = cell(rs,i,2);
+      t.timing = cell(rs,i,3);
+      t.statement = cell(rs,i,4);
+      t.ddl = t.statement;  // OBJECT_DEFINITION 即完整 CREATE TRIGGER
+      out->push_back(std::move(t));
+    }
     return true;
   }
 

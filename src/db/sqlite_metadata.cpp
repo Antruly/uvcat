@@ -212,8 +212,14 @@ class SqliteMetadata final : public MetadataProvider {
       ".sqlite_master WHERE type='trigger' ORDER BY name");
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
-    for (size_t i = 0; i < rs.rows.size(); ++i)
-      out->push_back({cell(rs,i,0), "", cell(rs,i,1), "", cell(rs,i,2)});
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      TriggerInfo t;
+      t.name = cell(rs,i,0);
+      t.table = cell(rs,i,1);
+      t.statement = cell(rs,i,2);
+      t.ddl = t.statement;  // sqlite_master.sql 即完整 CREATE TRIGGER
+      out->push_back(std::move(t));
+    }
     return true;
   }
 

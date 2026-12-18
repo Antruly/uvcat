@@ -9506,7 +9506,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var btn = e.target.closest && e.target.closest("button");
     if(!btn || btn.disabled) return;
     if(btn.closest("#confirmModal")) return;
-    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody, #gnProfDel, #mdList, #mdDetail, #secBody, #akRealWrap, #msRealWrap, #evRealWrap")) return;
+    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody, #gnProfDel, #mdList, #mdDetail, #secBody, #akRealWrap, #msRealWrap, #evRealWrap, #trgRealWrap")) return;
     if(btn.dataset.confirmed === "1"){ delete btn.dataset.confirmed; return; }
     var label = (btn.textContent || "").replace(/无权限/g, "").replace(/\s+/g, " ").trim();
     if(!label || !SENS.test(label)) return;
@@ -35234,6 +35234,995 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 
   MODULE_RENDER["events"] = function(t){
     if(window.__uvBackend) return renderRealEvents(t);
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
+  };
+})();
+</script>
+
+<script>
+/* ===== 触发器（triggers）：真实 /api/meta/triggers · /api/alter/trigger（create / drop） ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["triggers"];
+  var TRG_REAL_LIVE = {};
+  var SQL_KINDS = ["mysql","mariadb","postgres","oracle","sqlserver","sqlite"];
+  var ENG_NAME = { mysql:"MySQL", mariadb:"MariaDB", postgres:"PostgreSQL", oracle:"Oracle", sqlserver:"SQL Server", sqlite:"SQLite" };
+  var LAST_S = null;
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function enc(o){
+    return Object.keys(o).map(function(k){
+      return encodeURIComponent(k) + "=" + encodeURIComponent(o[k]);
+    }).join("&");
+  }
+  function nowMs(){
+    try{ if(window.performance && performance.now) return performance.now(); }catch(e){}
+    return Date.now();
+  }
+  function byteLen(s){
+    try{
+      if(typeof TextEncoder !== "undefined") return new TextEncoder().encode(s).length;
+    }catch(e){}
+    return String(s == null ? "" : s).length;
+  }
+  function engName(k){
+    k = String(k || "").toLowerCase();
+    return ENG_NAME[k] || k || "—";
+  }
+  function fmtErr(e){
+    if(e && e.message) return String(e.message);
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function rawErrText(j, fallback){
+    var msg = fallback || "请求失败";
+    if(j && j.error != null && j.error !== ""){
+      if(typeof j.error === "string") msg = j.error;
+      else if(j.error.message) msg = String(j.error.message);
+      else { try{ msg = JSON.stringify(j.error); }catch(e){ msg = String(j.error); } }
+    } else if(j && j.message != null && j.message !== ""){
+      msg = String(j.message);
+    }
+    return msg;
+  }
+  function mutErrMsg(j, fallback){
+    var msg = rawErrText(j, fallback);
+    if(j && typeof j.__status === "number" && j.__status >= 400 && String(msg).indexOf("（HTTP " + j.__status + "）") < 0){
+      msg += "（HTTP " + j.__status + "）";
+    }
+    return msg;
+  }
+  function sqlConns(){
+    try{
+      var list = (typeof TREE !== "undefined" && TREE && TREE.connections) || [];
+      return list.filter(function(c){
+        return c && c._real && SQL_KINDS.indexOf(String(c.db || "").toLowerCase()) >= 0;
+      });
+    }catch(e){ return []; }
+  }
+  function defaultConn(conns){
+    try{
+      if(typeof CUUR_CONN !== "undefined" && CUUR_CONN){
+        for(var i = 0; i < conns.length; i++){
+          if(conns[i].id === CUUR_CONN.id) return conns[i];
+        }
+      }
+    }catch(e){}
+    return conns[0] || null;
+  }
+  function getCid(conn){
+    if(typeof window.__uvRealConnId !== "function") return Promise.reject(new Error("后台连接未就绪"));
+    try{ return Promise.resolve(window.__uvRealConnId(conn)); }
+    catch(e){ return Promise.reject(e); }
+  }
+  function api(path, opts){ return window.__uvApiCall(path, opts); }
+  function defaultForm(){
+    return { name:"", table:"", timing:"BEFORE", event:"INSERT", statement:"", definition:"" };
+  }
+  function parseTiming(row){
+    var t = txt(row && row.timing).trim();
+    if(t) return t;
+    var m = txt(row && row.ddl).match(/\b(BEFORE|AFTER|INSTEAD\s+OF)\b/i);
+    return m ? m[1].toUpperCase() : "";
+  }
+  function parseEvent(row){
+    var e = txt(row && row.event).trim();
+    if(e) return e;
+    var m = txt(row && row.ddl).match(/\b(INSERT|UPDATE|DELETE)\b/i);
+    return m ? m[1].toUpperCase() : "";
+  }
+
+  function renderRealTriggers(t){
+    var conns = sqlConns();
+    if(!conns.length) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    var chosen = defaultConn(conns);
+
+    var S = t._trgReal;
+    if(!S || S._live !== TRG_REAL_LIVE){
+      S = t._trgReal = {
+        _live: TRG_REAL_LIVE,
+        connId: chosen.id,
+        schemas: [], schemasLoaded: false, schemasLoading: false, schemasErr: "", schema: "",
+        schemasSeq: 0,
+        tables: [], tablesLoading: false, tablesErr: "", tablesSeq: 0,
+        listSeq: 0, listLoading: false, listLoaded: false, listErr: "", listErrCode: "",
+        rows: [], elapsedMs: 0, bytes: 0, limit: 200, ddlName: "", actionErr: "", actionSeq: 0,
+        formSeq: 0, formBusy: "", formErr: "", previewSql: "",
+        form: defaultForm(), mount: null
+      };
+    } else {
+      var still = false;
+      for(var ci = 0; ci < conns.length; ci++){ if(conns[ci].id === S.connId){ still = true; break; } }
+      if(!still){
+        S.connId = chosen.id;
+        S.schemas = []; S.schemasLoaded = false; S.schemasLoading = false; S.schemasErr = ""; S.schema = "";
+        S.tables = []; S.tablesLoading = false; S.tablesErr = "";
+        S.listLoading = false; S.listLoaded = false; S.listErr = ""; S.listErrCode = "";
+        S.rows = []; S.elapsedMs = 0; S.bytes = 0; S.limit = 200; S.ddlName = ""; S.actionErr = "";
+        S.form = defaultForm(); S.formErr = ""; S.previewSql = ""; S.formBusy = "";
+      }
+    }
+    if(!S.form) S.form = defaultForm();
+    LAST_S = S;
+
+    var styleHtml =
+      '<style>' +
+        '.trg-wrap{min-width:0;max-width:100%}' +
+        '.trg-wrap *{box-sizing:border-box}' +
+        '.trg-wrap .card{min-width:0;max-width:100%}' +
+        '.trg-wrap .card-h{flex-wrap:wrap;gap:6px}' +
+        '.trg-wrap .trg-err{color:var(--danger);font-size:12px;white-space:pre-wrap;word-break:break-word;margin:6px 0;font-family:inherit}' +
+        '.trg-wrap .trg-err:empty{display:none}' +
+        '.trg-wrap .trg-sum{font-size:12px;margin-bottom:8px}' +
+        '.trg-wrap .trg-table-wrap{overflow-x:auto;max-width:100%;-webkit-overflow-scrolling:touch}' +
+        '.trg-wrap table.mini{min-width:820px;width:100%}' +
+        '.trg-wrap .trg-acts{display:flex;gap:4px;flex-wrap:nowrap;justify-content:flex-end}' +
+        '.trg-wrap .trg-acts .btn{padding:2px 7px;font-size:11.5px;white-space:nowrap}' +
+        '.trg-wrap .trg-sql{margin:8px 0 0;white-space:pre-wrap;word-break:break-word;font-size:11.5px;background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px;font-family:var(--font-mono);max-height:360px;overflow:auto;max-width:100%}' +
+        '.trg-wrap .trg-sql[hidden]{display:none}' +
+        '.trg-wrap .trg-ddl{margin:0 0 10px;white-space:pre-wrap;word-break:break-word;font-size:11.5px;background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px;font-family:var(--font-mono);max-height:360px;overflow:auto;max-width:100%}' +
+        '.trg-wrap .trg-grid{display:flex;flex-wrap:wrap;gap:10px}' +
+        '.trg-wrap .trg-field{display:flex;flex-direction:column;gap:4px;font-size:12px;min-width:0;flex:1 1 200px;max-width:100%}' +
+        '.trg-wrap .trg-field.full{flex:1 1 100%}' +
+        '.trg-wrap .trg-field .inp{width:100%;min-width:0;max-width:100%}' +
+        '.trg-wrap .trg-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}' +
+        '.trg-wrap select.inp{max-width:100%;min-width:0}' +
+        '.trg-wrap .trg-topbtn{white-space:nowrap}' +
+        '.trg-wrap .trg-hint{font-size:11.5px;margin-top:4px;color:var(--fg-dim)}' +
+      '</style>';
+
+    var connOptions = conns.map(function(c){
+      return '<option value="' + escH(c.id) + '"' + (c.id === S.connId ? ' selected' : '') + '>' + escH(txt(c.name) || txt(c.id)) + ' · ' + escH(engName(c.db)) + '</option>';
+    }).join("");
+
+    var p = paneWrap(
+      '<div id="trgRealWrap" class="trg-wrap">' + styleHtml +
+        '<div class="card">' +
+          '<div class="card-h" style="flex-wrap:wrap;gap:8px">' +
+            ico("i-tr") + '<span class="bk-ttl">触发器</span>' +
+            '<span class="muted">/api/meta/triggers · /api/alter/trigger</span>' +
+            '<span class="spacer"></span>' +
+            '<label class="field" style="flex-direction:row;align-items:center;gap:6px;margin:0;min-width:0;max-width:100%">' +
+              '<span class="muted" style="font-size:11.5px">连接</span>' +
+              '<select id="trgRealConn" class="inp" style="min-width:180px;max-width:100%">' + connOptions + '</select>' +
+            '</label>' +
+            '<label class="field" style="flex-direction:row;align-items:center;gap:6px;margin:0;min-width:0;max-width:100%">' +
+              '<span class="muted" style="font-size:11.5px">库</span>' +
+              '<select id="trgRealSchema" class="inp" style="min-width:120px;max-width:100%"><option value="">—</option></select>' +
+            '</label>' +
+            '<button type="button" class="btn ghost trg-topbtn" id="trgRealRefresh">' + ico("i-refresh") + '<span>刷新</span></button>' +
+          '</div>' +
+          '<div class="card-b" id="trgRealBody" style="min-width:0">' +
+            '<div id="trgListArea" style="min-width:0;margin-bottom:12px"></div>' +
+            '<div id="trgFormArea" style="min-width:0"></div>' +
+          '</div>' +
+        '</div>' +
+      '</div>'
+    );
+    var wrap = p.querySelector("#trgRealWrap");
+    if(!wrap) wrap = p;
+    var listArea = wrap.querySelector("#trgListArea");
+    var formArea = wrap.querySelector("#trgFormArea");
+
+    if(S.mount && S.mount.p !== p){
+      S.schemasSeq++; S.tablesSeq++; S.listSeq++; S.formSeq++; S.actionSeq++;
+      S.schemasLoading = false; S.tablesLoading = false; S.listLoading = false; S.formBusy = "";
+    }
+    S.mount = { p: p };
+    function active(){ return !!(S.mount && S.mount.p === p); }
+    function cleanup(){
+      if(!S.mount || S.mount.p !== p) return;
+      S.mount = null;
+      S.schemasSeq++; S.tablesSeq++; S.listSeq++; S.formSeq++; S.actionSeq++;
+      S.schemasLoading = false; S.tablesLoading = false; S.listLoading = false; S.formBusy = "";
+    }
+    p.addEventListener("uvcat:dispose", cleanup);
+    var _origRemove = p.remove;
+    p.remove = function(){
+      cleanup();
+      return _origRemove.call(this);
+    };
+
+    function currentConn(){
+      for(var i = 0; i < conns.length; i++){
+        if(conns[i].id === S.connId) return conns[i];
+      }
+      return conns[0] || null;
+    }
+    function findRow(name){
+      for(var i = 0; i < S.rows.length; i++){
+        if(S.rows[i] && txt(S.rows[i].name) === name) return S.rows[i];
+      }
+      return null;
+    }
+    function chooseSchema(conn, names){
+      if(!names.length) return "";
+      try{
+        if(window.__treeCurDb && window.__treeCurDb.connId === conn.id && window.__treeCurDb.name &&
+           names.indexOf(window.__treeCurDb.name) >= 0){
+          return window.__treeCurDb.name;
+        }
+      }catch(e){}
+      var def = txt(conn.dbname || (conn._saved && conn._saved.database));
+      if(def && names.indexOf(def) >= 0) return def;
+      return names[0];
+    }
+
+    function syncHeader(){
+      var cs = wrap.querySelector("#trgRealConn");
+      if(cs && cs.value !== S.connId){
+        try{ cs.value = S.connId; }catch(e){}
+      }
+      var ss = wrap.querySelector("#trgRealSchema");
+      if(ss){
+        var sig = S.schemas.join("\u0001") + "|" + (S.schemasLoading ? "1" : "0");
+        if(ss.getAttribute("data-sig") !== sig){
+          var opts = "";
+          if(S.schemas.length){
+            opts = S.schemas.map(function(n){
+              return '<option value="' + escH(n) + '"' + (n === S.schema ? " selected" : "") + '>' + escH(n) + '</option>';
+            }).join("");
+          } else {
+            opts = '<option value="">' + (S.schemasLoading ? "加载中…" : "—") + '</option>';
+          }
+          ss.innerHTML = opts;
+          ss.setAttribute("data-sig", sig);
+        }
+        try{ ss.value = S.schema || ""; }catch(e){}
+        ss.disabled = !!S.schemasLoading || !S.schemas.length;
+      }
+      var rb = wrap.querySelector("#trgRealRefresh");
+      if(rb) rb.disabled = !!(S.schemasLoading || S.listLoading);
+    }
+
+    function paintList(){
+      if(!active() || !listArea) return;
+      if(S.listLoading || S.schemasLoading || (!S.schemasLoaded && !S.schemasErr)){
+        listArea.innerHTML = '<div class="card"><div class="card-b"><div class="muted" id="trgListLoading" style="padding:10px 4px">加载中…</div></div></div>';
+        syncHeader();
+        return;
+      }
+      if(S.listErr){
+        listArea.innerHTML =
+          '<div class="card"><div class="card-h">' + ico("i-tr") + '触发器列表<span class="spacer"></span><span class="badge n">0 个</span></div>' +
+          '<div class="card-b" style="min-width:0">' +
+            '<div class="trg-err" id="trgListErr">' + escH(S.listErr) + '</div>' +
+          '</div></div>';
+        syncHeader();
+        return;
+      }
+      if(!S.schema){
+        listArea.innerHTML = '<div class="card"><div class="card-b"><div class="muted" style="padding:10px 4px">该连接没有可用的数据库</div></div></div>';
+        syncHeader();
+        return;
+      }
+      if(!S.listLoaded){
+        listArea.innerHTML = '<div class="card"><div class="card-b"><div class="muted" id="trgListLoading" style="padding:10px 4px">加载中…</div></div></div>';
+        syncHeader();
+        return;
+      }
+      var rows = S.rows || [];
+      var summary = "共 " + rows.length + " 个触发器 · 前端 " + S.elapsedMs + " ms · schema " + (S.schema || "") + " · 响应 " + S.bytes + " 字节";
+      listArea.innerHTML =
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-tr") + '触发器列表<span class="spacer"></span><span class="badge ' + (rows.length ? "g" : "n") + ' trg-badge">' + rows.length + ' 个</span></div>' +
+          '<div class="card-b" style="min-width:0">' +
+            '<div class="muted trg-sum" id="trgListSum">' + escH(summary) + '</div>' +
+            '<div class="trg-err" id="trgListActionErr">' + escH(S.actionErr || "") + '</div>' +
+            '<div id="trgDdlHost"></div>' +
+            '<div id="trgTableHost"></div>' +
+          '</div>' +
+        '</div>';
+      paintTableRows();
+      paintDdlHost();
+      syncHeader();
+    }
+
+    function paintTableRows(){
+      if(!active() || !listArea) return;
+      var host = listArea.querySelector("#trgTableHost");
+      if(!host) return;
+      var rows = S.rows || [];
+      var limit = S.limit || 200;
+      var shown = Math.min(limit, rows.length);
+      var bodyRows = rows.slice(0, shown).map(function(row){
+        row = row || {};
+        var name = txt(row.name);
+        var timing = parseTiming(row) || "—";
+        var event = parseEvent(row) || "—";
+        var def = txt(row.ddl) || txt(row.statement);
+        var defShort = def.replace(/\s+/g, " ");
+        if(defShort.length > 60) defShort = defShort.slice(0, 60) + "…";
+        var acts =
+          '<button type="button" class="btn ghost" data-trg-act="ddl" data-trg-name="' + escH(name) + '">查看定义</button>' +
+          '<button type="button" class="btn ghost" data-trg-act="del" data-trg-name="' + escH(name) + '">删除</button>';
+        return '<tr data-trg-row="1" data-trg-name="' + escH(name) + '">' +
+          '<td class="mono" data-trg-name="' + escH(name) + '"><strong>' + escH(name) + '</strong></td>' +
+          '<td class="mono">' + escH(txt(row.table) || "—") + '</td>' +
+          '<td class="mono">' + escH(timing) + '</td>' +
+          '<td class="mono">' + escH(event) + '</td>' +
+          '<td class="mono dim" style="font-size:11px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escH(def) + '">' + escH(defShort || "—") + '</td>' +
+          '<td class="right"><div class="trg-acts">' + acts + '</div></td>' +
+        '</tr>';
+      }).join("");
+      if(!bodyRows){
+        bodyRows = '<tr><td colspan="6" class="dim" style="text-align:center;padding:14px">暂无触发器</td></tr>';
+      }
+      var more = "";
+      if(rows.length > shown){
+        more = '<div style="margin-top:8px"><button type="button" class="btn ghost" id="trgMoreBtn">显示更多（剩余 ' + (rows.length - shown) + ' 个）</button></div>';
+      }
+      host.innerHTML =
+        '<div class="trg-table-wrap">' +
+          '<table class="mini"><thead><tr><th>触发器名</th><th>所在表</th><th>时机</th><th>事件</th><th>定义</th><th class="right">操作</th></tr></thead>' +
+          '<tbody>' + bodyRows + '</tbody></table>' +
+        '</div>' + more;
+    }
+
+    function paintDdlHost(){
+      if(!active() || !listArea) return;
+      var host = listArea.querySelector("#trgDdlHost");
+      if(!host) return;
+      if(!S.ddlName){ host.innerHTML = ""; return; }
+      var row = findRow(S.ddlName);
+      if(!row){ S.ddlName = ""; host.innerHTML = ""; return; }
+      var ddl = txt(row.ddl) || txt(row.statement);
+      host.innerHTML = '<pre id="trgDdlPanel" class="mono trg-ddl">' + escH(ddl) + '</pre>';
+    }
+
+    function schemaLoadErrMsg(j){
+      var code = (j && j.code != null) ? String(j.code) : "";
+      var base = rawErrText(j, "读取数据库列表失败");
+      if(code === "unsupported") return "该后端不支持（unsupported）：" + ((j && j.error) || "");
+      if(j && typeof j.__status === "number" && j.__status >= 400) return base + "（HTTP " + j.__status + "）";
+      return base;
+    }
+
+    function loadSchemas(opts){
+      opts = opts || {};
+      if(!active()) return;
+      var conn = currentConn();
+      if(!conn) return;
+      var seq = ++S.schemasSeq;
+      S.schemasLoading = true;
+      S.schemasErr = "";
+      if(!opts.keepSchema){ S.schema = ""; }
+      syncHeader();
+      paintList();
+      var schemaBefore = S.schema;
+      getCid(conn).then(function(cid){
+        if(seq !== S.schemasSeq || !active()) return;
+        return api("/api/meta/schemas?" + enc({ connection_id: cid })).then(function(j){
+          if(seq !== S.schemasSeq || !active()) return;
+          S.schemasLoading = false;
+          if(j && j.ok === true){
+            var names = [];
+            var raw = Array.isArray(j.schemas) ? j.schemas : [];
+            raw.forEach(function(x){
+              var n = (x && typeof x === "object") ? txt(x.name) : txt(x);
+              if(n && names.indexOf(n) < 0) names.push(n);
+            });
+            S.schemas = names;
+            S.schemasLoaded = true;
+            S.schemasErr = "";
+            var selected = "";
+            if(opts.keepSchema && schemaBefore && names.indexOf(schemaBefore) >= 0) selected = schemaBefore;
+            else selected = chooseSchema(conn, names);
+            S.schema = selected;
+            S.ddlName = "";
+            S.limit = 200;
+            syncHeader();
+            if(selected){
+              loadTables(conn, selected);
+              loadList();
+            } else {
+              S.tables = []; S.tablesLoading = false; S.tablesErr = "";
+              S.listLoading = false;
+              S.listLoaded = true;
+              S.listErr = "";
+              S.rows = [];
+              S.elapsedMs = 0;
+              S.bytes = 0;
+              paintList();
+              paintForm();
+            }
+          } else {
+            var msg = schemaLoadErrMsg(j);
+            S.schemasLoaded = true;
+            S.schemasErr = msg;
+            S.schemas = [];
+            S.schema = "";
+            S.tables = []; S.tablesLoading = false; S.tablesErr = "";
+            S.listLoading = false;
+            S.listLoaded = false;
+            S.listErr = msg;
+            S.rows = [];
+            syncHeader();
+            paintList();
+            paintForm();
+          }
+        });
+      }).catch(function(e){
+        if(seq !== S.schemasSeq || !active()) return;
+        var msg = fmtErr(e);
+        S.schemasLoading = false;
+        S.schemasLoaded = true;
+        S.schemasErr = msg;
+        S.schemas = [];
+        S.schema = "";
+        S.tables = []; S.tablesLoading = false; S.tablesErr = "";
+        S.listLoading = false;
+        S.listLoaded = false;
+        S.listErr = msg;
+        S.rows = [];
+        syncHeader();
+        paintList();
+        paintForm();
+      });
+    }
+
+    function loadTables(conn, schema){
+      if(!active()) return;
+      var seq = ++S.tablesSeq;
+      S.tablesLoading = true;
+      S.tablesErr = "";
+      S.tables = [];
+      paintForm();
+      getCid(conn).then(function(cid){
+        if(seq !== S.tablesSeq || !active()) return;
+        return api("/api/meta/tables?" + enc({ connection_id: cid, schema: schema })).then(function(j){
+          if(seq !== S.tablesSeq || !active()) return;
+          S.tablesLoading = false;
+          if(j && j.ok === true){
+            var names = [];
+            var raw = Array.isArray(j.tables) ? j.tables : [];
+            raw.forEach(function(x){
+              var n = (x && typeof x === "object") ? txt(x.name) : txt(x);
+              if(n && names.indexOf(n) < 0) names.push(n);
+            });
+            S.tables = names;
+            S.tablesErr = "";
+            if(!S.form.table && names.length) S.form.table = names[0];
+            else if(S.form.table && names.indexOf(S.form.table) < 0) S.form.table = names.length ? names[0] : "";
+          } else {
+            S.tables = [];
+            S.tablesErr = rawErrText(j, "读取表列表失败");
+          }
+          paintForm();
+        });
+      }).catch(function(e){
+        if(seq !== S.tablesSeq || !active()) return;
+        S.tablesLoading = false;
+        S.tables = [];
+        S.tablesErr = fmtErr(e);
+        paintForm();
+      });
+    }
+
+    function loadList(){
+      if(!active()) return;
+      var conn = currentConn();
+      if(!conn) return;
+      if(!S.schema){
+        S.listLoaded = true;
+        S.listLoading = false;
+        S.listErr = "";
+        S.rows = [];
+        paintList();
+        return;
+      }
+      var seq = ++S.listSeq;
+      var schemaUsed = S.schema;
+      S.listLoading = true;
+      S.listLoaded = false;
+      S.listErr = "";
+      S.listErrCode = "";
+      S.rows = [];
+      S.limit = 200;
+      S.ddlName = "";
+      S.actionErr = "";
+      syncHeader();
+      paintList();
+      var t0 = nowMs();
+      var cidUsed = "";
+      getCid(conn).then(function(cid){
+        if(seq !== S.listSeq || !active()) return;
+        cidUsed = cid;
+        return api("/api/meta/triggers?" + enc({ connection_id: cid, schema: schemaUsed })).then(function(j){
+          if(seq !== S.listSeq || !active()) return;
+          var elapsed = Math.max(0, Math.round(nowMs() - t0));
+          var serialized = "";
+          try{ serialized = JSON.stringify(j); }catch(e){ serialized = ""; }
+          var bytes = byteLen(serialized);
+          S.listLoading = false;
+          S.listLoaded = true;
+          S.elapsedMs = elapsed;
+          S.bytes = bytes;
+          if(j && j.ok === true){
+            var arr = Array.isArray(j.triggers) ? j.triggers : [];
+            S.rows = arr;
+            S.listErr = "";
+            S.listErrCode = "";
+            S.limit = 200;
+            S.ddlName = "";
+            window.__uvLastTriggersList = {
+              connId: cid, schema: schemaUsed, ok: true, count: arr.length,
+              elapsedMs: elapsed, bytes: bytes, error: "", rows: arr
+            };
+          } else {
+            var code = (j && j.code != null) ? String(j.code) : "";
+            var msg;
+            if(code === "unsupported"){
+              msg = "该后端不支持（unsupported）：" + ((j && j.error) || "");
+            } else {
+              msg = rawErrText(j, "读取触发器列表失败");
+              if(j && typeof j.__status === "number" && j.__status >= 400) msg += "（HTTP " + j.__status + "）";
+            }
+            S.listErr = msg;
+            S.listErrCode = code;
+            S.rows = [];
+            window.__uvLastTriggersList = {
+              connId: cid, schema: schemaUsed, ok: false, count: 0,
+              elapsedMs: elapsed, bytes: bytes, error: msg, rows: []
+            };
+          }
+          syncHeader();
+          paintList();
+        });
+      }).catch(function(e){
+        if(seq !== S.listSeq || !active()) return;
+        var elapsed = Math.max(0, Math.round(nowMs() - t0));
+        var msg = fmtErr(e);
+        S.listLoading = false;
+        S.listLoaded = true;
+        S.elapsedMs = elapsed;
+        S.bytes = 0;
+        S.listErr = msg;
+        S.listErrCode = "";
+        S.rows = [];
+        window.__uvLastTriggersList = {
+          connId: cidUsed || (conn ? conn.id : ""), schema: schemaUsed, ok: false, count: 0,
+          elapsedMs: elapsed, bytes: 0, error: msg, rows: []
+        };
+        syncHeader();
+        paintList();
+      });
+    }
+
+    function syncFormBusy(){
+      if(!active() || !formArea) return;
+      var pvb = formArea.querySelector("#trgNewPreview");
+      var cb = formArea.querySelector("#trgNewCreate");
+      var busy = !!S.formBusy;
+      if(pvb){
+        pvb.disabled = busy;
+        var sp = pvb.querySelector("span");
+        if(sp) sp.textContent = (S.formBusy === "preview") ? "预览中…" : "预览 SQL";
+      }
+      if(cb){
+        cb.disabled = busy;
+        var sc = cb.querySelector("span");
+        if(sc) sc.textContent = (S.formBusy === "create") ? "创建中…" : "创建触发器";
+      }
+    }
+    function setFormErr(msg){
+      S.formErr = msg || "";
+      if(!active() || !formArea) return;
+      var elErr = formArea.querySelector("#trgFormErr");
+      if(elErr) elErr.textContent = S.formErr;
+    }
+    function setPreviewSql(sql){
+      S.previewSql = sql || "";
+      if(!active() || !formArea) return;
+      var elPre = formArea.querySelector("#trgSqlPreview");
+      if(elPre){
+        elPre.textContent = S.previewSql;
+        if(S.previewSql) elPre.removeAttribute("hidden");
+        else elPre.setAttribute("hidden", "hidden");
+      }
+    }
+
+    function paintForm(){
+      if(!active() || !formArea) return;
+      var f = S.form || defaultForm();
+      var tableOpts = "";
+      if(S.tablesLoading){
+        tableOpts = '<option value="">加载中…</option>';
+      } else if(S.tables.length){
+        tableOpts = S.tables.map(function(n){
+          return '<option value="' + escH(n) + '"' + (n === f.table ? " selected" : "") + '>' + escH(n) + '</option>';
+        }).join("");
+      } else {
+        tableOpts = '<option value="">（没有表）</option>';
+      }
+      var timingOpts = ["BEFORE","AFTER","INSTEAD OF"].map(function(x){
+        return '<option value="' + x + '"' + (x === f.timing ? " selected" : "") + '>' + x + '</option>';
+      }).join("");
+      var eventOpts = ["INSERT","UPDATE","DELETE"].map(function(x){
+        return '<option value="' + x + '"' + (x === f.event ? " selected" : "") + '>' + x + '</option>';
+      }).join("");
+      formArea.innerHTML =
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-edit") + '<span>新建触发器</span>' +
+            '<span class="muted">POST /api/alter/trigger</span></div>' +
+          '<div class="card-b" style="min-width:0">' +
+            '<div class="trg-grid">' +
+              '<label class="trg-field">触发器名称' +
+                '<input class="inp mono" id="trgNewName" placeholder="trg_users_audit" value="' + escH(txt(f.name)) + '" autocomplete="off">' +
+              '</label>' +
+              '<label class="trg-field">所在表' +
+                '<select class="inp mono" id="trgNewTable"' + (S.tablesLoading ? ' disabled' : '') + '>' + tableOpts + '</select>' +
+              '</label>' +
+              '<label class="trg-field">时机' +
+                '<select class="inp mono" id="trgNewTiming">' + timingOpts + '</select>' +
+              '</label>' +
+              '<label class="trg-field">事件' +
+                '<select class="inp mono" id="trgNewEvent">' + eventOpts + '</select>' +
+              '</label>' +
+              '<label class="trg-field full">语句（FOR EACH ROW 之后）' +
+                '<textarea class="inp mono" id="trgNewStmt" rows="3" placeholder="SET NEW.v = NEW.v + 1" spellcheck="false">' + escH(txt(f.statement)) + '</textarea>' +
+              '</label>' +
+              '<label class="trg-field full">完整定义（可选，填写后忽略上面的字段；PostgreSQL 创建触发器需填完整 CREATE TRIGGER）' +
+                '<textarea class="inp mono" id="trgNewDef" rows="3" placeholder="CREATE TRIGGER ..." spellcheck="false">' + escH(txt(f.definition)) + '</textarea>' +
+              '</label>' +
+            '</div>' +
+            '<div class="trg-hint">' + (S.tablesErr ? ("读取表列表失败：" + escH(S.tablesErr)) : '字段会按当前引擎方言由后端生成 CREATE TRIGGER；PostgreSQL 请填完整定义（含 EXECUTE FUNCTION）。') + '</div>' +
+            '<div class="trg-err" id="trgFormErr">' + escH(S.formErr || "") + '</div>' +
+            '<div class="trg-actions">' +
+              '<button type="button" class="btn ghost" id="trgNewPreview">' + ico("i-plan") + '<span>' + (S.formBusy === "preview" ? "预览中…" : "预览 SQL") + '</span></button>' +
+              '<button type="button" class="btn run" id="trgNewCreate">' + ico("i-check") + '<span>' + (S.formBusy === "create" ? "创建中…" : "创建触发器") + '</span></button>' +
+            '</div>' +
+            '<pre id="trgSqlPreview" class="mono trg-sql"' + (S.previewSql ? '' : ' hidden') + '>' + escH(txt(S.previewSql)) + '</pre>' +
+          '</div>' +
+        '</div>';
+      syncFormBusy();
+    }
+
+    function readForm(){
+      if(!active() || !formArea) return;
+      var n = formArea.querySelector("#trgNewName");
+      if(n) S.form.name = n.value;
+      var t = formArea.querySelector("#trgNewTable");
+      if(t) S.form.table = t.value;
+      var tm = formArea.querySelector("#trgNewTiming");
+      if(tm) S.form.timing = tm.value;
+      var ev = formArea.querySelector("#trgNewEvent");
+      if(ev) S.form.event = ev.value;
+      var st = formArea.querySelector("#trgNewStmt");
+      if(st) S.form.statement = st.value;
+      var df = formArea.querySelector("#trgNewDef");
+      if(df) S.form.definition = df.value;
+    }
+
+    function submitForm(isPreview){
+      if(!active() || S.formBusy) return;
+      readForm();
+      var name = txt(S.form.name).trim();
+      if(!name){ setFormErr("请填写触发器名称"); return; }
+      var def = txt(S.form.definition).trim();
+      var table = txt(S.form.table).trim();
+      var stmt = txt(S.form.statement);
+      var timing = txt(S.form.timing).trim() || "BEFORE";
+      var event = txt(S.form.event).trim() || "INSERT";
+      if(def){
+        if(!/^CREATE\s+/i.test(def)){ setFormErr("完整定义必须以 CREATE 开头"); return; }
+      } else {
+        if(!table){ setFormErr("请选择所在表（或填写完整定义）"); return; }
+        if(!stmt.trim()){ setFormErr("请填写语句（或填写完整定义）"); return; }
+      }
+      var conn = currentConn();
+      if(!conn){ setFormErr("没有可用的 SQL 连接"); return; }
+      if(!S.schema){ setFormErr("请选择数据库"); return; }
+      var schemaUsed = S.schema;
+      var seq = ++S.formSeq;
+      S.formBusy = isPreview ? "preview" : "create";
+      setFormErr("");
+      if(isPreview) setPreviewSql("");
+      syncFormBusy();
+      var t0 = nowMs();
+      var cidUsed = "";
+      getCid(conn).then(function(cid){
+        if(seq !== S.formSeq || !active()) return;
+        cidUsed = cid;
+        var payload = { connection_id: cid, schema: schemaUsed, name: name, action: "create" };
+        if(def){
+          payload.definition = def;
+        } else {
+          payload.timing = timing;
+          payload.event = event;
+          payload.table = table;
+          payload.statement = stmt;
+        }
+        payload.preview = !!isPreview;
+        return api("/api/alter/trigger", { method: "POST", body: payload }).then(function(j){
+          if(seq !== S.formSeq || !active()) return;
+          var elapsed = Math.max(0, Math.round(nowMs() - t0));
+          var actionKind = isPreview ? "preview-create" : "create";
+          S.formBusy = "";
+          if(j && j.ok === true){
+            var sqlArr = Array.isArray(j.sql) ? j.sql : (j.sql != null ? [j.sql] : []);
+            if(isPreview){
+              S.formErr = "";
+              setFormErr("");
+              setPreviewSql(txt(sqlArr[0]));
+              window.__uvLastTriggerMutation = {
+                action: actionKind, connId: cid, schema: schemaUsed, name: name,
+                ok: true, sql: sqlArr, error: "", elapsedMs: elapsed
+              };
+              syncFormBusy();
+            } else {
+              S.form = defaultForm();
+              S.formErr = "";
+              S.previewSql = "";
+              window.__uvLastTriggerMutation = {
+                action: actionKind, connId: cid, schema: schemaUsed, name: name,
+                ok: true, sql: sqlArr, error: "", elapsedMs: elapsed
+              };
+              paintForm();
+              toast("已创建触发器：" + name);
+              loadList();
+            }
+          } else {
+            var msg = mutErrMsg(j, isPreview ? "预览触发器失败" : "创建触发器失败");
+            var code = (j && j.code != null) ? String(j.code) : "";
+            window.__uvLastTriggerMutation = {
+              action: actionKind, connId: cid, schema: schemaUsed, name: name,
+              ok: false, sql: [], error: msg, code: code, elapsedMs: elapsed
+            };
+            S.formErr = msg;
+            setPreviewSql("");
+            syncFormBusy();
+            setFormErr(msg);
+          }
+        });
+      }).catch(function(e){
+        if(seq !== S.formSeq || !active()) return;
+        var elapsed = Math.max(0, Math.round(nowMs() - t0));
+        var msg = fmtErr(e);
+        var actionKind = isPreview ? "preview-create" : "create";
+        S.formBusy = "";
+        S.formErr = msg;
+        window.__uvLastTriggerMutation = {
+          action: actionKind, connId: cidUsed, schema: schemaUsed, name: name,
+          ok: false, sql: [], error: msg, code: "", elapsedMs: elapsed
+        };
+        setPreviewSql("");
+        syncFormBusy();
+        setFormErr(msg);
+      });
+    }
+
+    function showActionErr(msg){
+      S.actionErr = msg || "";
+      if(!active() || !listArea) return;
+      var elErr = listArea.querySelector("#trgListActionErr");
+      if(elErr){ elErr.textContent = S.actionErr; return; }
+      if(S.actionErr) paintList();
+    }
+
+    function runDrop(name, btn){
+      if(!active()) return;
+      var conn = currentConn();
+      if(!conn) return;
+      if(!S.schema) return;
+      var schemaUsed = S.schema;
+      var seq = ++S.actionSeq;
+      if(btn) btn.disabled = true;
+      showActionErr("");
+      var t0 = nowMs();
+      var cidUsed = "";
+      getCid(conn).then(function(cid){
+        if(seq !== S.actionSeq || !active()) return;
+        cidUsed = cid;
+        return api("/api/alter/trigger", {
+          method: "POST",
+          body: { connection_id: cid, schema: schemaUsed, name: name, action: "drop" }
+        }).then(function(j){
+          if(seq !== S.actionSeq || !active()) return;
+          var elapsed = Math.max(0, Math.round(nowMs() - t0));
+          if(j && j.ok === true){
+            var sqlArr = Array.isArray(j.sql) ? j.sql : (j.sql != null ? [j.sql] : []);
+            window.__uvLastTriggerMutation = {
+              action: "drop", connId: cid, schema: schemaUsed, name: name,
+              ok: true, sql: sqlArr, error: "", elapsedMs: elapsed
+            };
+            toast("已删除触发器：" + name);
+            S.actionErr = "";
+            loadList();
+          } else {
+            var msg = mutErrMsg(j, "删除触发器失败");
+            var code = (j && j.code != null) ? String(j.code) : "";
+            window.__uvLastTriggerMutation = {
+              action: "drop", connId: cid, schema: schemaUsed, name: name,
+              ok: false, sql: [], error: msg, code: code, elapsedMs: elapsed
+            };
+            if(btn) btn.disabled = false;
+            showActionErr(msg);
+            toast(msg, "i-x");
+          }
+        });
+      }).catch(function(e){
+        if(seq !== S.actionSeq || !active()) return;
+        var elapsed = Math.max(0, Math.round(nowMs() - t0));
+        var msg = fmtErr(e);
+        window.__uvLastTriggerMutation = {
+          action: "drop", connId: cidUsed, schema: schemaUsed, name: name,
+          ok: false, sql: [], error: msg, code: "", elapsedMs: elapsed
+        };
+        if(btn) btn.disabled = false;
+        showActionErr(msg);
+        toast(msg, "i-x");
+      });
+    }
+
+    function confirmDrop(name, btn){
+      if(!active()) return;
+      if(!S.schema) return;
+      var schemaUsed = S.schema;
+      var opts = {
+        action: "删除触发器 DROP TRIGGER",
+        title: "确认删除触发器？",
+        target: schemaUsed + " · " + name,
+        message: "DROP TRIGGER 会删除该触发器，不可恢复。",
+        okText: "确认删除",
+        danger: true
+      };
+      var cf;
+      if(typeof window.uvConfirm === "function") cf = window.uvConfirm(opts);
+      else cf = Promise.resolve(window.confirm ? window.confirm(opts.title + "\n" + opts.target + "\n" + opts.message) : true);
+      Promise.resolve(cf).then(function(yes){
+        if(!yes) return;
+        if(!active()) return;
+        if(S.schema !== schemaUsed) return;
+        runDrop(name, btn);
+      });
+    }
+
+    function invalidateConnState(){
+      S.schemasSeq++; S.tablesSeq++; S.listSeq++; S.formSeq++; S.actionSeq++;
+      S.schemas = []; S.schemasLoaded = false; S.schemasLoading = false; S.schemasErr = ""; S.schema = "";
+      S.tables = []; S.tablesLoading = false; S.tablesErr = "";
+      S.listLoading = false; S.listLoaded = false; S.listErr = ""; S.listErrCode = "";
+      S.rows = []; S.elapsedMs = 0; S.bytes = 0; S.limit = 200; S.ddlName = ""; S.actionErr = "";
+      S.form = defaultForm(); S.formErr = ""; S.formBusy = ""; S.previewSql = "";
+    }
+
+    var connSel = wrap.querySelector("#trgRealConn");
+    if(connSel) connSel.onchange = function(){
+      var newId = connSel.value;
+      if(!newId || newId === S.connId) return;
+      S.connId = newId;
+      invalidateConnState();
+      syncHeader();
+      paintList();
+      paintForm();
+      loadSchemas();
+    };
+    var schemaSel = wrap.querySelector("#trgRealSchema");
+    if(schemaSel) schemaSel.onchange = function(){
+      var val = schemaSel.value;
+      if(!val || val === S.schema) return;
+      S.schema = val;
+      S.ddlName = "";
+      S.limit = 200;
+      S.actionErr = "";
+      var conn = currentConn();
+      if(conn) loadTables(conn, val);
+      paintForm();
+      loadList();
+    };
+    var refreshBtn = wrap.querySelector("#trgRealRefresh");
+    if(refreshBtn) refreshBtn.onclick = function(){
+      if(!active()) return;
+      if(S.schemasLoading || S.listLoading) return;
+      S.actionErr = "";
+      loadSchemas({ keepSchema: true });
+    };
+    if(listArea) listArea.addEventListener("click", function(ev){
+      var tg = ev.target;
+      if(!tg || !tg.closest) return;
+      var more = tg.closest("#trgMoreBtn");
+      if(more){
+        if(!active()) return;
+        S.limit = (S.limit || 200) + 200;
+        paintTableRows();
+        return;
+      }
+      var btn = tg.closest("[data-trg-act]");
+      if(!btn || !listArea.contains(btn)) return;
+      var act = btn.getAttribute("data-trg-act") || "";
+      var name = btn.getAttribute("data-trg-name") || "";
+      if(!name) return;
+      if(act === "ddl"){
+        if(!active()) return;
+        S.ddlName = (S.ddlName === name) ? "" : name;
+        paintDdlHost();
+        return;
+      }
+      if(act === "del"){ confirmDrop(name, btn); return; }
+    });
+    if(formArea){
+      formArea.addEventListener("input", function(ev){
+        var tg = ev.target;
+        if(!tg || !tg.id) return;
+        if(tg.id === "trgNewName") S.form.name = tg.value;
+        else if(tg.id === "trgNewStmt") S.form.statement = tg.value;
+        else if(tg.id === "trgNewDef") S.form.definition = tg.value;
+      });
+      formArea.addEventListener("change", function(ev){
+        var tg = ev.target;
+        if(!tg || !tg.id) return;
+        if(tg.id === "trgNewTable") S.form.table = tg.value;
+        else if(tg.id === "trgNewTiming") S.form.timing = tg.value;
+        else if(tg.id === "trgNewEvent") S.form.event = tg.value;
+      });
+      formArea.addEventListener("click", function(ev){
+        var tg = ev.target;
+        if(!tg || !tg.closest) return;
+        var btn = tg.closest("button");
+        if(!btn || !formArea.contains(btn)) return;
+        if(btn.id === "trgNewPreview"){ submitForm(true); return; }
+        if(btn.id === "trgNewCreate"){ submitForm(false); return; }
+      });
+    }
+
+    window.__trgRealState = function(){
+      var s = LAST_S;
+      if(!s){
+        return { connId:"", schema:"", listLoaded:false, listLoading:false, rowCount:0, shownRows:0, listErr:"", ddlName:"" };
+      }
+      var rc = (s.rows || []).length;
+      return {
+        connId: s.connId,
+        schema: s.schema || "",
+        listLoaded: !!s.listLoaded,
+        listLoading: !!s.listLoading,
+        rowCount: rc,
+        shownRows: Math.min(s.limit || 200, rc),
+        listErr: s.listErr || "",
+        ddlName: s.ddlName || ""
+      };
+    };
+
+    syncHeader();
+    paintList();
+    paintForm();
+    if(!S.schemasLoaded && !S.schemasLoading){
+      loadSchemas();
+    } else if(S.schemasLoaded && S.schema){
+      if(!S.tables.length && !S.tablesLoading) loadTables(currentConn(), S.schema);
+      if(!S.listLoaded && !S.listLoading) loadList();
+    }
+    return p;
+  }
+
+  MODULE_RENDER["triggers"] = function(t){
+    if(window.__uvBackend) return renderRealTriggers(t);
     return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
   };
 })();

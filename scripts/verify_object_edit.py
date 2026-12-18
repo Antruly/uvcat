@@ -223,6 +223,46 @@ r2 = alter_obj("trigger", cid, S, "no_such_trigger", definition="CREATE TRIGGER 
 check("M3 触发器不存在 → not_found",
       r2.get("ok") is False and r2.get("code") == "not_found", str(r2)[:200])
 
+# M3b 触发器新建 / 删除（结构化字段与完整 definition）
+TRG_NEW = TRG + "_new"
+r = alter_obj("trigger", cid, S, TRG_NEW, action="create", timing="BEFORE",
+              event="INSERT", table="uv_obj_tbl",
+              statement="SET NEW.v = NEW.v + 5", preview=True)
+check("M3b 触发器新建预览：单条 CREATE TRIGGER",
+      r.get("ok") is True and len(r.get("sql", [])) == 1 and
+      f"CREATE TRIGGER `{S}`.`{TRG_NEW}` BEFORE INSERT ON `{S}`.`uv_obj_tbl`" in
+      r["sql"][0], str(r)[:260])
+r = alter_obj("trigger", cid, S, TRG_NEW, action="create", timing="BEFORE",
+              event="INSERT", table="uv_obj_tbl",
+              statement="SET NEW.v = NEW.v + 5")
+q(cid, "INSERT INTO uvcat_test.uv_obj_tbl VALUES (5, 10)")
+got = rows(cid, "SELECT v FROM uvcat_test.uv_obj_tbl WHERE id=5")
+check("M3b 触发器新建生效（10 +2 +5 → 17）",
+      r.get("ok") is True and got == [["17"]], str(r)[:220] + " " + str(got))
+lst = get(f"/api/meta/triggers?connection_id={cid}&schema={S}")[2]
+newtr = [t for t in lst.get("triggers", []) if t.get("name") == TRG_NEW]
+check("M3b 触发器列表含完整 ddl",
+      lst.get("ok") is True and newtr and "CREATE" in newtr[0].get("ddl", ""),
+      str(lst)[:240])
+r = alter_obj("trigger", cid, S, TRG_NEW, action="create",
+              definition=f"CREATE TRIGGER {S}.{TRG_NEW} BEFORE INSERT ON {S}.uv_obj_tbl "
+                         f"FOR EACH ROW SET NEW.v = NEW.v")
+check("M3b 重名新建 → invalid_request",
+      r.get("ok") is False and r.get("code") == "invalid_request", str(r)[:200])
+r = alter_obj("trigger", cid, S, TRG_NEW, action="drop", preview=True)
+check("M3b 触发器删除预览：DROP TRIGGER",
+      r.get("ok") is True and r.get("sql") ==
+      [f"DROP TRIGGER IF EXISTS `{S}`.`{TRG_NEW}`"], str(r)[:220])
+r = alter_obj("trigger", cid, S, TRG_NEW, action="drop")
+lst = get(f"/api/meta/triggers?connection_id={cid}&schema={S}")[2]
+check("M3b 触发器删除生效（列表不再含新触发器）",
+      r.get("ok") is True and
+      not [t for t in lst.get("triggers", []) if t.get("name") == TRG_NEW],
+      str(r)[:200] + " " + str(lst)[:160])
+r = alter_obj("trigger", cid, S, TRG_NEW, action="drop")
+check("M3b 删除不存在的触发器 → not_found",
+      r.get("ok") is False and r.get("code") == "not_found", str(r)[:200])
+
 # M4 event
 r = alter_obj("event", cid, S, EV, action="enable", preview=True)
 check("M4 事件 enable 预览：ALTER EVENT ... ENABLE",
@@ -364,6 +404,21 @@ if check("S0 连接 SQLite", sc.get("ok") is True, raw[:160]):
     got = rows(scid, "SELECT v FROM uv_sq_tbl WHERE id=2")
     check("S2 SQLite 触发器改定义（触发 +10）",
           r.get("ok") is True and got == [["15"]], str(r)[:220] + " " + str(got))
+    r = alter_obj("trigger", scid, "main", "uv_sq_trg_new", action="create",
+                  timing="AFTER", event="INSERT", table="uv_sq_tbl",
+                  statement="UPDATE uv_sq_tbl SET v = v + 3 WHERE id = NEW.id")
+    q(scid, "INSERT INTO uv_sq_tbl VALUES (3, 5)")
+    got = rows(scid, "SELECT v FROM uv_sq_tbl WHERE id=3")
+    check("S2b SQLite 结构化新建触发器生效（5 +10 +3 → 18）",
+          r.get("ok") is True and got == [["18"]],
+          str(r)[:220] + " " + str(got))
+    r = alter_obj("trigger", scid, "main", "uv_sq_trg_new", action="drop")
+    lst = get(f"/api/meta/triggers?connection_id={scid}&schema=main")[2]
+    check("S2b SQLite 删除触发器",
+          r.get("ok") is True and
+          not [t for t in lst.get("triggers", [])
+               if t.get("name") == "uv_sq_trg_new"],
+          str(r)[:200] + " " + str(lst)[:160])
     r = alter_obj("routine", scid, "main", "x", body="SELECT 1")
     check("S3 SQLite 例程 → UNSUPPORTED",
           r.get("ok") is False and r.get("code") == "UNSUPPORTED", str(r)[:180])

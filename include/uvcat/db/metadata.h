@@ -75,6 +75,9 @@ struct TriggerInfo {
   std::string table;
   std::string timing;
   std::string statement;
+  /// 完整 CREATE TRIGGER 定义（后端可得时给出；MySQL 走 SHOW CREATE TRIGGER，
+  /// PG/SQL Server/SQLite 直接取元数据里的定义，Oracle 由字段合成）。
+  std::string ddl;
 };
 
 struct RoutineInfo {

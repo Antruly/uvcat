@@ -284,11 +284,91 @@ AlterObjectResult ObjectAlterer::alter_trigger(const AlterTriggerOptions& opt) {
   for (const auto& t : triggers) {
     if (upper_ascii(t.name) == upper_ascii(opt.name)) { cur = &t; break; }
   }
+  const std::string action = upper_ascii(trim_ws(opt.action));
+  std::string def = trim_ws(opt.definition);
+
+  // 结构化字段 → 按方言拼 CREATE TRIGGER。返回 false 时 out_err 写清原因。
+  auto build_structured = [&](const std::string& name_for_sql,
+                              std::string* out_def,
+                              std::string* out_err) -> bool {
+    std::string timing = trim_ws(opt.timing);
+    std::string event = trim_ws(opt.event);
+    std::string table = trim_ws(opt.table);
+    std::string stmt = trim_ws(opt.statement);
+    if (table.empty() || stmt.empty()) {
+      *out_err = "需要 table 和 statement（或完整 definition）";
+      return false;
+    }
+    if (timing.empty()) timing = "BEFORE";
+    if (event.empty()) event = "INSERT";
+    const std::string qn_loc = qtable(meta_, opt.schema, name_for_sql);
+    const std::string qt = qtable(meta_, opt.schema, table);
+    if (backend == "POSTGRES") {
+      *out_err = "PostgreSQL 创建触发器需要完整 definition（含 EXECUTE FUNCTION）";
+      return false;
+    }
+    if (backend == "SQLSERVER") {
+      *out_def = "CREATE TRIGGER " + qn_loc + " ON " + qt + " " + timing +
+                 " " + event + " AS " + stmt;
+    } else if (backend == "SQLITE") {
+      std::string body = stmt;
+      if (!starts_ci(body, "BEGIN")) {
+        if (!body.empty() && body[body.size() - 1] != ';') body += ";";
+        body = "BEGIN " + body + " END";
+      }
+      *out_def = "CREATE TRIGGER " + qn_loc + " " + timing + " " + event +
+                 " ON " + qt + " FOR EACH ROW " + body;
+    } else if (backend == "ORACLE") {
+      *out_def = "CREATE OR REPLACE TRIGGER " + qn_loc + " " + timing + " " +
+                 event + " ON " + qt + " FOR EACH ROW\n" + stmt;
+    } else {
+      *out_def = "CREATE TRIGGER " + qn_loc + " " + timing + " " + event +
+                 " ON " + qt + " FOR EACH ROW " + stmt;
+    }
+    return true;
+  };
+
+  if (action == "CREATE") {
+    if (cur) return fail(r, "invalid_request", "触发器已存在: " + opt.name);
+    if (def.empty()) {
+      std::string berr;
+      if (!build_structured(opt.name, &def, &berr))
+        return fail(r, "invalid_request", berr);
+    } else if (!starts_ci(upper_ascii(def), "CREATE ")) {
+      return fail(r, "invalid_request",
+                  "触发器 definition 必须以 CREATE 开头");
+    }
+    r.sql.push_back(def);
+    r.ok = true;
+    r.preview = opt.preview;
+    return run_steps(r, backend == "SQLITE");
+  }
+
+  if (action == "DROP") {
+    if (!def.empty() || !trim_ws(opt.statement).empty())
+      return fail(r, "invalid_request",
+                  "action=drop 不能与 definition/statement 同时使用");
+    if (!cur) return fail(r, "not_found", "触发器不存在: " + opt.name);
+    r.name = cur->name;
+    if (backend == "POSTGRES") {
+      r.sql.push_back("DROP TRIGGER IF EXISTS " + meta_.quote_ident(cur->name) +
+                      " ON " + qtable(meta_, opt.schema, cur->table));
+    } else if (backend == "MYSQL" || backend == "MARIADB" ||
+               backend == "SQLITE") {
+      r.sql.push_back("DROP TRIGGER IF EXISTS " +
+                      qtable(meta_, opt.schema, cur->name));
+    } else {
+      r.sql.push_back("DROP TRIGGER " + qtable(meta_, opt.schema, cur->name));
+    }
+    r.ok = true;
+    r.preview = opt.preview;
+    return run_steps(r, false);
+  }
+
   if (!cur) return fail(r, "not_found", "触发器不存在: " + opt.name);
   r.name = cur->name;
   const std::string qn = qtable(meta_, opt.schema, cur->name);
 
-  std::string def = trim_ws(opt.definition);
   if (def.empty()) {
     std::string timing = trim_ws(opt.timing);
     std::string event = trim_ws(opt.event);

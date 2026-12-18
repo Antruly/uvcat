@@ -305,8 +305,26 @@ class MysqlMetadata final : public MetadataProvider {
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
     for (size_t i = 0; i < rs.rows.size(); ++i) {
-      out->push_back({cell(rs,i,0), cell(rs,i,1), cell(rs,i,2),
-                      cell(rs,i,3), cell(rs,i,4)});
+      TriggerInfo t;
+      t.name = cell(rs,i,0);
+      t.event = cell(rs,i,1);
+      t.table = cell(rs,i,2);
+      t.timing = cell(rs,i,3);
+      t.statement = cell(rs,i,4);
+      const std::string qn = quote_ident(schema) + "." + quote_ident(t.name);
+      ResultSet d = sess_.query("SHOW CREATE TRIGGER " + qn);
+      if (d.ok && !d.rows.empty()) {
+        for (const auto& c : d.rows[0]) {
+          if (c.find("CREATE ") != std::string::npos) { t.ddl = c; break; }
+        }
+        if (t.ddl.empty() && d.rows[0].size() >= 3) t.ddl = d.rows[0][2];
+      }
+      if (t.ddl.empty()) {
+        t.ddl = "CREATE TRIGGER " + qn + " " + t.timing + " " + t.event +
+                " ON " + quote_ident(schema) + "." + quote_ident(t.table) +
+                " FOR EACH ROW " + t.statement;
+      }
+      out->push_back(std::move(t));
     }
     return true;
   }

@@ -58,6 +58,7 @@ struct AlterRoutineOptions {
 struct AlterTriggerOptions {
   std::string schema;
   std::string name;
+  std::string action;        ///< 空 = 修改已有；create / drop
   std::string definition;    ///< 完整 CREATE TRIGGER；可空（按字段构造）
   std::string timing;        ///< BEFORE / AFTER / INSTEAD OF
   std::string event;         ///< INSERT / UPDATE / DELETE

@@ -263,15 +263,28 @@ class OracleMetadata final : public MetadataProvider {
                      std::vector<TriggerInfo>* out, std::string* err) override {
     std::string sql =
       "SELECT trigger_name, triggering_event, table_name, "
-      "  NVL(triggering_event,''), '' "
+      "  NVL(trigger_type,''), NVL(trigger_body,'') "
       "FROM all_triggers WHERE owner = " + quote_literal(schema) +
       " ORDER BY trigger_name";
     ResultSet rs = sess_.query(sql);
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
-    for (size_t i = 0; i < rs.rows.size(); ++i)
-      out->push_back({cell(rs,i,0), cell(rs,i,1), cell(rs,i,2),
-                      cell(rs,i,3), cell(rs,i,4)});
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      TriggerInfo t;
+      t.name = cell(rs,i,0);
+      t.event = cell(rs,i,1);
+      t.table = cell(rs,i,2);
+      t.timing = cell(rs,i,3);
+      t.statement = cell(rs,i,4);
+      // Oracle 数据字典里没有现成的 CREATE TRIGGER 文本，由子句合成（真实字段值）。
+      if (!t.statement.empty()) {
+        t.ddl = "CREATE OR REPLACE TRIGGER " + quote_ident(schema) + "." +
+                quote_ident(t.name) + "\n  " + t.timing + " " + t.event + " ON " +
+                quote_ident(schema) + "." + quote_ident(t.table) + "\n" +
+                t.statement;
+      }
+      out->push_back(std::move(t));
+    }
     return true;
   }
 
