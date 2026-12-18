@@ -31,6 +31,7 @@
 ## 待对接模块（每轮完成一项）
 
 - [x] **query-builder 查询构建器**（2026-12-18）：接 `POST /api/query/build`（生成 SQL + execute 执行）。真机验证：页面选 `local-sqlite`/`main`/`users`/列 id,name → 生成 `SELECT "t"."id", "t"."name" FROM "main"."users" "t" LIMIT 100`，执行返回 3 行（1 张伟 / 2 李娜 / 3 王强）；`limit=2000000` 时后端 400 原文「limit 必须在 0..1000000 之间」直接显示在错误区。连接/库/表/字段均来自 `/api/meta/schemas|tables|columns`，Redis/MongoDB 不在下拉内。
+- [ ] **后端能力核查（前置）**：逐项核查本计划剩余模块的后端接口都在 `src/server.cpp` / `include/uvcat/` 真实实现（非占位、非 mock、非永远 unsupported）。对照 `docs/GAPS.md`、`docs/COVERAGE.md`、路由清单与真实 curl/Python 请求；发现缺失、伪数据、或对当前支持的引擎返回 unsupported 的，直接在本轮补齐 C++ 实现、构建、重启并验证，不得只记录不修。
 - [ ] **profile 数据剖析**：接 `POST /api/profile/table`。选择连接/库/表/列，真实返回非空/空值/去重/TOP 值，显示表格。
 - [ ] **dictionary 数据字典**：接 `GET /api/dictionary`。选择连接/库后真实列出表/字段/类型/注释，支持导出 CSV。
 - [ ] **snippets 代码片段**：接 `GET/POST /api/snippets`、`POST /api/snippets/delete`。真实列出/新建/删除片段，点击可插入或复制。
