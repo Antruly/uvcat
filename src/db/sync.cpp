@@ -35,6 +35,163 @@ std::string cell(const ResultSet& rs, size_t r, size_t c) {
   return rs.rows[r][c] == "\\N" ? std::string() : rs.rows[r][c];
 }
 
+/// 跳过 DDL 前部的空白与注释
+void ddl_skip_ws(const std::string& s, size_t& i) {
+  while (i < s.size()) {
+    char c = s[i];
+    if (std::isspace((unsigned char)c)) { ++i; continue; }
+    if (c == '-' && i + 1 < s.size() && s[i + 1] == '-') {
+      while (i < s.size() && s[i] != '\n') ++i;
+      continue;
+    }
+    if (c == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < s.size() && !(s[i] == '*' && s[i + 1] == '/')) ++i;
+      i = (i + 1 < s.size()) ? i + 2 : s.size();
+      continue;
+    }
+    break;
+  }
+}
+
+/// 读取一个 DDL 词元：带引号标识符（"x" / `x` / [x]）或裸词；标点返回 false 并前进一格
+bool ddl_read_unit(const std::string& s, size_t& i, std::string* text, bool* quoted) {
+  ddl_skip_ws(s, i);
+  if (i >= s.size()) return false;
+  char c = s[i];
+  if (c == '\'' || c == '"' || c == '`') {
+    char q = c;
+    ++i;
+    std::string v;
+    while (i < s.size()) {
+      if (s[i] == q) {
+        if (i + 1 < s.size() && s[i + 1] == q) { v.push_back(q); i += 2; continue; }
+        ++i;
+        *text = v;
+        *quoted = true;
+        return true;
+      }
+      v.push_back(s[i++]);
+    }
+    *text = v;
+    *quoted = true;
+    return true;
+  }
+  if (c == '[') {
+    ++i;
+    std::string v;
+    while (i < s.size() && s[i] != ']') v.push_back(s[i++]);
+    if (i < s.size()) ++i;
+    *text = v;
+    *quoted = true;
+    return true;
+  }
+  if (std::isalnum((unsigned char)c) || c == '_' || c == '$' || c == '#') {
+    size_t st = i;
+    while (i < s.size() &&
+           (std::isalnum((unsigned char)s[i]) || s[i] == '_' || s[i] == '$' || s[i] == '#'))
+      ++i;
+    *text = s.substr(st, i - st);
+    *quoted = false;
+    return true;
+  }
+  ++i;
+  return false;
+}
+
+/// 把 CREATE TABLE / VIEW / PROCEDURE / FUNCTION 语句里的对象名改写成 dst_schema 限定。
+/// 同后端复用源库 DDL 时，MySQL 的 SHOW CREATE 不带库名、PG/Oracle 带的是源 schema，
+/// 直接执行会落到会话默认库或源 schema，而不是 dst_schema。
+bool ddl_qualify_object(const std::string& ddl, const std::string& dst_schema,
+                        MetadataProvider& dst_meta, std::string* out) {
+  if (dst_schema.empty()) return false;
+  const size_t n = ddl.size();
+  size_t i = 0;
+  bool have_create = false;
+  while (i < n) {
+    size_t before = i;
+    std::string tok;
+    bool quoted = false;
+    bool ok_unit = ddl_read_unit(ddl, i, &tok, &quoted);
+    if (!ok_unit) {
+      if (i == before) ++i;
+      continue;
+    }
+    if (!quoted && lower_s(tok) == "create") { have_create = true; break; }
+  }
+  if (!have_create) return false;
+
+  std::string kind;
+  while (i < n) {
+    size_t before = i;
+    std::string tok;
+    bool quoted = false;
+    bool ok_unit = ddl_read_unit(ddl, i, &tok, &quoted);
+    if (!ok_unit) {
+      if (i == before) ++i;
+      continue;
+    }
+    if (quoted) continue;
+    const std::string lt = lower_s(tok);
+    if (lt == "table" || lt == "view" || lt == "procedure" || lt == "function") {
+      kind = lt;
+      break;
+    }
+  }
+  if (kind.empty()) return false;
+
+  // 可选 IF NOT EXISTS / IF EXISTS
+  {
+    size_t probe = i;
+    std::string t1, t2, t3;
+    bool q1 = false, q2 = false, q3 = false;
+    size_t p1 = probe;
+    bool u1 = ddl_read_unit(ddl, p1, &t1, &q1);
+    if (u1 && !q1 && lower_s(t1) == "if") {
+      size_t p2 = p1;
+      bool u2 = ddl_read_unit(ddl, p2, &t2, &q2);
+      if (u2 && !q2 && lower_s(t2) == "not") {
+        size_t p3 = p2;
+        bool u3 = ddl_read_unit(ddl, p3, &t3, &q3);
+        if (u3 && !q3 && lower_s(t3) == "exists") { i = p3; }
+      } else if (u2 && !q2 && lower_s(t2) == "exists") {
+        i = p2;
+      }
+    }
+  }
+
+  ddl_skip_ws(ddl, i);
+  const size_t id_start = i;
+  std::string name1;
+  bool q_first = false;
+  if (!ddl_read_unit(ddl, i, &name1, &q_first)) return false;
+  (void)q_first;
+  const size_t after1 = i;
+  ddl_skip_ws(ddl, i);
+  std::string obj;
+  if (i < n && ddl[i] == '.') {
+    ++i;
+    std::string name2;
+    bool q2 = false;
+    if (!ddl_read_unit(ddl, i, &name2, &q2)) return false;
+    obj = name2;
+  } else {
+    i = after1;
+    obj = name1;
+  }
+  if (obj.empty()) return false;
+  *out = ddl.substr(0, id_start) + dst_meta.quote_ident(dst_schema) + "." +
+         dst_meta.quote_ident(obj) + ddl.substr(i);
+  return true;
+}
+
+/// 去掉视图定义末尾的分号/空白，避免拼出 `;;`
+std::string trim_view_definition(const std::string& def) {
+  size_t e = def.size();
+  while (e > 0 && (std::isspace((unsigned char)def[e - 1]) || def[e - 1] == ';')) --e;
+  return def.substr(0, e);
+}
+
 /// 从列信息推断主键列
 std::vector<std::string> primary_key_columns(MetadataProvider& meta,
                                              const std::string& schema,
@@ -336,6 +493,8 @@ bool StructSyncService::diff(const std::string& src_schema,
   for (const auto& kv : src_map) {
     const std::string& name = kv.first;
     const auto& st = kv.second;
+    // 视图不算表结构：缺视图/视图变更交给视图逻辑处理，避免在目标库建出同名表
+    if (st.type.find("VIEW") != std::string::npos) continue;
     auto it = dst_map.find(name);
     if (it == dst_map.end()) {
       // 目标缺表 → 生成 CREATE TABLE
@@ -346,6 +505,10 @@ bool StructSyncService::diff(const std::string& src_schema,
         // 同后端：直接复用源库 DDL（保真度最高）
         std::string ddl;
         if (src_meta_.show_create_table(src_schema, name, &ddl, err)) {
+          if (dst_sess_.backend() != "sqlite") {
+            std::string qualified;
+            if (ddl_qualify_object(ddl, dst_schema, dst_meta_, &qualified)) ddl = qualified;
+          }
           script << "-- 表 " << name << " 在目标库不存在\n";
           script << ddl << ";\n\n";
           ++report->changes;
@@ -531,13 +694,32 @@ bool StructSyncService::diff(const std::string& src_schema,
         if (col.is_nullable != d.is_nullable) {
           report->diffs.push_back({StructDiffKind::ColumnNullDiff, name, cn,
                                    col.is_nullable, d.is_nullable, ""});
-          script << "ALTER TABLE " << dst_meta_.quote_ident(dst_schema) << "."
-                 << dst_meta_.quote_ident(name) << " MODIFY COLUMN "
-                 << dst_meta_.quote_ident(cn) << " " << col.column_type;
-          if (col.is_nullable == "NO") script << " NOT NULL";
-          if (!col.column_default.empty())
-            script << " DEFAULT " << col.column_default;
-          script << ";\n";
+          const std::string dst_be_null = dst_sess_.backend();
+          if (dst_be_null == "postgres") {
+            script << "ALTER TABLE " << dst_meta_.quote_ident(dst_schema) << "."
+                   << dst_meta_.quote_ident(name) << " ALTER COLUMN "
+                   << dst_meta_.quote_ident(cn)
+                   << (col.is_nullable == "NO" ? " SET NOT NULL" : " DROP NOT NULL")
+                   << ";\n";
+          } else if (dst_be_null == "sqlserver") {
+            script << "ALTER TABLE " << dst_meta_.quote_ident(dst_schema) << "."
+                   << dst_meta_.quote_ident(name) << " ALTER COLUMN "
+                   << dst_meta_.quote_ident(cn) << " " << col.column_type
+                   << (col.is_nullable == "NO" ? " NOT NULL" : " NULL") << ";\n";
+          } else if (dst_be_null == "oracle") {
+            script << "ALTER TABLE " << dst_meta_.quote_ident(dst_schema) << "."
+                   << dst_meta_.quote_ident(name) << " MODIFY ("
+                   << dst_meta_.quote_ident(cn) << " " << col.column_type
+                   << (col.is_nullable == "NO" ? " NOT NULL" : " NULL") << ");\n";
+          } else {
+            script << "ALTER TABLE " << dst_meta_.quote_ident(dst_schema) << "."
+                   << dst_meta_.quote_ident(name) << " MODIFY COLUMN "
+                   << dst_meta_.quote_ident(cn) << " " << col.column_type;
+            if (col.is_nullable == "NO") script << " NOT NULL";
+            if (!col.column_default.empty())
+              script << " DEFAULT " << col.column_default;
+            script << ";\n";
+          }
           ++report->changes;
         }
         if (col.column_default != d.column_default) {
@@ -566,6 +748,7 @@ bool StructSyncService::diff(const std::string& src_schema,
     for (const auto& kv : dst_map) {
     const std::string& name = kv.first;
     const auto& dt = kv.second;
+      if (dt.type.find("VIEW") != std::string::npos) continue;
       if (src_map.find(name) == src_map.end()) {
         report->diffs.push_back({StructDiffKind::TableExtra, name, "", "",
                                  dt.type, "目标多出此表"});
@@ -701,8 +884,23 @@ bool StructSyncService::diff(const std::string& src_schema,
                                        "", v.definition, dv.definition,
                                        "视图定义不同"});
               std::string ddl;
-              if (src_meta_.show_create_table(src_schema, v.name, &ddl, err)) {
-                const std::string be = dst_sess_.backend();
+              const std::string be = dst_sess_.backend();
+              bool ddl_ok = false;
+              if (be == "postgres" && !v.definition.empty()) {
+                // PG 的 show_create_table 只按列重建表，视图必须用视图定义生成
+                ddl = "CREATE OR REPLACE VIEW " +
+                      dst_meta_.quote_ident(dst_schema) + "." +
+                      dst_meta_.quote_ident(v.name) + " AS " +
+                      trim_view_definition(v.definition);
+                ddl_ok = true;
+              } else if (src_meta_.show_create_table(src_schema, v.name, &ddl, err)) {
+                if (be != "sqlite") {
+                  std::string qualified;
+                  if (ddl_qualify_object(ddl, dst_schema, dst_meta_, &qualified)) ddl = qualified;
+                }
+                ddl_ok = true;
+              }
+              if (ddl_ok) {
                 const bool pg_like = (be == "postgres");
                 if (pg_like) {
                   // PG 支持 CREATE OR REPLACE VIEW
@@ -735,8 +933,24 @@ bool StructSyncService::diff(const std::string& src_schema,
             report->diffs.push_back({StructDiffKind::ViewMissing, n, "", "", "",
                                      "目标缺视图"});
             std::string ddl;
-            if (src_meta_.show_create_table(src_schema, n, &ddl, err))
-              script << ddl << ";\n\n";
+            bool ddl_ok = false;
+            std::string vdef;
+            for (const auto& vv : sv) {
+              if (vv.name == n) { vdef = vv.definition; break; }
+            }
+            if (dst_sess_.backend() == "postgres" && !vdef.empty()) {
+              ddl = "CREATE OR REPLACE VIEW " +
+                    dst_meta_.quote_ident(dst_schema) + "." +
+                    dst_meta_.quote_ident(n) + " AS " + trim_view_definition(vdef);
+              ddl_ok = true;
+            } else if (src_meta_.show_create_table(src_schema, n, &ddl, err)) {
+              if (dst_sess_.backend() != "sqlite") {
+                std::string qualified;
+                if (ddl_qualify_object(ddl, dst_schema, dst_meta_, &qualified)) ddl = qualified;
+              }
+              ddl_ok = true;
+            }
+            if (ddl_ok) script << ddl << ";\n\n";
             ++report->changes;
           }
         }
@@ -776,6 +990,10 @@ bool StructSyncService::diff(const std::string& src_schema,
                                      "", r.type, "", "目标缺" + r.type});
             if (!r.ddl.empty()) {
               std::string ddl = r.ddl;
+              if (dst_sess_.backend() != "sqlite") {
+                std::string qualified;
+                if (ddl_qualify_object(ddl, dst_schema, dst_meta_, &qualified)) ddl = qualified;
+              }
               // MySQL 支持 CREATE OR REPLACE 不需要；先 DROP 再建更稳
               if (dst_sess_.backend() == "mysql" || dst_sess_.backend() == "mariadb")
                 script << "DROP " << r.type << " IF EXISTS "
@@ -788,6 +1006,10 @@ bool StructSyncService::diff(const std::string& src_schema,
             report->diffs.push_back({StructDiffKind::RoutineChanged, r.name,
                                      "", r.type, "", "定义不同"});
             std::string ddl = r.ddl;
+            if (dst_sess_.backend() != "sqlite") {
+              std::string qualified;
+              if (ddl_qualify_object(ddl, dst_schema, dst_meta_, &qualified)) ddl = qualified;
+            }
             if (dst_sess_.backend() == "mysql" || dst_sess_.backend() == "mariadb")
               script << "DROP " << r.type << " IF EXISTS "
                      << dst_meta_.quote_ident(dst_schema) << "."

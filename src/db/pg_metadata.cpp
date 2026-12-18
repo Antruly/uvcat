@@ -553,6 +553,18 @@ class PgMetadata final : public MetadataProvider {
       if (cols[i].is_nullable == "NO") o << " NOT NULL";
       if (!cols[i].column_default.empty()) o << " DEFAULT " << cols[i].column_default;
     }
+    // 主键（结构同步/备份还原需要，缺失会让二次比对仍报缺索引）
+    std::vector<std::string> pk;
+    for (size_t i = 0; i < cols.size(); ++i)
+      if (cols[i].column_key == "PRI") pk.push_back(cols[i].name);
+    if (!pk.empty()) {
+      o << ",\n  PRIMARY KEY (";
+      for (size_t i = 0; i < pk.size(); ++i) {
+        if (i) o << ", ";
+        o << quote_ident(pk[i]);
+      }
+      o << ")";
+    }
     o << "\n)";
     *ddl = o.str();
     return true;

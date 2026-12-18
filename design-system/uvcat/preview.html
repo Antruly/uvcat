@@ -5662,7 +5662,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     (w.connTabs || []).forEach(function(ctx){
       (ctx.tabs || []).forEach(function(tab){
         if(!tab || typeof tab !== "object") return;
-        ["_edits","_delSet","_selSet","_cellMap","_cellAnchor","_colSels","_rows"].forEach(function(k){ delete tab[k]; });
+        ["_edits","_delSet","_selSet","_cellMap","_cellAnchor","_colSels","_rows","_ssReal"].forEach(function(k){ delete tab[k]; });
         if(tab.pending !== undefined && !Array.isArray(tab.pending)) delete tab.pending;
       });
     });
@@ -5775,7 +5775,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         var c = {};
         for(var k in tab){
           if(!Object.prototype.hasOwnProperty.call(tab, k)) continue;
-          if(k === "_edits" || k === "_delSet" || k === "_selSet" || k === "_cellMap" || k === "_cellAnchor" || k === "_colSels" || k === "_rows") continue;
+          if(k === "_edits" || k === "_delSet" || k === "_selSet" || k === "_cellMap" || k === "_cellAnchor" || k === "_colSels" || k === "_rows" || k === "_ssReal") continue;
           c[k] = tab[k];
         }
         if(c.pending !== undefined && !Array.isArray(c.pending)) delete c.pending;
@@ -9881,14 +9881,18 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     return dbs[0] ? dbs[0].name : "";
   }
   function fire(sel){ sel.dispatchEvent(new Event("change", { bubbles:true })); }
+  function inStructPane(el){ return !!(el && el.closest && el.closest(".pane") && el.closest(".pane").querySelector("#ssSrc")); }
   function prefillCompare(){
     var conn = curConn(); if(!conn) return;
     var src = document.getElementById("ssSrc");
     if(!src) return;
     var opt = [].slice.call(src.options).filter(function(o){ return o.value === conn.id && !o.disabled; })[0];
     if(!opt) return; // 该引擎不支持结构对比
-    if(src.value !== conn.id){ src.value = conn.id; fire(src); }
+    // 结构对比模块自己会初始化源连接（含右键「结构对比…」预填）；已有选择时不要覆盖并触发 change
+    if(!src.value){ src.value = conn.id; fire(src); }
+    if(src.value !== conn.id) return;
     setTimeout(function(){
+      if(inStructPane(src)) return; // 真实结构对比模块自行加载库列表并选默认库
       var dbsel = document.getElementById("ssSrcDb"); if(!dbsel) return;
       var db = curDbOf(conn);
       var o2 = [].slice.call(dbsel.options).filter(function(o){ return o.value === db || o.textContent === db; })[0];
@@ -9897,7 +9901,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   }
   function prefillTransfer(force){
     var conn = curConn(); if(!conn) return;
-    var labels = [].slice.call(document.querySelectorAll(".pane label.field")).filter(function(l){ return l.textContent.trim().indexOf("源连接") === 0; });
+    var labels = [].slice.call(document.querySelectorAll(".pane label.field")).filter(function(l){ return l.textContent.trim().indexOf("源连接") === 0 && !inStructPane(l); });
     labels.forEach(function(l){
       var sel = l.querySelector("select"); if(!sel) return;
       if(!force && sel.dataset.uvAuto === "1") return;
@@ -9905,7 +9909,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       var opt = [].slice.call(sel.options).filter(function(o){ return o.textContent.indexOf(conn.name) >= 0 && !o.disabled; })[0];
       if(opt && sel.value !== opt.value){ sel.value = opt.value; fire(sel); }
     });
-    var dbLabel = [].slice.call(document.querySelectorAll(".pane label.field")).filter(function(l){ return l.textContent.trim().indexOf("源库") === 0; })[0];
+    var dbLabel = [].slice.call(document.querySelectorAll(".pane label.field")).filter(function(l){ return l.textContent.trim().indexOf("源库") === 0 && !inStructPane(l); })[0];
     if(dbLabel){
       var ds = dbLabel.querySelector("select"); var db = curDbOf(conn);
       if(ds && db){ var o2 = [].slice.call(ds.options).filter(function(o){ return o.value === db; })[0]; if(o2 && ds.value !== o2.value){ ds.value = o2.value; fire(ds); } }
@@ -23349,6 +23353,1090 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   MODULE_RENDER["schedule"] = function(t){
     if(!window.__uvBackend) return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
     return renderRealSchedule(t);
+  };
+})();
+</script>
+<script>
+/* ===== 结构对比：真实 POST /api/sync/structure（比对 + 执行 DDL） ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["sync-struct"];
+  var API = window.__uvApiCall;
+  var SQL_KINDS = ["mysql","mariadb","postgres","sqlserver","oracle","sqlite"];
+  var TYPE_NAME = {mysql:"MySQL",mariadb:"MariaDB",postgres:"PostgreSQL",oracle:"Oracle",sqlserver:"SQL Server",sqlite:"SQLite",redis:"Redis",mongo:"MongoDB"};
+  var KIND_LABEL = {
+    table_missing:"缺表", table_extra:"目标多表",
+    column_missing:"缺列", column_extra:"多列",
+    column_type_diff:"类型不同", column_null_diff:"可空性不同", column_default_diff:"默认值不同",
+    index_missing:"缺索引", index_extra:"多索引",
+    fk_missing:"缺外键", fk_extra:"多外键",
+    view_missing:"缺视图", view_extra:"多视图", view_changed:"视图定义不同",
+    routine_missing:"缺例程", routine_changed:"例程定义不同", routine_extra:"多例程",
+    constraint_missing:"缺约束", constraint_extra:"多约束"
+  };
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function pad2(n){ n = Number(n) || 0; return (n < 10 ? "0" : "") + n; }
+  function toDate(d){
+    if(d instanceof Date) return isNaN(d.getTime()) ? null : d;
+    if(typeof d === "number" || typeof d === "string"){
+      var dt = new Date(d);
+      return isNaN(dt.getTime()) ? null : dt;
+    }
+    return null;
+  }
+  function fmtTime(d){
+    var dt = toDate(d);
+    if(!dt) return "—";
+    return dt.getFullYear() + "-" + pad2(dt.getMonth() + 1) + "-" + pad2(dt.getDate()) + " " +
+      pad2(dt.getHours()) + ":" + pad2(dt.getMinutes()) + ":" + pad2(dt.getSeconds());
+  }
+  function fmtHms(d){
+    var dt = toDate(d);
+    if(!dt) return "—";
+    return pad2(dt.getHours()) + ":" + pad2(dt.getMinutes()) + ":" + pad2(dt.getSeconds());
+  }
+  function rawErr(j, fallback){
+    var status = (j && j.__status) ? j.__status : 0;
+    if(j && j.error != null && j.error !== ""){
+      var e = String(j.error);
+      if(status >= 400 && e.indexOf("HTTP") < 0) e += "（HTTP " + status + "）";
+      return e;
+    }
+    if(status) return fallback + "（HTTP " + status + "）";
+    return fallback;
+  }
+  function fmtErr(e){
+    if(e && e.message) return e.message;
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function apiCall(path, opts){
+    var fn = API || window.__uvApiCall;
+    if(typeof fn !== "function") return Promise.reject(new Error("后台接口未就绪"));
+    try{ return Promise.resolve(fn(path, opts)); }catch(e){ return Promise.reject(e); }
+  }
+  function cidOf(conn){
+    try{
+      if(typeof window.__uvRealConnId !== "function") return Promise.reject(new Error("后台连接未就绪"));
+      return Promise.resolve(window.__uvRealConnId(conn));
+    }catch(e){ return Promise.reject(e); }
+  }
+  function engineOf(c){ return String((c && c.db) || "").toLowerCase(); }
+  function sameEngine(a, b){ return !!a && !!b && engineOf(a) === engineOf(b); }
+  function sqlConns(){
+    var list = [];
+    try{ list = (TREE && TREE.connections) ? TREE.connections : []; }catch(e){ list = []; }
+    return list.filter(function(c){
+      return c && c._real && SQL_KINDS.indexOf(engineOf(c)) >= 0;
+    });
+  }
+  function findConn(id, list){
+    list = list || sqlConns();
+    for(var i = 0; i < list.length; i++){
+      if(list[i] && list[i].id === id) return list[i];
+    }
+    return null;
+  }
+  function connLabel(c){
+    var eng = engineOf(c);
+    return txt(c && (c.name || c._apiName || c.id)) + " · " + (TYPE_NAME[eng] || eng || "—");
+  }
+  function schemaNames(list){
+    var out = [];
+    (list || []).forEach(function(s){
+      var n = (s && typeof s === "object") ? txt(s.name) : txt(s);
+      if(n) out.push(n);
+    });
+    return out;
+  }
+  function defaultSrcDb(conn, schemas){
+    var names = schemaNames(schemas);
+    if(!names.length) return "";
+    try{
+      if(window.__treeCurDb && window.__treeCurDb.connId === conn.id && window.__treeCurDb.name &&
+         names.indexOf(window.__treeCurDb.name) >= 0){
+        return window.__treeCurDb.name;
+      }
+    }catch(e){}
+    var def = txt(conn.dbname || (conn._saved && conn._saved.database));
+    if(def && names.indexOf(def) >= 0) return def;
+    return names[0];
+  }
+  function defaultTgtDb(conn, schemas, srcDb){
+    var names = schemaNames(schemas);
+    if(!names.length) return "";
+    var def = txt(conn.dbname || (conn._saved && conn._saved.database));
+    if(def && names.indexOf(def) >= 0 && def !== srcDb) return def;
+    for(var i = 0; i < names.length; i++){
+      if(names[i] !== srcDb) return names[i];
+    }
+    return names[0];
+  }
+  function pickDefaultTarget(srcConn){
+    var conns = sqlConns();
+    var cands = conns.filter(function(c){ return sameEngine(c, srcConn); });
+    for(var i = 0; i < cands.length; i++){
+      if(cands[i].id !== srcConn.id) return cands[i];
+    }
+    return findConn(srcConn.id, cands) || srcConn;
+  }
+  function kindCls(kind, label){
+    var k = txt(kind);
+    if(/_extra$/.test(k) || txt(label).indexOf("多") >= 0) return "n";
+    return "y";
+  }
+  function cellVal(v){
+    if(v == null || v === "") return "—";
+    if(typeof v === "object"){
+      try{ return JSON.stringify(v); }catch(e){ return String(v); }
+    }
+    return String(v);
+  }
+  function safeName(s){
+    return String(s == null ? "" : s).replace(/[^\w\-]+/g, "_") || "db";
+  }
+
+  var SS_LIVE = {};
+
+  function renderRealStructCompare(t){
+    // 运行时状态只在当前页面存活：从 localStorage 恢复的旧对象（没有同一个 SS_LIVE 引用）一律重建，
+    // 避免拿到已失效的会话 id / 反序列化后的 Promise 占位对象
+    var S = t._ssReal;
+    if(!S || S._live !== SS_LIVE){
+      S = t._ssReal = {
+        _live: SS_LIVE,
+        src:"", srcDb:"", tgt:"", tgtDb:"", drops:false, schemas:{}, loadErr:{}, loading:{},
+        schemaSeq:0, busy:false, result:null, resultErr:"", stale:false, lastApply:null, topN:200,
+        _connCid:{}, _connPromises:{}, _schemaPromises:{}, _srcSeq:0, _tgtSeq:0, _cmpSeq:0,
+        applying:false, meta:null, _inited:false
+      };
+    }
+    if(!S.schemas) S.schemas = {};
+    if(!S.loadErr) S.loadErr = {};
+    if(!S.loading) S.loading = {};
+    if(!S._connCid) S._connCid = {};
+    if(!S._connPromises) S._connPromises = {};
+    if(!S._schemaPromises) S._schemaPromises = {};
+    if(!S._srcSeq) S._srcSeq = 0;
+    if(!S._tgtSeq) S._tgtSeq = 0;
+    if(!S._cmpSeq) S._cmpSeq = 0;
+    if(S.applying == null) S.applying = false;
+    if(S.meta == null) S.meta = null;
+    if(S.topN == null || !isFinite(Number(S.topN))) S.topN = 200;
+
+    var styleHtml =
+      '<style>' +
+        '#ssResult{display:flex;flex-direction:column;gap:12px}' +
+        '.ss-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}' +
+        '.ss-script{max-height:280px;overflow:auto;font:12px/1.55 var(--font-mono);white-space:pre;background:var(--bg);border:1px solid var(--border);border-radius:var(--r-sm);padding:10px;margin:0}' +
+        '.ss-tblwrap{overflow:auto;max-width:100%}' +
+        '.ss-tblwrap table.mini td{vertical-align:top}' +
+        '.ss-val{white-space:pre-wrap;word-break:break-word;max-width:320px}' +
+        '@media(max-width:640px){.ss-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}' +
+      '</style>';
+    var errStyle = 'color:var(--bad);white-space:pre-wrap;display:none;font-size:12px;margin:8px 0';
+    var html = styleHtml +
+      '<div class="card">' +
+        '<div class="card-h">' + ico("i-copy") + '结构对比 <span class="muted">POST /api/sync/structure</span>' +
+          '<span class="spacer"></span><span class="muted">仅 SQL 引擎 · 源 → 目标（目标将被修改）</span>' +
+        '</div>' +
+        '<div class="card-b">' +
+          '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+            '<label class="field">源连接<select id="ssSrc" style="min-width:190px;max-width:100%"><option value="">加载中…</option></select></label>' +
+            '<label class="field">源库<select id="ssSrcDb" style="min-width:140px;max-width:100%"><option value="">加载中…</option></select></label>' +
+            '<button type="button" class="btn ghost" id="ssSwap">⇄ 交换</button>' +
+            '<label class="field">目标连接<select id="ssTgt" style="min-width:190px;max-width:100%"><option value="">加载中…</option></select></label>' +
+            '<label class="field">目标库<select id="ssTgtDb" style="min-width:140px;max-width:100%"><option value="">加载中…</option></select></label>' +
+            '<button type="button" class="btn run" id="ssRun">' + ico("i-play") + '<span>开始比对</span></button>' +
+          '</div>' +
+          '<div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:10px">' +
+            '<label class="sw"><input type="checkbox" id="ssDrops"> 包含 DROP（删除目标库多出的表 / 列 / 索引 / 视图）</label>' +
+            '<span id="ssHint" style="font-size:12px;color:var(--fg-muted)"></span>' +
+            '<span class="muted" style="font-size:11px">Redis / MongoDB 不支持结构对比</span>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div id="ssErr" class="mono" style="' + errStyle + '"></div>' +
+      '<div id="ssResult"></div>';
+
+    var p = paneWrap(html);
+    var retryTimer = null;
+    var retryCount = 0;
+
+    function setErr(msg){
+      var el = p.querySelector("#ssErr");
+      if(!el) return;
+      if(msg){
+        el.textContent = String(msg);
+        el.style.display = "block";
+      } else {
+        el.textContent = "";
+        el.style.display = "none";
+      }
+    }
+    function connInfo(conn){
+      if(!conn) return {status:"none", schemas:[], cid:"", error:""};
+      var cid = S._connCid[conn.id] || "";
+      if(cid && S.schemas[cid]) return {status:"ok", schemas:S.schemas[cid], cid:cid, error:""};
+      if(cid && S.loadErr[cid]) return {status:"error", schemas:[], cid:cid, error:S.loadErr[cid]};
+      return {status:"loading", schemas:[], cid:cid, error:""};
+    }
+    function schemasOf(conn){
+      if(!conn) return null;
+      var cid = S._connCid[conn.id] || "";
+      if(cid && S.schemas[cid]) return S.schemas[cid];
+      return null;
+    }
+    function loadSchemas(conn){
+      if(!conn) return Promise.reject(new Error("缺少连接"));
+      var cidCached = S._connCid[conn.id] || "";
+      if(cidCached && S.schemas[cidCached]) return Promise.resolve({cid:cidCached, schemas:S.schemas[cidCached]});
+      if(S._connPromises[conn.id]) return S._connPromises[conn.id];
+      var connPr = cidOf(conn).then(function(cid){
+        cid = txt(cid);
+        if(!cid) throw new Error("无法获取连接会话标识");
+        S._connCid[conn.id] = cid;
+        if(S.schemas[cid]) return {cid:cid, schemas:S.schemas[cid]};
+        if(S._schemaPromises[cid]) return S._schemaPromises[cid];
+        S.loading[cid] = true;
+        delete S.loadErr[cid];
+        var pr = apiCall("/api/meta/schemas?connection_id=" + encodeURIComponent(cid)).then(function(j){
+          if(j && j.ok === true){
+            var list = Array.isArray(j.schemas) ? j.schemas : [];
+            S.schemas[cid] = list;
+            delete S.loadErr[cid];
+            return {cid:cid, schemas:list};
+          }
+          var msg = rawErr(j, "加载库列表失败");
+          S.loadErr[cid] = msg;
+          throw new Error(msg);
+        }, function(e){
+          var msg = fmtErr(e);
+          S.loadErr[cid] = msg;
+          throw new Error(msg);
+        });
+        pr.then(function(){
+          delete S.loading[cid];
+          delete S._schemaPromises[cid];
+        }, function(){
+          delete S.loading[cid];
+          delete S._schemaPromises[cid];
+        });
+        S._schemaPromises[cid] = pr;
+        return pr;
+      });
+      S._connPromises[conn.id] = connPr;
+      connPr.then(function(){
+        delete S._connPromises[conn.id];
+      }, function(){
+        delete S._connPromises[conn.id];
+      });
+      return connPr;
+    }
+
+    function clearResult(){
+      S.result = null;
+      S.resultErr = "";
+      S.stale = false;
+      S.lastApply = null;
+      S.meta = null;
+      S._cmpSeq++;
+    }
+
+    function paintControls(){
+      var conns = sqlConns();
+      var srcSel = p.querySelector("#ssSrc");
+      var srcDbSel = p.querySelector("#ssSrcDb");
+      var tgtSel = p.querySelector("#ssTgt");
+      var tgtDbSel = p.querySelector("#ssTgtDb");
+      var swapBtn = p.querySelector("#ssSwap");
+      var runBtn = p.querySelector("#ssRun");
+      var hintEl = p.querySelector("#ssHint");
+      var dropsEl = p.querySelector("#ssDrops");
+      if(!srcSel || !srcDbSel || !tgtSel || !tgtDbSel) return;
+
+      var srcConn = findConn(S.src, conns);
+      if(!srcConn) S.src = "";
+      var srcInfo = connInfo(srcConn);
+
+      if(!conns.length){
+        srcSel.innerHTML = '<option value="">尚无已保存的 SQL 连接</option>';
+        srcSel.disabled = true;
+      } else {
+        srcSel.innerHTML = (srcConn ? "" : '<option value="">选择源连接…</option>') + conns.map(function(c){
+          return '<option value="' + escH(c.id) + '"' + (c.id === S.src ? ' selected' : '') + '>' + escH(connLabel(c)) + '</option>';
+        }).join("");
+        srcSel.disabled = !!(S.busy || S.applying);
+        srcSel.value = srcConn ? srcConn.id : "";
+      }
+
+      var srcDbs = srcInfo.status === "ok" ? schemaNames(srcInfo.schemas) : [];
+      if(!srcConn){
+        srcDbSel.innerHTML = '<option value="">先选源连接</option>';
+        srcDbSel.disabled = true;
+      } else if(srcInfo.status === "loading"){
+        srcDbSel.innerHTML = '<option value="">加载中…</option>';
+        srcDbSel.disabled = true;
+      } else if(srcInfo.status === "error"){
+        srcDbSel.innerHTML = '<option value="">加载失败</option>';
+        srcDbSel.disabled = true;
+      } else if(!srcDbs.length){
+        srcDbSel.innerHTML = '<option value="">无可用库</option>';
+        srcDbSel.disabled = true;
+        S.srcDb = "";
+      } else {
+        if(srcDbs.indexOf(S.srcDb) < 0) S.srcDb = srcDbs[0];
+        srcDbSel.innerHTML = srcDbs.map(function(n){
+          return '<option value="' + escH(n) + '"' + (n === S.srcDb ? ' selected' : '') + '>' + escH(n) + '</option>';
+        }).join("");
+        srcDbSel.disabled = !!(S.busy || S.applying);
+        srcDbSel.value = S.srcDb;
+      }
+
+      var tgtCands = srcConn ? conns.filter(function(c){ return sameEngine(c, srcConn); }) : [];
+      var tgtConn = findConn(S.tgt, tgtCands);
+      if(srcConn && !tgtConn){
+        tgtConn = pickDefaultTarget(srcConn);
+        S.tgt = tgtConn.id;
+        S.tgtDb = "";
+      }
+      if(!srcConn) S.tgt = "";
+
+      if(!srcConn){
+        tgtSel.innerHTML = '<option value="">先选源连接</option>';
+        tgtSel.disabled = true;
+      } else if(!tgtCands.length){
+        tgtSel.innerHTML = '<option value="">无同类型连接</option>';
+        tgtSel.disabled = true;
+      } else {
+        tgtSel.innerHTML = tgtCands.map(function(c){
+          return '<option value="' + escH(c.id) + '"' + (c.id === S.tgt ? ' selected' : '') + '>' + escH(connLabel(c)) + '</option>';
+        }).join("");
+        tgtSel.disabled = !!(S.busy || S.applying);
+        tgtSel.value = tgtConn ? tgtConn.id : "";
+      }
+
+      var tgtInfo = connInfo(tgtConn);
+      var tgtDbs = tgtInfo.status === "ok" ? schemaNames(tgtInfo.schemas) : [];
+      if(!srcConn || !tgtConn){
+        tgtDbSel.innerHTML = '<option value="">先选目标连接</option>';
+        tgtDbSel.disabled = true;
+      } else if(tgtInfo.status === "loading"){
+        tgtDbSel.innerHTML = '<option value="">加载中…</option>';
+        tgtDbSel.disabled = true;
+      } else if(tgtInfo.status === "error"){
+        tgtDbSel.innerHTML = '<option value="">加载失败</option>';
+        tgtDbSel.disabled = true;
+      } else if(!tgtDbs.length){
+        tgtDbSel.innerHTML = '<option value="">无可用库</option>';
+        tgtDbSel.disabled = true;
+        S.tgtDb = "";
+      } else {
+        if(tgtDbs.indexOf(S.tgtDb) < 0) S.tgtDb = defaultTgtDb(tgtConn, tgtInfo.schemas, S.srcDb);
+        tgtDbSel.innerHTML = tgtDbs.map(function(n){
+          return '<option value="' + escH(n) + '"' + (n === S.tgtDb ? ' selected' : '') + '>' + escH(n) + '</option>';
+        }).join("");
+        tgtDbSel.disabled = !!(S.busy || S.applying);
+        tgtDbSel.value = S.tgtDb;
+      }
+
+      var same = !!(srcConn && tgtConn && srcConn.id === tgtConn.id && S.srcDb && S.srcDb === S.tgtDb);
+      var ready = !!(srcConn && tgtConn && S.srcDb && S.tgtDb && !same &&
+        sameEngine(srcConn, tgtConn) && srcInfo.status === "ok" && tgtInfo.status === "ok");
+
+      var hintText = "", hintColor = "var(--fg-muted)";
+      if(!conns.length){
+        hintText = "尚无已保存的 SQL 连接 · Redis / MongoDB 不支持结构对比";
+        hintColor = "var(--warn)";
+      } else if(!srcConn){
+        hintText = "请选择源连接";
+        hintColor = "var(--warn)";
+      } else if(srcInfo.status === "error"){
+        hintText = "源连接库列表加载失败";
+        hintColor = "var(--warn)";
+      } else if(!tgtConn){
+        hintText = "请选择目标连接";
+        hintColor = "var(--warn)";
+      } else if(srcInfo.status === "loading" || tgtInfo.status === "loading"){
+        hintText = "正在加载库列表…";
+      } else if(tgtInfo.status === "error"){
+        hintText = "目标连接库列表加载失败";
+        hintColor = "var(--warn)";
+      } else if(!S.srcDb || !S.tgtDb){
+        hintText = "请选择源库与目标库";
+        hintColor = "var(--warn)";
+      } else if(same){
+        hintText = "源库与目标库相同，请更换目标库";
+        hintColor = "var(--warn)";
+      } else if(!sameEngine(srcConn, tgtConn)){
+        hintText = "源与目标引擎不同，无法对比";
+        hintColor = "var(--warn)";
+      } else {
+        var eng = engineOf(srcConn);
+        hintText = "源 " + txt(srcConn.name) + "." + txt(S.srcDb) + " → 目标 " +
+          txt(tgtConn.name) + "." + txt(S.tgtDb) + " · 同为 " + (TYPE_NAME[eng] || eng) + " 引擎";
+      }
+      if(hintEl){
+        hintEl.textContent = hintText;
+        hintEl.style.color = hintColor;
+      }
+
+      if(swapBtn) swapBtn.disabled = !!(S.busy || S.applying || !srcConn || !tgtConn);
+      if(runBtn){
+        runBtn.disabled = !ready || !!S.busy || !!S.applying;
+        if(S.busy){
+          runBtn.innerHTML = '<span class="spin"></span>比对中…';
+        } else {
+          runBtn.innerHTML = ico("i-play") + '<span>开始比对</span>';
+        }
+      }
+      if(dropsEl){
+        dropsEl.checked = !!S.drops;
+        dropsEl.disabled = !!(S.busy || S.applying);
+      }
+    }
+
+    function loadTarget(conn, preserveDb){
+      var mySeq = ++S._tgtSeq;
+      S.schemaSeq++;
+      if(!preserveDb) S.tgtDb = "";
+      paintControls();
+      return loadSchemas(conn).then(function(res){
+        if(mySeq !== S._tgtSeq) return;
+        var schemas = res.schemas || [];
+        var names = schemaNames(schemas);
+        if(!preserveDb || !S.tgtDb || names.indexOf(S.tgtDb) < 0){
+          S.tgtDb = defaultTgtDb(conn, schemas, S.srcDb);
+        }
+        paintControls();
+        renderResult();
+      }, function(err){
+        if(mySeq !== S._tgtSeq) return;
+        setErr(fmtErr(err));
+        paintControls();
+      });
+    }
+
+    function loadSource(conn, resetTarget){
+      var mySeq = ++S._srcSeq;
+      S.schemaSeq++;
+      if(resetTarget){
+        ++S._tgtSeq;
+        S.tgt = "";
+        S.tgtDb = "";
+      }
+      paintControls();
+      return loadSchemas(conn).then(function(res){
+        if(mySeq !== S._srcSeq) return;
+        var schemas = res.schemas || [];
+        var names = schemaNames(schemas);
+        if(!S.srcDb || names.indexOf(S.srcDb) < 0){
+          S.srcDb = defaultSrcDb(conn, schemas);
+        }
+        paintControls();
+        if(resetTarget){
+          var tgtConn = pickDefaultTarget(conn);
+          S.tgt = tgtConn.id;
+          S.tgtDb = "";
+          loadTarget(tgtConn, false);
+        } else {
+          renderResult();
+        }
+      }, function(err){
+        if(mySeq !== S._srcSeq) return;
+        setErr(fmtErr(err));
+        paintControls();
+      });
+    }
+
+    function initDefaults(){
+      if(S._inited) return;
+      var conns = sqlConns();
+      if(!conns.length){
+        paintControls();
+        renderResult();
+        return;
+      }
+      S._inited = true;
+      var srcConn = null;
+      if(window.STRUCT_PREFILL){
+        srcConn = findConn(window.STRUCT_PREFILL, conns);
+        if(srcConn) window.STRUCT_PREFILL = null;
+      }
+      if(!srcConn){
+        try{
+          if(typeof CUUR_CONN !== "undefined" && CUUR_CONN) srcConn = findConn(CUUR_CONN.id, conns);
+        }catch(e){}
+      }
+      if(!srcConn) srcConn = conns[0];
+      S.src = srcConn.id;
+      S.srcDb = "";
+      S.tgt = "";
+      S.tgtDb = "";
+      S._inited = true;
+      loadSource(srcConn, true);
+    }
+
+    function restoreView(){
+      var conns = sqlConns();
+      if(!conns.length || !S._inited) return false;
+      var srcConn = findConn(S.src, conns);
+      if(!srcConn){ S._inited = false; return false; }
+      var cands = conns.filter(function(c){ return sameEngine(c, srcConn); });
+      var tgtConn = findConn(S.tgt, cands);
+      if(!tgtConn){
+        tgtConn = pickDefaultTarget(srcConn);
+        S.tgt = tgtConn.id;
+        if(!S.tgtDb) S.tgtDb = "";
+      }
+      paintControls();
+      renderResult();
+
+      var srcSchemas = schemasOf(srcConn);
+      var tgtSchemas = schemasOf(tgtConn);
+      if(!srcSchemas){
+        var srcSeq = ++S._srcSeq;
+        var tgtSeq = ++S._tgtSeq;
+        loadSchemas(srcConn).then(function(res){
+          if(srcSeq !== S._srcSeq) return;
+          var list = res.schemas || [];
+          var names = schemaNames(list);
+          if(names.length && names.indexOf(S.srcDb) < 0) S.srcDb = defaultSrcDb(srcConn, list);
+          if(!schemasOf(tgtConn)){
+            loadTarget(tgtConn, true);
+          } else {
+            var tn = schemaNames(schemasOf(tgtConn));
+            if(tn.length && tn.indexOf(S.tgtDb) < 0) S.tgtDb = defaultTgtDb(tgtConn, schemasOf(tgtConn), S.srcDb);
+            paintControls();
+            renderResult();
+          }
+        }, function(err){
+          if(srcSeq !== S._srcSeq) return;
+          setErr(fmtErr(err));
+          paintControls();
+        });
+        return true;
+      }
+      var srcNames = schemaNames(srcSchemas);
+      if(srcNames.length && srcNames.indexOf(S.srcDb) < 0){
+        S.srcDb = defaultSrcDb(srcConn, srcSchemas);
+      }
+      if(!tgtSchemas){
+        loadTarget(tgtConn, true);
+      } else {
+        var tgtNames = schemaNames(tgtSchemas);
+        if(tgtNames.length && tgtNames.indexOf(S.tgtDb) < 0){
+          S.tgtDb = defaultTgtDb(tgtConn, tgtSchemas, S.srcDb);
+        }
+        paintControls();
+        renderResult();
+      }
+      return true;
+    }
+
+    function scheduleRetry(){
+      if(retryTimer || retryCount >= 10) return;
+      retryCount++;
+      retryTimer = setTimeout(function(){
+        retryTimer = null;
+        if(!p.isConnected) return;
+        if(sqlConns().length){ boot(); }
+        else scheduleRetry();
+      }, 300);
+    }
+
+    function boot(){
+      if(retryTimer){ clearTimeout(retryTimer); retryTimer = null; }
+      var conns = sqlConns();
+      if(!conns.length){
+        paintControls();
+        renderResult();
+        scheduleRetry();
+        return;
+      }
+      if(!restoreView()) initDefaults();
+    }
+
+    function lastApplyHtml(changes){
+      var la = S.lastApply;
+      if(!la) return "";
+      if(la.ok){
+        return '<div class="card" style="border-color:color-mix(in srgb, var(--str) 40%, var(--border))">' +
+          '<div class="card-b" style="padding:9px 12px;color:var(--str);font-size:12px">' +
+            '上次同步：已执行 ' + escH(la.changes || 0) + ' 项变更 → ' + escH(la.target || "") +
+            ' · 剩余差异 ' + escH(changes) + ' 处（同步后自动重比对） · 时间 ' +
+            '<span title="' + escH(fmtTime(la.at)) + '">' + escH(fmtHms(la.at)) + '</span>' +
+          '</div></div>';
+      }
+      var fails = Array.isArray(la.failures) ? la.failures : [];
+      return '<div class="card" style="border-color:color-mix(in srgb, var(--danger) 45%, var(--border))">' +
+        '<div class="card-b" style="padding:9px 12px;color:var(--bad);font-size:12px;white-space:pre-wrap">' +
+          '<div>上次同步：执行失败（' + escH(la.changes || 0) + ' 项变更）→ ' + escH(la.target || "") +
+          ' · 时间 <span title="' + escH(fmtTime(la.at)) + '">' + escH(fmtHms(la.at)) + '</span></div>' +
+          fails.map(function(f){
+            return '<div class="mono" style="margin-top:4px;white-space:pre-wrap">' + escH(txt(f)) + '</div>';
+          }).join("") +
+        '</div></div>';
+    }
+
+    function renderResult(){
+      var host = p.querySelector("#ssResult");
+      if(!host) return;
+      if(!sqlConns().length){
+        host.innerHTML = '<div class="empty" style="padding:18px">尚无已保存的 SQL 连接（Redis / MongoDB 不支持结构对比）</div>';
+        return;
+      }
+      if(!S.result){
+        if(S.resultErr){
+          host.innerHTML = '<div class="card"><div class="card-b"><div class="mono" style="color:var(--bad);white-space:pre-wrap;font-size:12px">' +
+            escH(S.resultErr) + '</div></div></div>';
+        } else {
+          host.innerHTML = '<div class="muted" style="font-size:12px;padding:2px 0">选择源与目标库后点击「开始比对」</div>';
+        }
+        return;
+      }
+      var j = S.result;
+      var diffs = Array.isArray(j.diffs) ? j.diffs : [];
+      var changes = (j.changes != null && isFinite(Number(j.changes))) ? Number(j.changes) : diffs.length;
+      var tableSet = {}, tableCount = 0;
+      diffs.forEach(function(d){
+        var key = txt(d && d.table) || "—";
+        if(!Object.prototype.hasOwnProperty.call(tableSet, key)){ tableSet[key] = true; tableCount++; }
+      });
+      var scriptRaw = j.script != null ? String(j.script) : "";
+      var elapsedMs = (S.meta && S.meta.elapsedMs != null) ? S.meta.elapsedMs : null;
+      var srcConn = findConn(S.src);
+      var tgtConn = findConn(S.tgt);
+
+      var html = "";
+      html += lastApplyHtml(changes);
+
+      var kpiHtml =
+        '<div class="ss-kpis">' +
+          kpi(escH(changes), "差异总数") +
+          kpi(escH(tableCount), "涉及表数") +
+          kpi(escH(elapsedMs != null ? elapsedMs + "ms" : "—"), "比对耗时") +
+          kpi(escH(scriptRaw.length), "脚本字节" + (S.drops ? " · 含 DROP" : "")) +
+        '</div>';
+      if(S.meta && S.meta.at){
+        kpiHtml += '<div class="muted" style="font-size:11px;margin-top:-6px">' +
+          '最近比对：' + escH(fmtTime(S.meta.at)) +
+          (srcConn && tgtConn ? ' · ' + escH(txt(srcConn.name) + "." + S.srcDb + " → " + txt(tgtConn.name) + "." + S.tgtDb) : '') +
+        '</div>';
+      }
+      html += kpiHtml;
+
+      if(changes === 0){
+        html += '<div class="empty" style="padding:18px">' +
+          (S.lastApply && S.lastApply.ok
+            ? '结构已同步一致（源与目标表/列/索引/视图/例程均一致）'
+            : '结构一致，无差异（源与目标表/列/索引/视图/例程均一致）') +
+        '</div>';
+      } else if(!diffs.length){
+        html += '<div class="empty" style="padding:18px">后端返回 ' + escH(changes) + ' 处差异，但未提供 diffs 明细</div>';
+      } else {
+        var topN = Math.max(200, Number(S.topN) || 200);
+        var limit = Math.min(topN, diffs.length, 2000);
+        var shown = diffs.slice(0, limit);
+        var rows = shown.map(function(d){
+          d = d || {};
+          var k = txt(d.kind);
+          var label = KIND_LABEL[k] || k || "差异";
+          var cls = kindCls(k, label);
+          var table = txt(d.table);
+          var obj = txt(d.column);
+          if(!obj) obj = txt(d.object || d.name || "");
+          var srcVal = cellVal(d.source);
+          var tgtVal = cellVal(d.target);
+          return '<tr>' +
+            '<td><span title="' + escH(k) + '">' + bdg(label, cls) + '</span></td>' +
+            '<td class="mono">' + (table ? escH(table) : "—") + '</td>' +
+            '<td class="mono">' + (obj ? escH(obj) : "—") + '</td>' +
+            '<td class="mono ss-val">' + (srcVal === "—" ? "—" : escH(srcVal)) + '</td>' +
+            '<td class="mono dim ss-val">' + (tgtVal === "—" ? "—" : escH(tgtVal)) + '</td>' +
+          '</tr>';
+        }).join("");
+        var moreHtml = "";
+        if(diffs.length > limit){
+          moreHtml = '<div class="muted" style="font-size:12px;padding:6px 10px 10px">' +
+            '仅显示前 ' + limit + ' 处差异（共 ' + diffs.length + ' 处）' +
+            (limit < 2000
+              ? ' <button type="button" class="btn ghost" id="ssMore" style="margin-left:6px">显示更多（+200）</button>'
+              : ' · 差异过多，仅展示前 2000 处') +
+          '</div>';
+        }
+        html += '<div class="card">' +
+          '<div class="card-h">' + ico("i-tb") + '差异明细 <span class="muted">共 ' + escH(changes) + ' 处 · 显示 ' + escH(shown.length) + ' 处</span></div>' +
+          '<div class="card-b" style="padding:0">' +
+            '<div class="ss-tblwrap"><table class="mini">' +
+              '<thead><tr><th>类别</th><th>表</th><th>对象</th><th>源侧</th><th>目标侧</th></tr></thead>' +
+              '<tbody>' + rows + '</tbody>' +
+            '</table></div>' + moreHtml +
+          '</div>' +
+        '</div>';
+      }
+
+      var warnings = Array.isArray(j.warnings) ? j.warnings : [];
+      if(warnings.length){
+        html += '<div class="card" style="border-color:color-mix(in srgb, var(--warn) 35%, var(--border))">' +
+          '<div class="card-b" style="padding:9px 12px;color:var(--warn);font-size:12px;white-space:pre-wrap">' +
+            warnings.map(function(w){ return '⚠ ' + escH(txt(w)); }).join("\n") +
+          '</div></div>';
+      }
+
+      var scriptDisplay = scriptRaw || "-- 无变更";
+      html += '<div class="card">' +
+        '<div class="card-h" style="flex-wrap:wrap">' + ico("i-tb") + 'DDL 脚本 <span class="muted">后端原始返回</span>' +
+          '<span class="spacer"></span>' +
+          '<button type="button" class="btn ghost" id="ssCopy">' + ico("i-copy") + '复制脚本</button>' +
+          '<button type="button" class="btn ghost" id="ssDownload">' + ico("i-down") + '下载 .sql</button>' +
+        '</div>' +
+        '<div class="card-b" style="padding:0">' +
+          '<pre id="ssScript" class="ss-script">' + escH(scriptDisplay) + '</pre>' +
+        '</div>' +
+      '</div>';
+
+      var canApply = changes > 0 && !S.stale;
+      var applyDisabled = !canApply || !!S.busy || !!S.applying;
+      html += '<div class="card"><div class="card-b" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+        '<button type="button" class="btn run" id="ssApply"' + (applyDisabled ? ' disabled' : '') + '>' +
+          (S.applying ? '<span class="spin"></span>执行中…' : ico("i-check") + '<span>执行同步 DDL</span>') +
+        '</button>' +
+        (S.stale ? '<span style="color:var(--warn);font-size:12px">选项已变更，请重新比对</span>' : '') +
+        (S.busy ? '<span class="muted" style="font-size:12px">正在比对…</span>' : '') +
+      '</div></div>';
+
+      host.innerHTML = html;
+
+      var moreBtn = host.querySelector("#ssMore");
+      if(moreBtn) moreBtn.addEventListener("click", function(){
+        S.topN = Math.min(2000, Math.max(200, Number(S.topN) || 200) + 200);
+        renderResult();
+      });
+      var copyBtn = host.querySelector("#ssCopy");
+      if(copyBtn) copyBtn.addEventListener("click", function(){ copyCurrentScript(); });
+      var dlBtn = host.querySelector("#ssDownload");
+      if(dlBtn) dlBtn.addEventListener("click", function(){ downloadCurrentScript(); });
+      var applyBtn = host.querySelector("#ssApply");
+      if(applyBtn) applyBtn.addEventListener("click", function(){ applyChanges(); });
+    }
+
+    function copyCurrentScript(){
+      var text = (S.result && S.result.script != null) ? String(S.result.script) : "";
+      if(!text){ toast("没有可复制的脚本", "i-x"); return; }
+      try{
+        if(typeof window.copyText === "function"){ window.copyText(text); return; }
+      }catch(e){}
+      try{
+        if(navigator.clipboard && navigator.clipboard.writeText){
+          navigator.clipboard.writeText(text).then(function(){ toast("已复制脚本", "i-check"); }, fallback);
+          return;
+        }
+      }catch(e){}
+      fallback();
+      function fallback(){
+        try{
+          var ta = document.createElement("textarea");
+          ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+          document.body.appendChild(ta); ta.select();
+          document.execCommand("copy"); ta.remove();
+          toast("已复制脚本", "i-check");
+        }catch(e2){ toast("复制失败，请手动选择脚本", "i-x"); }
+      }
+    }
+
+    function downloadCurrentScript(){
+      var text = (S.result && S.result.script != null) ? String(S.result.script) : "";
+      var d = new Date();
+      var stamp = d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + "_" +
+        pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds());
+      var filename = safeName(S.srcDb) + "_to_" + safeName(S.tgtDb) + "_structure_" + stamp + ".sql";
+      var blob = new Blob([text], {type:"text/sql;charset=utf-8"});
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url; a.download = filename; a.style.display = "none";
+      document.body.appendChild(a); a.click();
+      window.__uvLastStructExport = {filename:filename, bytes:blob.size, text:text};
+      setTimeout(function(){
+        try{ URL.revokeObjectURL(url); }catch(e){}
+        if(a.parentNode) a.parentNode.removeChild(a);
+      }, 400);
+      toast("已下载 " + filename, "i-down");
+    }
+
+    function runCompare(auto){
+      if(S.busy || S.applying) return;
+      setErr("");
+      var srcConn = findConn(S.src);
+      var tgtConn = findConn(S.tgt);
+      if(!srcConn || !tgtConn || !S.srcDb || !S.tgtDb || !sameEngine(srcConn, tgtConn) ||
+         (srcConn.id === tgtConn.id && S.srcDb === S.tgtDb)){
+        setErr("请选择有效的源/目标连接与库（源库与目标库不能相同）");
+        paintControls();
+        return;
+      }
+      var seq = ++S._cmpSeq;
+      var t0 = Date.now();
+      S.busy = true;
+      S.resultErr = "";
+      paintControls();
+      renderResult();
+      var body = {
+        src_connection_id:"",
+        dst_connection_id:"",
+        src_schema:S.srcDb,
+        dst_schema:S.tgtDb,
+        include_drops:!!S.drops,
+        apply:false
+      };
+      Promise.all([cidOf(srcConn), cidOf(tgtConn)]).then(function(ids){
+        if(seq !== S._cmpSeq) return null;
+        body.src_connection_id = txt(ids[0]);
+        body.dst_connection_id = txt(ids[1]);
+        return apiCall("/api/sync/structure", {method:"POST", body:body}).then(function(j){
+          return {j:j, elapsed:Date.now() - t0};
+        });
+      }).then(function(out){
+        if(!out) return;
+        if(seq !== S._cmpSeq) return;
+        var j = out.j;
+        if(j && j.ok === true){
+          S.result = j;
+          S.resultErr = "";
+          S.stale = false;
+          S.topN = 200;
+          S.meta = {elapsedMs:out.elapsed, at:new Date()};
+          S.busy = false;
+          paintControls();
+          renderResult();
+          try{ toast("比对完成：" + (Number(j.changes) || 0) + " 处差异", "i-check"); }catch(e){}
+        } else {
+          var msg = rawErr(j, "比对失败");
+          S.result = null;
+          S.resultErr = msg;
+          S.busy = false;
+          setErr(msg);
+          paintControls();
+          renderResult();
+          try{ toast("比对失败：" + msg, "i-x"); }catch(e){}
+        }
+      }, function(err){
+        if(seq !== S._cmpSeq) return;
+        var msg = fmtErr(err);
+        S.result = null;
+        S.resultErr = msg;
+        S.busy = false;
+        setErr(msg);
+        paintControls();
+        renderResult();
+        try{ toast("比对失败：" + msg, "i-x"); }catch(e){}
+      });
+    }
+
+    function applyChanges(){
+      if(S.busy || S.applying) return;
+      var j = S.result;
+      if(!j || !(Number(j.changes) > 0) || S.stale) return;
+      var srcConn = findConn(S.src);
+      var tgtConn = findConn(S.tgt);
+      if(!srcConn || !tgtConn) return;
+      var changes = Number(j.changes) || 0;
+      var scriptText = j.script != null ? String(j.script) : "";
+      var opts = {
+        action:"执行结构同步",
+        title:"确认执行结构同步？",
+        target: txt(srcConn.name) + "." + S.srcDb + " → " + txt(tgtConn.name) + "." + S.tgtDb,
+        message:"将在目标库执行上面的 " + changes + " 项 DDL 变更（含 DROP 时还会删除多余对象），可能导致数据/结构变化，请确认。",
+        detail: scriptText.slice(0, 600),
+        okText:"确认执行",
+        danger:true
+      };
+      var go = function(){ doApply(srcConn, tgtConn, changes); };
+      if(typeof window.uvConfirm === "function"){
+        var pr;
+        try{ pr = window.uvConfirm(opts); }catch(e){ toast(fmtErr(e), "i-x"); return; }
+        Promise.resolve(pr).then(function(yes){
+          if(yes) go();
+        }, function(e){ toast(fmtErr(e), "i-x"); });
+      } else {
+        var ok = false;
+        try{ ok = window.confirm(opts.title + "\n\n" + opts.target + "\n\n" + opts.message); }catch(e){ ok = false; }
+        if(ok) go();
+      }
+    }
+
+    function doApply(srcConn, tgtConn, changes){
+      S.applying = true;
+      setErr("");
+      paintControls();
+      renderResult();
+      var body = {
+        src_connection_id:"",
+        dst_connection_id:"",
+        src_schema:S.srcDb,
+        dst_schema:S.tgtDb,
+        include_drops:!!S.drops,
+        apply:true
+      };
+      var targetName = txt(tgtConn.name || tgtConn.id);
+      var targetDb = S.tgtDb;
+      var targetLabel = targetName + "." + targetDb;
+      Promise.all([cidOf(srcConn), cidOf(tgtConn)]).then(function(ids){
+        body.src_connection_id = txt(ids[0]);
+        body.dst_connection_id = txt(ids[1]);
+        return apiCall("/api/sync/structure", {method:"POST", body:body});
+      }).then(function(j){
+        var failures = (j && Array.isArray(j.failures)) ? j.failures : [];
+        var okTrue = !!(j && j.ok === true);
+        var partial = !!(j && j.applied && failures.length);
+        if(!okTrue && !partial){
+          var msg = rawErr(j, "执行同步失败");
+          S.applying = false;
+          setErr(msg);
+          paintControls();
+          renderResult();
+          try{ toast("执行同步失败：" + msg, "i-x"); }catch(e){}
+          return;
+        }
+        if(okTrue && failures.length === 0){
+          S.lastApply = {ok:true, changes:changes, failures:[], at:new Date(), tgtName:targetName, tgtDb:targetDb, target:targetLabel};
+          try{ toast("已同步 " + changes + " 项结构变更到 " + targetDb, "i-check"); }catch(e){}
+        } else {
+          S.lastApply = {ok:false, changes:changes, failures:failures.slice(), at:new Date(), tgtName:targetName, tgtDb:targetDb, target:targetLabel};
+          try{ toast("部分语句执行失败", "i-x"); }catch(e){}
+        }
+        S.applying = false;
+        paintControls();
+        renderResult();
+        runCompare(true);
+      }, function(err){
+        var msg = fmtErr(err);
+        S.applying = false;
+        setErr(msg);
+        paintControls();
+        renderResult();
+        try{ toast("执行同步失败：" + msg, "i-x"); }catch(e){}
+      });
+    }
+
+    /* ---- 绑定监听（只在 p 内） ---- */
+    var srcSel = p.querySelector("#ssSrc");
+    var srcDbSel = p.querySelector("#ssSrcDb");
+    var tgtSel = p.querySelector("#ssTgt");
+    var tgtDbSel = p.querySelector("#ssTgtDb");
+    var swapBtn = p.querySelector("#ssSwap");
+    var runBtn = p.querySelector("#ssRun");
+    var dropsEl = p.querySelector("#ssDrops");
+
+    srcSel.addEventListener("change", function(){
+      if(S.busy || S.applying) return;
+      var conn = findConn(srcSel.value);
+      S.src = conn ? conn.id : "";
+      S.srcDb = "";
+      S.tgt = "";
+      S.tgtDb = "";
+      ++S._tgtSeq;
+      clearResult();
+      setErr("");
+      paintControls();
+      renderResult();
+      if(conn) loadSource(conn, true);
+    });
+    srcDbSel.addEventListener("change", function(){
+      if(S.busy || S.applying) return;
+      S.srcDb = srcDbSel.value;
+      clearResult();
+      setErr("");
+      paintControls();
+      renderResult();
+    });
+    tgtSel.addEventListener("change", function(){
+      if(S.busy || S.applying) return;
+      var conn = findConn(tgtSel.value);
+      var srcConn = findConn(S.src);
+      if(!conn || !srcConn || !sameEngine(conn, srcConn)){ paintControls(); return; }
+      S.tgt = conn.id;
+      S.tgtDb = "";
+      clearResult();
+      setErr("");
+      paintControls();
+      renderResult();
+      loadTarget(conn, false);
+    });
+    tgtDbSel.addEventListener("change", function(){
+      if(S.busy || S.applying) return;
+      S.tgtDb = tgtDbSel.value;
+      clearResult();
+      setErr("");
+      paintControls();
+      renderResult();
+    });
+    swapBtn.addEventListener("click", function(){
+      if(S.busy || S.applying) return;
+      var oldSrc = S.src, oldSrcDb = S.srcDb, oldTgt = S.tgt, oldTgtDb = S.tgtDb;
+      S.src = oldTgt; S.srcDb = oldTgtDb;
+      S.tgt = oldSrc; S.tgtDb = oldSrcDb;
+      clearResult();
+      setErr("");
+      var newSrc = findConn(S.src);
+      var newTgt = findConn(S.tgt);
+      var srcSeq = ++S._srcSeq;
+      var tgtSeq = ++S._tgtSeq;
+      paintControls();
+      renderResult();
+      if(newSrc){
+        loadSchemas(newSrc).then(function(res){
+          if(srcSeq !== S._srcSeq) return;
+          var list = res.schemas || [];
+          var names = schemaNames(list);
+          if(names.length && names.indexOf(S.srcDb) < 0) S.srcDb = defaultSrcDb(newSrc, list);
+          paintControls();
+          renderResult();
+        }, function(err){
+          if(srcSeq !== S._srcSeq) return;
+          setErr(fmtErr(err));
+          paintControls();
+        });
+      }
+      if(newTgt){
+        loadSchemas(newTgt).then(function(res){
+          if(tgtSeq !== S._tgtSeq) return;
+          var list = res.schemas || [];
+          var names = schemaNames(list);
+          if(names.length && names.indexOf(S.tgtDb) < 0) S.tgtDb = defaultTgtDb(newTgt, list, S.srcDb);
+          paintControls();
+          renderResult();
+        }, function(err){
+          if(tgtSeq !== S._tgtSeq) return;
+          setErr(fmtErr(err));
+          paintControls();
+        });
+      }
+    });
+    dropsEl.addEventListener("change", function(){
+      S.drops = !!dropsEl.checked;
+      if(S.result){
+        S.stale = true;
+        renderResult();
+      }
+    });
+    runBtn.addEventListener("click", function(){ runCompare(false); });
+
+    paintControls();
+    renderResult();
+    boot();
+    return p;
+  }
+
+  MODULE_RENDER["sync-struct"] = function(t){
+    if(!window.__uvBackend) return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
+    return renderRealStructCompare(t);
   };
 })();
 </script>
