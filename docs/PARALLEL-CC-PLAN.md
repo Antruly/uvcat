@@ -66,7 +66,9 @@
 - [x] **P8 数据脱敏 + 数据剖析共享模块（PR #52）**：CC 提交 `f379e2d`，Hermes 审核通过并合并 `d8156e2`，部署到 8730（Vue 构建 `index-Bwu6NmBV.js`）。实测：数据脱敏页真实元数据（连接/库/表/列、表脱敏/脱敏模板(0)/隐私模式/库脱敏/脱敏传输页签、六种策略选择与 dry_run 说明）；数据剖析页真实连接/库/表/列多选与参数（sample_limit/top_n/where）、已保存 Profile、`POST /api/profile/table` 入口；`npm build` 成功，live 页面渲染正常。
 - [x] **P9 结构对比共享模块（PR #53）**：CC 提交 `f5b9527`，Hermes 审核通过并合并 `be0bbcc`，部署到 8730（Vue 构建 `index-CKeCpq1o.js`）。实测：结构对比页真实读取源/目标连接与库列表，含交换按钮、对象范围/包含 DROP 选项、开始比对/同步 SQL 预览与二次确认执行控件；`npm build` 成功。
 - [x] **M7 数据同步传输共享模块（PR #54）**：CC 提交 `b966961`，Hermes 审核通过并合并 `ea9ade8`，部署到 8730（Vue 构建 `index-B0trAOd4.js`）。实测：页面真实读取源/目标连接与库表列表（devdb 15 张表/行数），含新建传输/后台任务/传输模板页签、结构/数据/缺表创建/清空/自动映射/内容校验/冲突策略等真实选项与 `/api/transfer/template`、`/api/transfer/apply` 入口；`npm build` 成功。
-- [ ] **P10 导出 SQL 文件 + 数据生成共享模块（PR，CC 会话 B）**：进行中（`shared/sqldump.vue`、`shared/generate.vue`）。
+- [x] **P10 导出 SQL 文件 + 数据生成共享模块（PR #55）**：CC 提交 `d8c37d2`，Hermes 审核通过并合并 `99af380`，部署到 8730（Vue 构建 `index-CtLnoZgR.js`）。实测：导出 SQL 文件页真实读取连接/库/表（含 15 表勾选与后台读取负载提示）、范围/仅结构/结构+数据/仅数据/DROP 选项与预览/复制/下载；数据生成页真实读取列配置（2 列/生成器目录/参数/唯一/null_percent）与 `/api/generate/table`、profiles 入口；`npm build` 成功。
+- [ ] **M8 代码片段 + 数据模型共享模块（PR，CC 会话 A）**：进行中（`shared/snippets.vue`、`shared/models.vue`）。
+- [ ] **P11 SQL 命令窗口 + Redis 命令窗口共享模块（PR，CC 会话 B）**：进行中（`shared/sqlcmd.vue`、`shared/rediscli.vue`）。
 - [ ] 后续引擎：SQL Server、Oracle、SQLite、MongoDB、Redis 按同样双会话/PR 流程推进。
 - [ ] 全局 Vue3 模块清单继续按 `docs/WEB-VUE3-PLAN.md` 完成 100% 还原。
 
