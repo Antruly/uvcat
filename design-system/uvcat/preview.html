@@ -38335,7 +38335,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       var anchor = toolbar.querySelector('#tbStop') || toolbar.querySelector('.spacer');
       toolbar.insertBefore(sw, anchor || null);
       sw.querySelectorAll('button').forEach(function(b){
-        b.addEventListener('click', function(e){ e.preventDefault(); e.stopPropagation(); var tt = activeTab(); if (!tt) return; var st = stOf(tt); st.view = b.getAttribute('data-uv-view'); syncNow(); });
+        b.addEventListener('click', function(e){ e.preventDefault(); e.stopPropagation(); var tt = activeTab(); if (!tt) return; var st = stOf(tt); st.view = b.getAttribute('data-uv-view'); if (st.view === 'form' && !(st.mode === 'doc' && st.extOpen)) { var rr = (st.sel && st.sel.i !== null && st.sel.i !== undefined) ? st.sel.i : 0; var cc = (st.sel && st.sel.j !== null && st.sel.j !== undefined) ? st.sel.j : 0; st.sel = { i:rr, j:cc }; } syncNow(); });
       });
     }
     var grid = pane.querySelector('#tbGrid');
@@ -38372,7 +38372,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       var anchor = bar.querySelector('.spacer') || bar.querySelector('#btnExportRes');
       bar.insertBefore(sw, anchor || null);
       sw.querySelectorAll('button').forEach(function(b){
-        b.addEventListener('click', function(e){ e.preventDefault(); e.stopPropagation(); var tt = activeTab(); if (!tt) return; var st = stOf(tt); st.view = b.getAttribute('data-uv-view'); syncNow(); });
+        b.addEventListener('click', function(e){ e.preventDefault(); e.stopPropagation(); var tt = activeTab(); if (!tt) return; var st = stOf(tt); st.view = b.getAttribute('data-uv-view'); if (st.view === 'form' && !(st.mode === 'doc' && st.extOpen)) { var rr = (st.sel && st.sel.i !== null && st.sel.i !== undefined) ? st.sel.i : 0; var cc = (st.sel && st.sel.j !== null && st.sel.j !== undefined) ? st.sel.j : 0; st.sel = { i:rr, j:cc }; } syncNow(); });
       });
     }
     var form = res.querySelector('#uvQForm');
@@ -38404,6 +38404,12 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     if (i < 0 || i >= ctx.rows.length) i = ctx.rows.length ? 0 : -1;
     return i;
   }
+  function selectFormField(t, ri, j){
+    var st = stOf(t); if (!st) return;
+    if (st.sel && st.sel.i === ri && st.sel.j === j && st.mode === 'cell') return;
+    st.sel = { i:ri, j:j }; st.mode = 'cell'; st.docMode = false;
+    scheduleSync();
+  }
   function renderTableForm(ctx, pane, force){
     var form = pane.querySelector('#uvTbForm'); if (!form) return;
     var t = ctx.t, st = stOf(t), rows = ctx.rows, cols = ctx.cols;
@@ -38428,7 +38434,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       '</div><div class="uv-form-body">';
     cols.forEach(function(c, j){
       var v = row[j]; var bin = isBinType(c.type); var dirty = !!(hooks && hooks.isCellDirty && hooks.isCellDirty(t, row, j));
-      h += '<div class="uv-form-item"><div class="uv-form-label"><b>' + escH(c.name) + '</b>' +
+      h += '<div class="uv-form-item" data-j="' + j + '"><div class="uv-form-label"><b>' + escH(c.name) + '</b>' +
         (c.type ? '<span class="uv-form-type">' + escH(c.type) + '</span>' : '') +
         (c.pk ? '<span class="badge y" style="font-size:10px;padding:0 6px">PK</span>' : '') +
         (dirty ? '<span class="uv-form-dirty">未提交</span>' : '') + '</div>';
@@ -38444,8 +38450,15 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     });
     h += '</div>';
     form.innerHTML = h;
-    form.querySelector('.uv-form-prev').addEventListener('click', function(){ var s=stOf(t); var n=Math.max(0, ri-1); s.sel={i:n, j:null}; s.mode='cell'; syncNow(); });
-    form.querySelector('.uv-form-next').addEventListener('click', function(){ var s=stOf(t); var n=Math.min(rows.length-1, ri+1); s.sel={i:n, j:null}; s.mode='cell'; syncNow(); });
+    form.querySelector('.uv-form-prev').addEventListener('click', function(){ var s=stOf(t); var n=Math.max(0, ri-1); var keepDoc=(s.mode==='doc' && ctx.isMongo); var cj=keepDoc?null:((s.sel && s.sel.j!==null && s.sel.j!==undefined)?s.sel.j:0); s.sel={i:n, j:cj}; if(!keepDoc){ s.mode='cell'; s.docMode=false; } syncNow(); });
+    form.querySelector('.uv-form-next').addEventListener('click', function(){ var s=stOf(t); var n=Math.min(rows.length-1, ri+1); var keepDoc=(s.mode==='doc' && ctx.isMongo); var cj=keepDoc?null:((s.sel && s.sel.j!==null && s.sel.j!==undefined)?s.sel.j:0); s.sel={i:n, j:cj}; if(!keepDoc){ s.mode='cell'; s.docMode=false; } syncNow(); });
+    form.querySelectorAll('.uv-form-item').forEach(function(item){
+      var j = +item.dataset.j;
+      item.addEventListener('click', function(e){
+        if (e.target.closest('.uv-bin-open, .uv-form-unlock, .uv-form-doc, button')) return;
+        selectFormField(t, ri, j);
+      });
+    });
     var unlock = form.querySelector('.uv-form-unlock'); if (unlock) unlock.addEventListener('click', function(){ var b=pane.querySelector('#tbEditLock'); if (b) b.click(); else toastH('请点击工具栏「编辑已锁定」解锁','i-info'); setTimeout(scheduleSync, 30); });
     var docBtn = form.querySelector('.uv-form-doc'); if (docBtn) docBtn.addEventListener('click', function(){ var s=stOf(t); s.sel={i:ri, j:null}; s.mode='doc'; s.docMode=true; s.extOpen=true; syncNow(); });
     form.querySelectorAll('.uv-bin-open').forEach(function(b){ b.addEventListener('click', function(){ var s=stOf(t); s.sel={i:ri, j:+b.dataset.j}; s.mode='cell'; s.docMode=false; s.extOpen=true; syncNow(); }); });
@@ -38464,6 +38477,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         if (e.key === 'Enter' && !e.shiftKey && inp.rows === 1){ e.preventDefault(); inp.blur(); }
         if (e.key === 'Escape'){ inp.value = (row[+inp.dataset.j] === null || row[+inp.dataset.j] === undefined) ? '' : String(row[+inp.dataset.j]); inp.blur(); }
       });
+      inp.addEventListener('focus', function(){ selectFormField(t, ri, +inp.dataset.j); });
     });
   }
   function renderQueryForm(pane, t){
@@ -38483,15 +38497,19 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       '<button type="button" class="btn ghost uv-q-next" title="下一行">↓ 下一行</button><span class="spacer"></span></div><div class="uv-form-body">';
     cols.forEach(function(c, j){
       var v = row[j]; var bin = isBinType(c.type) || /◧ BLOB/.test(String(v||''));
-      h += '<div class="uv-form-item"><div class="uv-form-label"><b>' + escH(c.name) + '</b>' + (c.type ? '<span class="uv-form-type">' + escH(c.type) + '</span>' : '') + '</div>';
+      h += '<div class="uv-form-item" data-j="' + j + '"><div class="uv-form-label"><b>' + escH(c.name) + '</b>' + (c.type ? '<span class="uv-form-type">' + escH(c.type) + '</span>' : '') + '</div>';
       if (bin) h += '<div class="uv-form-val"><button type="button" class="btn ghost uv-q-bin" data-j="' + j + '">' + fmtBinaryPh(v) + '</button></div>';
       else h += '<div class="uv-form-val' + (v===null||v===undefined?' nul':'') + '">' + (v===null||v===undefined ? 'NULL' : escH(valueText(v))) + '</div>';
       h += '</div>';
     });
     h += '</div>';
     form.innerHTML = h;
-    form.querySelector('.uv-q-prev').addEventListener('click', function(){ var s=stOf(t); s.sel={i:Math.max(0,ri-1),j:null}; syncNow(); });
-    form.querySelector('.uv-q-next').addEventListener('click', function(){ var s=stOf(t); s.sel={i:Math.min(rows.length-1,ri+1),j:null}; syncNow(); });
+    form.querySelector('.uv-q-prev').addEventListener('click', function(){ var s=stOf(t); var cj=(s.sel && s.sel.j!==null && s.sel.j!==undefined)?s.sel.j:0; s.sel={i:Math.max(0,ri-1),j:cj}; syncNow(); });
+    form.querySelector('.uv-q-next').addEventListener('click', function(){ var s=stOf(t); var cj=(s.sel && s.sel.j!==null && s.sel.j!==undefined)?s.sel.j:0; s.sel={i:Math.min(rows.length-1,ri+1),j:cj}; syncNow(); });
+    form.querySelectorAll('.uv-form-item').forEach(function(item){
+      var j = +item.dataset.j;
+      item.addEventListener('click', function(){ var s=stOf(t); if (s.sel && s.sel.i===ri && s.sel.j===j) return; s.sel={i:ri,j:j}; s.mode='cell'; scheduleSync(); });
+    });
     form.querySelectorAll('.uv-q-bin').forEach(function(b){ b.addEventListener('click', function(){ var s=stOf(t); s.sel={i:ri,j:+b.dataset.j}; s.extOpen=true; syncNow(); }); });
   }
 
