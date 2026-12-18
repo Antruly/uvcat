@@ -2,10 +2,14 @@
 import { computed } from 'vue'
 import { activeConn, MOD_TITLE } from '../store'
 import { getEngineModule } from '../engineModules'
+import { getSharedModule } from '../sharedModules'
 
 const props = defineProps({ tab: Object })
 const conn = computed(() => activeConn())
-const comp = computed(() => getEngineModule(conn.value && conn.value.db, props.tab && props.tab.mod))
+const comp = computed(() => {
+  const key = props.tab && props.tab.mod
+  return getEngineModule(conn.value && conn.value.db, key) || getSharedModule(key)
+})
 const title = computed(() => (props.tab && (props.tab.title || MOD_TITLE[props.tab.mod])) || '')
 </script>
 
