@@ -9506,7 +9506,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var btn = e.target.closest && e.target.closest("button");
     if(!btn || btn.disabled) return;
     if(btn.closest("#confirmModal")) return;
-    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody")) return;
+    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody, #gnProfDel")) return;
     if(btn.dataset.confirmed === "1"){ delete btn.dataset.confirmed; return; }
     var label = (btn.textContent || "").replace(/无权限/g, "").replace(/\s+/g, " ").trim();
     if(!label || !SENS.test(label)) return;
@@ -26826,6 +26826,792 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 
   MODULE_RENDER["masking"] = function(t){
     if(window.__uvBackend && sqlConns().length) return renderRealMasking(t);
+    if(window.__uvBackend) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+  };
+})();
+</script>
+
+<script>
+/* ===== 数据生成：真实后端 /api/generate/table 与 /api/profiles ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["generate"];
+  var GN_LIVE = {};
+  var SQL_KINDS = ["mysql","mariadb","postgres","oracle","sqlserver","sqlite"];
+  var TYPE_NAME = {mysql:"MySQL",mariadb:"MariaDB",postgres:"PostgreSQL",oracle:"Oracle",sqlserver:"SQL Server",sqlite:"SQLite",redis:"Redis",mongo:"MongoDB"};
+  var GENS = ["sequence","number","decimal","string","uuid","name","full_name","first_name","last_name","email","phone","city","country","company","date","time","datetime","boolean","enum","ip","mac","credit_card","constant"];
+  var PARAM_HINT = '参数示例（JSON 对象）：sequence {"start":1,"step":1}；number {"min":0,"max":100}；decimal {"min":0,"max":1000,"decimals":2}；string {"length":8,"charset":"alnum"}（charset: alpha|alnum|digits|hex|lower|ascii）；uuid {}；name / full_name / first_name / last_name / email / phone / city / country / company / ip / mac / credit_card {}；date / time / datetime {"start_date":"2020-01-01","end_date":"2025-12-31"}；boolean {"style":"bool"}（style: int|bool）；enum {"values":["a","b"]}；constant {"value":"x"}。通用参数：null_percent（0..100，主键不可 >0）、unique（bool）、case_convert（""/lower/upper/proper）。';
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function enc(o){
+    var parts = [];
+    Object.keys(o || {}).forEach(function(k){
+      if(o[k] === undefined || o[k] === null) return;
+      parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(o[k]));
+    });
+    return parts.join("&");
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function rawErr(j, fallback){
+    var status = (j && j.__status) ? j.__status : 0;
+    if(j && j.error != null && j.error !== ""){
+      var e = String(j.error);
+      if(status >= 400 && e.indexOf("HTTP") < 0) e += "（HTTP " + status + "）";
+      return e;
+    }
+    if(status) return fallback + "（HTTP " + status + "）";
+    return fallback;
+  }
+  function fmtErr(e){
+    if(e && e.message) return e.message;
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function apiCall(path, opts){
+    var fn = window.__uvApiCall;
+    if(typeof fn !== "function") return Promise.reject(new Error("后台接口未就绪"));
+    try{ return Promise.resolve(fn(path, opts)); }catch(e){ return Promise.reject(e); }
+  }
+  function cidOf(conn){
+    if(!conn) return Promise.reject(new Error("缺少连接"));
+    if(typeof window.__uvRealConnId !== "function") return Promise.reject(new Error("后台连接未就绪"));
+    try{ return Promise.resolve(window.__uvRealConnId(conn)); }catch(e){ return Promise.reject(e); }
+  }
+  function engineOf(c){ return String((c && c.db) || "").toLowerCase(); }
+  function allConns(){
+    try{ return (typeof TREE !== "undefined" && TREE && TREE.connections) ? TREE.connections : []; }
+    catch(e){ return []; }
+  }
+  function sqlConns(){
+    return allConns().filter(function(c){ return c && c._real && SQL_KINDS.indexOf(engineOf(c)) >= 0; });
+  }
+  function findConn(id, list){
+    list = list || sqlConns();
+    for(var i = 0; i < list.length; i++){ if(list[i] && list[i].id === id) return list[i]; }
+    return null;
+  }
+  function schemaNames(list){
+    var out = [];
+    (list || []).forEach(function(s){
+      var n = (s && typeof s === "object") ? txt(s.name) : txt(s);
+      if(n) out.push(n);
+    });
+    return out;
+  }
+  function tableNames(list){
+    var out = [];
+    (list || []).forEach(function(s){
+      var n = (s && typeof s === "object") ? txt(s.name) : txt(s);
+      if(n) out.push(n);
+    });
+    return out;
+  }
+  function defaultSchema(conn, schemas){
+    var names = schemaNames(schemas);
+    if(!names.length) return "";
+    try{
+      if(window.__treeCurDb && window.__treeCurDb.connId === conn.id && window.__treeCurDb.name &&
+         names.indexOf(window.__treeCurDb.name) >= 0) return window.__treeCurDb.name;
+    }catch(e){}
+    var def = txt(conn.dbname || (conn._saved && conn._saved.database));
+    if(def && names.indexOf(def) >= 0) return def;
+    return names[0];
+  }
+  function confirmDlg(opts){
+    if(typeof window.uvConfirm === "function"){
+      try{ return Promise.resolve(window.uvConfirm(opts)).catch(function(e){ return false; }); }catch(e){ return Promise.resolve(false); }
+    }
+    try{ return Promise.resolve(window.confirm(opts.title + "\n\n" + (opts.target || "") + "\n\n" + (opts.message || ""))); }
+    catch(e){ return Promise.resolve(false); }
+  }
+  function isIntStr(raw){
+    var s = txt(raw).trim();
+    if(!/^-?\d+$/.test(s)) return null;
+    var n = Number(s);
+    if(!isFinite(n) || Math.floor(n) !== n) return null;
+    return n;
+  }
+  function genOptions(cur){
+    return '<option value=""' + (!cur ? ' selected' : '') + '>auto（按类型/列名）</option>' +
+      GENS.map(function(g){
+        return '<option value="' + g + '"' + (g === cur ? ' selected' : '') + '>' + g + '</option>';
+      }).join("");
+  }
+
+  function renderRealGenerate(t){
+    var conns = sqlConns();
+    if(!conns.length) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    var S = t._gnReal;
+    if(!S || S._live !== GN_LIVE){
+      S = t._gnReal = {
+        _live: GN_LIVE,
+        connId: "", schema: "", table: "",
+        schemas: [], tables: [], cols: [],
+        seqConn: 0, seqSchema: 0, seqTable: 0, seqRun: 0,
+        busy: false,
+        profiles: [], profilesLoaded: false, profilesBusy: false, selectedProfile: "",
+        pendingCols: null, pendingTable: ""
+      };
+    }
+    if(!Array.isArray(S.schemas)) S.schemas = [];
+    if(!Array.isArray(S.tables)) S.tables = [];
+    if(!Array.isArray(S.cols)) S.cols = [];
+    if(!Array.isArray(S.profiles)) S.profiles = [];
+    if(S.pendingCols === undefined) S.pendingCols = null;
+    if(S.pendingTable === undefined) S.pendingTable = "";
+
+    // 默认连接：优先当前树连接
+    var chosen = null;
+    try{
+      if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN._real){
+        for(var ci = 0; ci < conns.length; ci++){ if(conns[ci].id === CUUR_CONN.id){ chosen = conns[ci]; break; } }
+      }
+    }catch(e){}
+    if(!chosen) chosen = conns[0];
+    if(!S.connId || !findConn(S.connId, conns)) S.connId = chosen.id;
+
+    var styleHtml =
+      '<style>' +
+        '.gn-colwrap{overflow:auto;max-width:100%}' +
+        '.gn-cols{min-width:760px}' +
+        '.gn-cols .gn-params{width:100%;min-width:180px;font-family:var(--font-mono);font-size:11px}' +
+        '.gn-cols .gn-gen{min-width:150px}' +
+        '.gn-opts{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:10px}' +
+        '.gn-opts .field{min-width:100px}' +
+        '.gn-profs{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:10px;padding-top:10px;border-top:1px solid var(--border-soft)}' +
+        '.gn-profs .field{min-width:120px}' +
+        '.gn-err{color:var(--bad);font-size:12px;white-space:pre-wrap;display:none;margin:8px 0}' +
+        '.gn-err.on{display:block}' +
+        '.gn-out{margin-top:10px}' +
+        '.gn-summary{font-size:12px;color:var(--fg-muted);margin:6px 0}' +
+        '.gn-tblwrap{overflow:auto;max-width:100%}' +
+        '.gn-warn{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,transparent);border:1px solid color-mix(in srgb,var(--warn) 35%,transparent);border-radius:8px;padding:8px;margin-top:8px;font-size:12px;white-space:pre-wrap;word-break:break-word}' +
+      '</style>';
+
+    var html = styleHtml +
+      '<div class="muted" style="font-size:12px;margin-bottom:8px">真实 POST /api/generate/table · GET/POST /api/profiles · 仅 SQL 连接（Redis / MongoDB 不支持数据生成）</div>' +
+      '<div class="card">' +
+        '<div class="card-h">' + ico("i-plus-tab") + '数据生成 <span class="muted">POST /api/generate/table</span><span class="spacer"></span><span class="muted">仅 SQL 引擎</span></div>' +
+        '<div class="card-b">' +
+          '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+            '<label class="field">连接<select id="gnConn" class="inp" style="min-width:190px;max-width:100%">' +
+              conns.map(function(c){
+                return '<option value="' + escH(c.id) + '"' + (c.id === S.connId ? ' selected' : '') + '>' + escH(c.name) + ' · ' + escH(TYPE_NAME[engineOf(c)] || engineOf(c)) + '</option>';
+              }).join("") +
+            '</select></label>' +
+            '<label class="field">数据库 / 模式<select id="gnSchema" class="inp" style="min-width:150px;max-width:100%"><option value="">加载中…</option></select></label>' +
+            '<label class="field">表<select id="gnTable" class="inp" style="min-width:170px;max-width:100%"><option value="">请先选择数据库</option></select></label>' +
+            '<button type="button" class="btn ghost" id="gnReload">' + ico("i-refresh") + '刷新元数据</button>' +
+          '</div>' +
+          '<div id="gnMetaErr" class="gn-err"></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-key") + '列配置 <span class="muted">GET /api/meta/columns</span><span class="spacer"></span><span id="gnColCount" class="muted"></span></div>' +
+        '<div class="card-b">' +
+          '<div class="gn-colwrap"><table class="mini gn-cols"><thead><tr>' +
+            '<th>列名</th><th>类型</th><th style="width:200px">生成器</th><th>参数（JSON）</th><th style="width:56px;text-align:center">唯一</th><th style="width:110px">null_percent</th>' +
+          '</tr></thead><tbody id="gnColsBody"><tr><td colspan="6" class="muted">请选择表</td></tr></tbody></table></div>' +
+          '<div class="muted" style="font-size:11px;margin-top:6px">' + escH(PARAM_HINT) + '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-play") + '生成选项与执行<span class="spacer"></span><span class="muted">seed 可复现随机数据</span></div>' +
+        '<div class="card-b">' +
+          '<div class="gn-opts">' +
+            '<label class="field">rows<input class="inp" id="gnRows" type="number" min="1" max="100000" step="1" value="100" style="width:110px"></label>' +
+            '<label class="field">seed<input class="inp" id="gnSeed" type="number" min="0" step="1" value="0" style="width:96px"></label>' +
+            '<label class="field">batch_size<input class="inp" id="gnBatch" type="number" min="1" max="5000" step="1" value="200" style="width:100px"></label>' +
+            '<label class="field">sample_limit<input class="inp" id="gnSampleLim" type="number" min="0" max="100" step="1" value="10" style="width:96px"></label>' +
+            '<label class="sw"><input type="checkbox" id="gnTruncate">truncate 先清空</label>' +
+            '<label class="sw"><input type="checkbox" id="gnTx" checked>use_transaction</label>' +
+            '<label class="sw"><input type="checkbox" id="gnCoe">continue_on_error</label>' +
+          '</div>' +
+          '<div class="gn-profs">' +
+            '<label class="field">已保存 Profile<select id="gnProfiles" class="inp" style="min-width:170px;max-width:100%"><option value="">加载中…</option></select></label>' +
+            '<button type="button" class="btn ghost" id="gnProfLoad">载入</button>' +
+            '<button type="button" class="btn ghost" id="gnProfDel">删除</button>' +
+            '<label class="field">Profile 名称<input class="inp" id="gnProfName" placeholder="如 gen_users_fake" autocomplete="off" style="width:170px"></label>' +
+            '<button type="button" class="btn ghost" id="gnSaveProf">' + ico("i-copy") + '保存 Profile…</button>' +
+          '</div>' +
+          '<div id="gnProfErr" class="gn-err"></div>' +
+          '<div id="gnErr" class="gn-err"></div>' +
+          '<div class="preview-actions">' +
+            '<button type="button" class="btn ghost" id="gnPreview">' + ico("i-play") + '预览样本（dry_run）</button>' +
+            '<button type="button" class="btn run" id="gnRun">' + ico("i-plus-tab") + '生成数据（写库）</button>' +
+          '</div>' +
+          '<div id="gnOut" class="gn-out"><div class="muted" style="font-size:12px">请选择表并点击「预览样本（dry_run）」或「生成数据（写库）」。</div></div>' +
+        '</div>' +
+      '</div>';
+
+    var p = paneWrap(html);
+    var q = function(sel){ return p.querySelector(sel); };
+    var connSel = q("#gnConn"), schemaSel = q("#gnSchema"), tableSel = q("#gnTable");
+    var metaErr = q("#gnMetaErr"), colsBody = q("#gnColsBody"), colCount = q("#gnColCount");
+    var errEl = q("#gnErr"), profErr = q("#gnProfErr"), outEl = q("#gnOut");
+
+    function setMetaErr(m){ metaErr.textContent = m || ""; if(m) metaErr.classList.add("on"); else metaErr.classList.remove("on"); }
+    function setErr(m){ errEl.textContent = m || ""; if(m) errEl.classList.add("on"); else errEl.classList.remove("on"); }
+    function setProfErr(m){ profErr.textContent = m || ""; if(m) profErr.classList.add("on"); else profErr.classList.remove("on"); }
+
+    function renderCols(){
+      if(colCount) colCount.textContent = S.cols.length ? ("共 " + S.cols.length + " 列") : "";
+      if(!S.cols.length){
+        colsBody.innerHTML = '<tr><td colspan="6" class="muted">' + (S.table ? "该表没有列" : "请选择表") + '</td></tr>';
+        return;
+      }
+      colsBody.innerHTML = S.cols.map(function(c, idx){
+        return '<tr data-idx="' + idx + '">' +
+          '<td class="mono">' + escH(c.name) + (c.pk ? ' <span class="muted" style="font-size:10px">PK</span>' : '') + '</td>' +
+          '<td class="mono dim" style="font-size:11px">' + escH(c.type || c.data_type || "") + '</td>' +
+          '<td><select class="inp gn-gen" style="width:100%">' + genOptions(c.generator) + '</select></td>' +
+          '<td><input class="inp gn-params" value="' + escH(c.params || "{}") + '" spellcheck="false"></td>' +
+          '<td style="text-align:center"><input type="checkbox" class="gn-unique"' + (c.unique ? " checked" : "") + '></td>' +
+          '<td><input class="inp gn-nullpct" type="number" min="0" max="100" step="1" value="' + escH(txt(c.nullPercent != null ? c.nullPercent : "0")) + '" style="width:74px"></td>' +
+        '</tr>';
+      }).join("");
+      var rows = colsBody.querySelectorAll("tr[data-idx]");
+      for(var i = 0; i < rows.length; i++){
+        (function(r){
+          var idx = Number(r.getAttribute("data-idx"));
+          var gs = r.querySelector(".gn-gen"), ps = r.querySelector(".gn-params"),
+              us = r.querySelector(".gn-unique"), ns = r.querySelector(".gn-nullpct");
+          if(gs) gs.onchange = function(){ S.cols[idx].generator = gs.value; };
+          if(ps) ps.oninput = function(){ S.cols[idx].params = ps.value; };
+          if(us) us.onchange = function(){ S.cols[idx].unique = !!us.checked; };
+          if(ns) ns.oninput = function(){ S.cols[idx].nullPercent = ns.value; };
+        })(rows[i]);
+      }
+    }
+
+    function applyLoadedCols(colsSpec){
+      if(!Array.isArray(colsSpec)) return;
+      var byName = {};
+      colsSpec.forEach(function(x){ if(x && x.name != null) byName[txt(x.name)] = x; });
+      S.cols.forEach(function(c){
+        var sp = byName[c.name];
+        if(!sp) return;
+        if(sp.generator != null){
+          var g = txt(sp.generator);
+          c.generator = (g === "" || GENS.indexOf(g) >= 0) ? g : "";
+        }
+        c.unique = !!sp.unique;
+        if(sp.null_percent != null){
+          var np = Number(sp.null_percent);
+          c.nullPercent = isFinite(np) ? String(np) : txt(sp.null_percent);
+        } else {
+          c.nullPercent = "0";
+        }
+        var params = {};
+        Object.keys(sp).forEach(function(k){
+          if(k === "name" || k === "generator" || k === "unique" || k === "null_percent") return;
+          params[k] = sp[k];
+        });
+        try{ c.params = JSON.stringify(params); }catch(e){ c.params = "{}"; }
+      });
+      S.pendingCols = null;
+      S.pendingTable = "";
+      renderCols();
+    }
+
+    function loadSchemasFor(connId){
+      var conn = findConn(connId);
+      if(!conn){ setMetaErr("未找到连接"); return; }
+      var seq = ++S.seqConn;
+      ++S.seqSchema; ++S.seqTable;
+      S.schemas = []; S.schema = ""; S.tables = []; S.table = ""; S.cols = [];
+      S.pendingCols = null; S.pendingTable = "";
+      schemaSel.innerHTML = '<option value="">加载中…</option>';
+      tableSel.innerHTML = '<option value="">请先选择数据库</option>';
+      renderCols();
+      setMetaErr("");
+      cidOf(conn).then(function(cid){
+        return apiCall("/api/meta/schemas?" + enc({ connection_id: cid }));
+      }).then(function(j){
+        if(seq !== S.seqConn) return;
+        if(!j || j.ok !== true){
+          setMetaErr("加载数据库列表失败：" + rawErr(j, "请求失败"));
+          schemaSel.innerHTML = '<option value="">—</option>';
+          return;
+        }
+        S.schemas = schemaNames(j.schemas);
+        if(!S.schemas.length){
+          schemaSel.innerHTML = '<option value="">（无数据库）</option>';
+          renderCols();
+          return;
+        }
+        var def = defaultSchema(conn, j.schemas);
+        S.schema = def;
+        schemaSel.innerHTML = S.schemas.map(function(n){
+          return '<option value="' + escH(n) + '"' + (n === def ? " selected" : "") + '>' + escH(n) + '</option>';
+        }).join("");
+        loadTablesFor();
+      }, function(e){
+        if(seq !== S.seqConn) return;
+        setMetaErr("加载数据库列表失败：" + fmtErr(e));
+        schemaSel.innerHTML = '<option value="">—</option>';
+      });
+    }
+
+    function loadTablesFor(){
+      var conn = findConn(S.connId);
+      if(!conn || !S.schema) return;
+      var seq = ++S.seqSchema;
+      ++S.seqTable;
+      S.tables = []; S.table = ""; S.cols = [];
+      tableSel.innerHTML = '<option value="">加载中…</option>';
+      renderCols();
+      setMetaErr("");
+      cidOf(conn).then(function(cid){
+        return apiCall("/api/meta/tables?" + enc({ connection_id: cid, schema: S.schema }));
+      }).then(function(j){
+        if(seq !== S.seqSchema) return;
+        if(!j || j.ok !== true){
+          setMetaErr("加载表列表失败：" + rawErr(j, "请求失败"));
+          tableSel.innerHTML = '<option value="">—</option>';
+          return;
+        }
+        S.tables = tableNames(j.tables);
+        if(!S.tables.length){
+          tableSel.innerHTML = '<option value="">（无表）</option>';
+          if(S.pendingTable){ S.pendingCols = null; S.pendingTable = ""; }
+          return;
+        }
+        var pick = S.tables[0];
+        if(S.pendingTable){
+          if(S.tables.indexOf(S.pendingTable) >= 0) pick = S.pendingTable;
+          else {
+            var miss = S.pendingTable;
+            S.pendingCols = null; S.pendingTable = "";
+            setProfErr("Profile 中的表 " + miss + " 不存在");
+          }
+        }
+        S.table = pick;
+        tableSel.innerHTML = S.tables.map(function(n){
+          return '<option value="' + escH(n) + '"' + (n === pick ? " selected" : "") + '>' + escH(n) + '</option>';
+        }).join("");
+        loadColsFor();
+      }, function(e){
+        if(seq !== S.seqSchema) return;
+        setMetaErr("加载表列表失败：" + fmtErr(e));
+        tableSel.innerHTML = '<option value="">—</option>';
+      });
+    }
+
+    function loadColsFor(){
+      var conn = findConn(S.connId);
+      if(!conn || !S.schema || !S.table) return;
+      var seq = ++S.seqTable;
+      S.cols = [];
+      setErr("");
+      colsBody.innerHTML = '<tr><td colspan="6" class="muted">加载列中…</td></tr>';
+      cidOf(conn).then(function(cid){
+        return apiCall("/api/meta/columns?" + enc({ connection_id: cid, schema: S.schema, table: S.table }));
+      }).then(function(j){
+        if(seq !== S.seqTable) return;
+        if(!j || j.ok !== true){
+          var em = "加载列失败：" + rawErr(j, "请求失败");
+          setMetaErr(em);
+          colsBody.innerHTML = '<tr><td colspan="6" class="muted">加载失败</td></tr>';
+          return;
+        }
+        var cols = (j.columns || []).map(function(c){
+          return {
+            name: txt(c.name),
+            type: txt(c.column_type || c.data_type || c.type || ""),
+            data_type: txt(c.data_type || ""),
+            nullable: c.nullable,
+            pk: String(c.key || "").toUpperCase() === "PRI",
+            generator: "",
+            params: "{}",
+            unique: false,
+            nullPercent: "0"
+          };
+        });
+        S.cols = cols;
+        if(S.pendingCols && (!S.pendingTable || S.pendingTable === S.table)){
+          applyLoadedCols(S.pendingCols);
+        } else {
+          renderCols();
+        }
+      }, function(e){
+        if(seq !== S.seqTable) return;
+        var em = "加载列失败：" + fmtErr(e);
+        setMetaErr(em);
+        colsBody.innerHTML = '<tr><td colspan="6" class="muted">加载失败</td></tr>';
+      });
+    }
+
+    function buildSpec(){
+      if(!S.schema || !S.table) throw new Error("请先选择表");
+      var rows = isIntStr(q("#gnRows").value);
+      if(rows === null) throw new Error("rows 必须是整数");
+      if(rows < 1 || rows > 100000) throw new Error("rows 必须在 1..100000 之间");
+      var seed = isIntStr(q("#gnSeed").value);
+      if(seed === null) throw new Error("seed 必须是整数");
+      if(seed < 0) throw new Error("seed 必须 >= 0");
+      var batch = isIntStr(q("#gnBatch").value);
+      if(batch === null) throw new Error("batch_size 必须是整数");
+      if(batch < 1 || batch > 5000) throw new Error("batch_size 必须在 1..5000 之间");
+      var sampleLim = isIntStr(q("#gnSampleLim").value);
+      if(sampleLim === null) throw new Error("sample_limit 必须是整数");
+      if(sampleLim < 0 || sampleLim > 100) throw new Error("sample_limit 必须在 0..100 之间");
+      var payload = [];
+      for(var i = 0; i < S.cols.length; i++){
+        var c = S.cols[i];
+        var raw = txt(c.params || "{}").trim() || "{}";
+        var parsed;
+        try{ parsed = JSON.parse(raw); }
+        catch(e){ throw new Error("列 " + c.name + " 的参数不是合法 JSON：" + fmtErr(e)); }
+        if(!parsed || typeof parsed !== "object" || Array.isArray(parsed)){
+          throw new Error("列 " + c.name + " 的参数不是合法 JSON：必须是 JSON 对象");
+        }
+        var npRaw = txt(c.nullPercent);
+        var np = npRaw.trim() === "" ? 0 : Number(npRaw);
+        if(!isFinite(np) || np < 0 || np > 100){
+          throw new Error("列 " + c.name + " 的 null_percent 必须在 0..100 之间");
+        }
+        if(c.pk && np > 0){
+          throw new Error("列 " + c.name + " 是主键，null_percent 必须为 0");
+        }
+        var item = {};
+        Object.keys(parsed).forEach(function(k){
+          if(k === "name" || k === "generator") return;
+          item[k] = parsed[k];
+        });
+        item.name = c.name;
+        item.generator = txt(c.generator);
+        item.unique = !!c.unique;
+        item.null_percent = np;
+        payload.push(item);
+      }
+      return {
+        schema: S.schema,
+        table: S.table,
+        rows: rows,
+        seed: seed,
+        batch_size: batch,
+        sample_limit: sampleLim,
+        truncate: !!q("#gnTruncate").checked,
+        use_transaction: !!q("#gnTx").checked,
+        continue_on_error: !!q("#gnCoe").checked,
+        columns: payload
+      };
+    }
+
+    function renderResult(j, dry, yms){
+      var names = Array.isArray(j.column_names) ? j.column_names.map(txt) : [];
+      var sample = Array.isArray(j.sample) ? j.sample : [];
+      if(!names.length && sample.length && sample[0] && typeof sample[0] === "object"){
+        names = Object.keys(sample[0]);
+      }
+      var colCountVal = (j.columns != null) ? j.columns : names.length;
+      var rowsReq = (j.rows_requested != null) ? j.rows_requested : 0;
+      var rowsIns = (j.rows_inserted != null) ? j.rows_inserted : 0;
+      var el = (j.elapsed_ms != null) ? j.elapsed_ms : "?";
+      var isDry = !!dry || !!j.dry_run;
+      var html = '<div class="gn-summary">' +
+        '<b>' + (isDry ? "dry_run（未写库）" : "已写入") + '</b> · ' +
+        escH(txt(j.schema || S.schema) + "." + txt(j.table || S.table)) + ' · ' +
+        '请求 ' + escH(txt(rowsReq)) + ' 行 / 实际写入 ' + escH(txt(rowsIns)) + ' 行 · ' +
+        escH(txt(colCountVal)) + ' 列 · 后端耗时 ' + escH(txt(el)) + ' ms · 前端 ' + escH(txt(yms)) + ' ms' +
+      '</div>';
+      if(sample.length && names.length){
+        html += '<div class="gn-tblwrap"><table class="mini"><thead><tr>' +
+          names.map(function(n){ return '<th class="mono">' + escH(n) + '</th>'; }).join("") +
+        '</tr></thead><tbody>' +
+          sample.map(function(r){
+            r = r || {};
+            return '<tr>' + names.map(function(n){
+              var v = r[n];
+              if(v === null || v === undefined) return '<td class="dim">NULL</td>';
+              return '<td class="mono">' + escH(txt(v)) + '</td>';
+            }).join("") + '</tr>';
+          }).join("") +
+        '</tbody></table></div>';
+      } else if(!sample.length){
+        html += '<div class="muted" style="font-size:12px">样本为空（sample_limit=0 或后端未返回样本行）。</div>';
+      }
+      if(Array.isArray(j.errors) && j.errors.length){
+        html += '<div class="gn-warn"><b>后端返回 ' + j.errors.length + ' 条错误：</b>' +
+          j.errors.map(function(e){ return '<div>' + escH(txt(e)) + '</div>'; }).join("") +
+        '</div>';
+      }
+      outEl.innerHTML = html;
+    }
+
+    function doGenerate(dry){
+      if(S.busy) return;
+      setErr("");
+      var conn = findConn(S.connId);
+      if(!conn){ setErr("未找到连接"); return; }
+      var spec;
+      try{ spec = buildSpec(); }
+      catch(e){ setErr(fmtErr(e)); return; }
+      var btnP = q("#gnPreview"), btnR = q("#gnRun");
+      var oldP = btnP.innerHTML, oldR = btnR.innerHTML;
+      var seq = ++S.seqRun;
+      S.busy = true;
+      btnP.disabled = true; btnR.disabled = true;
+      var active = dry ? btnP : btnR;
+      active.innerHTML = '<span class="spin"></span>' + (dry ? "预览中…" : "生成中…");
+      outEl.innerHTML = '<div class="muted" style="font-size:12px">请求中…</div>';
+      function reset(){
+        S.busy = false;
+        btnP.disabled = false; btnR.disabled = false;
+        btnP.innerHTML = oldP; btnR.innerHTML = oldR;
+      }
+      var t0 = 0;
+      cidOf(conn).then(function(cid){
+        if(seq !== S.seqRun){ reset(); return null; }
+        var body = {
+          connection_id: txt(cid),
+          schema: spec.schema,
+          table: spec.table,
+          rows: spec.rows,
+          seed: spec.seed,
+          batch_size: spec.batch_size,
+          sample_limit: spec.sample_limit,
+          truncate: spec.truncate,
+          use_transaction: spec.use_transaction,
+          continue_on_error: spec.continue_on_error,
+          dry_run: !!dry,
+          columns: spec.columns
+        };
+        t0 = Date.now();
+        return apiCall("/api/generate/table", { method: "POST", body: body });
+      }).then(function(j){
+        if(seq !== S.seqRun) return;
+        if(j === null) return;
+        reset();
+        var yms = t0 ? (Date.now() - t0) : 0;
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, "数据生成失败");
+          setErr(msg);
+          outEl.innerHTML = '<div class="muted" style="font-size:12px">生成失败，未渲染样本。</div>';
+          window.__uvLastGenerate = { ok: false, error: msg, at: Date.now() };
+          try{ toast("数据生成失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+          return;
+        }
+        renderResult(j, dry, yms);
+        var sample = Array.isArray(j.sample) ? j.sample : [];
+        var names = Array.isArray(j.column_names) ? j.column_names : [];
+        var colsNum = (j.columns != null) ? j.columns : names.length;
+        var isDry = !!dry || !!j.dry_run;
+        window.__uvLastGenerate = {
+          ok: true,
+          rows_requested: j.rows_requested != null ? j.rows_requested : spec.rows,
+          rows_inserted: j.rows_inserted != null ? j.rows_inserted : 0,
+          dry_run: isDry,
+          elapsed_ms: j.elapsed_ms,
+          columns: colsNum,
+          sample_rows: sample.length,
+          at: Date.now()
+        };
+        try{
+          toast((isDry ? "预览完成" : "数据生成完成") +
+            "：请求 " + txt(window.__uvLastGenerate.rows_requested) + " 行 / 写入 " + txt(window.__uvLastGenerate.rows_inserted) + " 行", "i-check");
+        }catch(_e){}
+      }, function(e){
+        if(seq !== S.seqRun) return;
+        reset();
+        var msg = fmtErr(e);
+        setErr(msg);
+        outEl.innerHTML = '<div class="muted" style="font-size:12px">生成失败，未渲染样本。</div>';
+        window.__uvLastGenerate = { ok: false, error: msg, at: Date.now() };
+        try{ toast("数据生成失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+      });
+    }
+
+    /* ================= Profile ================= */
+    function renderProfiles(){
+      var sel = q("#gnProfiles");
+      if(!sel) return;
+      if(!S.profiles.length){
+        sel.innerHTML = '<option value="">（暂无 Profile）</option>';
+        return;
+      }
+      sel.innerHTML = S.profiles.map(function(x){
+        var nm = txt(x && x.name);
+        return '<option value="' + escH(nm) + '"' + (nm === S.selectedProfile ? " selected" : "") + '>' + escH(nm) + '</option>';
+      }).join("");
+    }
+    function loadProfiles(){
+      if(S.profilesBusy) return;
+      S.profilesBusy = true;
+      setProfErr("");
+      apiCall("/api/profiles?" + enc({ kind: "generate" })).then(function(j){
+        S.profilesBusy = false;
+        if(!j || j.ok !== true){
+          var msg = "加载 Profile 失败：" + rawErr(j, "请求失败");
+          setProfErr(msg);
+          var sel = q("#gnProfiles");
+          if(sel) sel.innerHTML = '<option value="">加载失败</option>';
+          return;
+        }
+        S.profiles = Array.isArray(j.profiles) ? j.profiles : [];
+        S.profilesLoaded = true;
+        renderProfiles();
+      }, function(e){
+        S.profilesBusy = false;
+        var msg = "加载 Profile 失败：" + fmtErr(e);
+        setProfErr(msg);
+        var sel = q("#gnProfiles");
+        if(sel) sel.innerHTML = '<option value="">加载失败</option>';
+      });
+    }
+
+    connSel.addEventListener("change", function(){
+      S.connId = connSel.value;
+      S.pendingCols = null; S.pendingTable = "";
+      loadSchemasFor(S.connId);
+    });
+    schemaSel.addEventListener("change", function(){
+      S.schema = schemaSel.value;
+      S.pendingCols = null; S.pendingTable = "";
+      loadTablesFor();
+    });
+    tableSel.addEventListener("change", function(){
+      S.table = tableSel.value;
+      S.pendingCols = null; S.pendingTable = "";
+      loadColsFor();
+    });
+    q("#gnReload").addEventListener("click", function(){
+      var c = findConn(S.connId);
+      if(c) loadSchemasFor(S.connId);
+      else setMetaErr("未找到连接");
+    });
+
+    q("#gnPreview").addEventListener("click", function(){ doGenerate(true); });
+    q("#gnRun").addEventListener("click", function(){ doGenerate(false); });
+
+    q("#gnSaveProf").addEventListener("click", function(){
+      var name = q("#gnProfName").value.trim();
+      if(!name){ setProfErr("请输入 Profile 名称"); return; }
+      var spec;
+      try{ spec = buildSpec(); }
+      catch(e){ setProfErr(fmtErr(e)); return; }
+      var btn = q("#gnSaveProf");
+      var old = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spin"></span>保存中…';
+      setProfErr("");
+      apiCall("/api/profiles", { method: "POST", body: { kind: "generate", name: name, spec: spec } }).then(function(j){
+        btn.disabled = false; btn.innerHTML = old;
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, "保存 Profile 失败");
+          setProfErr(msg);
+          try{ toast("保存 Profile 失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+          return;
+        }
+        S.selectedProfile = txt(j.name || name);
+        try{ toast("已保存 Profile：" + S.selectedProfile, "i-check"); }catch(_e){}
+        loadProfiles();
+      }, function(e){
+        btn.disabled = false; btn.innerHTML = old;
+        var msg = fmtErr(e);
+        setProfErr(msg);
+        try{ toast("保存 Profile 失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+      });
+    });
+
+    q("#gnProfLoad").addEventListener("click", function(){
+      var name = q("#gnProfiles").value;
+      if(!name){ setProfErr("请选择要载入的 Profile"); return; }
+      var prof = null;
+      for(var i = 0; i < S.profiles.length; i++){
+        if(S.profiles[i] && txt(S.profiles[i].name) === name){ prof = S.profiles[i]; break; }
+      }
+      if(!prof){ setProfErr("未找到 Profile：" + name); return; }
+      var spec = prof.spec;
+      if(typeof spec === "string"){
+        try{ spec = JSON.parse(spec); }
+        catch(e){ setProfErr("Profile 内容不是合法 JSON：" + fmtErr(e)); return; }
+      }
+      if(!spec || typeof spec !== "object" || Array.isArray(spec)){
+        setProfErr("Profile 内容格式无效");
+        return;
+      }
+      setProfErr(""); setErr("");
+      if(spec.rows != null) q("#gnRows").value = txt(spec.rows);
+      if(spec.seed != null) q("#gnSeed").value = txt(spec.seed);
+      if(spec.batch_size != null) q("#gnBatch").value = txt(spec.batch_size);
+      if(spec.sample_limit != null) q("#gnSampleLim").value = txt(spec.sample_limit);
+      q("#gnTruncate").checked = !!spec.truncate;
+      q("#gnTx").checked = spec.use_transaction != null ? !!spec.use_transaction : true;
+      q("#gnCoe").checked = !!spec.continue_on_error;
+      S.selectedProfile = name;
+      var savedCols = Array.isArray(spec.columns) ? spec.columns : [];
+      var wantSchema = txt(spec.schema), wantTable = txt(spec.table);
+      if(wantSchema && wantSchema !== S.schema && S.schemas.indexOf(wantSchema) >= 0){
+        S.pendingCols = savedCols;
+        S.pendingTable = wantTable;
+        S.schema = wantSchema;
+        schemaSel.value = wantSchema;
+        loadTablesFor();
+      } else if(wantTable && wantTable !== S.table && S.tables.indexOf(wantTable) >= 0){
+        S.pendingCols = savedCols;
+        S.pendingTable = wantTable;
+        S.table = wantTable;
+        tableSel.value = wantTable;
+        loadColsFor();
+      } else {
+        S.pendingCols = savedCols;
+        S.pendingTable = "";
+        applyLoadedCols(savedCols);
+      }
+      try{ toast("已载入 Profile：" + name, "i-check"); }catch(_e){}
+    });
+
+    q("#gnProfDel").addEventListener("click", function(){
+      var name = q("#gnProfiles").value;
+      if(!name){ setProfErr("请选择要删除的 Profile"); return; }
+      confirmDlg({
+        action: "删除生成 Profile",
+        title: "确认删除 Profile？",
+        target: name,
+        message: "将删除已保存的数据生成 Profile：" + name + "，不可撤销。",
+        okText: "确认删除",
+        danger: true
+      }).then(function(yes){
+        if(!yes) return;
+        setProfErr("");
+        apiCall("/api/profiles/delete", { method: "POST", body: { kind: "generate", name: name } }).then(function(j){
+          if(!j || j.ok !== true){
+            var msg = rawErr(j, "删除 Profile 失败");
+            setProfErr(msg);
+            try{ toast("删除 Profile 失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+            return;
+          }
+          try{ toast("已删除 Profile：" + name, "i-check"); }catch(_e){}
+          if(S.selectedProfile === name) S.selectedProfile = "";
+          loadProfiles();
+        }, function(e){
+          var msg = fmtErr(e);
+          setProfErr(msg);
+          try{ toast("删除 Profile 失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+        });
+      });
+    });
+
+    p.addEventListener("uvcat:dispose", function(){
+      S.seqConn++; S.seqSchema++; S.seqTable++; S.seqRun++;
+    });
+
+    /* ---------- 启动 ---------- */
+    loadSchemasFor(S.connId);
+    if(S.profiles.length) renderProfiles();
+    loadProfiles();
+    return p;
+  }
+
+  MODULE_RENDER["generate"] = function(t){
+    if(window.__uvBackend && sqlConns().length) return renderRealGenerate(t);
     if(window.__uvBackend) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
     return orig ? orig.call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
   };
