@@ -319,10 +319,16 @@ class OracleMetadata final : public MetadataProvider {
   }
 
   bool list_users(std::vector<UserInfo>* out, std::string* err) override {
+    // ACCOUNT_STATUS 只在 DBA_USERS / USER_USERS 上，ALL_USERS 没有这一列；
+    // 先用 DBA_USERS（system 等 DBA 账号可用），普通账号无权访问时降级到 ALL_USERS。
     ResultSet rs = sess_.query(
       "SELECT username, '', '', "
       "  CASE WHEN account_status LIKE 'OPEN%' THEN 'OPEN' ELSE account_status END "
-      "FROM all_users ORDER BY username");
+      "FROM dba_users ORDER BY username");
+    if (!rs.ok) {
+      rs = sess_.query(
+        "SELECT username, '', '', '' FROM all_users ORDER BY username");
+    }
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
     for (size_t i = 0; i < rs.rows.size(); ++i) {
