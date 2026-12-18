@@ -459,8 +459,9 @@ bool ExtrasService::alter_password(const std::string& user, const std::string& h
     sql = "ALTER LOGIN " + meta_.quote_ident(user) + " WITH PASSWORD = " +
           meta_.quote_literal(new_password);
   } else if (be == "oracle") {
+    // Oracle 口令必须是双引号标识符形式（IDENTIFIED BY "..."），单引号会报 ORA-00988
     sql = "ALTER USER " + meta_.quote_ident(user) + " IDENTIFIED BY " +
-          meta_.quote_literal(new_password);
+          meta_.quote_ident(new_password);
   } else {
     if (err) *err = "该后端不支持改密码: " + be;
     return false;
@@ -564,6 +565,24 @@ bool ExtrasService::list_user_details(std::vector<UserDetail>* out, std::string*
       "  type_desc, create_date "
       "FROM sys.server_principals WHERE type IN ('S','U','G') "
       "AND name NOT LIKE '##%' ORDER BY name");
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      UserDetail d;
+      d.name = cell(rs,i,0); d.attributes = cell(rs,i,1);
+      d.created = cell(rs,i,2);
+      out->push_back(std::move(d));
+    }
+    return true;
+  }
+  if (be == "oracle") {
+    // DBA_USERS 含 account_status/created（需要 DBA 权限）；普通账号降级到 ALL_USERS。
+    ResultSet rs = sess_.query(
+      "SELECT username, account_status, "
+      "  TO_CHAR(created, 'YYYY-MM-DD HH24:MI:SS') "
+      "FROM dba_users ORDER BY username");
+    if (!rs.ok) {
+      rs = sess_.query("SELECT username, '', '' FROM all_users ORDER BY username");
+    }
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     for (size_t i = 0; i < rs.rows.size(); ++i) {
       UserDetail d;

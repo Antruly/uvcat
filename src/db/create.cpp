@@ -170,6 +170,10 @@ CreateResult ObjectCreator::create_user(const CreateUserRequest& r) {
   } else if (dialect_ == Dialect::SQLServer) {
     o << "CREATE LOGIN " << q_ident(r.name, dialect_);
     if (!r.password.empty()) o << " WITH PASSWORD = " << q_str_lit(r.password, dialect_);
+  } else if (dialect_ == Dialect::Oracle) {
+    // Oracle 口令用双引号标识符形式（IDENTIFIED BY "..."），不带 host 后缀
+    o << "CREATE USER " << q_ident(r.name, dialect_);
+    if (!r.password.empty()) o << " IDENTIFIED BY " << q_ident(r.password, dialect_);
   } else {
     o << "CREATE USER " << q_str_lit(r.name, dialect_) << "@"
       << q_str_lit(r.host, dialect_);
