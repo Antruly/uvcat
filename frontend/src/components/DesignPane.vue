@@ -26,7 +26,7 @@ const chars = ref([])
 const columnExtrasError = ref('')
 
 const editingCol = ref(null) // null | 'new' | index
-const editDraft = reactive({ name: '', typeBase: '', typeLen: '', notNull: false, pk: false, autoInc: false, def: '', comment: '', charset: '', collation: '' })
+const editDraft = reactive({ name: '', typeBase: '', typeLen: '', unsigned: false, zerofill: false, notNull: false, pk: false, autoInc: false, def: '', comment: '', charset: '', collation: '' })
 const colErr = ref('')
 
 const idxForm = reactive({ open: false, mode: 'add', origName: null, name: '', cols: [], unique: false, method: '' })
@@ -55,6 +55,38 @@ const methods = computed(() => {
 })
 const pkCols = computed(() => cols.value.filter(c => c.pk).map(c => c.name))
 const primaryName = computed(() => initialPkName.value || (engine.value === 'mongo' ? '_id_' : (engine.value === 'postgres' ? tab.name + '_pkey' : 'PRIMARY')))
+const draftTypeFull = computed(() => {
+  const base = String(editDraft.typeBase || '').trim()
+  const len = String(editDraft.typeLen || '').trim()
+  if (!base) return ''
+  const full = D.joinColType(base, len)
+  return isMy.value ? D.parseMyType(D.colTypeFor(engine.value, full)).type : D.colTypeFor(engine.value, full)
+})
+const collationOptions = computed(() => {
+  const out = []
+  const seen = new Set()
+  charsets.value.forEach(cs => {
+    const c = cs && cs.default_collation
+    if (c && !seen.has(c)) { seen.add(c); out.push(c) }
+  })
+  charsets.value.forEach(cs => {
+    const c = cs && cs.charset ? cs.charset + '_bin' : ''
+    if (c && !seen.has(c)) { seen.add(c); out.push(c) }
+  })
+  return out
+})
+const fkHint = computed(() => {
+  if (!fkForm.open || !isMy.value) return ''
+  return D.foreignKeyAddSQL(engine.value, schema.value, tab.name, {
+    name: fkForm.name || 'fk_name',
+    columns: fkForm.columns.length ? fkForm.columns : ['col'],
+    ref_schema: fkForm.refSchema || schema.value,
+    ref_table: fkForm.refTable || 'ref_table',
+    ref_columns: fkForm.refColumns.length ? fkForm.refColumns : ['id'],
+    on_delete: fkForm.onDelete,
+    on_update: fkForm.onUpdate
+  })
+})
 const primaryRow = computed(() => {
   if (!pkCols.value.length && engine.value !== 'mongo') return null
   const list = engine.value === 'mongo' && !pkCols.value.length ? ['_id'] : pkCols.value
@@ -177,17 +209,22 @@ function initFromMeta(rawCols, rawIdx, rawFks, extrasMap, force) {
   }
   const initCols = rawCols.map(c => {
     const ex = (extrasMap && extrasMap[c.name]) || {}
-    return {
+    const rawType = c.column_type || c.data_type || ''
+    const myType = isMy.value ? D.parseMyType(rawType) : null
+    const rawDef = cleanDefault(c, isAutoIncCol(c))
+    const obj = {
       name: c.name,
-      type: c.column_type || c.data_type || '',
+      type: myType ? myType.type : rawType,
       pk: c.key === 'PRI' || c.key === 'PK' || c.key === 'pkey' || c.key === 'PRIMARY',
       notNull: (c.key === 'PRI' || c.key === 'PK' || c.key === 'pkey' || c.key === 'PRIMARY') || truthyNullable(c.nullable),
-      def: cleanDefault(c, isAutoIncCol(c)),
+      def: isMy.value ? D.normalizeMyDefault(rawDef) : rawDef,
       comment: c.comment || '',
       autoInc: isAutoIncCol(c),
       charset: ex.charset || '',
       collation: ex.collation || ''
     }
+    if (isMy.value) { obj.unsigned = !!(c.unsigned || myType.unsigned); obj.zerofill = !!(c.zerofill || myType.zerofill) }
+    return obj
   })
   const rows = rawIdx || []
   const by = {}
@@ -302,16 +339,33 @@ async function loadMeta(force) {
   }
 }
 
-function colTypeOptions(cur) {
+function typeOptions(cur) {
   const list = (catalog.value.column_types || []).slice()
-  const c = String(cur == null ? '' : cur)
-  if (c && !list.some(t => t.toLowerCase() === c.toLowerCase())) list.unshift(c)
+  let c = String(cur == null ? '' : cur).trim()
+  if (c && isMy.value) c = D.parseMyType(c).type
+  if (c && !list.some(t => String(t).toLowerCase() === c.toLowerCase())) list.unshift(c)
   return list
+}
+function colDisplayType(c) {
+  if (!c) return ''
+  return isMy.value ? D.formatMyType(c.type, c.unsigned, c.zerofill) : c.type
+}
+function colDisplayBase(c) { return D.splitColType(colDisplayType(c)).base }
+function colDisplayLen(c) { return D.splitColType(colDisplayType(c)).len }
+function onTypeSelectChange(val) {
+  const sp = D.splitColType(val)
+  editDraft.typeBase = sp.base
+  editDraft.typeLen = sp.len
+  colErr.value = ''
+}
+function onCharsetChange() {
+  const hit = charsets.value.find(cs => cs.charset === editDraft.charset)
+  editDraft.collation = hit && hit.default_collation ? hit.default_collation : ''
 }
 function defaultNewCol() {
   const list = catalog.value.column_types || []
   const pick = list.find(t => /^VARCHAR\(64\)$/i.test(t)) || list.find(t => /VARCHAR/i.test(t)) || list[0] || 'VARCHAR(64)'
-  const sp = D.splitColType(pick)
+  const sp = D.splitColType(isMy.value ? D.parseMyType(pick).type : pick)
   return { base: sp.base, len: sp.len }
 }
 function onTypeBaseChange() {
@@ -327,16 +381,20 @@ function startAddCol() {
   const d = defaultNewCol()
   editingCol.value = 'new'; colErr.value = ''
   Object.assign(editDraft, {
-    name: '', typeBase: d.base, typeLen: d.len, notNull: false, pk: false, autoInc: false,
+    name: '', typeBase: d.base, typeLen: d.len, unsigned: false, zerofill: false, notNull: false, pk: false, autoInc: false,
     def: '', comment: '', charset: '', collation: ''
   })
 }
 function startEditCol(i) {
   const c = cols.value[i]; if (!c) return
-  const sp = D.splitColType(c.type)
+  const parsed = isMy.value ? D.parseMyType(c.type) : { type: c.type, unsigned: false, zerofill: false }
+  const sp = D.splitColType(parsed.type)
   editingCol.value = i; colErr.value = ''
   Object.assign(editDraft, {
-    name: c.name, typeBase: sp.base, typeLen: sp.len, notNull: !!c.notNull, pk: !!c.pk,
+    name: c.name, typeBase: sp.base, typeLen: sp.len,
+    unsigned: isMy.value ? !!(c.unsigned || parsed.unsigned) : false,
+    zerofill: isMy.value ? !!(c.zerofill || parsed.zerofill) : false,
+    notNull: !!c.notNull, pk: !!c.pk,
     autoInc: !!c.autoInc, def: c.def || '', comment: c.comment || '',
     charset: c.charset || '', collation: c.collation || ''
   })
@@ -371,16 +429,22 @@ function saveCol() {
     base = sp.base
     if (!len) len = sp.len
   }
-  const fullType = D.joinColType(D.colTypeFor(engine.value, base), len)
+  let fullType = D.joinColType(D.colTypeFor(engine.value, base), len)
+  if (isMy.value) fullType = D.parseMyType(fullType).type
+  const rawDef = String(editDraft.def || '').trim()
   const obj = {
     name: nm, type: fullType,
     pk: editingCol.value === 'new' ? !!editDraft.pk : !!editDraft.pk,
     notNull: !!editDraft.notNull || !!editDraft.pk,
     autoInc: !!editDraft.autoInc,
-    def: String(editDraft.def || '').trim(),
+    def: isMy.value ? D.normalizeMyDefault(rawDef) : rawDef,
     comment: String(editDraft.comment || '').trim(),
     charset: isMy.value ? String(editDraft.charset || '').trim() : '',
     collation: (isMy.value || isPg.value) ? String(editDraft.collation || '').trim() : ''
+  }
+  if (isMy.value) {
+    obj.unsigned = !!editDraft.unsigned
+    obj.zerofill = !!editDraft.zerofill
   }
   if (editingCol.value === 'new') {
     colState.value.current.push(obj)
@@ -556,12 +620,8 @@ const planInfo = computed(() => {
 })
 const totalOps = computed(() => planInfo.value.count)
 /** 后端 add_foreign_keys 不允许与当前已有外键同名（即使同一 plan 里先 drop）；同名校改拆成两批 */
-function planBatches(plan, comments) {
+function planCoreBatches(plan) {
   const out = []
-  const finish = () => {
-    if (comments && comments.length) out.push({ column_comments: comments })
-    return out
-  }
   let rest = Object.assign({}, plan)
   // 1) 同外键改名修改：后端 add_foreign_keys 会与旧外键冲突，先 drop 再 add
   let conflictFks = []
@@ -586,7 +646,54 @@ function planBatches(plan, comments) {
   if (Object.keys(rest).length) out.push(rest)
   if (conflictFks.length) out.push({ add_foreign_keys: conflictFks })
   if (laterConstraints) out.push({ add_constraints: laterConstraints })
-  return finish()
+  return out
+}
+function planBatches(plan, comments) {
+  const out = planCoreBatches(plan)
+  if (comments && comments.length) out.push({ column_comments: comments })
+  return out
+}
+/** MySQL/MariaDB：后端 column_comments 会按元数据旧类型重写列（丢字符集/排序规则），
+ *  所以已有列注释先于主计划执行，新增列注释在主计划之后，并在必要时补一次类型修复。 */
+function mysqlPlanBatches(info, basePlan) {
+  const core = planCoreBatches(basePlan)
+  const comments = (info.newComments || []).slice()
+  const initNames = new Set((colState.value ? colState.value.initial : []).map(c => renames[c.name] || c.name))
+  const preComments = comments.filter(c => initNames.has(c.name))
+  const postComments = comments.filter(c => !initNames.has(c.name))
+  const curCols = colState.value ? colState.value.current : []
+  const repairExisting = []
+  if (preComments.length) {
+    const mainMods = new Set()
+    core.forEach(b => (b.modify_columns || []).forEach(m => mainMods.add(String(m.name).toLowerCase())))
+    preComments.forEach(cc => {
+      const c = curCols.find(x => x.name === cc.name)
+      if (!c || mainMods.has(String(c.name).toLowerCase())) return
+      if (c.charset || c.collation) {
+        const item = { name: c.name, type: D.colEffectiveType(engine.value, c), nullable: !c.notNull }
+        if (c.def) item.default = c.def
+        repairExisting.push(item)
+        mainMods.add(String(c.name).toLowerCase())
+      }
+    })
+  }
+  const repairAdded = []
+  postComments.forEach(cc => {
+    const c = curCols.find(x => x.name === cc.name)
+    if (!c) return
+    if (c.charset || c.collation || c.def) {
+      const item = { name: c.name, type: D.colEffectiveType(engine.value, c), nullable: !c.notNull }
+      if (c.def) item.default = c.def
+      repairAdded.push(item)
+    }
+  })
+  const out = []
+  if (preComments.length) out.push({ column_comments: preComments })
+  if (repairExisting.length) out.push({ modify_columns: repairExisting })
+  core.forEach(b => out.push(b))
+  if (postComments.length) out.push({ column_comments: postComments })
+  if (repairAdded.length) out.push({ modify_columns: repairAdded })
+  return out
 }
 const previewText = computed(() => {
   if (previewState.loading) return '// 正在请求 /api/alter/table/preview …'
@@ -597,7 +704,7 @@ const previewText = computed(() => {
   }
   if (previewState.error) lines.push('-- 后端预览失败：' + previewState.error)
   if (planInfo.value.errors.length) planInfo.value.errors.forEach(e => lines.push('-- 校验错误：' + e))
-  if (planInfo.value.renameSql.length) {
+  if (!isMy.value && planInfo.value.renameSql.length) {
     lines.push('-- 字段重命名（应用时先通过 POST /api/query 执行）')
     lines.push(...planInfo.value.renameSql)
     lines.push('')
@@ -615,6 +722,65 @@ function localPlanSQL(info, plan) {
   const eng = engine.value, T = D.designQTable(eng, schema.value, tab.name)
   const q = n => D.designQIdent(eng, n)
   const lines = []
+  if (eng === 'mysql' || eng === 'mariadb') {
+    lines.push('-- ' + engName.value + ' · 表 ' + T)
+    const rnames = Object.assign({}, renames)
+    if (Object.keys(rnames).length) {
+      lines.push('-- 注意：后端 /api/alter/table 不支持 rename 字段；若按删列+加列处理会导致删列丢数据，应用时先通过 POST /api/query 执行 ALTER TABLE ... RENAME COLUMN')
+    }
+    lines.push('-- 字段变更')
+    const colSql = D.columnDiffSQL(eng, schema.value, tab.name,
+      colState.value ? colState.value.initial : [],
+      colState.value ? colState.value.current : [],
+      { renames: rnames })
+    lines.push(colSql || '-- 列无变更')
+    lines.push('')
+    const curIx = idxState.value ? idxState.value.current.filter(x => !x.primary) : []
+    const initIx = idxState.value ? idxState.value.initial.filter(x => !x.primary) : []
+    const initMap = {}, curMap = {}
+    initIx.forEach(x => { initMap[x.name] = x })
+    curIx.forEach(x => { curMap[x.name] = x })
+    const ops = []
+    initIx.forEach(o => {
+      const now = curMap[o.name]
+      if (!now) ops.push({ kind: 'drop', idx: o })
+      else if (!D.idxEqual(o, now)) { ops.push({ kind: 'drop', idx: o }); ops.push({ kind: 'create', idx: now }) }
+    })
+    curIx.forEach(n => { if (!initMap[n.name]) ops.push({ kind: 'create', idx: n }) })
+    if (!ops.length) lines.push('-- 索引无变更')
+    else {
+      lines.push('-- 索引变更（' + ops.length + ' 项，' + engName.value + ' 语法）')
+      ops.forEach(op => lines.push(op.kind === 'drop'
+        ? D.indexDropSQL(eng, schema.value, tab.name, op.idx)
+        : D.indexCreateSQL(eng, schema.value, tab.name, op.idx)))
+    }
+    if (plan.drop_constraints && plan.drop_constraints.length) {
+      lines.push('')
+      lines.push('-- 约束变更')
+      plan.drop_constraints.forEach(nm => {
+        lines.push(String(nm).toUpperCase() === 'PRIMARY' ? 'ALTER TABLE ' + T + ' DROP PRIMARY KEY;' : 'ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';')
+      })
+    }
+    if (plan.add_constraints && plan.add_constraints.length) {
+      if (!(plan.drop_constraints && plan.drop_constraints.length)) { lines.push(''); lines.push('-- 约束变更') }
+      plan.add_constraints.forEach(c => {
+        const cols = (c.columns || []).map(q).join(', ')
+        if (c.kind === 'primary_key') lines.push('ALTER TABLE ' + T + ' ADD PRIMARY KEY (' + cols + ');')
+        else if (c.kind === 'unique') lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' UNIQUE (' + cols + ');')
+        else lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' CHECK (' + (c.expression || '') + ');')
+      })
+    }
+    if (plan.drop_foreign_keys && plan.drop_foreign_keys.length) {
+      lines.push('')
+      lines.push('-- 外键变更')
+      plan.drop_foreign_keys.forEach(nm => lines.push(D.foreignKeyDropSQL(eng, schema.value, tab.name, nm)))
+    }
+    if (plan.add_foreign_keys && plan.add_foreign_keys.length) {
+      if (!(plan.drop_foreign_keys && plan.drop_foreign_keys.length)) { lines.push(''); lines.push('-- 外键变更') }
+      plan.add_foreign_keys.forEach(fk => lines.push(D.foreignKeyAddSQL(eng, schema.value, tab.name, fk)))
+    }
+    return lines.join('\n')
+  }
   const mappedInitial = (colState.value.initial || []).map(c => Object.assign({}, c, { name: renames[c.name] || c.name }))
   const colSql = D.columnDiffSQL(eng, schema.value, tab.name, mappedInitial, colState.value.current)
   if (colSql) lines.push(colSql)
@@ -628,9 +794,9 @@ function localPlanSQL(info, plan) {
   }
   if (plan.drop_constraints && plan.drop_constraints.length) {
     plan.drop_constraints.forEach(nm => {
-      if (eng === 'mysql' || eng === 'mariadb') {
-        lines.push(String(nm).toUpperCase() === 'PRIMARY' ? 'ALTER TABLE ' + T + ' DROP PRIMARY KEY;' : 'ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';')
-      } else lines.push('ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';')
+      lines.push(eng === 'mysql' || eng === 'mariadb'
+        ? (String(nm).toUpperCase() === 'PRIMARY' ? 'ALTER TABLE ' + T + ' DROP PRIMARY KEY;' : 'ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';')
+        : 'ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';')
     })
   }
   if (plan.add_constraints && plan.add_constraints.length) {
@@ -646,15 +812,7 @@ function localPlanSQL(info, plan) {
     plan.drop_foreign_keys.forEach(nm => lines.push(eng === 'mysql' || eng === 'mariadb' ? 'ALTER TABLE ' + T + ' DROP FOREIGN KEY ' + q(nm) + ';' : 'ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';'))
   }
   if (plan.add_foreign_keys && plan.add_foreign_keys.length) {
-    plan.add_foreign_keys.forEach(fk => {
-      const ref = D.designQTable(eng, fk.ref_schema || schema.value, fk.ref_table)
-      const cols = (fk.columns || []).map(q).join(', ')
-      const refCols = (fk.ref_columns || []).map(q).join(', ')
-      let sql = 'ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(fk.name) + ' FOREIGN KEY (' + cols + ') REFERENCES ' + ref + ' (' + refCols + ')'
-      if (fk.on_update) sql += ' ON UPDATE ' + fk.on_update
-      if (fk.on_delete) sql += ' ON DELETE ' + fk.on_delete
-      lines.push(sql + ';')
-    })
+    plan.add_foreign_keys.forEach(fk => lines.push(D.foreignKeyAddSQL(eng, schema.value, tab.name, fk)))
   }
   return lines.join('\n')
 }
@@ -668,6 +826,21 @@ async function runPreview() {
   const my = ++previewSeq
   previewState.loading = true; previewState.error = ''; previewState.warnings = []
   try {
+    if (isMy.value) {
+      if (my !== previewSeq) return
+      previewState.sql = localPlanSQL(info, info.plan)
+      const warns = []
+      const curIx = idxState.value ? idxState.value.current.filter(x => !x.primary) : []
+      const initMap = {}
+      if (idxState.value) idxState.value.initial.forEach(ix => { initMap[ix.name] = ix })
+      const nonBtree = curIx.filter(ix => ix.method && String(ix.method).toUpperCase() !== 'BTREE' && (!initMap[ix.name] || !D.idxEqual(initMap[ix.name], ix)))
+      if (nonBtree.length) {
+        warns.push('索引方法 ' + Array.from(new Set(nonBtree.map(ix => String(ix.method).toUpperCase()))).join('/') + ' 已在方言预览中体现；后端 /api/alter/table 的 add_indexes 仅按列与唯一性创建索引，应用时由引擎默认方法创建。')
+      }
+      previewState.warnings = warns
+      previewState.error = ''
+      return
+    }
     const c0 = conn.value
     if (!c0) throw new Error('连接不存在')
     const cid = await ensureOpen(c0)
@@ -706,7 +879,16 @@ async function runPreview() {
     if (my === previewSeq) previewState.loading = false
   }
 }
-watch(() => [planInfo.value.count, JSON.stringify(planInfo.value.plan), JSON.stringify(planInfo.value.renameSql), planInfo.value.errors.join('|')], () => {
+watch(() => {
+  const base = [planInfo.value.count, JSON.stringify(planInfo.value.plan), JSON.stringify(planInfo.value.renameSql), planInfo.value.errors.join('|')]
+  if (isMy.value) {
+    base.push(JSON.stringify(planInfo.value.newComments || []),
+      JSON.stringify(colState.value ? colState.value.current : []),
+      JSON.stringify(idxState.value ? idxState.value.current : []),
+      JSON.stringify(idxState.value ? idxState.value.initial : []))
+  }
+  return base
+}, () => {
   previewState.error = ''
   if (planInfo.value.count === 0) { previewState.loading = false; previewState.sql = ''; previewState.warnings = [] }
   else schedulePreview()
@@ -737,21 +919,27 @@ async function applyChanges() {
   applyError.value = ''; appliedMsg.value = ''
   applying.value = true
   let renamedDone = false
+  let anyDone = false
+  let execCount = 0
   try {
     const cid = await ensureOpen(c0)
     // 1) 列重命名（后端 /api/alter/table 无重命名动作；使用真实 /api/query 执行）
     for (const sql of info.renameSql) {
       const r = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
-      if (!r || r.ok === false) throw new Error('列重命名失败（' + sql + '）：' + ((r && r.error) || '未知错误'))
-      renamedDone = true
+      if (!r || r.ok === false) {
+        throw new Error('列重命名失败（' + sql + '）：' + ((r && r.error) || '未知错误') +
+          '；后端 /api/alter/table 不支持 rename 字段，未继续执行 ALTER 以避免被当作删列+加列导致删列丢数据')
+      }
+      renamedDone = true; anyDone = true; execCount++
     }
-    let execCount = 0
-    // 2) 主计划
+    // 2) 主计划（MySQL/MariaDB 按注释/字符集依赖顺序分批）
     const basePlan = Object.assign({}, info.plan)
     if (engine.value === 'sqlite' && (basePlan.modify_columns || basePlan.drop_columns)) basePlan.rebuild = true
-    for (const plan of planBatches(basePlan, info.newComments)) {
+    const batches = isMy.value ? mysqlPlanBatches(info, basePlan) : planBatches(basePlan, info.newComments)
+    for (const plan of batches) {
       const j = await api('/api/alter/table', { method: 'POST', body: { connection_id: cid, schema: schema.value, table: tab.name, plan } })
       if (!j || j.ok === false) throw new Error(((j && j.code) ? '[' + j.code + '] ' : '') + ((j && (j.error || j.message)) || '应用失败'))
+      anyDone = true
       const nSql = (j.sql && j.sql.length) || (j.steps && j.steps.length) || 0
       execCount += nSql || Object.keys(plan).reduce((n, k) => n + (Array.isArray(plan[k]) ? plan[k].length : 0), 0)
     }
@@ -761,9 +949,14 @@ async function applyChanges() {
     if (c0) await refreshConnTree(c0, schema.value)
     appliedMsg.value = okMsg
   } catch (e) {
-    applyError.value = e.message || String(e)
-    toast('应用失败：' + applyError.value, 'i-x')
-    if (renamedDone) { try { await loadMeta(true) } catch (_e) {} }
+    const msg = e.message || String(e)
+    applyError.value = msg
+    toast('应用失败：' + msg, 'i-x')
+    if (renamedDone || (isMy.value && anyDone)) {
+      try { await loadMeta(true) } catch (_e) {}
+      try { if (c0) await refreshConnTree(c0, schema.value) } catch (_e) {}
+      applyError.value = msg
+    }
   } finally {
     applying.value = false
   }
@@ -812,14 +1005,25 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
                 <template v-for="(c, idx) in cols" :key="'c' + idx + c.name">
                   <template v-if="editingCol === idx">
                     <div class="col-editing"><input class="col-inp" data-cf="name" v-model="editDraft.name" placeholder="字段名" autocomplete="off" spellcheck="false"></div>
-                    <div class="col-editing"><input class="col-inp" data-cf="type" v-model="editDraft.typeBase" :list="'dsgTypeList_' + idx" placeholder="类型" autocomplete="off" spellcheck="false" @change="onTypeBaseChange"></div>
+                    <div class="col-editing">
+                      <template v-if="isMy">
+                        <select class="col-inp" data-cf="type" :value="draftTypeFull" @change="onTypeSelectChange($event.target.value)">
+                          <option v-for="t in typeOptions(draftTypeFull)" :key="'myopt' + idx + t" :value="t">{{ t }}</option>
+                        </select>
+                        <div style="display:flex;flex-wrap:wrap;gap:2px 6px;margin-top:2px">
+                          <label class="sw col-sw" title="UNSIGNED（无符号）"><input type="checkbox" data-cf="unsigned" v-model="editDraft.unsigned"><span style="font-size:10px">UNSIGNED</span></label>
+                          <label class="sw col-sw" title="ZEROFILL（补零显示）"><input type="checkbox" data-cf="zerofill" v-model="editDraft.zerofill"><span style="font-size:10px">ZEROFILL</span></label>
+                        </div>
+                      </template>
+                      <input v-else class="col-inp" data-cf="type" v-model="editDraft.typeBase" :list="'dsgTypeList_' + idx" placeholder="类型" autocomplete="off" spellcheck="false" @change="onTypeBaseChange">
+                    </div>
                     <div class="col-editing"><input class="col-inp" data-cf="len" v-model="editDraft.typeLen" placeholder="长度/参数" autocomplete="off" spellcheck="false"></div>
                     <div class="col-editing">
                       <select class="col-inp" data-cf="notNull" :value="editDraft.notNull ? 'NOT NULL' : 'NULL'" @change="editDraft.notNull = $event.target.value === 'NOT NULL'">
                         <option value="NULL">NULL</option><option value="NOT NULL">NOT NULL</option>
                       </select>
                     </div>
-                    <div class="col-editing"><input class="col-inp" data-cf="def" v-model="editDraft.def" placeholder="默认值" autocomplete="off" spellcheck="false"></div>
+                    <div class="col-editing"><input class="col-inp" data-cf="def" v-model="editDraft.def" :placeholder="isMy ? 'CURRENT_TIMESTAMP / \'x\' / 0' : '默认值'" autocomplete="off" spellcheck="false"></div>
                     <div class="col-editing"><label class="sw col-sw"><input type="checkbox" v-model="editDraft.pk"><span>PK</span></label></div>
                     <div class="col-editing">
                       <label class="sw col-sw" :title="editingCol === 'new' ? '新增字段可设置自增' : '后端 ALTER 接口不支持修改已有字段的自增属性'">
@@ -829,8 +1033,8 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
                     <div class="col-editing"><input class="col-inp" data-cf="comment" v-model="editDraft.comment" placeholder="字段注释" autocomplete="off"></div>
                     <div class="col-editing col-charset">
                       <template v-if="isMy">
-                        <select class="col-inp" v-model="editDraft.charset"><option value="">默认</option><option v-for="cs in charsets" :key="cs.charset" :value="cs.charset">{{ cs.charset }}</option></select>
-                        <input class="col-inp" v-model="editDraft.collation" placeholder="collation">
+                        <select class="col-inp" data-cf="charset" v-model="editDraft.charset" @change="onCharsetChange"><option value="">默认</option><option v-for="cs in charsets" :key="cs.charset" :value="cs.charset">{{ cs.charset }}</option></select>
+                        <input class="col-inp" data-cf="collation" v-model="editDraft.collation" list="dsgCollList" placeholder="collation">
                       </template>
                       <input v-else-if="isPg" class="col-inp" v-model="editDraft.collation" placeholder="collation">
                       <span v-else class="muted">—</span>
@@ -842,8 +1046,8 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
                   </template>
                   <template v-else>
                     <div class="mono">{{ c.name }} <span v-if="c.pk" class="badge n" style="font-size:10px;padding:0 5px">PK</span></div>
-                    <div class="mono">{{ D.splitColType(c.type).base }}</div>
-                    <div class="mono">{{ D.splitColType(c.type).len || '—' }}</div>
+                    <div class="mono">{{ colDisplayBase(c) }}</div>
+                    <div class="mono">{{ colDisplayLen(c) || '—' }}</div>
                     <div class="mono" :class="{ nn: c.notNull }">{{ c.notNull ? 'NOT NULL' : 'NULL' }}</div>
                     <div class="mono">{{ c.def || '' }}</div>
                     <div class="mono"><span v-if="c.pk" class="badge y" style="font-size:10px;padding:0 5px">主键</span><span v-else class="muted">—</span></div>
@@ -858,21 +1062,32 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
                 </template>
                 <template v-if="editingCol === 'new'">
                   <div class="col-editing"><input class="col-inp" data-cf="name" v-model="editDraft.name" placeholder="新字段名，如 remark" autocomplete="off" spellcheck="false"></div>
-                  <div class="col-editing"><input class="col-inp" data-cf="type" v-model="editDraft.typeBase" list="dsgTypeListNew" placeholder="类型" autocomplete="off" spellcheck="false" @change="onTypeBaseChange"></div>
+                  <div class="col-editing">
+                    <template v-if="isMy">
+                      <select class="col-inp" data-cf="type" :value="draftTypeFull" @change="onTypeSelectChange($event.target.value)">
+                        <option v-for="t in typeOptions(draftTypeFull)" :key="'myoptnew' + t" :value="t">{{ t }}</option>
+                      </select>
+                      <div style="display:flex;flex-wrap:wrap;gap:2px 6px;margin-top:2px">
+                        <label class="sw col-sw" title="UNSIGNED（无符号）"><input type="checkbox" data-cf="unsigned" v-model="editDraft.unsigned"><span style="font-size:10px">UNSIGNED</span></label>
+                        <label class="sw col-sw" title="ZEROFILL（补零显示）"><input type="checkbox" data-cf="zerofill" v-model="editDraft.zerofill"><span style="font-size:10px">ZEROFILL</span></label>
+                      </div>
+                    </template>
+                    <input v-else class="col-inp" data-cf="type" v-model="editDraft.typeBase" list="dsgTypeListNew" placeholder="类型" autocomplete="off" spellcheck="false" @change="onTypeBaseChange">
+                  </div>
                   <div class="col-editing"><input class="col-inp" data-cf="len" v-model="editDraft.typeLen" placeholder="长度/参数" autocomplete="off" spellcheck="false"></div>
                   <div class="col-editing">
                     <select class="col-inp" data-cf="notNull" :value="editDraft.notNull ? 'NOT NULL' : 'NULL'" @change="editDraft.notNull = $event.target.value === 'NOT NULL'">
                       <option value="NULL">NULL</option><option value="NOT NULL">NOT NULL</option>
                     </select>
                   </div>
-                  <div class="col-editing"><input class="col-inp" data-cf="def" v-model="editDraft.def" placeholder="默认值" autocomplete="off" spellcheck="false"></div>
+                  <div class="col-editing"><input class="col-inp" data-cf="def" v-model="editDraft.def" :placeholder="isMy ? 'CURRENT_TIMESTAMP / \'x\' / 0' : '默认值'" autocomplete="off" spellcheck="false"></div>
                   <div class="col-editing"><label class="sw col-sw"><input type="checkbox" v-model="editDraft.pk"><span>PK</span></label></div>
                   <div class="col-editing"><label class="sw col-sw"><input type="checkbox" v-model="editDraft.autoInc"><span>AI</span></label></div>
                   <div class="col-editing"><input class="col-inp" data-cf="comment" v-model="editDraft.comment" placeholder="字段注释" autocomplete="off"></div>
                   <div class="col-editing col-charset">
                     <template v-if="isMy">
-                      <select class="col-inp" v-model="editDraft.charset"><option value="">默认</option><option v-for="cs in charsets" :key="cs.charset" :value="cs.charset">{{ cs.charset }}</option></select>
-                      <input class="col-inp" v-model="editDraft.collation" placeholder="collation">
+                      <select class="col-inp" data-cf="charset" v-model="editDraft.charset" @change="onCharsetChange"><option value="">默认</option><option v-for="cs in charsets" :key="cs.charset" :value="cs.charset">{{ cs.charset }}</option></select>
+                      <input class="col-inp" data-cf="collation" v-model="editDraft.collation" list="dsgCollList" placeholder="collation">
                     </template>
                     <input v-else-if="isPg" class="col-inp" v-model="editDraft.collation" placeholder="collation">
                     <span v-else class="muted">—</span>
@@ -886,6 +1101,7 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
               </template>
             </div>
             <datalist id="dsgTypeListNew"><option v-for="b in typeBases" :key="'tbnew' + b" :value="b"></option></datalist>
+            <datalist v-if="isMy" id="dsgCollList"><option v-for="co in collationOptions" :key="'coll' + co" :value="co"></option></datalist>
             <template v-for="(c, idx) in cols" :key="'dl' + idx">
               <datalist v-if="editingCol === idx" :id="'dsgTypeList_' + idx"><option v-for="b in typeBases" :key="'tb' + idx + b" :value="b"></option></datalist>
             </template>
@@ -968,7 +1184,7 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
       <div class="card">
         <div class="card-h">
           <svg class="ic"><use href="#i-flask"/></svg>ALTER SQL 预览
-          <span class="muted">保存前先看后台真实生成的 SQL · 按 {{ engName }} 方言</span>
+          <span class="muted">保存前先看{{ isMy ? '将执行的 ALTER' : '后台真实生成的' }} SQL · 按 {{ engName }} 方言</span>
           <span class="spacer"></span>
           <span v-if="previewState.loading" class="muted"><span class="spin" style="display:inline-block;vertical-align:-2px"></span> 预览生成中…</span>
         </div>
@@ -1085,6 +1301,7 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
               <select class="inp" v-model="fkForm.onDelete"><option value="">默认（不指定）</option><option>NO ACTION</option><option>RESTRICT</option><option>CASCADE</option><option>SET NULL</option><option>SET DEFAULT</option></select>
             </label>
           </div>
+          <div v-if="isMy" class="idx-sql-hint" id="dsgFkHint">{{ fkHint }}</div>
           <div v-if="fkErr" class="idx-err" style="display:block">{{ fkErr }}</div>
         </div>
         <div class="idx-modal-ft">
