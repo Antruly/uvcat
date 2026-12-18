@@ -86,4 +86,9 @@ ProfileResult profile_table(DbKind kind, DbSession& sess,
 /// 判断 `data_type` 是否文本类（用于是否统计空串）。
 bool profile_is_text_type(const std::string& data_type);
 
+/// 判断 `data_type` 是否二进制/大对象类（BLOB / BYTEA / RAW / IMAGE…）。
+/// 这类列不做 MIN/MAX 与 Top-N：结果无意义，且会把整块二进制内容带进
+/// 响应（实测一个 16 MB 的 LONGBLOB 列让剖析响应涨到 33 MB）。
+bool profile_is_binary_type(const std::string& data_type);
+
 }  // namespace uvcat

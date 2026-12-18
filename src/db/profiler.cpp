@@ -102,6 +102,28 @@ std::string apply_top(DbKind kind, const std::string& select_sql, size_t n) {
   }
 }
 
+/// 单个 min/max/top 值的最大长度（字节）。超大 BLOB/TEXT 值会把响应撑到
+/// 几十 MB（实测 LONGBLOB 列 33 MB / 5 s），截断后前端也不会被大 JSON 卡住。
+const size_t kMaxProfileValueBytes = 256;
+
+std::string clamp_value(const std::string& s) {
+  if (s.size() <= kMaxProfileValueBytes) return s;
+  size_t n = 0;
+  while (n < s.size() && n < kMaxProfileValueBytes) {
+    const unsigned char c = static_cast<unsigned char>(s[n]);
+    size_t len = 1;
+    if ((c & 0xE0) == 0xC0) len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0) len = 4;
+    if (n + len > kMaxProfileValueBytes) break;
+    n += len;
+  }
+  if (n == 0) n = 1;
+  std::string out = s.substr(0, n);
+  out += "…";
+  return out;
+}
+
 }  // namespace
 
 bool profile_is_text_type(const std::string& data_type) {
@@ -112,6 +134,17 @@ bool profile_is_text_type(const std::string& data_type) {
          t.find("text") != std::string::npos ||
          t.find("clob") != std::string::npos ||
          t.find("string") != std::string::npos;
+}
+
+bool profile_is_binary_type(const std::string& data_type) {
+  const std::string t = lower_ascii(data_type);
+  if (t.empty()) return false;
+  return t.find("blob") != std::string::npos ||
+         t.find("binary") != std::string::npos ||
+         t.find("bytea") != std::string::npos ||
+         t.find("image") != std::string::npos ||
+         t.find("raw") != std::string::npos ||
+         t.find("geometry") != std::string::npos;
 }
 
 bool backend_supports_profile(DbKind kind) {
@@ -204,6 +237,7 @@ ProfileResult profile_table(DbKind kind, DbSession& sess,
     cp.data_type = col.data_type;
     cp.is_text = profile_is_text_type(col.data_type);
     const std::string qcol = meta.quote_ident(col.name);
+    const bool binary = profile_is_binary_type(col.data_type);
 
     // ---- 计数：非空 / 去重 / 空串（文本列）----
     {
@@ -227,17 +261,20 @@ ProfileResult profile_table(DbKind kind, DbSession& sess,
     }
 
     // ---- MIN / MAX：类型不可比较（JSON / 二进制 / 数组）时该列退化 ----
-    {
+    // 二进制/大对象列直接不查：结果无意义，而且驱动会把整块二进制读进内存。
+    if (binary) {
+      cp.error = "二进制/大对象列不做 MIN/MAX 与 Top 值统计";
+    } else {
       ResultSet rs = sess.query("SELECT MIN(" + qcol + "), MAX(" + qcol +
                                 ") FROM " + base);
       if (rs.ok) {
         if (!is_null_cell(rs, 0, 0)) {
           cp.has_min = true;
-          cp.min_value = cell(rs, 0, 0);
+          cp.min_value = clamp_value(cell(rs, 0, 0));
         }
         if (!is_null_cell(rs, 0, 1)) {
           cp.has_max = true;
-          cp.max_value = cell(rs, 0, 1);
+          cp.max_value = clamp_value(cell(rs, 0, 1));
         }
       } else {
         // 不覆盖外面已有的判断：只有该列确实不支持 MIN/MAX 才会走到这里。
@@ -261,7 +298,7 @@ ProfileResult profile_table(DbKind kind, DbSession& sess,
     }
 
     // ---- Top-N 高频值（排除 NULL）----
-    if (top_n > 0) {
+    if (top_n > 0 && !binary) {
       std::string inner = "SELECT " + qcol + " AS uv_val, COUNT(*) AS uv_cnt "
                           "FROM " + base + " WHERE " + qcol +
                           " IS NOT NULL GROUP BY " + qcol +
@@ -270,7 +307,7 @@ ProfileResult profile_table(DbKind kind, DbSession& sess,
       if (rs.ok) {
         for (size_t r = 0; r < rs.rows.size(); ++r) {
           ProfileValueCount vc;
-          vc.value = cell(rs, r, 0);
+          vc.value = clamp_value(cell(rs, r, 0));
           vc.count = to_u64(cell(rs, r, 1));
           cp.top.push_back(std::move(vc));
         }
