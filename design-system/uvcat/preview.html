@@ -9506,7 +9506,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var btn = e.target.closest && e.target.closest("button");
     if(!btn || btn.disabled) return;
     if(btn.closest("#confirmModal")) return;
-    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear")) return;
+    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody")) return;
     if(btn.dataset.confirmed === "1"){ delete btn.dataset.confirmed; return; }
     var label = (btn.textContent || "").replace(/无权限/g, "").replace(/\s+/g, " ").trim();
     if(!label || !SENS.test(label)) return;
@@ -9912,7 +9912,13 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var dbLabel = [].slice.call(document.querySelectorAll(".pane label.field")).filter(function(l){ return l.textContent.trim().indexOf("源库") === 0 && !inStructPane(l); })[0];
     if(dbLabel){
       var ds = dbLabel.querySelector("select"); var db = curDbOf(conn);
-      if(ds && db){ var o2 = [].slice.call(ds.options).filter(function(o){ return o.value === db; })[0]; if(o2 && ds.value !== o2.value){ ds.value = o2.value; fire(ds); } }
+      if(ds && db && (force || ds.dataset.uvAuto !== "1")){
+        var o2 = [].slice.call(ds.options).filter(function(o){ return o.value === db; })[0];
+        if(o2){
+          ds.dataset.uvAuto = "1";
+          if(force || ds.value !== o2.value){ ds.value = o2.value; fire(ds); }
+        }
+      }
     }
   }
   var orig = window.openModule;
@@ -24440,5 +24446,1265 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   };
 })();
 </script>
+<script>
+/* ===== 数据同步传输：真实后端 /api/transfer*（模板预览 / 后台任务轮询 / 取消续传 / 模板库） ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["sync-data"];
+  var SD_LIVE = {};
+  var SQL_KINDS = ["mysql","mariadb","postgres","oracle","sqlserver","sqlite"];
+  var TYPE_NAME = {mysql:"MySQL",mariadb:"MariaDB",postgres:"PostgreSQL",oracle:"Oracle",sqlserver:"SQL Server",sqlite:"SQLite",redis:"Redis",mongo:"MongoDB"};
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function pad2(n){ n = Number(n) || 0; return (n < 10 ? "0" : "") + n; }
+  function fmtTime(ms){
+    var n = Number(ms);
+    if(!isFinite(n) || n <= 0) return "—";
+    var d = new Date(n);
+    if(isNaN(d.getTime())) return "—";
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+      pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+  function fmtElapsed(ms){
+    var n = Number(ms) || 0;
+    if(n < 1000) return Math.round(n) + " ms";
+    return (n / 1000).toFixed(1) + " s";
+  }
+  function rawErr(j, fallback){
+    var status = (j && j.__status) ? j.__status : 0;
+    if(j && j.error != null && j.error !== ""){
+      var e = String(j.error);
+      if(status >= 400 && e.indexOf("HTTP") < 0) e += "（HTTP " + status + "）";
+      return e;
+    }
+    if(status) return fallback + "（HTTP " + status + "）";
+    return fallback;
+  }
+  function fmtErr(e){
+    if(e && e.message) return e.message;
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function apiCall(path, opts){
+    var fn = window.__uvApiCall;
+    if(typeof fn !== "function") return Promise.reject(new Error("后台接口未就绪"));
+    try{ return Promise.resolve(fn(path, opts)); }catch(e){ return Promise.reject(e); }
+  }
+  function cidOf(conn){
+    if(!conn) return Promise.reject(new Error("缺少连接"));
+    if(typeof window.__uvRealConnId !== "function") return Promise.reject(new Error("后台连接未就绪"));
+    try{ return Promise.resolve(window.__uvRealConnId(conn)); }catch(e){ return Promise.reject(e); }
+  }
+  function engineOf(c){ return String((c && c.db) || "").toLowerCase(); }
+  function allConns(){
+    try{ return (typeof TREE !== "undefined" && TREE && TREE.connections) ? TREE.connections : []; }
+    catch(e){ return []; }
+  }
+  function sqlConns(){
+    return allConns().filter(function(c){
+      return c && c._real && SQL_KINDS.indexOf(engineOf(c)) >= 0;
+    });
+  }
+  function findConn(id, list){
+    list = list || sqlConns();
+    for(var i = 0; i < list.length; i++){ if(list[i] && list[i].id === id) return list[i]; }
+    return null;
+  }
+  function connLabel(c){ return txt(c && (c.name || c._apiName || c.id)) + " · " + (TYPE_NAME[engineOf(c)] || engineOf(c) || "—"); }
+  function schemaNames(list){
+    var out = [];
+    (list || []).forEach(function(s){
+      var n = (s && typeof s === "object") ? txt(s.name) : txt(s);
+      if(n) out.push(n);
+    });
+    return out;
+  }
+  function stateColor(st){
+    if(st === "running") return "y";
+    if(st === "done") return "g";
+    if(st === "failed") return "n";
+    return "n";
+  }
+  function stateLabel(st){
+    if(st === "running") return "运行中";
+    if(st === "done") return "已完成";
+    if(st === "failed") return "失败";
+    if(st === "cancelled") return "已取消";
+    return txt(st || "未知");
+  }
+
+  function renderRealSyncData(t){
+    var S = t._sdReal;
+    if(!S || S._live !== SD_LIVE){
+      S = t._sdReal = {
+        _live: SD_LIVE,
+        tab: "transfer",
+        src: "", srcDb: "", tgt: "", tgtDb: "",
+        _cid: {}, _schemaByConn: {}, _schemaP: {}, _schemaErr: {},
+        _tables: {}, _tablesP: {}, _tablesErr: {}, _tablesLoaded: {},
+        _seq: {src:0, tgt:0},
+        selected: {}, selectedKey: "", tblFilter: "", tblShow: 100,
+        preview: null, previewSummary: null, savedAs: "", previewStale: false,
+        previewBusy: false, applyBusy: false, errorMsg: "", staleHint: "",
+        jobs: [], jobsBusy: false, jobsErr: "", jobsSig: "", jobsSeq: 0,
+        pollTimer: null, detailId: "", detailJson: null, detailErr: "",
+        tpls: [], tplsBusy: false, tplsErr: "", tplsStorage: "", tplsLoaded: false,
+        loadedTpl: null, tplActionBusy: false, pvShow: 30, _inited: false
+      };
+    }
+    if(!S._cid) S._cid = {};
+    if(!S._schemaByConn) S._schemaByConn = {};
+    if(!S._schemaP) S._schemaP = {};
+    if(!S._schemaErr) S._schemaErr = {};
+    if(!S._tables) S._tables = {};
+    if(!S._tablesP) S._tablesP = {};
+    if(!S._tablesErr) S._tablesErr = {};
+    if(!S._tablesLoaded) S._tablesLoaded = {};
+    if(!S._seq) S._seq = {src:0, tgt:0};
+    if(!S.selected) S.selected = {};
+
+    var styleHtml =
+      '<style>' +
+        '.sd-tables{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:2px 10px;max-height:190px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px;margin:6px 0;background:var(--bg)}' +
+        '.sd-tables label.sd-tbl{display:flex;gap:6px;align-items:center;font-size:12px;padding:2px 4px;border-radius:6px;cursor:pointer;min-width:0}' +
+        '.sd-tables label.sd-tbl:hover{background:var(--hover, rgba(148,163,184,.12))}' +
+        '.sd-tables label.sd-tbl span:first-of-type{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}' +
+        '.sd-opts{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:10px}' +
+        '.sd-opts .field{min-width:110px}' +
+        '.sd-err{color:var(--bad);font-size:12px;white-space:pre-wrap;display:none;margin:8px 0}' +
+        '.sd-tblwrap{overflow:auto;max-width:100%}' +
+        '.sd-ddl{max-height:240px;overflow:auto;font:12px/1.55 var(--font-mono);white-space:pre;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px;margin:0}' +
+        '.sd-summary{font-size:12px;color:var(--fg-muted);margin-bottom:8px}' +
+        '.sd-job-err{color:var(--bad);font-size:11px;white-space:pre-wrap;max-width:220px}' +
+        '.sd-detail pre{max-height:260px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px;margin:6px 0 0}' +
+        '.sd-tpl-banner{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-top:10px;font-size:12px}' +
+        'body[data-theme="light"] .sd-tables label.sd-tbl:hover{background:rgba(15,23,42,.06)}' +
+        '@media(max-width:640px){.sd-tables{grid-template-columns:1fr 1fr}.sd-ddl{max-height:180px}}' +
+      '</style>';
+
+    var html = styleHtml +
+      '<div class="mod-tabs sd-tabs" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px">' +
+        '<button type="button" class="btn ghost sd-tab on" data-k="transfer">' + ico("i-refresh") + '新建传输</button>' +
+        '<button type="button" class="btn ghost sd-tab" data-k="jobs">' + ico("i-hist") + '后台任务 <span id="sdJobsCount" class="dim"></span></button>' +
+        '<button type="button" class="btn ghost sd-tab" data-k="templates">' + ico("i-copy") + '传输模板 <span id="sdTplCount" class="dim"></span></button>' +
+      '</div>' +
+      '<div class="sd-body">' +
+        '<div id="sdTab-transfer">' +
+          '<div class="card">' +
+            '<div class="card-h">' + ico("i-refresh") + '数据同步传输 <span class="muted">POST /api/transfer/template · /api/transfer/apply · 仅 SQL 引擎</span>' +
+              '<span class="spacer"></span><span class="muted">源 → 目标（目标库将被写入）</span></div>' +
+            '<div class="card-b">' +
+              '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+                '<label class="field">源连接<select id="sdSrc" style="min-width:190px;max-width:100%"><option value="">加载中…</option></select></label>' +
+                '<label class="field">源库<select id="sdSrcDb" style="min-width:140px;max-width:100%"><option value="">—</option></select></label>' +
+                '<button type="button" class="btn ghost" id="sdSwap">⇄ 交换</button>' +
+                '<label class="field">目标连接<select id="sdTgt" style="min-width:190px;max-width:100%"><option value="">加载中…</option></select></label>' +
+                '<label class="field">目标库<select id="sdTgtDb" style="min-width:140px;max-width:100%"><option value="">—</option></select></label>' +
+              '</div>' +
+              '<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+                '<span style="font-size:12px;font-weight:600">表选择</span>' +
+                '<input id="sdTblQ" class="inp" placeholder="筛选表名…" autocomplete="off" style="width:170px">' +
+                '<button type="button" class="btn ghost" id="sdTblAll">全选当前</button>' +
+                '<button type="button" class="btn ghost" id="sdTblNone">全不选</button>' +
+                '<span id="sdTblInfo" class="muted" style="font-size:12px"></span>' +
+              '</div>' +
+              '<div id="sdTables" class="sd-tables"><div class="muted">请先选择源连接与源库</div></div>' +
+              '<div class="muted" style="font-size:11px">不勾选 = 传输整库全部表（可能很大）；勾选后仅传输所选表</div>' +
+              '<div class="sd-opts">' +
+                '<label class="sw"><input type="checkbox" id="sdOptStructure" checked> 结构（structure）</label>' +
+                '<label class="sw"><input type="checkbox" id="sdOptData" checked> 数据（data）</label>' +
+                '<label class="sw"><input type="checkbox" id="sdOptCreate" checked> 缺表自动创建（create_tables）</label>' +
+                '<label class="sw"><input type="checkbox" id="sdOptTruncate"> 先清空目标表（truncate）</label>' +
+                '<label class="sw"><input type="checkbox" id="sdOptAutoMap" checked> 字段自动映射（auto_map）</label>' +
+                '<label class="sw"><input type="checkbox" id="sdOptVerify"> 内容抽样校验（verify_content）</label>' +
+                '<label class="field">冲突策略<select id="sdOptConflict" class="inp"><option value="insert">insert（默认报错）</option><option value="skip">skip（跳过已存在）</option><option value="upsert">upsert（更新已存在）</option><option value="replace">replace（先删后插）</option></select></label>' +
+                '<label class="field">where 过滤<input id="sdWhere" class="inp" placeholder="不要带分号" autocomplete="off" style="width:170px"></label>' +
+                '<label class="field">max_rows<input id="sdMaxRows" class="inp" type="number" min="0" value="0" style="width:90px"></label>' +
+                '<label class="field">batch_rows<input id="sdBatchRows" class="inp" type="number" min="1" max="10000" value="1000" style="width:90px"></label>' +
+                '<label class="field">保存为模板<input id="sdSaveAs" class="inp" placeholder="可空（模板名）" autocomplete="off" style="width:140px"></label>' +
+              '</div>' +
+              '<div id="sdLoadedTpl"></div>' +
+              '<div style="display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap">' +
+                '<button type="button" class="btn run" id="sdPreview">' + ico("i-play") + '<span>生成模板预览</span></button>' +
+                '<button type="button" class="btn run" id="sdRun">' + ico("i-play") + '<span>开始传输</span></button>' +
+                '<span id="sdStale" class="muted" style="font-size:12px"></span>' +
+              '</div>' +
+              '<div id="sdErr" class="sd-err mono"></div>' +
+              '<div id="sdPreviewBox" style="margin-top:12px"></div>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div id="sdTab-jobs" style="display:none">' +
+          '<div class="card">' +
+            '<div class="card-h">' + ico("i-hist") + '后台传输任务 <span class="muted">GET /api/transfer/jobs · status · cancel · resume</span>' +
+              '<span class="spacer"></span>' +
+              '<button type="button" class="btn ghost" id="sdJobsRefresh">' + ico("i-refresh") + '刷新</button></div>' +
+            '<div class="card-b">' +
+              '<div id="sdJobsErr" class="sd-err mono"></div>' +
+              '<div class="sd-tblwrap"><table class="mini"><thead><tr><th>任务</th><th>状态</th><th>进度</th><th>当前表</th><th>行数</th><th>耗时</th><th>错误</th><th></th></tr></thead>' +
+                '<tbody id="sdJobsBody"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody></table></div>' +
+              '<div id="sdJobDetail" class="sd-detail" style="margin-top:10px"></div>' +
+              '<div class="muted" style="font-size:12px;margin-top:8px">任务在后台线程执行；运行中每 900ms 轮询一次，完成后自动停止轮询。取消后可从检查点续传。</div>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div id="sdTab-templates" style="display:none">' +
+          '<div class="card">' +
+            '<div class="card-h">' + ico("i-copy") + '传输模板 <span class="muted">GET/POST /api/transfer/templates · delete</span>' +
+              '<span class="spacer"></span>' +
+              '<button type="button" class="btn ghost" id="sdTplRefresh">' + ico("i-refresh") + '刷新</button></div>' +
+            '<div class="card-b">' +
+              '<div id="sdTplsErr" class="sd-err mono"></div>' +
+              '<div class="sd-tblwrap"><table class="mini"><thead><tr><th>名称</th><th>描述</th><th>源 → 目标</th><th>表数</th><th>脱敏</th><th>更新时间</th><th></th></tr></thead>' +
+                '<tbody id="sdTplsBody"><tr><td colspan="7" class="muted">加载中…</td></tr></tbody></table></div>' +
+              '<div id="sdTplsFoot" class="muted" style="font-size:12px;margin-top:8px"></div>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+    var p = paneWrap(html);
+
+    function q(sel){ return p.querySelector(sel); }
+    function setErr(msg){
+      var el = q("#sdErr");
+      if(!el) return;
+      S.errorMsg = msg ? String(msg) : "";
+      if(S.errorMsg){ el.textContent = S.errorMsg; el.style.display = "block"; }
+      else { el.textContent = ""; el.style.display = "none"; }
+    }
+    function setStaleHint(){
+      var el = q("#sdStale");
+      if(!el) return;
+      if(S.staleHint){ el.textContent = S.staleHint; return; }
+      if(S.preview && S.previewStale) el.textContent = "配置已变更，请重新生成预览";
+      else if(S.preview && !S.previewStale) el.textContent = "预览已生成，可点击「开始传输」创建后台任务";
+      else el.textContent = "";
+    }
+    function markStale(){
+      if(S.preview){ S.previewStale = true; }
+      S.staleHint = "";
+      setStaleHint();
+    }
+    function readOpts(){
+      return {
+        structure: !!q("#sdOptStructure").checked,
+        data: !!q("#sdOptData").checked,
+        create_tables: !!q("#sdOptCreate").checked,
+        truncate: !!q("#sdOptTruncate").checked,
+        auto_map: !!q("#sdOptAutoMap").checked,
+        verify_content: !!q("#sdOptVerify").checked,
+        conflict: q("#sdOptConflict").value || "insert",
+        where: (q("#sdWhere").value || "").trim(),
+        max_rows: Math.max(0, parseInt(q("#sdMaxRows").value || "0", 10) || 0),
+        batch_rows: Math.min(10000, Math.max(1, parseInt(q("#sdBatchRows").value || "1000", 10) || 1000)),
+        save_as: (q("#sdSaveAs").value || "").trim()
+      };
+    }
+
+    /* ---------- 页签切换 ---------- */
+    function switchTab(k){
+      if(S.tab === "jobs" && k !== "jobs") stopPoll();
+      S.tab = k;
+      p.querySelectorAll(".sd-tab").forEach(function(b){
+        b.classList.toggle("on", b.getAttribute("data-k") === k);
+      });
+      ["transfer","jobs","templates"].forEach(function(x){
+        var el = q("#sdTab-" + x);
+        if(el) el.style.display = (x === k) ? "" : "none";
+      });
+      if(k === "jobs"){
+        loadJobs(true);
+      } else if(k === "templates"){
+        loadTpls();
+      }
+    }
+    p.querySelector(".sd-tabs").addEventListener("click", function(e){
+      var b = e.target.closest ? e.target.closest(".sd-tab") : null;
+      if(!b) return;
+      var k = b.getAttribute("data-k");
+      if(k && k !== S.tab) switchTab(k);
+    });
+
+    /* ---------- 连接 / 库 / 表 ---------- */
+    function fillConnSelect(sel, list, val){
+      sel.innerHTML = list.map(function(c){
+        return '<option value="' + escH(c.id) + '">' + escH(connLabel(c)) + '</option>';
+      }).join("");
+      if(val) sel.value = val;
+    }
+    function loadSchemas(conn){
+      if(!conn) return Promise.reject(new Error("缺少连接"));
+      var key = conn.id;
+      if(S._schemaByConn[key]) return Promise.resolve(S._schemaByConn[key]);
+      if(S._schemaP[key]) return S._schemaP[key];
+      var pr = cidOf(conn).then(function(cid){
+        cid = txt(cid);
+        if(!cid) throw new Error("无法获取连接会话标识");
+        S._cid[key] = cid;
+        return apiCall("/api/meta/schemas?connection_id=" + encodeURIComponent(cid));
+      }).then(function(j){
+        delete S._schemaP[key];
+        if(j && j.ok === true){
+          var list = Array.isArray(j.schemas) ? j.schemas : [];
+          S._schemaByConn[key] = list;
+          S._schemaErr[key] = "";
+          return list;
+        }
+        var msg = rawErr(j, "加载库列表失败");
+        S._schemaErr[key] = msg;
+        throw new Error(msg);
+      }, function(e){
+        delete S._schemaP[key];
+        S._schemaErr[key] = fmtErr(e);
+        throw e;
+      });
+      S._schemaP[key] = pr;
+      return pr;
+    }
+    function fillSchemaSelect(sel, conn, names, val){
+      if(!names.length){
+        sel.innerHTML = '<option value="">—</option>';
+        return "";
+      }
+      sel.innerHTML = names.map(function(n){
+        return '<option value="' + escH(n) + '">' + escH(n) + '</option>';
+      }).join("");
+      if(val && names.indexOf(val) >= 0) sel.value = val;
+      else sel.value = names[0];
+      return sel.value;
+    }
+    function loadTables(conn, schema){
+      if(!conn || !schema) return Promise.resolve([]);
+      var key = conn.id + "|" + schema;
+      if(S._tablesLoaded[key]) return Promise.resolve(S._tables[key] || []);
+      if(S._tablesP[key]) return S._tablesP[key];
+      var cid = S._cid[conn.id];
+      if(!cid) return Promise.reject(new Error("连接尚未就绪"));
+      var pr = apiCall("/api/meta/tables?connection_id=" + encodeURIComponent(cid) + "&schema=" + encodeURIComponent(schema)).then(function(j){
+        delete S._tablesP[key];
+        if(j && j.ok === true){
+          var list = Array.isArray(j.tables) ? j.tables : [];
+          S._tables[key] = list;
+          S._tablesLoaded[key] = true;
+          S._tablesErr[key] = "";
+          return list;
+        }
+        var msg = rawErr(j, "加载表列表失败");
+        S._tablesErr[key] = msg;
+        throw new Error(msg);
+      }, function(e){
+        delete S._tablesP[key];
+        S._tablesErr[key] = fmtErr(e);
+        throw e;
+      });
+      S._tablesP[key] = pr;
+      return pr;
+    }
+    function onSrcDbChange(){
+      var conn = findConn(S.src);
+      if(!conn) return;
+      S.srcDb = q("#sdSrcDb").value || "";
+      var key = conn.id + "|" + S.srcDb;
+      if(S.selectedKey !== key){
+        S.selectedKey = key;
+        S.selected = {};
+        S.tblShow = 100;
+        S.tblFilter = "";
+        q("#sdTblQ").value = "";
+      }
+      markStale();
+      renderTables();
+      var mySeq = S._seq.src;
+      if(S.srcDb){
+        loadTables(conn, S.srcDb).then(function(){ if(S._seq.src === mySeq) renderTables(); }, function(){
+          if(S._seq.src === mySeq) renderTables();
+        });
+      }
+    }
+    function loadSource(initial){
+      var conn = findConn(S.src);
+      var sel = q("#sdSrcDb");
+      if(!conn){ sel.innerHTML = '<option value="">—</option>'; renderTables(); return; }
+      var seq = ++S._seq.src;
+      sel.innerHTML = '<option value="">加载中…</option>';
+      loadSchemas(conn).then(function(list){
+        if(seq !== S._seq.src) return;
+        var names = schemaNames(list);
+        var def = "";
+        try{
+          if(window.__treeCurDb && window.__treeCurDb.connId === conn.id && names.indexOf(window.__treeCurDb.name) >= 0)
+            def = window.__treeCurDb.name;
+        }catch(e){}
+        if(!def){ def = txt(conn.dbname || (conn._saved && conn._saved.database)); }
+        if(names.indexOf(def) < 0) def = names[0] || "";
+        if(initial || !S.srcDb || names.indexOf(S.srcDb) < 0){
+          S.srcDb = fillSchemaSelect(sel, conn, names, def);
+        } else {
+          sel.value = S.srcDb;
+        }
+        onSrcDbChange();
+      }, function(e){
+        if(seq !== S._seq.src) return;
+        sel.innerHTML = '<option value="">加载失败</option>';
+        renderTables();
+        showTableErr(fmtErr(e));
+      });
+    }
+    function showTableErr(msg){
+      var box = q("#sdTables");
+      if(box) box.innerHTML = '<div class="sd-err" style="display:block;grid-column:1/-1">' + escH(msg) + '</div>';
+    }
+    function loadTarget(initial){
+      var conn = findConn(S.tgt);
+      var sel = q("#sdTgtDb");
+      if(!conn){ sel.innerHTML = '<option value="">—</option>'; return; }
+      var seq = ++S._seq.tgt;
+      sel.innerHTML = '<option value="">加载中…</option>';
+      loadSchemas(conn).then(function(list){
+        if(seq !== S._seq.tgt) return;
+        var names = schemaNames(list);
+        var def = "";
+        var srcConn = findConn(S.src);
+        if(srcConn && srcConn.id === conn.id && S.srcDb){
+          for(var i = 0; i < names.length; i++){ if(names[i] !== S.srcDb){ def = names[i]; break; } }
+        }
+        if(!def) def = txt(conn.dbname || (conn._saved && conn._saved.database));
+        if(names.indexOf(def) < 0) def = names[0] || "";
+        if(initial || !S.tgtDb || names.indexOf(S.tgtDb) < 0){
+          S.tgtDb = fillSchemaSelect(sel, conn, names, def);
+        } else {
+          sel.value = S.tgtDb;
+        }
+      }, function(e){
+        if(seq !== S._seq.tgt) return;
+        sel.innerHTML = '<option value="">加载失败</option>';
+      });
+    }
+    function renderTables(){
+      var box = q("#sdTables");
+      var info = q("#sdTblInfo");
+      if(!box) return;
+      var conn = findConn(S.src);
+      if(!conn || !S.srcDb){
+        box.innerHTML = '<div class="muted">请先选择源连接与源库</div>';
+        if(info) info.textContent = "";
+        return;
+      }
+      var key = conn.id + "|" + S.srcDb;
+      if(S._tablesErr[key]){
+        box.innerHTML = '<div class="sd-err" style="display:block;grid-column:1/-1">' + escH(S._tablesErr[key]) + '</div>';
+        return;
+      }
+      if(!S._tablesLoaded[key]){
+        box.innerHTML = '<div class="muted">表列表加载中…</div>';
+        return;
+      }
+      var all = S._tables[key] || [];
+      var qv = (S.tblFilter || "").trim().toLowerCase();
+      var list = qv ? all.filter(function(x){ return String(x.name).toLowerCase().indexOf(qv) >= 0; }) : all;
+      if(!S.tblShow || S.tblShow < 100) S.tblShow = 100;
+      var shown = list.slice(0, S.tblShow);
+      var html = shown.map(function(x){
+        var nm = txt(x.name);
+        var rows = (x.rows != null && x.rows !== "") ? txt(x.rows) + " 行" : "";
+        return '<label class="sd-tbl"><input type="checkbox" data-tname="' + escH(nm) + '"' + (S.selected[nm] ? " checked" : "") + '>' +
+          '<span title="' + escH(nm) + '">' + escH(nm) + '</span><span class="dim">' + escH(rows) + '</span></label>';
+      }).join("");
+      if(list.length > shown.length){
+        html += '<button type="button" class="btn ghost" id="sdTblMore" style="grid-column:1/-1">显示更多（剩余 ' + (list.length - shown.length) + '）</button>';
+      }
+      if(!html) html = '<div class="muted" style="grid-column:1/-1">没有匹配的表</div>';
+      box.innerHTML = html;
+      var selCount = Object.keys(S.selected).filter(function(k2){ return S.selected[k2]; }).length;
+      if(info) info.textContent = "共 " + all.length + " 张 · 显示 " + shown.length + " · 已选 " + selCount;
+    }
+    function initConnections(){
+      var list = sqlConns();
+      var srcSel = q("#sdSrc"), tgtSel = q("#sdTgt");
+      if(!list.length){
+        srcSel.innerHTML = '<option value="">没有可用的 SQL 连接</option>';
+        tgtSel.innerHTML = '<option value="">没有可用的 SQL 连接</option>';
+        renderTables();
+        return;
+      }
+      var cur = null;
+      try{
+        if(window.__treeCurDb) cur = findConn(window.__treeCurDb.connId, list);
+      }catch(e){}
+      if(!cur){
+        try{
+          if(typeof CUUR_CONN !== "undefined" && CUUR_CONN) cur = findConn(CUUR_CONN.id, list);
+        }catch(e){}
+      }
+      if(!cur) cur = list[0];
+      S.src = cur.id;
+      var tgt = null;
+      for(var i = 0; i < list.length; i++){
+        if(list[i].id !== S.src && engineOf(list[i]) === engineOf(cur)){ tgt = list[i]; break; }
+      }
+      if(!tgt){
+        for(var j = 0; j < list.length; j++){
+          if(list[j].id !== S.src){ tgt = list[j]; break; }
+        }
+      }
+      if(!tgt) tgt = cur;
+      S.tgt = tgt.id;
+      fillConnSelect(srcSel, list, S.src);
+      fillConnSelect(tgtSel, list, S.tgt);
+      S._inited = true;
+      loadSource(true);
+      loadTarget(true);
+    }
+
+    q("#sdSrc").addEventListener("change", function(){
+      S.src = q("#sdSrc").value;
+      S.srcDb = "";
+      S.selected = {};
+      S.selectedKey = "";
+      S.pvShow = 30;
+      markStale();
+      renderTables();
+      loadSource(true);
+    });
+    q("#sdSrcDb").addEventListener("change", function(){ onSrcDbChange(); });
+    q("#sdTgt").addEventListener("change", function(){
+      S.tgt = q("#sdTgt").value;
+      S.tgtDb = "";
+      markStale();
+      loadTarget(true);
+    });
+    q("#sdTgtDb").addEventListener("change", function(){
+      S.tgtDb = q("#sdTgtDb").value;
+      markStale();
+    });
+    q("#sdSwap").addEventListener("click", function(){
+      var srcSel = q("#sdSrc"), tgtSel = q("#sdTgt");
+      if(!srcSel.value || !tgtSel.value) return;
+      var a = S.src, ad = S.srcDb, b = S.tgt, bd = S.tgtDb;
+      S.src = b; S.srcDb = bd; S.tgt = a; S.tgtDb = ad;
+      srcSel.value = S.src; tgtSel.value = S.tgt;
+      S.selected = {}; S.selectedKey = ""; S.tblFilter = "";
+      if(q("#sdTblQ")) q("#sdTblQ").value = "";
+      markStale();
+      loadSource(true);
+      loadTarget(true);
+      renderTables();
+    });
+
+    q("#sdTblQ").addEventListener("input", function(){
+      var v = q("#sdTblQ").value;
+      if(S._tblQTimer) clearTimeout(S._tblQTimer);
+      S._tblQTimer = setTimeout(function(){
+        S._tblQTimer = null;
+        if(!p.isConnected) return;
+        S.tblFilter = v;
+        S.tblShow = 100;
+        renderTables();
+      }, 200);
+    });
+    q("#sdTables").addEventListener("change", function(e){
+      var cb = e.target && e.target.closest ? e.target.closest('input[data-tname]') : null;
+      if(!cb) return;
+      var nm = cb.getAttribute("data-tname");
+      S.selected[nm] = !!cb.checked;
+      markStale();
+      renderTables();
+    });
+    q("#sdTables").addEventListener("click", function(e){
+      var more = e.target && e.target.closest ? e.target.closest("#sdTblMore") : null;
+      if(more){
+        S.tblShow = (S.tblShow || 100) + 100;
+        renderTables();
+        return;
+      }
+    });
+    q("#sdTblAll").addEventListener("click", function(){
+      var conn = findConn(S.src);
+      if(!conn || !S.srcDb) return;
+      var all = S._tables[conn.id + "|" + S.srcDb] || [];
+      var qv = (S.tblFilter || "").trim().toLowerCase();
+      var list = qv ? all.filter(function(x){ return String(x.name).toLowerCase().indexOf(qv) >= 0; }) : all;
+      list.filter(function(x, i){ return i < (S.tblShow || 100); }).forEach(function(x){ S.selected[txt(x.name)] = true; });
+      markStale();
+      renderTables();
+    });
+    q("#sdTblNone").addEventListener("click", function(){
+      S.selected = {};
+      markStale();
+      renderTables();
+    });
+    ["#sdOptStructure","#sdOptData","#sdOptCreate","#sdOptTruncate","#sdOptAutoMap","#sdOptVerify","#sdOptConflict","#sdWhere","#sdMaxRows","#sdBatchRows","#sdSaveAs"].forEach(function(sel){
+      var el = q(sel);
+      if(!el) return;
+      el.addEventListener("change", markStale);
+      el.addEventListener("input", markStale);
+    });
+
+    /* ---------- 模板预览 ---------- */
+    function renderPreview(){
+      var box = q("#sdPreviewBox");
+      if(!box) return;
+      if(S.loadedTpl && !S.preview){
+        var lt = S.loadedTpl.template || {};
+        var tbls0 = Array.isArray(lt.tables) ? lt.tables : [];
+        var names0 = tbls0.slice(0, 30).map(function(x){ return txt(x.source_table) + " → " + txt(x.target_table || x.source_table); }).join("、");
+        box.innerHTML = '<div class="card"><div class="card-h">' + ico("i-copy") + '已载入模板 ' + escH(S.loadedTpl.name) +
+          ' <span class="muted">' + escH(txt(lt.source_schema) + " → " + txt(lt.target_schema) + " · " + tbls0.length + " 张表 · conflict " + txt(lt.conflict || "insert")) + '</span></div>' +
+          '<div class="card-b"><div class="mono" style="white-space:pre-wrap;font-size:12px">' + escH(names0) + (tbls0.length > 30 ? " …（其余 " + (tbls0.length - 30) + " 张）" : "") + '</div>' +
+          '<div class="muted" style="font-size:12px;margin-top:6px">点击「按模板执行」用当前源/目标连接直接执行该模板（POST /api/transfer/apply template_name）。</div></div></div>';
+        return;
+      }
+      if(!S.preview){ box.innerHTML = ""; return; }
+      var t = S.preview, sum = S.previewSummary || {};
+      var tbls = Array.isArray(t.tables) ? t.tables : [];
+      var total = tbls.length;
+      var showN = Math.min(total, S.pvShow || 30);
+      var summary = "表 " + txt(sum.tables_total != null ? sum.tables_total : total) +
+        " · 新建 " + txt(sum.create_tables != null ? sum.create_tables : "—") +
+        " · 已存在 " + txt(sum.existing_tables != null ? sum.existing_tables : "—") +
+        " · 列 " + txt(sum.columns_total != null ? sum.columns_total : "—") +
+        " · 警告 " + txt(sum.warnings_total != null ? sum.warnings_total : "—");
+      var meta = "模板：" + txt(t.source_schema) + " → " + txt(t.target_schema) +
+        " · " + txt(t.source_backend) + " → " + txt(t.target_backend) +
+        " · conflict " + txt(t.conflict || "insert") +
+        " · structure " + (t.include_structure ? "是" : "否") + " / data " + (t.include_data ? "是" : "否") +
+        (t.where ? " · where " + t.where : "") +
+        (Number(t.max_rows) > 0 ? " · max_rows " + t.max_rows : "") +
+        (Number(t.batch_rows) > 0 ? " · batch_rows " + t.batch_rows : "");
+      var html2 = '<div class="card"><div class="card-h">' + ico("i-tb") + '传输模板预览 <span class="muted">POST /api/transfer/template</span>' +
+        (S.savedAs ? '<span class="spacer"></span><span class="badge g">已保存模板：' + escH(S.savedAs) + '</span>' : '') + '</div><div class="card-b">' +
+        '<div class="sd-summary mono">' + escH(summary) + '</div>' +
+        '<div class="sd-summary mono">' + escH(meta) + '</div>';
+      if(!total){
+        html2 += '<div class="muted">没有可传输的表</div></div></div>';
+        box.innerHTML = html2;
+        return;
+      }
+      var tw = Array.isArray(t.warnings) ? t.warnings : [];
+      if(tw.length){
+        html2 += '<div class="sd-summary" style="color:var(--warn, #f59e0b)">模板警告：' + escH(tw.slice(0, 10).join("；")) + (tw.length > 10 ? " 等 " + tw.length + " 条" : "") + '</div>';
+      }
+      tbls.slice(0, showN).forEach(function(tb, idx){
+        var cols = Array.isArray(tb.columns) ? tb.columns.slice(0, 50) : [];
+        var colTotal = Array.isArray(tb.columns) ? tb.columns.length : 0;
+        var cw = Array.isArray(tb.warnings) ? tb.warnings : [];
+        html2 += '<div class="card" style="margin-top:8px"><div class="card-h" style="font-size:13px">' +
+          '<span class="mono">' + escH(txt(tb.source_table)) + ' → ' + escH(txt(tb.target_table || tb.source_table)) + '</span>' +
+          '<span class="spacer"></span>' +
+          (tb.target_exists ? '<span class="badge y">已存在</span>' : '<span class="badge g">将新建</span>') +
+          (tb.primary_key ? '<span class="badge n">PK ' + escH(txt(tb.primary_key)) + '</span>' : '') +
+          '<span class="muted" style="font-size:11px">' + colTotal + ' 列</span></div><div class="card-b">';
+        if(cw.length) html2 += '<div class="sd-summary" style="color:var(--warn, #f59e0b)">' + escH(cw.slice(0, 5).join("；")) + '</div>';
+        if(cols.length){
+          html2 += '<div class="sd-tblwrap"><table class="mini"><thead><tr><th>源列</th><th>目标列</th><th>源类型</th><th>目标类型</th><th>映射</th><th>脱敏</th></tr></thead><tbody>' +
+            cols.map(function(c){
+              return '<tr><td class="mono">' + escH(txt(c.source_column)) + '</td><td class="mono">' + escH(txt(c.target_column)) + '</td>' +
+                '<td class="mono">' + escH(txt(c.source_type)) + '</td><td class="mono">' + escH(txt(c.target_type)) + '</td>' +
+                '<td>' + (c.auto_mapped ? '<span class="badge n">自动</span>' : '<span class="badge y">显式</span>') + '</td>' +
+                '<td>' + (c.mask_category ? '<span class="badge n">' + escH(txt(c.mask_category)) + '</span>' : '<span class="dim">—</span>') + '</td></tr>';
+            }).join("") + '</tbody></table></div>';
+          if(colTotal > cols.length) html2 += '<div class="muted" style="font-size:11px">仅显示前 ' + cols.length + ' 列（共 ' + colTotal + ' 列）</div>';
+        } else {
+          html2 += '<div class="muted">无列映射</div>';
+        }
+        if(idx === 0 && tb.create_ddl){
+          var lines = String(tb.create_ddl).split("\n");
+          var ddl = lines.slice(0, 120).join("\n") + (lines.length > 120 ? "\n-- …（DDL 过长，仅显示前 120 行，共 " + lines.length + " 行）" : "");
+          html2 += '<pre class="sd-ddl mono">' + escH(ddl) + '</pre>';
+        }
+        html2 += '</div></div>';
+      });
+      if(total > showN){
+        html2 += '<div style="margin-top:8px"><button type="button" class="btn ghost" id="sdPvMore">显示更多表（剩余 ' + (total - showN) + ' 张）</button></div>';
+      }
+      html2 += '</div></div>';
+      box.innerHTML = html2;
+    }
+    q("#sdPreviewBox").addEventListener("click", function(e){
+      var b = e.target && e.target.closest ? e.target.closest("#sdPvMore") : null;
+      if(b){ S.pvShow = (S.pvShow || 30) + 30; renderPreview(); }
+    });
+
+    function renderLoadedTpl(){
+      var box = q("#sdLoadedTpl");
+      if(!box) return;
+      if(!S.loadedTpl){
+        box.innerHTML = "";
+        return;
+      }
+      box.innerHTML = '<div class="sd-tpl-banner">' +
+        '<span>' + ico("i-copy") + '已载入模板 <b>' + escH(S.loadedTpl.name) + '</b>（源/目标连接仍用下方选择）</span>' +
+        '<span class="spacer"></span>' +
+        '<button type="button" class="btn run" id="sdRunTpl">' + ico("i-play") + '按模板执行</button>' +
+        '<button type="button" class="btn ghost" id="sdUnloadTpl">取消载入</button></div>';
+    }
+    q("#sdLoadedTpl").addEventListener("click", function(e){
+      var b = e.target && e.target.closest ? e.target.closest("button") : null;
+      if(!b) return;
+      if(b.id === "sdUnloadTpl"){
+        S.loadedTpl = null;
+        renderLoadedTpl();
+        renderPreview();
+        return;
+      }
+      if(b.id === "sdRunTpl"){
+        runTemplateApply(S.loadedTpl.name);
+      }
+    });
+
+    function doPreview(){
+      if(S.previewBusy) return;
+      var srcConn = findConn(S.src), tgtConn = findConn(S.tgt);
+      if(!srcConn || !tgtConn){ setErr("请先选择源连接与目标连接"); return; }
+      if(!S.srcDb || !S.tgtDb){ setErr("请先选择源库与目标库"); return; }
+      if(S.src === S.tgt && S.srcDb === S.tgtDb){ setErr("源库与目标库相同，请选择不同的库或连接"); return; }
+      var o = readOpts();
+      setErr("");
+      S.previewBusy = true;
+      var btn = q("#sdPreview");
+      var old = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spin"></span>生成中…';
+      var selTables = Object.keys(S.selected).filter(function(k){ return S.selected[k]; });
+      var body = {
+        src_connection_id: "",
+        dst_connection_id: "",
+        src_schema: S.srcDb,
+        dst_schema: S.tgtDb,
+        structure: o.structure,
+        data: o.data,
+        create_tables: o.create_tables,
+        truncate: o.truncate,
+        auto_map: o.auto_map,
+        conflict: o.conflict,
+        verify_content: o.verify_content,
+        max_rows: o.max_rows,
+        batch_rows: o.batch_rows
+      };
+      if(selTables.length) body.tables = selTables;
+      if(o.where) body.where = o.where;
+      if(o.save_as){ body.save_as = o.save_as; body.description = "创建于 Web 数据同步传输"; }
+      Promise.all([cidOf(srcConn), cidOf(tgtConn)]).then(function(ids){
+        body.src_connection_id = txt(ids[0]);
+        body.dst_connection_id = txt(ids[1]);
+        return apiCall("/api/transfer/template", {method:"POST", body:body});
+      }).then(function(j){
+        btn.disabled = false; btn.innerHTML = old;
+        S.previewBusy = false;
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, "生成传输模板失败");
+          setErr(msg);
+          try{ toast("生成预览失败：" + msg.slice(0, 120), "i-x"); }catch(e){}
+          return;
+        }
+        S.preview = j.template || null;
+        S.previewSummary = j.summary || null;
+        S.savedAs = txt(j.saved_as || o.save_as || "");
+        S.previewStale = false;
+        S.pvShow = 30;
+        S.staleHint = "";
+        window.__uvLastTransferPreview = {ok:true, summary:S.previewSummary, saved_as:S.savedAs, at:Date.now()};
+        setErr("");
+        setStaleHint();
+        renderPreview();
+        try{
+          var sm = S.previewSummary || {};
+          toast("预览已生成：表 " + txt(sm.tables_total != null ? sm.tables_total : 0) + " · 列 " + txt(sm.columns_total != null ? sm.columns_total : 0) + (S.savedAs ? "（已保存模板 " + S.savedAs + "）" : ""), "i-check");
+        }catch(e){}
+        if(S.savedAs) S.tplsLoaded = false;
+      }, function(e){
+        btn.disabled = false; btn.innerHTML = old;
+        S.previewBusy = false;
+        setErr("生成传输模板失败：" + fmtErr(e));
+      });
+    }
+    q("#sdPreview").addEventListener("click", doPreview);
+
+    function confirmDlg(opts){
+      if(typeof window.uvConfirm === "function"){
+        try{ return Promise.resolve(window.uvConfirm(opts)).catch(function(e){ return false; }); }catch(e){ return Promise.resolve(false); }
+      }
+      try{ return Promise.resolve(window.confirm(opts.title + "\n\n" + (opts.target || "") + "\n\n" + (opts.message || ""))); }
+      catch(e){ return Promise.resolve(false); }
+    }
+    function startJobThenGoJobs(j){
+      window.__uvLastTransfer = {kind:"start", job_id:txt(j.job_id), ok:true, at:Date.now()};
+      try{ toast("已创建后台传输任务 " + txt(j.job_id), "i-check"); }catch(e){}
+      switchTab("jobs");
+    }
+    function doApply(){
+      if(S.applyBusy) return;
+      if(!S.preview || S.previewStale){
+        try{ toast(S.previewStale ? "配置已变更，请先重新生成预览" : "请先生成模板预览", "i-x"); }catch(e){}
+        setErr("请先生成模板预览（配置变更后需重新生成）");
+        return;
+      }
+      var srcConn = findConn(S.src), tgtConn = findConn(S.tgt);
+      if(!srcConn || !tgtConn){ setErr("请先选择源连接与目标连接"); return; }
+      var o = readOpts();
+      var opts = {
+        action: "执行数据传输",
+        title: "确认执行数据传输？",
+        target: txt(srcConn.name) + "." + S.srcDb + " → " + txt(tgtConn.name) + "." + S.tgtDb,
+        message: "将按模板把数据传输到目标库（conflict=" + o.conflict + (o.truncate ? "，truncate=先清空目标表" : "") + "），会写入/更新目标库数据，请确认。",
+        okText: "确认执行",
+        danger: true
+      };
+      confirmDlg(opts).then(function(yes){
+        if(!yes) return;
+        S.applyBusy = true;
+        setErr("");
+        var btn = q("#sdRun");
+        var old = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spin"></span>提交中…';
+        var body = {
+          src_connection_id: "",
+          dst_connection_id: "",
+          template: S.preview,
+          structure: o.structure,
+          data: o.data,
+          async: true,
+          verify: true
+        };
+        Promise.all([cidOf(srcConn), cidOf(tgtConn)]).then(function(ids){
+          body.src_connection_id = txt(ids[0]);
+          body.dst_connection_id = txt(ids[1]);
+          return apiCall("/api/transfer/apply", {method:"POST", body:body});
+        }).then(function(j){
+          btn.disabled = false; btn.innerHTML = old;
+          S.applyBusy = false;
+          if(j && j.ok === true && j.accepted === true && j.job_id){
+            startJobThenGoJobs(j);
+          } else {
+            var msg = rawErr(j, "创建后台传输任务失败");
+            setErr(msg);
+            try{ toast("开始传输失败：" + msg.slice(0, 120), "i-x"); }catch(e){}
+          }
+        }, function(e){
+          btn.disabled = false; btn.innerHTML = old;
+          S.applyBusy = false;
+          setErr("开始传输失败：" + fmtErr(e));
+        });
+      });
+    }
+    q("#sdRun").addEventListener("click", doApply);
+
+    function runTemplateApply(name){
+      if(!name || S.applyBusy) return;
+      var srcConn = findConn(S.src), tgtConn = findConn(S.tgt);
+      if(!srcConn || !tgtConn){
+        try{ toast("请先在“新建传输”页选择源/目标连接", "i-x"); }catch(e){}
+        return;
+      }
+      var opts = {
+        action: "执行已保存传输模板",
+        title: "确认按模板执行传输？",
+        target: txt(srcConn.name) + " → " + txt(tgtConn.name) + " · 模板 " + name,
+        message: "将使用当前选择的源/目标连接与已保存模板 " + name + " 创建后台传输任务（写入目标库），请确认。",
+        okText: "确认执行",
+        danger: true
+      };
+      confirmDlg(opts).then(function(yes){
+        if(!yes) return;
+        S.applyBusy = true;
+        setErr("");
+        Promise.all([cidOf(srcConn), cidOf(tgtConn)]).then(function(ids){
+          return apiCall("/api/transfer/apply", {method:"POST", body:{
+            src_connection_id: txt(ids[0]),
+            dst_connection_id: txt(ids[1]),
+            template_name: name,
+            async: true,
+            verify: true
+          }});
+        }).then(function(j){
+          S.applyBusy = false;
+          if(j && j.ok === true && j.accepted === true && j.job_id){
+            startJobThenGoJobs(j);
+          } else {
+            var msg = rawErr(j, "执行模板失败");
+            setErr(msg);
+            try{ toast("执行模板失败：" + msg.slice(0, 120), "i-x"); }catch(e){}
+          }
+        }, function(e){
+          S.applyBusy = false;
+          setErr("执行模板失败：" + fmtErr(e));
+        });
+      });
+    }
+
+    /* ---------- 后台任务 ---------- */
+    function stopPoll(){
+      if(S.pollTimer){ clearTimeout(S.pollTimer); S.pollTimer = null; }
+    }
+    function schedulePoll(){
+      stopPoll();
+      if(!p.isConnected || S.tab !== "jobs") return;
+      var anyRun = false;
+      (S.jobs || []).forEach(function(x){ if(x && x.state === "running") anyRun = true; });
+      if(!anyRun) return;
+      S.pollTimer = setTimeout(function(){
+        S.pollTimer = null;
+        if(!p.isConnected || S.tab !== "jobs") return;
+        loadJobs(false);
+      }, 900);
+    }
+    function setJobsErr(msg){
+      var el = q("#sdJobsErr");
+      if(!el) return;
+      if(msg){ el.textContent = String(msg); el.style.display = "block"; }
+      else { el.textContent = ""; el.style.display = "none"; }
+    }
+    function loadJobs(manual){
+      if(S.jobsBusy){ if(manual) S._jobsAgain = true; return; }
+      S.jobsBusy = true;
+      var seq = ++S.jobsSeq;
+      if(manual && q("#sdJobsRefresh")) q("#sdJobsRefresh").disabled = true;
+      apiCall("/api/transfer/jobs").then(function(j){
+        S.jobsBusy = false;
+        if(q("#sdJobsRefresh")) q("#sdJobsRefresh").disabled = false;
+        if(seq !== S.jobsSeq) return;
+        if(!j || j.ok !== true){
+          S.jobsErr = rawErr(j, "加载后台任务失败");
+          setJobsErr(S.jobsErr);
+          schedulePoll();
+          return;
+        }
+        setJobsErr("");
+        var jobs = Array.isArray(j.jobs) ? j.jobs : [];
+        S.jobs = jobs;
+        var sig = JSON.stringify(jobs.map(function(x){
+          return [x.job_id, x.state, x.percent, x.rows_written, x.rows_read, x.tables_done, x.tables_total, x.cancel_requested, x.current_table, x.error];
+        }));
+        if(sig !== S.jobsSig || manual){
+          S.jobsSig = sig;
+          renderJobs();
+        }
+        var cnt = q("#sdJobsCount");
+        if(cnt) cnt.textContent = jobs.length ? "(" + jobs.length + ")" : "";
+        schedulePoll();
+        if(S._jobsAgain){ S._jobsAgain = false; loadJobs(false); }
+      }, function(e){
+        S.jobsBusy = false;
+        if(q("#sdJobsRefresh")) q("#sdJobsRefresh").disabled = false;
+        S.jobsErr = fmtErr(e);
+        setJobsErr(S.jobsErr);
+        schedulePoll();
+      });
+    }
+    function renderJobs(){
+      var body = q("#sdJobsBody");
+      if(!body) return;
+      var jobs = (S.jobs || []).slice().sort(function(a, b){
+        var ta = Number(a && a.started_at_ms) || 0, tb = Number(b && b.started_at_ms) || 0;
+        if(tb !== ta) return tb - ta;
+        return String(b && b.job_id || "").localeCompare(String(a && a.job_id || ""));
+      }).slice(0, 100);
+      if(!jobs.length){
+        body.innerHTML = '<tr><td colspan="8" class="muted">当前没有传输任务</td></tr>';
+        return;
+      }
+      body.innerHTML = jobs.map(function(x){
+        var id = txt(x.job_id);
+        var st = txt(x.state || "");
+        var pct = Number(x.percent);
+        if(!isFinite(pct)) pct = 0;
+        pct = Math.max(0, Math.min(100, pct));
+        var errs = [];
+        if(x.error) errs.push(txt(x.error));
+        if(Array.isArray(x.failures)){ x.failures.slice(0, 3).forEach(function(f){ errs.push(txt(f)); }); }
+        var act = '<button type="button" class="btn ghost sd-job-detail" data-id="' + escH(id) + '">详情</button>';
+        if(st === "running" && !x.cancel_requested) act += ' <button type="button" class="btn ghost sd-job-cancel" data-id="' + escH(id) + '">取消</button>';
+        if(x.resumable === true || st === "cancelled") act += ' <button type="button" class="btn ghost sd-job-resume" data-id="' + escH(id) + '">续传</button>';
+        var stateTxt = stateLabel(st) + (x.cancel_requested && st === "running" ? "（取消中）" : "");
+        return '<tr data-job="' + escH(id) + '">' +
+          '<td class="mono">' + escH(id) + '</td>' +
+          '<td>' + bdg(stateTxt, stateColor(st)) + '</td>' +
+          '<td style="min-width:150px"><div class="bar" style="width:110px"><i style="width:' + pct.toFixed(1) + '%"></i></div>' +
+            '<span class="dim mono" style="font-size:11px">' + pct.toFixed(1) + '% · 表 ' + txt(x.tables_done || 0) + '/' + txt(x.tables_total || 0) + '</span></td>' +
+          '<td class="mono">' + escH(txt(x.current_table) || "—") + '</td>' +
+          '<td class="mono" style="font-size:11px">已写 ' + txt(x.rows_written || 0) + ' 行<br>读 ' + txt(x.rows_read || 0) + ' 行' +
+            (Number(x.rows_total_estimate) > 0 ? '<br><span class="dim">估算 ' + txt(x.rows_total_estimate) + '</span>' : "") + '</td>' +
+          '<td class="mono">' + escH(fmtElapsed(x.elapsed_ms)) + '</td>' +
+          '<td>' + (errs.length ? '<div class="sd-job-err mono">' + escH(errs.join("\n")) + '</div>' : '<span class="dim">—</span>') + '</td>' +
+          '<td class="right" style="white-space:nowrap">' + act + '</td></tr>';
+      }).join("");
+    }
+    function renderJobDetail(){
+      var box = q("#sdJobDetail");
+      if(!box) return;
+      if(!S.detailId){
+        box.innerHTML = "";
+        return;
+      }
+      if(S.detailErr){
+        box.innerHTML = '<div class="card"><div class="card-h">任务详情 <span class="mono">' + escH(S.detailId) + '</span></div><div class="card-b"><div class="sd-err" style="display:block">' + escH(S.detailErr) + '</div></div></div>';
+        return;
+      }
+      var j = S.detailJson;
+      if(!j){
+        box.innerHTML = '<div class="card"><div class="card-h">任务详情 <span class="mono">' + escH(S.detailId) + '</span></div><div class="card-b"><span class="muted">加载中…</span></div></div>';
+        return;
+      }
+      var res = j.result ? JSON.stringify(j.result, null, 2) : "";
+      var truncated = false;
+      if(res.length > 4000){ res = res.slice(0, 4000) + "\n…（已截断）"; truncated = true; }
+      var r = j.result || {};
+      var line = "状态 " + stateLabel(txt(j.state)) + " · 百分 " + (Number(j.percent) || 0).toFixed(1) + "%" +
+        " · 表 " + txt(j.tables_done || 0) + "/" + txt(j.tables_total || 0) +
+        " · 读 " + txt(j.rows_read || 0) + " 行 · 写 " + txt(j.rows_written || 0) + " 行" +
+        " · 耗时 " + fmtElapsed(j.elapsed_ms) +
+        (j.current_table ? " · 当前表 " + txt(j.current_table) : "");
+      var rline = "";
+      if(r && typeof r === "object"){
+        var parts = [];
+        ["rows_inserted","rows_updated","rows_skipped","rows_written","content_verified","content_rows_checked","content_mismatches","verify_content_failed"].forEach(function(k){
+          if(r[k] !== undefined) parts.push(k + "=" + (typeof r[k] === "boolean" ? (r[k] ? "true" : "false") : txt(r[k])));
+        });
+        if(parts.length) rline = '<div class="sd-summary mono">' + escH(parts.join(" · ")) + '</div>';
+      }
+      box.innerHTML = '<div class="card"><div class="card-h">' + ico("i-hist") + '任务详情 <span class="mono">' + escH(txt(j.job_id || S.detailId)) + '</span>' +
+        '<span class="spacer"></span><span class="badge ' + stateColor(txt(j.state)) + '">' + escH(stateLabel(txt(j.state))) + '</span></div>' +
+        '<div class="card-b"><div class="sd-summary mono">' + escH(line) + '</div>' + rline +
+        (j.error ? '<div class="sd-err" style="display:block">' + escH(txt(j.error)) + '</div>' : "") +
+        (Array.isArray(j.failures) && j.failures.length ? '<div class="sd-err" style="display:block">' + escH(j.failures.slice(0, 10).join("\n")) + '</div>' : "") +
+        (res ? '<pre class="mono">' + escH(res) + (truncated ? "" : "") + '</pre>' : '<div class="muted" style="font-size:12px">任务尚未产生 result</div>') +
+        '<div class="muted" style="font-size:11px;margin-top:6px">开始 ' + escH(fmtTime(j.started_at_ms)) + ' · 结束 ' + escH(fmtTime(j.finished_at_ms)) + '</div>' +
+        '</div></div>';
+    }
+    function loadJobDetail(id){
+      S.detailId = id;
+      S.detailJson = null;
+      S.detailErr = "";
+      renderJobDetail();
+      apiCall("/api/transfer/status?id=" + encodeURIComponent(id)).then(function(j){
+        if(S.detailId !== id) return;
+        if(!j || j.ok !== true){
+          S.detailErr = rawErr(j, "加载任务详情失败");
+          renderJobDetail();
+          return;
+        }
+        S.detailJson = j;
+        renderJobDetail();
+      }, function(e){
+        if(S.detailId !== id) return;
+        S.detailErr = fmtErr(e);
+        renderJobDetail();
+      });
+    }
+    function jobCancel(id){
+      apiCall("/api/transfer/cancel", {method:"POST", body:{id:id}}).then(function(j){
+        if(!j || j.ok !== true){
+          try{ toast("取消失败：" + rawErr(j, "取消失败").slice(0, 120), "i-x"); }catch(e){}
+          return;
+        }
+        try{ toast(j.already_finished ? ("任务已结束（" + stateLabel(txt(j.state)) + "）") : "已请求取消，等待批次边界停止", "i-check"); }catch(e){}
+        loadJobs(true);
+      }, function(e){
+        try{ toast("取消失败：" + fmtErr(e), "i-x"); }catch(e){}
+      });
+    }
+    function jobResume(id){
+      apiCall("/api/transfer/resume", {method:"POST", body:{id:id}}).then(function(j){
+        if(j && j.ok === true){
+          try{ toast("已从检查点续传 " + id, "i-check"); }catch(e){}
+          S.detailId = "";
+          loadJobs(true);
+          return;
+        }
+        var msg = rawErr(j, "续传失败");
+        var conn = findConn(S.src), tconn = findConn(S.tgt);
+        if(conn && tconn && /连接|connection/i.test(msg)){
+          Promise.all([cidOf(conn), cidOf(tconn)]).then(function(ids){
+            return apiCall("/api/transfer/resume", {method:"POST", body:{id:id, src_connection_id:txt(ids[0]), dst_connection_id:txt(ids[1])}});
+          }).then(function(j2){
+            if(j2 && j2.ok === true){
+              try{ toast("已从检查点续传 " + id, "i-check"); }catch(e){}
+              S.detailId = "";
+              loadJobs(true);
+            } else {
+              try{ toast("续传失败：" + rawErr(j2, "续传失败").slice(0, 120), "i-x"); }catch(e){}
+            }
+          }, function(e2){
+            try{ toast("续传失败：" + fmtErr(e2), "i-x"); }catch(e){}
+          });
+        } else {
+          try{ toast("续传失败：" + msg.slice(0, 120), "i-x"); }catch(e){}
+        }
+      }, function(e){
+        try{ toast("续传失败：" + fmtErr(e), "i-x"); }catch(e){}
+      });
+    }
+    q("#sdJobsBody").addEventListener("click", function(e){
+      var b = e.target && e.target.closest ? e.target.closest("button") : null;
+      if(!b) return;
+      var id = b.getAttribute("data-id");
+      if(!id) return;
+      if(b.classList.contains("sd-job-detail")){ loadJobDetail(id); }
+      else if(b.classList.contains("sd-job-cancel")){ jobCancel(id); }
+      else if(b.classList.contains("sd-job-resume")){ jobResume(id); }
+    });
+    q("#sdJobsRefresh").addEventListener("click", function(){ loadJobs(true); });
+
+    /* ---------- 传输模板 ---------- */
+    function setTplsErr(msg){
+      var el = q("#sdTplsErr");
+      if(!el) return;
+      if(msg){ el.textContent = String(msg); el.style.display = "block"; }
+      else { el.textContent = ""; el.style.display = "none"; }
+    }
+    function loadTpls(){
+      if(S.tplsBusy) return;
+      S.tplsBusy = true;
+      if(q("#sdTplRefresh")) q("#sdTplRefresh").disabled = true;
+      apiCall("/api/transfer/templates").then(function(j){
+        S.tplsBusy = false;
+        if(q("#sdTplRefresh")) q("#sdTplRefresh").disabled = false;
+        S.tplsLoaded = true;
+        if(!j || j.ok !== true){
+          S.tplsErr = rawErr(j, "加载传输模板失败");
+          setTplsErr(S.tplsErr);
+          renderTpls();
+          return;
+        }
+        S.tplsErr = "";
+        setTplsErr("");
+        S.tpls = Array.isArray(j.templates) ? j.templates : [];
+        S.tplsStorage = txt(j.storage);
+        renderTpls();
+        var cnt = q("#sdTplCount");
+        if(cnt) cnt.textContent = S.tpls.length ? "(" + S.tpls.length + ")" : "";
+      }, function(e){
+        S.tplsBusy = false;
+        if(q("#sdTplRefresh")) q("#sdTplRefresh").disabled = false;
+        S.tplsErr = fmtErr(e);
+        setTplsErr(S.tplsErr);
+        renderTpls();
+      });
+    }
+    function renderTpls(){
+      var body = q("#sdTplsBody");
+      if(!body) return;
+      var list = (S.tpls || []).slice(0, 100);
+      if(S.tplsErr){
+        body.innerHTML = '<tr><td colspan="7" class="muted">加载失败</td></tr>';
+      } else if(!list.length){
+        body.innerHTML = '<tr><td colspan="7" class="muted">还没有保存的传输模板（可在新建传输里填「保存为模板」后生成预览）</td></tr>';
+      } else {
+        body.innerHTML = list.map(function(x){
+          var nm = txt(x.name);
+          return '<tr data-tpl="' + escH(nm) + '">' +
+            '<td><b>' + escH(nm) + '</b></td>' +
+            '<td>' + escH(txt(x.description) || "—") + '</td>' +
+            '<td class="mono">' + escH(txt(x.source_backend) + " · " + txt(x.source_schema) + " → " + txt(x.target_backend) + " · " + txt(x.target_schema)) + '</td>' +
+            '<td class="mono">' + escH(txt(x.tables_count != null ? x.tables_count : "—")) + '</td>' +
+            '<td>' + (x.mask_enabled ? '<span class="badge n">脱敏</span>' : '<span class="dim">—</span>') + '</td>' +
+            '<td class="mono" style="font-size:11px">' + escH(fmtTime(x.updated_at_ms)) + '</td>' +
+            '<td class="right" style="white-space:nowrap">' +
+              '<button type="button" class="btn ghost sd-tpl-load" data-name="' + escH(nm) + '">载入</button> ' +
+              '<button type="button" class="btn ghost sd-tpl-run" data-name="' + escH(nm) + '">执行</button> ' +
+              '<button type="button" class="btn ghost sd-tpl-del" data-name="' + escH(nm) + '">删除</button></td></tr>';
+        }).join("");
+      }
+      var foot = q("#sdTplsFoot");
+      if(foot) foot.textContent = S.tplsStorage ? ("存储：" + S.tplsStorage) : "";
+    }
+    function tplLoad(name){
+      if(S.tplActionBusy) return;
+      S.tplActionBusy = true;
+      apiCall("/api/transfer/templates?name=" + encodeURIComponent(name)).then(function(j){
+        S.tplActionBusy = false;
+        if(!j || j.ok !== true){
+          S.tplsErr = rawErr(j, "加载模板失败");
+          setTplsErr(S.tplsErr);
+          try{ toast("载入模板失败：" + S.tplsErr.slice(0, 120), "i-x"); }catch(e){}
+          return;
+        }
+        S.loadedTpl = {name: name, template: j.template || {}};
+        S.preview = null;
+        S.previewSummary = null;
+        S.previewStale = false;
+        S.staleHint = "";
+        renderLoadedTpl();
+        renderPreview();
+        setStaleHint();
+        switchTab("transfer");
+        try{ toast("已载入模板 " + name, "i-check"); }catch(e){}
+      }, function(e){
+        S.tplActionBusy = false;
+        try{ toast("载入模板失败：" + fmtErr(e), "i-x"); }catch(e){}
+      });
+    }
+    function tplDelete(name){
+      confirmDlg({
+        action: "删除传输模板",
+        title: "确认删除传输模板？",
+        target: name,
+        message: "将从模板库删除已保存的模板 " + name + "，此操作不可撤销。",
+        okText: "确认删除",
+        danger: true
+      }).then(function(yes){
+        if(!yes) return;
+        if(S.tplActionBusy) return;
+        S.tplActionBusy = true;
+        apiCall("/api/transfer/templates/delete", {method:"POST", body:{name:name}}).then(function(j){
+          S.tplActionBusy = false;
+          if(!j || j.ok !== true){
+            S.tplsErr = rawErr(j, "删除模板失败");
+            setTplsErr(S.tplsErr);
+            try{ toast("删除模板失败：" + S.tplsErr.slice(0, 120), "i-x"); }catch(e){}
+            return;
+          }
+          if(S.loadedTpl && S.loadedTpl.name === name){ S.loadedTpl = null; renderLoadedTpl(); renderPreview(); }
+          try{ toast("已删除模板 " + name, "i-check"); }catch(e){}
+          loadTpls();
+        }, function(e){
+          S.tplActionBusy = false;
+          S.tplsErr = fmtErr(e);
+          setTplsErr(S.tplsErr);
+          try{ toast("删除模板失败：" + S.tplsErr.slice(0, 120), "i-x"); }catch(e){}
+        });
+      });
+    }
+    q("#sdTplsBody").addEventListener("click", function(e){
+      var b = e.target && e.target.closest ? e.target.closest("button") : null;
+      if(!b) return;
+      var nm = b.getAttribute("data-name");
+      if(!nm) return;
+      if(b.classList.contains("sd-tpl-load")) tplLoad(nm);
+      else if(b.classList.contains("sd-tpl-run")) runTemplateApply(nm);
+      else if(b.classList.contains("sd-tpl-del")) tplDelete(nm);
+    });
+    q("#sdTplRefresh").addEventListener("click", function(){ loadTpls(); });
+
+    /* ---------- 清理：离开页面时停止轮询 ---------- */
+    p.addEventListener("uvcat:dispose", stopPoll);
+    var _origRemove = p.remove;
+    p.remove = function(){
+      stopPoll();
+      if(S._tblQTimer){ clearTimeout(S._tblQTimer); S._tblQTimer = null; }
+      return _origRemove.call(this);
+    };
+
+    /* ---------- 启动 ---------- */
+    initConnections();
+    renderLoadedTpl();
+    renderPreview();
+    setStaleHint();
+    return p;
+  }
+
+  MODULE_RENDER["sync-data"] = function(t){
+    if(!window.__uvBackend) return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
+    return renderRealSyncData(t);
+  };
+})();
+</script>
+
 </body>
 </html>
