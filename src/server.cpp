@@ -6541,6 +6541,7 @@ class UvcatServer::Impl {
       std::string body(req.body_data(), req.body_size());
       std::string name;
       std::string req_password;
+      std::string req_database;
       try {
         const auto doc = nlohmann::json::parse(body);
         if (doc.is_object()) {
@@ -6550,6 +6551,9 @@ class UvcatServer::Impl {
           auto pit = doc.find("password");
           if (pit != doc.end() && pit->is_string())
             req_password = pit->get<std::string>();
+          auto dit = doc.find("database");
+          if (dit != doc.end() && dit->is_string())
+            req_database = dit->get<std::string>();
         }
       } catch (const std::exception&) {
         // 非法 JSON 归入下面的 name 为空错误
@@ -6569,6 +6573,12 @@ class UvcatServer::Impl {
       }
       if (spec.password.empty()) spec.password = req_password;
       spec.name = name;
+      // MongoDB 会话可以在打开时指定目标数据库（mongosh 式命令窗口的
+      // `use <db>` / `show dbs` 需要 admin 库会话）；只影响本次会话，不改
+      // 已保存的连接配置。其他后端忽略该字段，避免误改 SQLite 文件路径等。
+      if (spec.kind == DbKind::MongoDB && !req_database.empty()) {
+        spec.database = req_database;
+      }
 
       // 建连超时：请求里的 connect_timeout（秒）覆盖 `--connect-timeout`。
       int connect_timeout_ms = cfg_.connect_timeout_sec * 1000;

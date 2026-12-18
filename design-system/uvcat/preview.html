@@ -36670,5 +36670,1150 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 })();
 
 </script>
+<script>
+/* ===== 命令窗口（SQL / Redis / MongoDB）：真实后端执行（/api/query + 元数据接口 + /api/mongo/*） ===== */
+(function(){
+  function API(path, opts){
+    if(typeof window.__uvApiCall !== "function") return Promise.reject(new Error("后台接口未就绪"));
+    return window.__uvApiCall(path, opts);
+  }
+  function enc(o){ return Object.keys(o).map(function(k){ return encodeURIComponent(k) + "=" + encodeURIComponent(o[k] == null ? "" : o[k]); }).join("&"); }
+  function escH(v){ return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){ return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]; }); }
+  function canExec(){
+    try{ return !(window.UVPerm && typeof UVPerm.can === "function") || UVPerm.can("query.execute"); }catch(e){ return true; }
+  }
+  function deniedView(title){
+    return paneWrap('<div class="card"><div class="card-h">' + ico("i-db") + title + '<span class="spacer"></span><span class="badge r">无权限</span></div>' +
+      '<div class="card-b"><div class="empty" style="padding:28px 12px">' + ico("i-lock") + '<b>无权限：需要 执行查询（query.execute）</b><span>请联系管理员在「用户角色 → 角色与权限」中授权。</span></div></div></div>');
+  }
+  function fmtSize(n){
+    n = Number(n) || 0;
+    if(n < 1024) return n + " B";
+    if(n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    if(n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " MB";
+    return (n / 1024 / 1024 / 1024).toFixed(1) + " GB";
+  }
+  function gridText(cols, rows, footer){
+    var maxW = 48;
+    var w = cols.map(function(c, i){
+      var m = Math.min(maxW, String(c).length);
+      rows.forEach(function(r){
+        var v = r[i] == null ? "NULL" : String(r[i]);
+        m = Math.max(m, Math.min(maxW, v.length));
+      });
+      return Math.max(m, 1);
+    });
+    function line(l, m, r){ return l + w.map(function(x){ return new Array(x + 3).join(m); }).join("+") + r; }
+    function pad(s, n){
+      s = String(s);
+      if(s.length > n) return n > 1 ? s.slice(0, n - 1) + "…" : s.slice(0, n);
+      return s + new Array(n - s.length + 1).join(" ");
+    }
+    var out = [line("+", "-", "+")];
+    out.push("| " + cols.map(function(c, i){ return pad(c, w[i]); }).join(" | ") + " |");
+    out.push(line("+", "-", "+"));
+    rows.forEach(function(r){
+      out.push("| " + cols.map(function(_, i){
+        var v = r[i];
+        return pad(v == null || v === "\\N" ? "NULL" : v, w[i]);
+      }).join(" | ") + " |");
+    });
+    out.push(line("+", "-", "+"));
+    if(footer) out.push(footer);
+    return out.join("\n");
+  }
+
+  /* ====================== SQL 命令窗口（sqlcmd） ====================== */
+  var SQL_ENG = {
+    mysql:    { name:"MySQL",      prompt:function(db){ return "mysql [" + db + "]>"; } },
+    mariadb:  { name:"MariaDB",    prompt:function(db){ return "MariaDB [" + db + "]>"; } },
+    postgres: { name:"PostgreSQL", prompt:function(db){ return db + "=#"; } },
+    oracle:   { name:"Oracle",     prompt:function(){ return "SQL>"; } },
+    sqlserver:{ name:"SQL Server", prompt:function(){ return "1>"; } },
+    sqlite:   { name:"SQLite",     prompt:function(){ return "sqlite>"; } }
+  };
+  function sqlInfo(conn){
+    return {
+      name: conn ? conn.name : "未选择连接",
+      host: (conn && conn.host) || "",
+      port: (conn && conn.port) || 0,
+      user: (conn && conn.user) || "",
+      db: (conn && conn.dbname) || ""
+    };
+  }
+  function sqlClientLine(eng, inf, db){
+    if(eng === "postgres") return "psql -h " + inf.host + " -p " + inf.port + " -U " + inf.user + " -d " + db;
+    if(eng === "oracle") return "sqlplus " + inf.user + "/******@" + inf.host + ":" + inf.port + "/" + db;
+    if(eng === "sqlserver") return "sqlcmd -S " + inf.host + "," + inf.port + " -U " + inf.user + " -P ****** -d " + db;
+    if(eng === "sqlite") return "sqlite3 " + (inf.db || db);
+    if(eng === "mariadb") return "mariadb -h " + inf.host + " -P " + inf.port + " -u " + inf.user + " -p****** " + db;
+    return "mysql -h " + inf.host + " -P " + inf.port + " -u " + inf.user + " -p****** " + db;
+  }
+  function sqlDefaultDb(conn, eng, pendDb){
+    if(pendDb) return pendDb;
+    try{
+      if(window.__treeCurDb && conn && window.__treeCurDb.connId === conn.id && window.__treeCurDb.name) return window.__treeCurDb.name;
+    }catch(e){}
+    if(eng === "sqlite") return "main";
+    if(eng === "postgres") return "public";
+    if(eng === "sqlserver") return "dbo";
+    return (conn && conn.dbname) || "";
+  }
+  function sqlSwitchStmt(eng, nd){
+    if(!nd) return null;
+    if(eng === "postgres") return 'SET search_path TO "' + nd + '"';
+    if(eng === "sqlserver") return "USE [" + nd + "]";
+    if(eng === "mysql" || eng === "mariadb") return "USE `" + nd + "`";
+    return null;
+  }
+  function sqlQuick(eng){
+    if(eng === "sqlite") return ["\\dt", "DESC users;", "SELECT 1;", "SELECT sqlite_version();", "status", "help", "clear"];
+    if(eng === "postgres") return ["\\dt", "\\l", "\\d users", "SELECT 1;", "SELECT version();", "status", "help", "clear"];
+    if(eng === "oracle") return ["\\dt", "\\l", "SELECT 1 FROM dual;", "SELECT * FROM v$version;", "status", "help", "clear"];
+    if(eng === "sqlserver") return ["\\dt", "\\l", "SELECT 1;", "SELECT @@VERSION;", "status", "help", "clear"];
+    return ["\\dt", "DESC users;", "SELECT 1;", "SELECT VERSION();", "\\l", "status", "help", "clear"];
+  }
+
+  MODULE_RENDER["sqlcmd"] = function(t){
+    if(!canExec()) return deniedView("SQL 命令窗口");
+    var p = paneWrap('<div id="scWrap"></div>');
+    var wrap = p.querySelector("#scWrap");
+    var conn = (typeof CUUR_CONN !== "undefined" && CUUR_CONN) ? CUUR_CONN : null;
+    var eng = (conn && SQL_ENG[conn.db]) ? conn.db : "mysql";
+    var E = SQL_ENG[eng] || SQL_ENG.mysql;
+    var inf = sqlInfo(conn);
+    var pendDb = window.__uvSqlCmdPendingDb || null; window.__uvSqlCmdPendingDb = null;
+    var skey = conn ? conn.id : "__noconn__";
+    var store = window.__uvSqlCmdSessions || (window.__uvSqlCmdSessions = {});
+    var st = store[skey];
+    function logLine(l){ st.log.push(l); if(st.log.length > 600) st.log.splice(0, st.log.length - 600); }
+    function out(s){ logLine({ t: String(s == null ? "" : s) }); }
+    if(!st){
+      st = store[skey] = { db: sqlDefaultDb(conn, eng, pendDb), hist: [], hi: -1, log: [], connected: true, cid: null, busy: false, _dbResolved: false, _opening: null };
+      st.log.push({ t: "$ " + sqlClientLine(eng, inf, st.db) });
+      st.log.push({ t: "命令窗口已绑定当前连接 · " + inf.name + "（" + E.name + "）· SQL 通过 POST /api/query 在独立后端会话真实执行；输入 help 查看命令，\\q 断开。" });
+      st.log.push({ t: "" });
+    } else if(pendDb && pendDb !== st.db){
+      st.db = pendDb; st._dbResolved = false; st.connected = true;
+      if(st.cid){ API("/api/disconnect", { method:"POST", body:{ connection_id: st.cid } }).catch(function(){}); st.cid = null; st._opening = null; }
+    }
+    if(!conn || !conn._real){
+      wrap.innerHTML = '<div class="card"><div class="card-h">' + ico("i-play") + 'SQL 命令窗口<span class="spacer"></span><span class="badge r">未选择连接</span></div>' +
+        '<div class="card-b"><div class="empty" style="padding:28px 12px">' + ico("i-db") + '<b>请在对象树中选择一个已连接的 SQL 数据库连接</b><span>SQL 命令窗口需要真实数据库连接才能执行语句。</span></div></div></div>';
+      return p;
+    }
+    t._sqlcmd = st;
+    function prompt(){ return E.prompt(st.db); }
+    function alive(){ return document.body.contains(wrap); }
+    function sqlResolveDb(cid){
+      if(st._dbResolved) return Promise.resolve();
+      if(eng === "sqlite" || eng === "mysql" || eng === "mariadb"){ st._dbResolved = true; return Promise.resolve(); }
+      return API("/api/meta/schemas?" + enc({ connection_id: cid })).then(function(j){
+        if(!j || !j.ok) return;
+        var names = (j.schemas || j.items || []).map(function(x){ return typeof x === "string" ? x : x.name; }).filter(Boolean);
+        if(!names.length) return;
+        if(st.db && names.indexOf(st.db) >= 0) return;
+        var pick = names.indexOf("public") >= 0 ? "public" : (names.indexOf("dbo") >= 0 ? "dbo" : "");
+        if(eng === "oracle"){
+          var pr = Promise.resolve("");
+          names.slice(0, 10).forEach(function(n){
+            pr = pr.then(function(found){
+              if(found) return found;
+              return API("/api/meta/tables?" + enc({ connection_id: cid, schema: n })).then(function(tj){
+                return (tj && tj.ok && (tj.tables || []).length) ? n : "";
+              }).catch(function(){ return ""; });
+            });
+          });
+          return pr.then(function(found){
+            if(found) st.db = found;
+            else if(pick) st.db = pick;
+            else if(!st.db) st.db = names[0];
+          });
+        }
+        st.db = pick || names[0];
+      }).catch(function(){}).then(function(){ st._dbResolved = true; });
+    }
+    function openSession(){
+      return API("/api/connections/open", { method:"POST", body:{ name: conn._apiName || conn.name, password: conn._draftPass || "" } }).then(function(j){
+        if(!j || !j.ok) throw new Error((j && j.error) || "打开连接失败");
+        st.cid = j.connection_id;
+        st.connected = true;
+        return j.connection_id;
+      });
+    }
+    function ensureCid(){
+      if(st.cid) return Promise.resolve(st.cid);
+      if(!st._opening){
+        st._opening = openSession().then(function(cid){
+          st._opening = null;
+          return sqlResolveDb(cid).then(function(){
+            var stmt = sqlSwitchStmt(eng, st.db);
+            if(!stmt) return;
+            var dflt = (eng === "postgres") ? "public" : ((eng === "sqlserver") ? "dbo" : ((conn && conn.dbname) || st.db));
+            if(st.db === dflt) return;
+            return API("/api/query", { method:"POST", body:{ connection_id: cid, sql: stmt } }).then(function(rj){
+              if(!rj || rj.ok === false) logLine({ t: "切换初始库/schema 失败：" + ((rj && rj.error) || "") });
+            });
+          }).then(function(){
+            logLine({ t: "Connected · connection_id " + cid + " · " + inf.name + " · " + (inf.host || "-") + (inf.port ? ":" + inf.port : "") + " · 当前库/schema " + (st.db || "-") + "（独立后端会话 · POST /api/query）" });
+            return cid;
+          });
+        }, function(e){
+          st._opening = null; st.connected = false;
+          logLine({ t: "连接失败：" + (e && e.message || e) });
+          throw e;
+        });
+      }
+      return st._opening;
+    }
+    function reconnect(){
+      if(st.cid){ API("/api/disconnect", { method:"POST", body:{ connection_id: st.cid } }).catch(function(){}); st.cid = null; }
+      st._opening = null; st._dbResolved = false; st.connected = true;
+      logLine({ t: "" });
+      logLine({ t: "$ " + sqlClientLine(eng, inf, st.db) });
+      return ensureCid().then(function(){ if(alive()) draw(); }).catch(function(){ if(alive()) draw(); });
+    }
+    function useDb(cid, nd){
+      return API("/api/meta/schemas?" + enc({ connection_id: cid })).then(function(j){
+        var names = (j && j.ok) ? (j.schemas || j.items || []).map(function(x){ return typeof x === "string" ? x : x.name; }).filter(Boolean) : [];
+        if(names.length && names.indexOf(nd) < 0){
+          out("ERROR: schema/database '" + nd + "' 不存在（可用：" + names.slice(0, 12).join(", ") + (names.length > 12 ? " …" : "") + "）");
+          return;
+        }
+        if(eng === "sqlite"){
+          if(nd === "main" || !nd){ st.db = nd || "main"; out("Database changed（" + st.db + "）"); }
+          else out("ERROR: SQLite 仅支持 main");
+          return;
+        }
+        if(eng === "oracle"){ out("ERROR: Oracle 不支持 USE 切换 schema，请用 schema.table 限定名"); return; }
+        var stmt = sqlSwitchStmt(eng, nd);
+        if(!stmt){ out("该引擎不支持 USE 切换"); return; }
+        return API("/api/query", { method:"POST", body:{ connection_id: cid, sql: stmt } }).then(function(rj){
+          if(!rj || rj.ok === false){ out((rj && rj.error) || "切换库失败"); return; }
+          st.db = nd; out("Database changed（" + st.db + "）");
+        });
+      });
+    }
+    function exec(raw){
+      var cmd = raw.trim();
+      logLine({ p: true, pr: prompt(), t: cmd });
+      if(!cmd) return Promise.resolve();
+      var clean = cmd.replace(/;\s*$/, "").trim();
+      var up = clean.toUpperCase();
+      if(!st.connected){
+        if(/^(\\c|connect|reconnect)$/i.test(cmd)) return reconnect();
+        out("连接已断开：输入 \\c 或点击「重新连接」");
+        return Promise.resolve();
+      }
+      if(/^(quit|exit)$/i.test(cmd) || cmd === "\\q"){
+        st.connected = false;
+        if(st.cid){ API("/api/disconnect", { method:"POST", body:{ connection_id: st.cid } }).catch(function(){}); st.cid = null; }
+        out("Bye（命令窗口会话已断开）");
+        return Promise.resolve();
+      }
+      if(cmd === "\\c" || /^reconnect$/i.test(cmd)) return reconnect();
+      if(/^(help|\?)$/i.test(cmd) || cmd === "\\?"){
+        out("SQL 命令窗口（" + inf.name + " · " + E.name + " · 当前 " + (st.db || "-") + "）可用命令：");
+        out("  \\dt / \\l / \\d <table> / DESC <table>   元数据（/api/meta/tables|schemas|columns，按当前连接真实查询）");
+        out("  USE <db>                             切换库/schema（真实执行；Oracle 请用 schema.table）");
+        out("  任意 SQL（SELECT / INSERT / UPDATE / DDL）通过 POST /api/query 在独立后端会话真实执行");
+        out("  status                               显示当前命令窗口的连接信息");
+        out("  \\c / reconnect                       重新建立后端会话");
+        out("  \\q / quit                            断开命令窗口会话");
+        out("  clear / help");
+        return Promise.resolve();
+      }
+      if(up === "STATUS"){
+        out("uvcat connection_id: " + (st.cid || "(尚未建立)"));
+        out("Connection: " + inf.name + " · " + E.name + " · " + (inf.host || "-") + (inf.port ? ":" + inf.port : ""));
+        out("Current user: " + (inf.user || "-"));
+        out("Current database/schema: " + (st.db || "-"));
+        out("Client: " + sqlClientLine(eng, inf, st.db));
+        return Promise.resolve();
+      }
+      return ensureCid().then(function(cid){
+        if(up === "\\DT" || up === "SHOW TABLES" || up === "SHOW FULL TABLES"){
+          return API("/api/meta/tables?" + enc({ connection_id: cid, schema: st.db })).then(function(j){
+            if(!j || !j.ok){ out((j && j.error) || "读取表列表失败"); return; }
+            var names = (j.tables || j.items || []).map(function(x){ return typeof x === "string" ? x : x.name; }).filter(Boolean);
+            if(!names.length){ out("Empty set（" + st.db + " 下没有表）"); return; }
+            var allN = names.length, shownN = names.slice(0, 200);
+            out(gridText(["Tables_in_" + st.db], shownN.map(function(n){ return [n]; }), allN + " row" + (allN === 1 ? "" : "s") + " in set" + (allN > 200 ? " · 仅显示前 200 行" : "")));
+          });
+        }
+        if(up === "\\L" || up === "SHOW DATABASES"){
+          return API("/api/meta/schemas?" + enc({ connection_id: cid })).then(function(j){
+            if(!j || !j.ok){ out((j && j.error) || "读取库列表失败"); return; }
+            var names = (j.schemas || j.items || []).map(function(x){ return typeof x === "string" ? x : x.name; }).filter(Boolean);
+            if(!names.length){ out("Empty set"); return; }
+            var allN = names.length, shownN = names.slice(0, 200);
+            out(gridText(["Database"], shownN.map(function(n){ return [n]; }), allN + " row" + (allN === 1 ? "" : "s") + " in set" + (allN > 200 ? " · 仅显示前 200 行" : "")));
+          });
+        }
+        if(/^USE\s+/i.test(clean)){
+          var nd = clean.replace(/^USE\s+/i, "").replace(/[`"\[\]]/g, "").trim();
+          return useDb(cid, nd);
+        }
+        var dm = cmd.match(/^\\d\s+([\s\S]+)$/) || clean.match(/^(?:DESC|DESCRIBE)\s+([\s\S]+)$/i);
+        if(dm){
+          var tbl = dm[1].replace(/[`"\[\];]/g, "").trim();
+          return API("/api/meta/columns?" + enc({ connection_id: cid, schema: st.db, table: tbl })).then(function(j){
+            if(!j || !j.ok){ out((j && j.error) || "读取表结构失败"); return; }
+            var cols = j.columns || j.items || [];
+            if(!cols.length){ out("Empty set（未找到 " + st.db + "." + tbl + " 的列信息）"); return; }
+            var rows = cols.slice(0, 200).map(function(c){
+              var nullable = (c.nullable === "NO" || c.nullable === "N" || c.not_null === true || c.not_null === 1) ? "NO" : "YES";
+              return [c.name, c.column_type || c.data_type || c.type || "", nullable, c.key || (c.primary_key ? "PRI" : ""), c.default == null ? "" : c.default, c.extra || ""];
+            });
+            out(gridText(["Field", "Type", "Null", "Key", "Default", "Extra"], rows, cols.length + " row" + (cols.length === 1 ? "" : "s") + " in set" + (cols.length > 200 ? " · 仅显示前 200 行" : "")));
+          });
+        }
+        return API("/api/query", { method:"POST", body:{ connection_id: cid, sql: cmd } }).then(function(j){
+          if(!j || j.ok === false){
+            out(j && j.error ? String(j.error) : ("请求失败" + (j && j.__status ? "（HTTP " + j.__status + "）" : "")));
+            return;
+          }
+          var cols = (j.columns || []).map(function(c){ return typeof c === "string" ? c : (c.name || c.label || ""); });
+          var rows = j.rows || [];
+          var ms = (typeof j.elapsed_ms === "number") ? j.elapsed_ms : 0;
+          if(cols.length && rows.length){
+            var shown = rows.slice(0, 100);
+            var note = shown.length + " row" + (shown.length === 1 ? "" : "s") + " in set (" + (ms / 1000).toFixed(3) + " sec · /api/query " + ms + " ms)" +
+              (rows.length > shown.length ? " · 仅显示前 " + shown.length + " 行（共 " + rows.length + " 行）" : "") +
+              (j.truncated ? " · 结果已截断（后端 max_rows）" : "");
+            out(gridText(cols, shown, note));
+          } else if(cols.length){
+            out("Empty set (" + (ms / 1000).toFixed(3) + " sec · /api/query " + ms + " ms)");
+          } else {
+            out("Query OK, " + (j.affected_rows != null ? j.affected_rows : 0) + " rows affected (" + (ms / 1000).toFixed(3) + " sec · /api/query " + ms + " ms)");
+          }
+        });
+      }).catch(function(e){
+        out("请求失败：" + (e && e.message || e));
+      });
+    }
+    var draw;
+    function render(){
+      wrap.innerHTML =
+        '<div class="card sc-card"><div class="card-h">' + ico("i-play") + '<span class="bk-ttl">SQL 命令窗口</span>' +
+          '<span class="badge ' + (st.connected ? "g" : "r") + '" id="scStatus">' + (st.connected ? "已连接" : "已断开") + '</span>' +
+          '<span class="muted" id="scConn"></span><span class="spacer"></span>' +
+          '<span class="badge g">query.execute</span>' +
+          '<button class="btn ghost" id="scReconn">' + ico("i-refresh") + '重新连接</button>' +
+          '<button class="btn ghost" id="scCopy">' + ico("i-copy") + '复制输出</button>' +
+          '<button class="btn ghost" id="scClear">' + ico("i-tr") + '清屏</button>' +
+          '<button class="btn ghost" id="scReset">' + ico("i-refresh") + '重置会话</button>' +
+        '</div>' +
+        '<div class="sc-connbar"><span class="mono" id="scCmdLine"></span><span class="spacer"></span><span class="muted">连接窗口 · 当前库/schema <b id="scDb" class="mono"></b></span></div>' +
+        '<div class="sc-body" id="scBody"></div>' +
+        '<div class="sc-inputrow"><span class="sc-ps1" id="scPs1"></span><input class="sc-inp" id="scInp" autocomplete="off" spellcheck="false"></div>' +
+        '<div class="sc-quick">' + sqlQuick(eng).map(function(c){ return '<button class="sc-chip" data-cmd="' + escH(c) + '">' + escH(c) + '</button>'; }).join("") + '</div>' +
+        '</div>' +
+        '<div class="muted" style="font-size:11.5px;margin-top:8px">SQL 命令窗口属于数据库功能（query.execute 权限）：<b>直接绑定当前数据库连接（独立后端会话）</b>，SQL 通过 <span class="mono">POST /api/query</span> 真实执行并显示原始结果/错误；元命令（\\dt / \\l / \\d / USE）走 <span class="mono">/api/meta/*</span> 元数据接口。每个连接各自保留会话、当前库与命令历史。</div>';
+      var body = wrap.querySelector("#scBody");
+      var inp = wrap.querySelector("#scInp");
+      draw = function(){
+        if(!body) return;
+        body.innerHTML = st.log.map(function(l){
+          if(l.p) return '<div class="sc-line"><span class="sc-ps1">' + escH(l.pr) + '</span> <span class="sc-cmd">' + escH(l.t) + '</span></div>';
+          return '<div class="sc-line sc-out">' + escH(l.t) + '</div>';
+        }).join("");
+        body.scrollTop = body.scrollHeight;
+        var ps = wrap.querySelector("#scPs1"); if(ps) ps.textContent = prompt();
+        var dbEl = wrap.querySelector("#scDb"); if(dbEl) dbEl.textContent = st.db || "-";
+        var cl = wrap.querySelector("#scCmdLine"); if(cl) cl.textContent = "$ " + sqlClientLine(eng, inf, st.db);
+        var cn = wrap.querySelector("#scConn"); if(cn) cn.textContent = inf.name + " · " + (inf.host || "-") + (inf.port ? ":" + inf.port : "") + " · " + (inf.user || "-") + " · " + (st.db || "-");
+        var sb = wrap.querySelector("#scStatus");
+        if(sb){ sb.textContent = st.connected ? "已连接" : "已断开"; sb.className = "badge " + (st.connected ? "g" : "r"); }
+        if(inp){
+          inp.disabled = !!st.busy;
+          inp.placeholder = st.busy ? "执行中…" : (st.connected ? "输入 SQL，回车执行；help 查看命令" : "连接已断开，点击「重新连接」或输入 \\c");
+        }
+      };
+      function submit(){
+        var v = inp.value;
+        if(st.busy){ toast("上一条 SQL 仍在执行，请稍候", "i-x"); return; }
+        if(v.trim().toLowerCase() === "clear" && st.connected){ st.log = []; inp.value = ""; draw(); return; }
+        if(!v.trim()){ inp.value = ""; return; }
+        st.hist.push(v.trim()); st.hi = st.hist.length;
+        inp.value = "";
+        st.busy = true; draw();
+        Promise.resolve().then(function(){ return exec(v); }).catch(function(e){
+          out("ERROR: " + (e && e.message || e));
+        }).then(function(){
+          st.busy = false;
+          if(!alive()) return;
+          draw();
+          try{ inp.focus(); }catch(e){}
+        });
+      }
+      inp.addEventListener("keydown", function(e){
+        if(e.key === "Enter"){
+          e.preventDefault();
+          submit();
+        } else if(e.key === "ArrowUp"){
+          e.preventDefault(); if(!st.hist.length) return;
+          st.hi = Math.max(0, (st.hi == null ? st.hist.length : st.hi) - 1);
+          inp.value = st.hist[st.hi] || "";
+        } else if(e.key === "ArrowDown"){
+          e.preventDefault(); if(!st.hist.length) return;
+          st.hi = Math.min(st.hist.length, (st.hi == null ? st.hist.length : st.hi) + 1);
+          inp.value = st.hist[st.hi] || "";
+        }
+      });
+      wrap.querySelector("#scCopy").onclick = function(){ try{ copyText(body.innerText); }catch(e){} };
+      wrap.querySelector("#scClear").onclick = function(){ st.log = []; draw(); try{ inp.focus(); }catch(e){} };
+      wrap.querySelector("#scReset").onclick = function(){
+        if(st.cid) API("/api/disconnect", { method:"POST", body:{ connection_id: st.cid } }).catch(function(){});
+        st.cid = null; st._opening = null; st._dbResolved = false; st.connected = true; st.busy = false;
+        st.log = []; st.hist = []; st.hi = -1;
+        st.log.push({ t: "$ " + sqlClientLine(eng, inf, st.db) });
+        st.log.push({ t: "已重置 " + inf.name + " 的 SQL 命令窗口会话（旧后端会话已断开）" });
+        st.log.push({ t: "" });
+        toast("已重置 " + inf.name + " 的 SQL 连接窗口会话");
+        render();
+      };
+      wrap.querySelector("#scReconn").onclick = function(){
+        if(st.cid && st.connected){
+          logLine({ t: "" });
+          logLine({ t: "Connection is already open. Run \\q to quit, then reconnect." });
+          draw();
+          try{ inp.focus(); }catch(e){}
+          return;
+        }
+        reconnect().then(function(){ toast("已重新连接：" + inf.name + (st.db ? "/" + st.db : "")); });
+      };
+      wrap.querySelectorAll(".sc-chip").forEach(function(b){
+        b.onclick = function(){
+          if(b.dataset.cmd === "clear"){ st.log = []; draw(); return; }
+          inp.value = b.dataset.cmd; try{ inp.focus(); }catch(e){}
+        };
+      });
+      draw();
+      setTimeout(function(){ try{ inp.focus(); }catch(e){} }, 30);
+      if(st.connected && !st.cid){
+        ensureCid().then(function(){ if(alive()) draw(); }).catch(function(){ if(alive()) draw(); });
+      }
+    }
+    render();
+    return p;
+  };
+
+  /* ====================== Redis 命令窗口（redis-cli） ====================== */
+  MODULE_RENDER["rediscli"] = function(t){
+    if(!canExec()) return deniedView("Redis 命令窗口");
+    var p = paneWrap('<div id="rcWrap"></div>');
+    var wrap = p.querySelector("#rcWrap");
+    var conn = (typeof CUUR_CONN !== "undefined" && CUUR_CONN) ? CUUR_CONN : null;
+    if(!conn || !conn._real || conn.db !== "redis"){
+      wrap.innerHTML = '<div class="card"><div class="card-h">' + ico("i-db") + 'Redis 命令窗口<span class="spacer"></span><span class="badge r">未选择 Redis 连接</span></div>' +
+        '<div class="card-b"><div class="empty" style="padding:28px 12px">' + ico("i-db") + '<b>当前连接不是 Redis</b><span>请在对象树中点击一个 Redis 连接后再打开「Redis 命令窗口」。</span></div></div></div>';
+      return p;
+    }
+    var host = conn.host || "127.0.0.1", port = conn.port || 6379;
+    var skey = "rediscli:" + conn.id;
+    var store = window.__uvNoSqlSessions || (window.__uvNoSqlSessions = {});
+    var st = store[skey];
+    var initDb = 0;
+    try{ initDb = parseInt(conn.dbname || "0", 10) || 0; }catch(e){ initDb = 0; }
+    function logLine(l){ st.log.push(l); if(st.log.length > 600) st.log.splice(0, st.log.length - 600); }
+    function out(s){ logLine({ t: String(s == null ? "" : s) }); }
+    if(!st){
+      st = store[skey] = { dbn: initDb, hist: [], hi: -1, log: [], connected: true, cid: null, busy: false, _opening: null };
+      st.log.push({ t: "$ redis-cli -h " + host + " -p " + port + " -n " + st.dbn });
+      st.log.push({ t: "Redis 命令窗口已绑定当前连接 · " + conn.name + " · " + host + ":" + port + " · 命令通过 POST /api/query 真实执行" });
+      st.log.push({ t: "" });
+    }
+    t._rediscli = st;
+    function prompt(){ return host + ":" + port + "[" + st.dbn + "]>"; }
+    function clientLine(){ return "redis-cli -h " + host + " -p " + port + " -n " + st.dbn; }
+    function alive(){ return document.body.contains(wrap); }
+    function closeSession(){
+      if(st.cid){ API("/api/disconnect", { method:"POST", body:{ connection_id: st.cid } }).catch(function(){}); st.cid = null; }
+      st._opening = null;
+    }
+    function openSession(){
+      return API("/api/connections/open", { method:"POST", body:{ name: conn._apiName || conn.name, password: conn._draftPass || "" } }).then(function(j){
+        if(!j || !j.ok) throw new Error((j && j.error) || "打开 Redis 连接失败");
+        st.cid = j.connection_id;
+        st.connected = true;
+        return API("/api/query", { method:"POST", body:{ connection_id: st.cid, sql: "PING" } }).then(function(pj){
+          if(pj && pj.ok){
+            var v = (pj.rows && pj.rows[0] && pj.rows[0][0] != null) ? String(pj.rows[0][0]) : "PONG";
+            logLine({ t: "$ PING" });
+            logLine({ t: v });
+          } else {
+            logLine({ t: "$ PING" });
+            logLine({ t: "(error) " + ((pj && pj.error) || "PING 失败") });
+          }
+          logLine({ t: "Connected · connection_id " + st.cid + " · " + conn.name + " · " + host + ":" + port + " · db" + st.dbn + "（真实 Redis 会话 · POST /api/query）" });
+          return st.cid;
+        });
+      });
+    }
+    function ensureCid(){
+      if(st.cid) return Promise.resolve(st.cid);
+      if(!st._opening){
+        st._opening = openSession().then(function(cid){ st._opening = null; return cid; }, function(e){
+          st._opening = null; st.connected = false;
+          logLine({ t: "Could not connect to Redis at " + host + ":" + port + ": " + (e && e.message || e) });
+          throw e;
+        });
+      }
+      return st._opening;
+    }
+    function exec(raw){
+      var cmd = raw.trim();
+      logLine({ p: true, pr: prompt(), t: cmd });
+      if(!cmd) return Promise.resolve();
+      if(/^(quit|exit)$/i.test(cmd)){
+        st.connected = false;
+        closeSession();
+        out("连接已断开（独立后端会话已释放，输入 reconnect 重新连接）");
+        return Promise.resolve();
+      }
+      if(/^help$/i.test(cmd)){
+        out("Redis 命令窗口（" + conn.name + " · " + host + ":" + port + " · db" + st.dbn + "）可用命令：");
+        out("  任意 Redis 命令均通过 POST /api/query 交由 Redis 后端执行：PING / DBSIZE / INFO [section] / SELECT <n>");
+        out("  KEYS <pattern> / SCAN 0 MATCH <pattern> COUNT 20 / TYPE / TTL / EXPIRE / DEL");
+        out("  GET / SET / HGETALL / HGET / LRANGE / SMEMBERS / ZRANGE / FLUSHDB …");
+        out("  reconnect / clear / quit（每个连接独立会话与历史；SELECT 作用于本窗口独立会话）");
+        return Promise.resolve();
+      }
+      if(/^reconnect$/i.test(cmd)){
+        closeSession(); st._opening = null; st.connected = true;
+        logLine({ t: "" });
+        logLine({ t: "$ " + clientLine() });
+        return ensureCid().then(function(){ out("已重新连接 " + host + ":" + port + " · db" + st.dbn); }).catch(function(){});
+      }
+      if(!st.connected){
+        out("Could not connect to Redis at " + host + ":" + port + ": connection closed（输入 reconnect 重新连接）");
+        return Promise.resolve();
+      }
+      return ensureCid().then(function(cid){
+        return API("/api/query", { method:"POST", body:{ connection_id: cid, sql: cmd } }).then(function(j){
+          if(!j || j.ok === false){
+            out("(error) " + (j && j.error ? String(j.error) : ("请求失败" + (j && j.__status ? "（HTTP " + j.__status + "）" : ""))));
+            return;
+          }
+          if(/^select\s+/i.test(cmd)){
+            var n = parseInt(cmd.replace(/^select\s+/i, "").trim(), 10);
+            if(!isNaN(n)) st.dbn = n;
+          }
+          var rows = j.rows || [];
+          var vals = rows.map(function(r){ return (r && r[0] != null) ? String(r[0]) : ""; });
+          if(!vals.length){ out("(empty array)"); return; }
+          if(vals.length === 1){
+            var v = vals[0];
+            out(v === "\\N" ? "(nil)" : v);
+          } else {
+            out(vals.map(function(v2, i){ return (i + 1) + ") " + (v2 === "\\N" ? "(nil)" : v2); }).join("\n"));
+          }
+        });
+      }).catch(function(e){ out("(error) " + (e && e.message || e)); });
+    }
+    var draw;
+    function render(){
+      wrap.innerHTML =
+        '<div class="card sc-card"><div class="card-h">' + ico("i-db") + '<span class="bk-ttl">Redis 命令窗口</span>' +
+          '<span class="badge ' + (st.connected ? "g" : "r") + '" id="rcStatus">' + (st.connected ? "已连接" : "已断开") + '</span>' +
+          '<span class="muted" id="rcConn"></span><span class="spacer"></span>' +
+          '<span class="badge g">query.execute</span>' +
+          '<button class="btn ghost" id="rcReconn">' + ico("i-refresh") + '重新连接</button>' +
+          '<button class="btn ghost" id="rcCopy">' + ico("i-copy") + '复制输出</button>' +
+          '<button class="btn ghost" id="rcClear">' + ico("i-tr") + '清屏</button>' +
+          '<button class="btn ghost" id="rcReset">' + ico("i-refresh") + '重置会话</button>' +
+        '</div>' +
+        '<div class="sc-connbar"><span class="mono" id="rcCmdLine"></span><span class="spacer"></span><span class="muted">redis-cli 连接窗口 · db' + (st.dbn || 0) + '</span></div>' +
+        '<div class="sc-body" id="rcBody"></div>' +
+        '<div class="sc-inputrow"><span class="sc-ps1" id="rcPs1"></span><input class="sc-inp" id="rcInp" autocomplete="off" spellcheck="false"></div>' +
+        '<div class="sc-quick">' + ["PING", "DBSIZE", "INFO server", "SCAN 0 MATCH * COUNT 20", "KEYS *", "SELECT 1", "help", "clear"].map(function(c){ return '<button class="sc-chip" data-cmd="' + escH(c) + '">' + escH(c) + '</button>'; }).join("") + '</div>' +
+        '</div>' +
+        '<div class="muted" style="font-size:11.5px;margin-top:8px">Redis 命令窗口属于数据库功能（query.execute 权限）：<b>直接绑定当前 Redis 连接（独立后端会话）</b>，所有命令通过 <span class="mono">POST /api/query</span> 交由 Redis 后端真实执行并显示原始结果/错误；<span class="mono">SELECT n</span> 切换的是本窗口独立会话的 db。</div>';
+      var body = wrap.querySelector("#rcBody");
+      var inp = wrap.querySelector("#rcInp");
+      draw = function(){
+        if(!body) return;
+        body.innerHTML = st.log.map(function(l){
+          if(l.p) return '<div class="sc-line"><span class="sc-ps1">' + escH(l.pr) + '</span> <span class="sc-cmd">' + escH(l.t) + '</span></div>';
+          return '<div class="sc-line sc-out">' + escH(l.t) + '</div>';
+        }).join("");
+        body.scrollTop = body.scrollHeight;
+        var ps = wrap.querySelector("#rcPs1"); if(ps) ps.textContent = prompt();
+        var cn = wrap.querySelector("#rcConn"); if(cn) cn.textContent = conn.name + " · " + host + ":" + port + " · db" + (st.dbn || 0);
+        var cl = wrap.querySelector("#rcCmdLine"); if(cl) cl.textContent = "$ " + clientLine();
+        var sb = wrap.querySelector("#rcStatus");
+        if(sb){ sb.textContent = st.connected ? "已连接" : "已断开"; sb.className = "badge " + (st.connected ? "g" : "r"); }
+        if(inp){
+          inp.disabled = !!st.busy;
+          inp.placeholder = st.busy ? "执行中…" : (st.connected ? "输入 Redis 命令，回车执行；help 查看命令" : "连接已断开，点击「重新连接」或输入 reconnect");
+        }
+      };
+      function submit(){
+        var v = inp.value;
+        if(st.busy){ toast("上一条命令仍在执行，请稍候", "i-x"); return; }
+        if(v.trim().toLowerCase() === "clear"){ st.log = []; inp.value = ""; draw(); return; }
+        if(!v.trim()){ inp.value = ""; return; }
+        st.hist.push(v.trim()); st.hi = st.hist.length;
+        inp.value = "";
+        st.busy = true; draw();
+        Promise.resolve().then(function(){ return exec(v); }).catch(function(e){
+          out("(error) " + (e && e.message || e));
+        }).then(function(){
+          st.busy = false;
+          if(!alive()) return;
+          draw();
+          try{ inp.focus(); }catch(e){}
+        });
+      }
+      inp.addEventListener("keydown", function(e){
+        if(e.key === "Enter"){ e.preventDefault(); submit(); }
+        else if(e.key === "ArrowUp"){
+          e.preventDefault(); if(!st.hist.length) return;
+          st.hi = Math.max(0, (st.hi == null ? st.hist.length : st.hi) - 1);
+          inp.value = st.hist[st.hi] || "";
+        } else if(e.key === "ArrowDown"){
+          e.preventDefault(); if(!st.hist.length) return;
+          st.hi = Math.min(st.hist.length, (st.hi == null ? st.hist.length : st.hi) + 1);
+          inp.value = st.hist[st.hi] || "";
+        }
+      });
+      wrap.querySelector("#rcCopy").onclick = function(){ try{ copyText(body.innerText); }catch(e){} };
+      wrap.querySelector("#rcClear").onclick = function(){ st.log = []; draw(); try{ inp.focus(); }catch(e){} };
+      wrap.querySelector("#rcReset").onclick = function(){
+        closeSession();
+        st.connected = true; st.busy = false; st.dbn = initDb; st.log = []; st.hist = []; st.hi = -1;
+        st.log.push({ t: "$ redis-cli -h " + host + " -p " + port + " -n " + st.dbn });
+        st.log.push({ t: "已重置 " + conn.name + " 的 Redis 命令窗口会话（旧后端会话已断开）" });
+        st.log.push({ t: "" });
+        toast("已重置 Redis 命令窗口会话");
+        render();
+      };
+      wrap.querySelector("#rcReconn").onclick = function(){
+        if(st.cid && st.connected){
+          logLine({ t: "" });
+          logLine({ t: "Connection is already open（run quit then reconnect）" });
+          draw();
+          try{ inp.focus(); }catch(e){}
+          return;
+        }
+        closeSession(); st._opening = null; st.connected = true;
+        logLine({ t: "" });
+        logLine({ t: "$ " + clientLine() });
+        ensureCid().then(function(){ if(alive()) draw(); }).catch(function(){ if(alive()) draw(); });
+      };
+      wrap.querySelectorAll(".sc-chip").forEach(function(b){
+        b.onclick = function(){
+          if(b.dataset.cmd === "clear"){ st.log = []; draw(); return; }
+          inp.value = b.dataset.cmd; try{ inp.focus(); }catch(e){}
+        };
+      });
+      draw();
+      setTimeout(function(){ try{ inp.focus(); }catch(e){} }, 30);
+      if(st.connected && !st.cid){
+        ensureCid().then(function(){ if(alive()) draw(); }).catch(function(){ if(alive()) draw(); });
+      }
+    }
+    render();
+    return p;
+  };
+
+  /* ====================== MongoDB 命令窗口（mongosh） ====================== */
+  function mdExtractParen(s, openIdx){
+    var depth = 0, inS = null, esc = false;
+    for(var i = openIdx; i < s.length; i++){
+      var c = s[i];
+      if(inS){
+        if(esc){ esc = false; continue; }
+        if(c === "\\"){ esc = true; continue; }
+        if(c === inS) inS = null;
+        continue;
+      }
+      if(c === '"' || c === "'"){ inS = c; continue; }
+      if(c === "("){ depth++; continue; }
+      if(c === ")"){ depth--; if(depth === 0) return { inner: s.slice(openIdx + 1, i), end: i + 1 }; }
+    }
+    throw new Error("括号未闭合");
+  }
+  function mdSplitArgs(s){
+    var out = [], depth = 0, inS = null, esc = false, cur = "";
+    for(var i = 0; i < s.length; i++){
+      var c = s[i];
+      if(inS){
+        cur += c;
+        if(esc){ esc = false; continue; }
+        if(c === "\\"){ esc = true; continue; }
+        if(c === inS) inS = null;
+        continue;
+      }
+      if(c === '"' || c === "'"){ inS = c; cur += c; continue; }
+      if(c === "(" || c === "{" || c === "["){ depth++; cur += c; continue; }
+      if(c === ")" || c === "}" || c === "]"){ depth--; cur += c; continue; }
+      if(c === "," && depth === 0){ out.push(cur.trim()); cur = ""; continue; }
+      cur += c;
+    }
+    if(cur.trim()) out.push(cur.trim());
+    return out;
+  }
+  function mdShellObjToJson(src){
+    var outStr = "", i = 0, prevSig = "";
+    function isIdStart(c){ return /[A-Za-z_$]/.test(c); }
+    function isId(c){ return /[A-Za-z0-9_$]/.test(c); }
+    while(i < src.length){
+      var c = src[i];
+      if(/\s/.test(c)){ outStr += c; i++; continue; }
+      if(c === '"'){
+        var j = i + 1, s = '"';
+        while(j < src.length){
+          if(src[j] === "\\"){ s += src[j] + (src[j + 1] || ""); j += 2; continue; }
+          if(src[j] === '"'){ s += '"'; j++; break; }
+          s += src[j]; j++;
+        }
+        outStr += s; prevSig = '"'; i = j; continue;
+      }
+      if(c === "'"){
+        var j2 = i + 1, buf = "";
+        while(j2 < src.length){
+          if(src[j2] === "\\"){
+            var nx = src[j2 + 1];
+            if(nx === "'") buf += "'";
+            else if(nx === "n") buf += "\n";
+            else if(nx === "t") buf += "\t";
+            else buf += "\\" + (nx || "");
+            j2 += 2; continue;
+          }
+          if(src[j2] === "'"){ j2++; break; }
+          buf += src[j2]; j2++;
+        }
+        outStr += JSON.stringify(buf); prevSig = '"'; i = j2; continue;
+      }
+      if(isIdStart(c)){
+        var k = i; while(k < src.length && isId(src[k])) k++;
+        var word = src.slice(i, k);
+        if(word === "ObjectId" || word === "ISODate" || word === "NumberLong" || word === "NumberInt"){
+          var mm = src.slice(k).match(/^\s*\(\s*(['"])(.*?)\1\s*\)/);
+          if(mm){
+            if(word === "ObjectId") outStr += '{"$oid":' + JSON.stringify(mm[2]) + '}';
+            else if(word === "ISODate") outStr += '{"$date":' + JSON.stringify(mm[2]) + '}';
+            else outStr += JSON.stringify(mm[2]);
+            prevSig = "}"; i = k + mm[0].length; continue;
+          }
+        }
+        var t2 = k; while(t2 < src.length && /\s/.test(src[t2])) t2++;
+        if(src[t2] === ":" && (prevSig === "{" || prevSig === "," || prevSig === "")){
+          outStr += JSON.stringify(word); prevSig = '"'; i = k; continue;
+        }
+        outStr += word; prevSig = word[word.length - 1]; i = k; continue;
+      }
+      outStr += c; prevSig = c; i++;
+    }
+    return outStr.replace(/,\s*([}\]])/g, "$1");
+  }
+  function mdParseArg(txt, fb){
+    var s = (txt || "").trim();
+    if(!s) return fb == null ? {} : fb;
+    try{ return JSON.parse(s); }catch(e){}
+    try{ return JSON.parse(mdShellObjToJson(s)); }catch(e2){
+      throw new Error("参数不是合法 JSON / Mongo shell 对象：" + s.slice(0, 120));
+    }
+  }
+  function mdRelax(x){
+    if(Array.isArray(x)) return x.map(mdRelax);
+    if(x && typeof x === "object"){
+      var ks = Object.keys(x);
+      if(ks.length === 1){
+        var k = ks[0], v = x[k];
+        if(k === "$numberInt" || k === "$numberLong"){
+          var n = Number(v);
+          return isNaN(n) ? v : n;
+        }
+        if(k === "$numberDouble"){
+          var d = Number(v);
+          return isNaN(d) ? v : d;
+        }
+        if(k === "$oid" || k === "$date") return v;
+      }
+      var o = {};
+      ks.forEach(function(key){ o[key] = mdRelax(x[key]); });
+      return o;
+    }
+    return x;
+  }
+
+  MODULE_RENDER["mongosh"] = function(t){
+    if(!canExec()) return deniedView("MongoDB 命令窗口");
+    var p = paneWrap('<div id="mcWrap"></div>');
+    var wrap = p.querySelector("#mcWrap");
+    var conn = (typeof CUUR_CONN !== "undefined" && CUUR_CONN) ? CUUR_CONN : null;
+    if(!conn || !conn._real || conn.db !== "mongo"){
+      wrap.innerHTML = '<div class="card"><div class="card-h">' + ico("i-db") + 'MongoDB 命令窗口<span class="spacer"></span><span class="badge r">未选择 MongoDB 连接</span></div>' +
+        '<div class="card-b"><div class="empty" style="padding:28px 12px">' + ico("i-db") + '<b>当前连接不是 MongoDB</b><span>请在对象树中点击一个 MongoDB 连接后再打开「MongoDB 命令窗口」。</span></div></div></div>';
+      return p;
+    }
+    var host = conn.host || "127.0.0.1", port = conn.port || 27017, user = conn.user || "";
+    var skey = "mongosh:" + conn.id;
+    var pendMdb = window.__uvMongoCmdPendingDb || null; window.__uvMongoCmdPendingDb = null;
+    var store = window.__uvNoSqlSessions || (window.__uvNoSqlSessions = {});
+    var st = store[skey];
+    function logLine(l){ st.log.push(l); if(st.log.length > 600) st.log.splice(0, st.log.length - 600); }
+    function out(s){ logLine({ t: String(s == null ? "" : s) }); }
+    function clientLine(){
+      return "mongosh \"mongodb://" + (user ? user + "@" : "") + host + ":" + port + "/" + st.db + "\" --quiet";
+    }
+    if(!st){
+      var initDb = pendMdb || (conn.dbname) || (conn.children && conn.children[0] && conn.children[0].name) || "uvcat";
+      st = store[skey] = { db: initDb, hist: [], hi: -1, log: [], connected: true, cid: null, adminCid: null, busy: false, _opening: null };
+      st.log.push({ t: "$ " + clientLine() });
+      st.log.push({ t: "MongoDB 命令窗口已绑定当前连接 · " + conn.name + " · " + host + ":" + port + " · database " + st.db + "（真实 /api/mongo/* 会话）" });
+      st.log.push({ t: "" });
+    }
+    t._mongosh = st;
+    function prompt(){ return st.db + ">"; }
+    function alive(){ return document.body.contains(wrap); }
+    function closeSession(){
+      if(st.cid){ API("/api/disconnect", { method:"POST", body:{ connection_id: st.cid } }).catch(function(){}); st.cid = null; }
+      if(st.adminCid){ API("/api/disconnect", { method:"POST", body:{ connection_id: st.adminCid } }).catch(function(){}); st.adminCid = null; }
+      st._opening = null;
+    }
+    function openSession(dbName){
+      return API("/api/connections/open", { method:"POST", body:{ name: conn._apiName || conn.name, password: conn._draftPass || "", database: dbName } }).then(function(j){
+        if(!j || !j.ok) throw new Error((j && j.error) || "打开 MongoDB 连接失败");
+        return j.connection_id;
+      });
+    }
+    function ensureCid(){
+      if(st.cid) return Promise.resolve(st.cid);
+      if(!st._opening){
+        st._opening = openSession(st.db).then(function(cid){
+          st._opening = null; st.cid = cid; st.connected = true;
+          logLine({ t: "Connected · connection_id " + cid + " · " + conn.name + " · " + host + ":" + port + " · database " + st.db + "（真实 MongoDB 会话，命令经 /api/mongo/* 执行）" });
+          return cid;
+        }, function(e){
+          st._opening = null; st.connected = false;
+          logLine({ t: "Connection failed: " + (e && e.message || e) });
+          throw e;
+        });
+      }
+      return st._opening;
+    }
+    function rawMongo(cid, obj){
+      return API("/api/query", { method:"POST", body:{ connection_id: cid, sql: "raw " + JSON.stringify(obj) } }).then(function(j){
+        if(!j || j.ok === false) throw new Error((j && j.error) || "MongoDB 命令失败");
+        var txt = (j.rows && j.rows[0] && j.rows[0][0] != null) ? String(j.rows[0][0]) : "";
+        var parsed;
+        try{ parsed = JSON.parse(txt); }catch(e){ return { __raw: txt }; }
+        return mdRelax(parsed);
+      });
+    }
+    function listDbs(){
+      var pr = st.adminCid ? Promise.resolve(st.adminCid) : openSession("admin").then(function(cid){ st.adminCid = cid; return cid; });
+      return pr.then(function(acid){ return rawMongo(acid, { listDatabases: 1 }); }).then(function(o){
+        if(!o || !o.databases){ out(JSON.stringify(o)); return; }
+        var dbs = o.databases;
+        out("{ names: [ " + dbs.map(function(d){ return "'" + d.name + "'"; }).join(", ") + " ], }");
+        dbs.forEach(function(d){
+          var sz = (typeof d.sizeOnDisk === "number") ? d.sizeOnDisk : 0;
+          out(String(d.name) + " " + fmtSize(sz) + (d.empty ? " (empty)" : ""));
+        });
+      }).catch(function(e){ out("MongoServerError: " + (e && e.message || e)); });
+    }
+    function showColls(cid){
+      return API("/api/mongo/collections?" + enc({ connection_id: cid })).then(function(j){
+        if(!j || !j.ok){ out("MongoServerError: " + ((j && j.error) || "读取集合失败")); return; }
+        var allNames = (j.collections || []).map(function(c){ return typeof c === "string" ? c : c.name; }).filter(Boolean);
+        if(!allNames.length){ out("(empty)"); return; }
+        out(allNames.slice(0, 200).join("\n") + (allNames.length > 200 ? "\n… 仅显示前 200 个集合（共 " + allNames.length + " 个）" : ""));
+      });
+    }
+    var FALLBACK_TEXT = "输入 help 查看支持的命令（find / countDocuments / insertOne / insertMany / updateOne / updateMany / deleteOne / deleteMany / aggregate / drop / getIndexes / createCollection / show dbs / show collections / use <db> / db.version() / db.stats()）";
+
+    function exec(raw){
+      var cmd = raw.trim();
+      logLine({ p: true, pr: prompt(), t: cmd });
+      if(!cmd) return Promise.resolve();
+      var c = cmd.replace(/;\s*$/, "").trim();
+      if(/^(quit|exit)$/i.test(c)){
+        st.connected = false;
+        closeSession();
+        out("连接已断开（独立后端会话已释放，输入 reconnect 重新连接）");
+        return Promise.resolve();
+      }
+      if(/^help$/i.test(c)){
+        out("MongoDB 命令窗口（" + conn.name + " · " + host + ":" + port + " · database " + st.db + "）可用命令：");
+        out("  show dbs / show collections / use <db> / db / db.getName()");
+        out("  db.version() / db.stats() / db.createCollection(name)");
+        out("  db.<coll>.find(filter[, projection])[.sort(obj)][.skip(n)][.limit(n)]");
+        out("  db.<coll>.countDocuments(filter) / estimatedDocumentCount()");
+        out("  db.<coll>.insertOne(doc) / insertMany([docs])");
+        out("  db.<coll>.updateOne(filter, update) / updateMany(filter, update)");
+        out("  db.<coll>.deleteOne(filter) / deleteMany(filter) / aggregate(pipeline) / drop() / getIndexes()");
+        out("  支持 JSON 与基本 Mongo shell 对象写法（如 {name: '张三', age: {$gt: 18}}）；clear / quit");
+        out("  所有命令通过 /api/mongo/* 真实后端执行，不支持的命令会明确报错。");
+        return Promise.resolve();
+      }
+      if(/^reconnect$/i.test(c)){
+        closeSession(); st.connected = true;
+        logLine({ t: "" });
+        logLine({ t: "$ " + clientLine() });
+        return ensureCid().then(function(){ out("已重新连接 " + host + ":" + port + " · database " + st.db); }).catch(function(){});
+      }
+      if(!st.connected){
+        out("Connection closed（输入 reconnect 重新连接）");
+        return Promise.resolve();
+      }
+      if(/^show\s+dbs$/i.test(c)) return listDbs();
+      if(c === "db" || /^db\.getName\(\)$/.test(c)){ out(st.db); return Promise.resolve(); }
+      if(/^show\s+(collections|tables)$/i.test(c) || /^db\.getCollectionNames\(\)$/.test(c)){
+        return ensureCid().then(showColls).catch(function(e){ out("Error: " + (e && e.message || e)); });
+      }
+      if(/^db\.version\(\)$/.test(c)){
+        return ensureCid().then(function(cid){ return rawMongo(cid, { buildInfo: 1 }); }).then(function(o){
+          out(o && o.version ? String(o.version) : JSON.stringify(o));
+        }).catch(function(e){ out("MongoServerError: " + (e && e.message || e)); });
+      }
+      if(/^db\.stats\(\)$/.test(c)){
+        return ensureCid().then(function(cid){ return rawMongo(cid, { dbStats: 1 }); }).then(function(o){
+          out(JSON.stringify(o));
+        }).catch(function(e){ out("MongoServerError: " + (e && e.message || e)); });
+      }
+      var um = c.match(/^use\s+([A-Za-z0-9_\-$.]+)$/i);
+      if(um){
+        var nd = um[1];
+        return openSession(nd).then(function(ncid){
+          var old = st.cid;
+          st.cid = ncid; st.db = nd; st.connected = true;
+          if(old) API("/api/disconnect", { method:"POST", body:{ connection_id: old } }).catch(function(){});
+          out("switched to db " + nd);
+        }).catch(function(e){ out("Error: 切换数据库失败：" + (e && e.message || e)); });
+      }
+      var cm2 = c.match(/^db\.createCollection\(/);
+      if(cm2){
+        return ensureCid().then(function(cid){
+          var ex = mdExtractParen(c, cm2[0].length - 1);
+          var args = mdSplitArgs(ex.inner);
+          var name = (args[0] || "").trim().replace(/^(['"])([\s\S]*)\1$/, "$2");
+          if(!name){ out("MongoInvalidArgumentError: createCollection 需要集合名"); return; }
+          return API("/api/mongo/collection", { method:"POST", body:{ connection_id: cid, collection: name, action: "create" } }).then(function(j){
+            if(!j || !j.ok){ out("MongoServerError: " + ((j && j.error) || "createCollection 失败")); return; }
+            out("{ ok: 1, createdCollectionAutomatically: false }");
+          });
+        }).catch(function(e){ out("Error: " + (e && e.message || e)); });
+      }
+      var dm2 = c.match(/^db\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\(/);
+      if(dm2){
+        var coll = dm2[1], method = dm2[2];
+        return ensureCid().then(function(cid){
+          var ex2 = mdExtractParen(c, dm2[0].length - 1);
+          var rest = c.slice(ex2.end).trim();
+          var args2 = mdSplitArgs(ex2.inner);
+          if(method === "find"){
+            var filter = args2[0] ? mdParseArg(args2[0], {}) : {};
+            var body = { connection_id: cid, collection: coll, filter: filter, limit: 20 };
+            if(args2[1]) body.projection = mdParseArg(args2[1], {});
+            var r = rest;
+            while(r.length){
+              var lm = r.match(/^\.(limit|skip)\(\s*(\d+)\s*\)/);
+              if(lm){
+                if(lm[1] === "limit") body.limit = Math.max(1, Math.min(1000, parseInt(lm[2], 10) || 20));
+                else body.skip = parseInt(lm[2], 10) || 0;
+                r = r.slice(lm[0].length); continue;
+              }
+              var sm = r.match(/^\.sort\(/);
+              if(sm){
+                var ex3 = mdExtractParen(r, sm[0].length - 1);
+                body.sort = mdParseArg(ex3.inner, {});
+                r = r.slice(ex3.end); continue;
+              }
+              throw new Error("不支持的链式调用：" + r.slice(0, 60));
+            }
+            return API("/api/mongo/find", { method:"POST", body: body }).then(function(j){
+              if(!j || !j.ok){ out("MongoServerError: " + ((j && j.error) || "find 失败")); return; }
+              var docs = j.docs || [];
+              if(!docs.length){ out("[]"); out("（0 条 · database " + st.db + " · collection " + coll + "）"); return; }
+              var shownDocs = docs.slice(0, 100);
+              out("[\n" + shownDocs.map(function(d){ return "  " + JSON.stringify(d) + ","; }).join("\n") + "\n]");
+              out("（返回 " + docs.length + " 条" + (docs.length > shownDocs.length ? " · 仅显示前 100 条" : "") + (j.truncated ? " · 已截断" : "") + " · database " + st.db + " · collection " + coll + "）");
+            });
+          }
+          if(method === "countDocuments" || method === "estimatedDocumentCount"){
+            var cf = (method === "countDocuments" && args2[0]) ? mdParseArg(args2[0], {}) : {};
+            return API("/api/mongo/count", { method:"POST", body:{ connection_id: cid, collection: coll, filter: cf } }).then(function(j){
+              if(!j || !j.ok){ out("MongoServerError: " + ((j && j.error) || "count 失败")); return; }
+              out(String(j.count != null ? j.count : 0));
+            });
+          }
+          if(method === "insertOne" || method === "insertMany"){
+            var val = mdParseArg(args2[0], null);
+            if(method === "insertOne" && (!val || typeof val !== "object" || Array.isArray(val))){ out("MongoInvalidArgumentError: insertOne 需要一个文档对象"); return; }
+            if(method === "insertMany" && !Array.isArray(val)){ out("MongoInvalidArgumentError: insertMany 需要一个文档数组"); return; }
+            var ib = { connection_id: cid, collection: coll };
+            if(method === "insertOne") ib.document = val; else ib.documents = val;
+            return API("/api/mongo/insert", { method:"POST", body: ib }).then(function(j){
+              if(!j || !j.ok){ out("MongoServerError: " + ((j && j.error) || "insert 失败")); return; }
+              out("{ acknowledged: true, inserted: " + (j.inserted != null ? j.inserted : 0) + ", collection: '" + escH(j.collection || coll) + "' }");
+            });
+          }
+          if(method === "updateOne" || method === "updateMany"){
+            var uf = mdParseArg(args2[0], {}) || {};
+            var upd = mdParseArg(args2[1], null);
+            if(!upd || typeof upd !== "object" || !Object.keys(upd).length){ out("MongoInvalidArgumentError: update 必须是非空对象"); return; }
+            var ub = { connection_id: cid, collection: coll, filter: uf, update: upd, multi: method === "updateMany" };
+            if(args2[2]){
+              var opts = mdParseArg(args2[2], {}) || {};
+              if(opts.upsert) ub.upsert = true;
+            }
+            return API("/api/mongo/update", { method:"POST", body: ub }).then(function(j){
+              if(!j || !j.ok){ out("MongoServerError: " + ((j && j.error) || "update 失败")); return; }
+              out("{ acknowledged: true, matched: " + (j.matched != null ? j.matched : 0) + ", modified: " + (j.modified != null ? j.modified : 0) + ", upserted: " + (j.upserted != null ? j.upserted : 0) + " }");
+            });
+          }
+          if(method === "deleteOne" || method === "deleteMany"){
+            var df = mdParseArg(args2[0], {}) || {};
+            return API("/api/mongo/delete", { method:"POST", body:{ connection_id: cid, collection: coll, filter: df, multi: method === "deleteMany" } }).then(function(j){
+              if(!j || !j.ok){ out("MongoServerError: " + ((j && j.error) || "delete 失败")); return; }
+              out("{ acknowledged: true, deleted: " + (j.deleted != null ? j.deleted : 0) + " }");
+            });
+          }
+          if(method === "aggregate"){
+            var pipe = mdParseArg(args2[0], []);
+            if(!Array.isArray(pipe)){ out("MongoInvalidArgumentError: aggregate 需要 pipeline 数组"); return; }
+            return API("/api/mongo/aggregate", { method:"POST", body:{ connection_id: cid, collection: coll, pipeline: pipe } }).then(function(j){
+              if(!j || !j.ok){ out("MongoServerError: " + ((j && j.error) || "aggregate 失败")); return; }
+              var docs2 = (j.rows || []).map(function(row){
+                var s = (row && row[0] != null) ? String(row[0]) : "";
+                try{ return mdRelax(JSON.parse(s)); }catch(e){ return s; }
+              });
+              var shownAgg = docs2.slice(0, 100);
+              out("[\n" + shownAgg.map(function(d){ return "  " + JSON.stringify(d) + ","; }).join("\n") + "\n]");
+              out("（返回 " + docs2.length + " 条" + (docs2.length > shownAgg.length ? " · 仅显示前 100 条" : "") + (j.truncated ? " · 已截断" : "") + " · /api/mongo/aggregate " + (j.elapsed_ms != null ? j.elapsed_ms : 0) + " ms）");
+            });
+          }
+          if(method === "drop"){
+            return API("/api/mongo/collection", { method:"POST", body:{ connection_id: cid, collection: coll, action: "drop" } }).then(function(j){
+              if(!j || !j.ok){ out("MongoServerError: " + ((j && j.error) || "drop 失败")); return; }
+              out("{ ok: 1, dropped: '" + escH(coll) + "' }");
+            });
+          }
+          if(method === "getIndexes"){
+            return API("/api/mongo/indexes?" + enc({ connection_id: cid, collection: coll })).then(function(j){
+              if(!j || !j.ok){ out("MongoServerError: " + ((j && j.error) || "getIndexes 失败")); return; }
+              out(JSON.stringify(j.indexes || []));
+            });
+          }
+          out("MongoServerError: 命令未接入当前命令窗口：db." + coll + "." + method + "()。" + FALLBACK_TEXT);
+        }).catch(function(e){ out("Error: " + (e && e.message || e)); });
+      }
+      out("MongoServerError: 无法解析命令：" + c.slice(0, 120) + "。" + FALLBACK_TEXT);
+      return Promise.resolve();
+    }
+    var draw;
+    function render(){
+      wrap.innerHTML =
+        '<div class="card sc-card"><div class="card-h">' + ico("i-db") + '<span class="bk-ttl">MongoDB 命令窗口</span>' +
+          '<span class="badge ' + (st.connected ? "g" : "r") + '" id="mcStatus">' + (st.connected ? "已连接" : "已断开") + '</span>' +
+          '<span class="muted" id="mcConn"></span><span class="spacer"></span>' +
+          '<span class="badge g">query.execute</span>' +
+          '<button class="btn ghost" id="mcReconn">' + ico("i-refresh") + '重新连接</button>' +
+          '<button class="btn ghost" id="mcCopy">' + ico("i-copy") + '复制输出</button>' +
+          '<button class="btn ghost" id="mcClear">' + ico("i-tr") + '清屏</button>' +
+          '<button class="btn ghost" id="mcReset">' + ico("i-refresh") + '重置会话</button>' +
+        '</div>' +
+        '<div class="sc-connbar"><span class="mono" id="mcCmdLine"></span><span class="spacer"></span><span class="muted">mongosh 连接窗口 · 当前库 <b id="mcDb" class="mono">' + escH(st.db) + '</b></span></div>' +
+        '<div class="sc-body" id="mcBody"></div>' +
+        '<div class="sc-inputrow"><span class="sc-ps1" id="mcPs1"></span><input class="sc-inp" id="mcInp" autocomplete="off" spellcheck="false"></div>' +
+        '<div class="sc-quick">' + ["show dbs", "show collections", "db.users.find().limit(2)", "db.users.countDocuments()", "db.stats()", "db.version()", "help", "clear"].map(function(c){ return '<button class="sc-chip" data-cmd="' + escH(c) + '">' + escH(c) + '</button>'; }).join("") + '</div>' +
+        '</div>' +
+        '<div class="muted" style="font-size:11.5px;margin-top:8px">MongoDB 命令窗口属于数据库功能（query.execute 权限）：<b>直接绑定当前 MongoDB 连接（独立后端会话）</b>，命令通过 <span class="mono">/api/mongo/*</span> 与 <span class="mono">/api/query</span> 真实执行（find / count / insert / update / delete / aggregate / collection / indexes）；不支持的命令会明确报错，不伪造结果。</div>';
+      var body = wrap.querySelector("#mcBody");
+      var inp = wrap.querySelector("#mcInp");
+      draw = function(){
+        if(!body) return;
+        body.innerHTML = st.log.map(function(l){
+          if(l.p) return '<div class="sc-line"><span class="sc-ps1">' + escH(l.pr) + '</span> <span class="sc-cmd">' + escH(l.t) + '</span></div>';
+          return '<div class="sc-line sc-out">' + escH(l.t) + '</div>';
+        }).join("");
+        body.scrollTop = body.scrollHeight;
+        var ps = wrap.querySelector("#mcPs1"); if(ps) ps.textContent = prompt();
+        var dbEl = wrap.querySelector("#mcDb"); if(dbEl) dbEl.textContent = st.db;
+        var cn = wrap.querySelector("#mcConn"); if(cn) cn.textContent = conn.name + " · " + host + ":" + port + " · " + st.db;
+        var cl = wrap.querySelector("#mcCmdLine"); if(cl) cl.textContent = "$ " + clientLine();
+        var sb = wrap.querySelector("#mcStatus");
+        if(sb){ sb.textContent = st.connected ? "已连接" : "已断开"; sb.className = "badge " + (st.connected ? "g" : "r"); }
+        if(inp){
+          inp.disabled = !!st.busy;
+          inp.placeholder = st.busy ? "执行中…" : (st.connected ? "输入 mongosh 命令，回车执行；help 查看命令" : "连接已断开，点击「重新连接」或输入 reconnect");
+        }
+      };
+      function submit(){
+        var v = inp.value;
+        if(st.busy){ toast("上一条命令仍在执行，请稍候", "i-x"); return; }
+        if(v.trim().toLowerCase() === "clear"){ st.log = []; inp.value = ""; draw(); return; }
+        if(!v.trim()){ inp.value = ""; return; }
+        st.hist.push(v.trim()); st.hi = st.hist.length;
+        inp.value = "";
+        st.busy = true; draw();
+        Promise.resolve().then(function(){ return exec(v); }).catch(function(e){
+          out("Error: " + (e && e.message || e));
+        }).then(function(){
+          st.busy = false;
+          if(!alive()) return;
+          draw();
+          try{ inp.focus(); }catch(e){}
+        });
+      }
+      inp.addEventListener("keydown", function(e){
+        if(e.key === "Enter"){ e.preventDefault(); submit(); }
+        else if(e.key === "ArrowUp"){
+          e.preventDefault(); if(!st.hist.length) return;
+          st.hi = Math.max(0, (st.hi == null ? st.hist.length : st.hi) - 1);
+          inp.value = st.hist[st.hi] || "";
+        } else if(e.key === "ArrowDown"){
+          e.preventDefault(); if(!st.hist.length) return;
+          st.hi = Math.min(st.hist.length, (st.hi == null ? st.hist.length : st.hi) + 1);
+          inp.value = st.hist[st.hi] || "";
+        }
+      });
+      wrap.querySelector("#mcCopy").onclick = function(){ try{ copyText(body.innerText); }catch(e){} };
+      wrap.querySelector("#mcClear").onclick = function(){ st.log = []; draw(); try{ inp.focus(); }catch(e){} };
+      wrap.querySelector("#mcReset").onclick = function(){
+        closeSession();
+        st.connected = true; st.busy = false; st.log = []; st.hist = []; st.hi = -1;
+        st.log.push({ t: "$ " + clientLine() });
+        st.log.push({ t: "已重置 " + conn.name + " 的 MongoDB 命令窗口会话（旧后端会话已断开）" });
+        st.log.push({ t: "" });
+        toast("已重置 MongoDB 命令窗口会话");
+        render();
+      };
+      wrap.querySelector("#mcReconn").onclick = function(){
+        if(st.cid && st.connected){
+          logLine({ t: "" });
+          logLine({ t: "Connection is already open（run quit then reconnect）" });
+          draw();
+          try{ inp.focus(); }catch(e){}
+          return;
+        }
+        closeSession(); st.connected = true;
+        logLine({ t: "" });
+        logLine({ t: "$ " + clientLine() });
+        ensureCid().then(function(){ if(alive()) draw(); }).catch(function(){ if(alive()) draw(); });
+      };
+      wrap.querySelectorAll(".sc-chip").forEach(function(b){
+        b.onclick = function(){
+          if(b.dataset.cmd === "clear"){ st.log = []; draw(); return; }
+          inp.value = b.dataset.cmd; try{ inp.focus(); }catch(e){}
+        };
+      });
+      draw();
+      setTimeout(function(){ try{ inp.focus(); }catch(e){} }, 30);
+      if(st.connected && !st.cid){
+        ensureCid().then(function(){ if(alive()) draw(); }).catch(function(){ if(alive()) draw(); });
+      }
+    }
+    render();
+    return p;
+  };
+})();
+
+</script>
 </body>
 </html>
