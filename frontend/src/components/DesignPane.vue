@@ -1,0 +1,1098 @@
+<script setup>
+import { computed, reactive, ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import { S, connById, ensureOpen, refreshConnTree, toast, askConfirm } from '../store'
+import { api, enc } from '../api'
+import { highlightSQL } from '../query'
+import * as D from '../design'
+
+const props = defineProps({ tab: Object })
+const emit = defineEmits(['close'])
+const tab = props.tab
+const loading = ref(true)
+const loadError = ref('')
+const engine = ref(D.normDesignEngine(tab.engine || 'mysql'))
+const engName = computed(() => D.DESIGN_ENGINE_NAMES[engine.value] || engine.value)
+const schema = ref(tab.dbName || '')
+const catalog = computed(() => D.typeCatalog(engine.value))
+const colState = ref(null)
+const idxState = ref(null)
+const fkState = ref(null)
+const renames = reactive({})
+const initialPkName = ref('')
+const initialDdl = ref('')
+const ddlError = ref('')
+const charsets = ref([])
+const chars = ref([])
+const columnExtrasError = ref('')
+
+const editingCol = ref(null) // null | 'new' | index
+const editDraft = reactive({ name: '', typeBase: '', typeLen: '', notNull: false, pk: false, autoInc: false, def: '', comment: '', charset: '', collation: '' })
+const colErr = ref('')
+
+const idxForm = reactive({ open: false, mode: 'add', origName: null, name: '', cols: [], unique: false, method: '' })
+const idxErr = ref('')
+const fkForm = reactive({ open: false, mode: 'add', origName: null, name: '', columns: [], refSchema: '', refTable: '', refColumns: [], onUpdate: '', onDelete: '' })
+const fkErr = ref('')
+const refTables = ref([])
+const refColumns = ref([])
+const refBusy = ref(false)
+
+const previewState = reactive({ loading: false, error: '', sql: '', warnings: [] })
+const applying = ref(false)
+const applyError = ref('')
+const appliedMsg = ref('')
+let previewTimer = null
+let previewSeq = 0
+
+const conn = computed(() => connById(tab.connId))
+const stateKey = computed(() => D.designStateKey(engine.value, schema.value || '', tab.name))
+const cols = computed(() => (colState.value ? colState.value.current : []))
+const idxs = computed(() => (idxState.value ? idxState.value.current.filter(x => !x.primary) : []))
+const fks = computed(() => (fkState.value ? fkState.value.current : []))
+const methods = computed(() => {
+  const t = catalog.value.index_types || []
+  return (t.length ? t : (D.DESIGN_INDEX_METHODS[engine.value] || ['BTREE'])).slice()
+})
+const pkCols = computed(() => cols.value.filter(c => c.pk).map(c => c.name))
+const primaryName = computed(() => initialPkName.value || (engine.value === 'mongo' ? '_id_' : (engine.value === 'postgres' ? tab.name + '_pkey' : 'PRIMARY')))
+const primaryRow = computed(() => {
+  if (!pkCols.value.length && engine.value !== 'mongo') return null
+  const list = engine.value === 'mongo' && !pkCols.value.length ? ['_id'] : pkCols.value
+  return { name: engine.value === 'mongo' ? '_id_' : primaryName.value, cols: list, unique: true, primary: true, method: '' }
+})
+const fkCount = computed(() => fks.value.length)
+const idxCount = computed(() => idxs.value.length + (primaryRow.value ? 1 : 0))
+const typeBases = computed(() => {
+  const list = catalog.value.column_types || []
+  const set = new Set()
+  list.forEach(t => set.add(D.splitColType(t).base))
+  ;['INT', 'BIGINT', 'VARCHAR', 'TEXT', 'DECIMAL', 'DATE', 'DATETIME', 'TIMESTAMP', 'JSON', 'BOOLEAN'].forEach(x => set.add(x))
+  cols.value.forEach(c => { const b = D.splitColType(c.type).base; if (b) set.add(b) })
+  return Array.from(set)
+})
+const idxSummary = computed(() => {
+  const all = (primaryRow.value ? [primaryRow.value] : []).concat(idxs.value)
+  return all.map(ix => ix.name + ' (' + (ix.cols || []).join(', ') + ')').join(' · ')
+})
+const isMy = computed(() => engine.value === 'mysql' || engine.value === 'mariadb')
+const isPg = computed(() => engine.value === 'postgres')
+
+function truthyNullable(v) {
+  const s = String(v == null ? '' : v).trim().toUpperCase()
+  if (s === '') return false
+  return s === 'NO' || s === 'N' || s === 'FALSE' || s === '0'
+}
+function isAutoIncCol(c) {
+  const extra = String(c.extra || '').toLowerCase()
+  const dflt = String(c.default == null ? '' : c.default).toLowerCase()
+  return extra.includes('auto_increment') || extra.includes('identity') || extra.includes('generated') || dflt.includes('nextval')
+}
+function cleanDefault(c, autoInc) {
+  if (autoInc) return ''
+  let d = c.default == null ? '' : String(c.default)
+  if (d === 'NULL' && truthyNullable(c.nullable) === false && false) d = ''
+  return d
+}
+function cellStr(v) {
+  if (v == null) return ''
+  const s = String(v)
+  return s === '\\N' || s.toUpperCase() === 'NULL' ? '' : s
+}
+function mapRowsByName(j) {
+  const rows = (j && j.rows) || []
+  const names = ((j && j.columns) || []).map(c => typeof c === 'string' ? c : c.name)
+  const out = []
+  rows.forEach(r => {
+    const o = {}
+    names.forEach((n, i) => { o[String(n).toLowerCase()] = r[i] })
+    out.push(o)
+  })
+  return out
+}
+
+async function loadColumnExtras(cid, tableName, colsList) {
+  columnExtrasError.value = ''
+  if (!isMy.value && !isPg.value) return
+  try {
+    let sql = ''
+    if (isMy.value) {
+      const qs = s => "'" + String(s).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'"
+      sql = 'SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ' + qs(schema.value) + ' AND TABLE_NAME = ' + qs(tableName) + ' ORDER BY ORDINAL_POSITION'
+    } else if (isPg.value) {
+      const qs = s => "'" + String(s).replace(/'/g, "''") + "'"
+      sql = 'SELECT a.attname, COALESCE(col.collname, \'\') FROM pg_attribute a LEFT JOIN pg_collation col ON col.oid = a.attcollation WHERE a.attrelid = ' + qs(D.designQTable('postgres', schema.value, tableName)) + '::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum'
+    }
+    if (!sql) return
+    const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+    if (!j || j.ok === false) { columnExtrasError.value = (j && j.error) || '读取字符集/排序规则失败'; return }
+    const rows = mapRowsByName(j)
+    const map = {}
+    rows.forEach(o => {
+      const name = o['column_name'] != null ? o['column_name'] : o['attname']
+      if (name == null) return
+      map[String(name)] = {
+        charset: cellStr(o['character_set_name']),
+        collation: cellStr(o['collation_name']) || cellStr(o['coalesce'])
+      }
+    })
+    colsList.forEach(c => {
+      const hit = map[c.name]
+      if (hit) {
+        if (isMy.value) { c.charset = hit.charset; c.collation = hit.collation }
+        else if (isPg.value) { c.collation = hit.collation }
+      }
+    })
+    // 同步到 initial，避免把仅从元数据补取的字符集/排序规则当成用户改动
+    const st = colState.value
+    if (st) {
+      st.initial.forEach(c => {
+        const hit = map[c.name]
+        if (hit) {
+          if (isMy.value) { c.charset = hit.charset; c.collation = hit.collation }
+          else if (isPg.value) { c.collation = hit.collation }
+        }
+      })
+    }
+  } catch (e) { columnExtrasError.value = e.message || String(e) }
+}
+
+async function loadCharsets(cid) {
+  if (!isMy.value) return
+  try {
+    const j = await api('/api/meta/charsets?' + enc({ connection_id: cid }))
+    if (j && j.ok !== false && Array.isArray(j.charsets)) charsets.value = j.charsets
+  } catch (e) { /* 可选元数据 */ }
+}
+
+function initFromMeta(rawCols, rawIdx, rawFks, extrasMap, force) {
+  const key = stateKey.value
+  const existing = D.colsStore[key] && D.idxStore[key] && D.fkStore[key]
+  if (existing && !force) {
+    colState.value = D.colsStore[key]
+    idxState.value = D.idxStore[key]
+    fkState.value = D.fkStore[key]
+    const meta = D.designMeta[key]
+    if (meta) { initialPkName.value = meta.primaryName || ''; initialDdl.value = meta.ddl || ''; ddlError.value = meta.ddlError || '' }
+    return
+  }
+  const initCols = rawCols.map(c => {
+    const ex = (extrasMap && extrasMap[c.name]) || {}
+    return {
+      name: c.name,
+      type: c.column_type || c.data_type || '',
+      pk: c.key === 'PRI' || c.key === 'PK' || c.key === 'pkey' || c.key === 'PRIMARY',
+      notNull: (c.key === 'PRI' || c.key === 'PK' || c.key === 'pkey' || c.key === 'PRIMARY') || truthyNullable(c.nullable),
+      def: cleanDefault(c, isAutoIncCol(c)),
+      comment: c.comment || '',
+      autoInc: isAutoIncCol(c),
+      charset: ex.charset || '',
+      collation: ex.collation || ''
+    }
+  })
+  const rows = rawIdx || []
+  const by = {}
+  rows.forEach(r => {
+    const nm = r.name
+    if (!by[nm]) by[nm] = { name: nm, cols: [], unique: !!r.unique, primary: false, method: r.type || r.index_type || '' }
+    if (r.column !== undefined && r.column !== null && r.column !== '') by[nm].cols.push({ col: r.column, seq: Number(r.seq) || 0 })
+    if (String(nm).toUpperCase() === 'PRIMARY') by[nm].primary = true
+  })
+  const pkNames = initCols.filter(c => c.pk).map(c => c.name)
+  const idxList = Object.values(by).map(x => {
+    x.cols.sort((a, b) => a.seq - b.seq)
+    x.cols = x.cols.map(c => c.col)
+    const isPkCols = x.unique && pkNames.length && x.cols.join('\u0001') === pkNames.join('\u0001')
+    if (x.primary || isPkCols) { x.primary = true; initialPkName.value = x.name; x.method = '' }
+    return x
+  })
+  const prim = idxList.find(x => x.primary)
+  if (prim) initialPkName.value = prim.name
+  else if (pkNames.length) initialPkName.value = engine.value === 'postgres' ? tab.name + '_pkey' : 'PRIMARY'
+  const nonPrimary = idxList.filter(x => !x.primary).map(x => ({ name: x.name, cols: x.cols, unique: !!x.unique, primary: false, method: x.method || '' }))
+  const fkRows = rawFks || []
+  const fkMap = {}
+  const fkOrder = []
+  fkRows.forEach(r => {
+    const key2 = [r.name, r.ref_schema || '', r.ref_table || '', r.on_update || '', r.on_delete || ''].join('|')
+    if (!fkMap[key2]) {
+      fkMap[key2] = { name: r.name, columns: [], ref_schema: r.ref_schema || '', ref_table: r.ref_table || '', ref_columns: [], on_update: r.on_update || '', on_delete: r.on_delete || '' }
+      fkOrder.push(key2)
+    }
+    if (r.column) fkMap[key2].columns.push(r.column)
+    if (r.ref_column) fkMap[key2].ref_columns.push(r.ref_column)
+  })
+  const fkList = fkOrder.map(k => fkMap[k])
+  D.resetDesignStates(key, initCols, nonPrimary, fkList)
+  colState.value = D.colsStore[key]
+  idxState.value = D.idxStore[key]
+  fkState.value = D.fkStore[key]
+  renames && Object.keys(renames).forEach(k => delete renames[k])
+  D.designMeta[key] = { primaryName: initialPkName.value || '', ddl: initialDdl.value || '', ddlError: ddlError.value || '' }
+}
+
+async function loadMeta(force) {
+  loading.value = true; loadError.value = ''; applyError.value = ''; appliedMsg.value = ''
+  const c0 = conn.value
+  try {
+    if (!c0) throw new Error('连接不存在')
+    engine.value = D.normDesignEngine(tab.engine || c0.db)
+    schema.value = tab.dbName || (S.treeCurDb && S.treeCurDb.connId === c0.id ? S.treeCurDb.name : '') || c0.dbname || ''
+    const cid = await ensureOpen(c0)
+    if (engine.value === 'mongo') {
+      const j = await api('/api/mongo/find', { method: 'POST', body: { connection_id: cid, collection: tab.name, limit: 5 } })
+      const docs = (j && (j.documents || j.docs)) || []
+      const keys = []
+      docs.forEach(d => { if (d && typeof d === 'object') Object.keys(d).forEach(k => { if (!keys.includes(k)) keys.push(k) }) })
+      if (!keys.length) keys.push('_id')
+      const rawCols = keys.map((k, i) => ({ name: k, column_type: k === '_id' ? 'ObjectId' : 'String', key: i === 0 ? 'PRI' : '', nullable: 'YES', default: '', extra: '', comment: '' }))
+      const ij = await api('/api/mongo/indexes?' + enc({ connection_id: cid, collection: tab.name })).catch(() => ({}))
+      const list = (ij && (ij.indexes || ij.index)) || []
+      const rawIdx = []
+      list.forEach(ix => {
+        const keys2 = Object.keys(ix.key || {})
+        const cols = keys2.length ? keys2 : (ix.columns || []).slice()
+        const nm = ix.name || '_id_'
+        cols.forEach((c, i) => rawIdx.push({ name: nm, unique: !!ix.unique || nm === '_id_', column: c, seq: i + 1, index_type: nm === '_id_' ? '' : 'ASC' }))
+      })
+      initFromMeta(rawCols, rawIdx, [], null, force)
+      initialDdl.value = '// MongoDB 无固定 DDL；字段来自集合样本文档'
+      return
+    }
+    const base = { connection_id: cid, schema: schema.value, table: tab.name }
+    const [cj, ij, fj, dj] = await Promise.all([
+      api('/api/meta/columns?' + enc(base)),
+      api('/api/meta/indexes?' + enc(base)),
+      api('/api/meta/foreign_keys?' + enc(base)).catch(e => ({ ok: false, error: e.message || String(e) })),
+      api('/api/meta/ddl?' + enc(base)).catch(e => ({ ok: false, error: e.message || String(e) }))
+    ])
+    if (!cj || cj.ok === false) throw new Error((cj && cj.error) || '读取字段失败')
+    if (!ij || ij.ok === false) throw new Error((ij && ij.error) || '读取索引失败')
+    if (dj && dj.ok !== false && dj.ddl) { initialDdl.value = dj.ddl; ddlError.value = '' }
+    else { initialDdl.value = ''; ddlError.value = (dj && dj.error) || '读取表定义失败' }
+    if (force) initialPkName.value = ''
+    const rawCols = cj.columns || []
+    // 可选：读取字符集/排序规则（MySQL / PostgreSQL）
+    let extras = null
+    if (isMy.value || isPg.value) {
+      try {
+        const qs = s => "'" + String(s).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'"
+        let sql = ''
+        if (isMy.value) sql = 'SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ' + qs(schema.value) + ' AND TABLE_NAME = ' + qs(tab.name) + ' ORDER BY ORDINAL_POSITION'
+        else sql = 'SELECT a.attname, COALESCE(col.collname, \'\') FROM pg_attribute a LEFT JOIN pg_collation col ON col.oid = a.attcollation WHERE a.attrelid = ' + qs(D.designQTable('postgres', schema.value, tab.name)) + '::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum'
+        const qj = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+        if (qj && qj.ok !== false) {
+          extras = {}
+          mapRowsByName(qj).forEach(o => {
+            const nm = o['column_name'] != null ? o['column_name'] : o['attname']
+            if (nm == null) return
+            extras[String(nm)] = {
+              charset: cellStr(o['character_set_name']),
+              collation: cellStr(o['collation_name']) || cellStr(o['coalesce'])
+            }
+          })
+        }
+      } catch (e) { /* 忽略可选扩展元数据 */ }
+    }
+    initFromMeta(rawCols, (ij && ij.indexes) || [], (fj && fj.ok !== false && (fj.foreign_keys || fj.list)) || [], extras, force)
+    await loadCharsets(cid)
+  } catch (e) {
+    loadError.value = e.message || String(e)
+  } finally {
+    loading.value = false
+  }
+}
+
+function colTypeOptions(cur) {
+  const list = (catalog.value.column_types || []).slice()
+  const c = String(cur == null ? '' : cur)
+  if (c && !list.some(t => t.toLowerCase() === c.toLowerCase())) list.unshift(c)
+  return list
+}
+function defaultNewCol() {
+  const list = catalog.value.column_types || []
+  const pick = list.find(t => /^VARCHAR\(64\)$/i.test(t)) || list.find(t => /VARCHAR/i.test(t)) || list[0] || 'VARCHAR(64)'
+  const sp = D.splitColType(pick)
+  return { base: sp.base, len: sp.len }
+}
+function onTypeBaseChange() {
+  const b = String(editDraft.typeBase || '').trim()
+  const cands = (catalog.value.column_types || []).filter(t => D.splitColType(t).base.toLowerCase() === b.toLowerCase())
+  if (cands.length && !String(editDraft.typeLen || '').trim()) {
+    const sp = D.splitColType(cands[0])
+    if (sp.len) editDraft.typeLen = sp.len
+  }
+}
+
+function startAddCol() {
+  const d = defaultNewCol()
+  editingCol.value = 'new'; colErr.value = ''
+  Object.assign(editDraft, {
+    name: '', typeBase: d.base, typeLen: d.len, notNull: false, pk: false, autoInc: false,
+    def: '', comment: '', charset: '', collation: ''
+  })
+}
+function startEditCol(i) {
+  const c = cols.value[i]; if (!c) return
+  const sp = D.splitColType(c.type)
+  editingCol.value = i; colErr.value = ''
+  Object.assign(editDraft, {
+    name: c.name, typeBase: sp.base, typeLen: sp.len, notNull: !!c.notNull, pk: !!c.pk,
+    autoInc: !!c.autoInc, def: c.def || '', comment: c.comment || '',
+    charset: c.charset || '', collation: c.collation || ''
+  })
+}
+function cancelEditCol() { editingCol.value = null; colErr.value = '' }
+
+function colDraftValid() {
+  colErr.value = ''
+  const nm = String(editDraft.name || '').trim()
+  if (!nm) { colErr.value = '请输入字段名'; return false }
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(nm)) { colErr.value = '字段名需以字母或下划线开头，只能包含字母、数字、下划线'; return false }
+  if (!String(editDraft.typeBase || '').trim()) { colErr.value = '请输入字段类型，如 VARCHAR(64)'; return false }
+  const meName = editingCol.value === 'new' ? null : cols.value[editingCol.value].name
+  const dup = cols.value.find(c => c.name.toLowerCase() === nm.toLowerCase() && c.name !== meName)
+  if (dup) { colErr.value = '已存在同名字段：' + dup.name; return false }
+  return true
+}
+function originalNameForCurrent(name) {
+  if (!colState.value) return null
+  if (colState.value.initial.some(c => c.name === name)) return name
+  for (const k of Object.keys(renames)) if (renames[k] === name) return k
+  return null
+}
+function saveCol() {
+  if (editingCol.value === null || editingCol.value === undefined) return
+  if (!colDraftValid()) return
+  const nm = String(editDraft.name).trim()
+  let base = String(editDraft.typeBase || '').trim()
+  let len = String(editDraft.typeLen || '').trim()
+  if (base.includes('(') || base.includes(')')) {
+    const sp = D.splitColType(base)
+    base = sp.base
+    if (!len) len = sp.len
+  }
+  const fullType = D.joinColType(D.colTypeFor(engine.value, base), len)
+  const obj = {
+    name: nm, type: fullType,
+    pk: editingCol.value === 'new' ? !!editDraft.pk : !!editDraft.pk,
+    notNull: !!editDraft.notNull || !!editDraft.pk,
+    autoInc: !!editDraft.autoInc,
+    def: String(editDraft.def || '').trim(),
+    comment: String(editDraft.comment || '').trim(),
+    charset: isMy.value ? String(editDraft.charset || '').trim() : '',
+    collation: (isMy.value || isPg.value) ? String(editDraft.collation || '').trim() : ''
+  }
+  if (editingCol.value === 'new') {
+    colState.value.current.push(obj)
+    toast('已添加字段 ' + nm + '（应用更改后生效）', 'i-plus')
+  } else {
+    const old = cols.value[editingCol.value]
+    if (old.name !== nm) {
+      const orig = originalNameForCurrent(old.name)
+      if (orig) {
+        if (nm === orig) delete renames[orig]
+        else renames[orig] = nm
+      }
+      idxState.value.current.forEach(ix => { ix.cols = (ix.cols || []).map(x => x === old.name ? nm : x) })
+      fkState.value.current.forEach(fk => { fk.columns = (fk.columns || []).map(x => x === old.name ? nm : x) })
+      idxForm.cols = (idxForm.cols || []).map(x => x === old.name ? nm : x)
+    }
+    colState.value.current[editingCol.value] = obj
+    toast('已更新字段 ' + old.name + (old.name !== nm ? ' → ' + nm : '') + '（应用更改后生效）', 'i-check')
+  }
+  editingCol.value = null; colErr.value = ''
+}
+function deleteCol(i) {
+  const c = cols.value[i]; if (!c) return
+  if (c.pk) { toast('主键字段不可删除；请先在字段编辑中取消主键标记', 'i-x'); return }
+  const orig = originalNameForCurrent(c.name)
+  if (orig && renames[orig]) delete renames[orig]
+  colState.value.current.splice(i, 1)
+  idxState.value.current = idxState.value.current.filter(ix => {
+    ix.cols = (ix.cols || []).filter(x => x !== c.name)
+    return (ix.cols || []).length > 0
+  })
+  fkState.value.current = fkState.value.current.filter(fk => {
+    fk.columns = (fk.columns || []).filter(x => x !== c.name)
+    if (!fk.columns.length) return false
+    if (fk.ref_columns && fk.ref_columns.length > fk.columns.length) fk.ref_columns = fk.ref_columns.slice(0, fk.columns.length)
+    return fk.columns.length && fk.ref_columns.length === fk.columns.length
+  })
+  editingCol.value = null; colErr.value = ''
+  toast('已删除字段 ' + c.name + '（应用更改后生效）', 'i-x')
+}
+
+/* ---------- 索引 ---------- */
+function openIdxModal(mode, ix) {
+  idxErr.value = ''
+  if (mode === 'add') Object.assign(idxForm, { open: true, mode: 'add', origName: null, name: '', cols: [], unique: false, method: methods.value[0] || '' })
+  else Object.assign(idxForm, { open: true, mode: 'edit', origName: ix.name, name: ix.name, cols: (ix.cols || []).slice(), unique: !!ix.unique, method: ix.method || methods.value[0] || '' })
+}
+function closeIdxModal() { idxForm.open = false; idxErr.value = '' }
+function formColsOrdered() { return cols.value.filter(c => idxForm.cols.includes(c.name)).map(c => c.name) }
+const idxHint = computed(() => {
+  if (!idxForm.open) return ''
+  const ordered = formColsOrdered()
+  return D.indexCreateSQL(engine.value, schema.value, tab.name, { name: idxForm.name || 'idx_name', cols: ordered.length ? ordered : ['col'], unique: !!idxForm.unique, method: idxForm.method })
+})
+function toggleFormCol(name, checked) {
+  if (checked) { if (!idxForm.cols.includes(name)) idxForm.cols.push(name) }
+  else idxForm.cols = idxForm.cols.filter(x => x !== name)
+  idxErr.value = ''
+}
+function validateIdxForm() {
+  idxErr.value = ''
+  const nm = String(idxForm.name || '').trim()
+  if (!nm) { idxErr.value = '请输入索引名称'; return false }
+  if (!/^[A-Za-z_][A-Za-z0-9_$-]*$/.test(nm)) { idxErr.value = '索引名称需以字母或下划线开头，只能包含字母、数字、_、$、-'; return false }
+  const reserved = engine.value === 'mongo' ? '_id_' : 'PRIMARY'
+  if (nm.toUpperCase() === reserved.toUpperCase() && idxForm.mode === 'add') { idxErr.value = reserved + ' 为主键索引保留名称，请换一个名称'; return false }
+  const dup = idxs.value.find(x => x.name.toLowerCase() === nm.toLowerCase() && x.name !== idxForm.origName)
+  if (dup) { idxErr.value = '已存在同名索引：' + dup.name; return false }
+  if (!formColsOrdered().length) { idxErr.value = '请至少勾选一个索引列'; return false }
+  return true
+}
+function saveIdxForm() {
+  if (!validateIdxForm()) return
+  const nm = String(idxForm.name).trim()
+  const obj = { name: nm, cols: formColsOrdered(), unique: !!idxForm.unique, primary: false, method: idxForm.method || methods.value[0] || '' }
+  if (idxForm.mode === 'add') {
+    idxState.value.current.push(obj)
+    toast('已添加索引 ' + nm + '（应用更改后生效）', 'i-check')
+  } else {
+    const oldName = idxForm.origName
+    idxState.value.current = idxState.value.current.map(x => x.name === oldName ? obj : x)
+    toast('已更新索引 ' + oldName + (nm !== oldName ? ' → ' + nm : '') + '（应用更改后生效）', 'i-check')
+  }
+  closeIdxModal()
+}
+function deleteIdx(ix) {
+  if (!ix || ix.primary) return
+  idxState.value.current = idxState.value.current.filter(x => x.name !== ix.name)
+  if (idxForm.open && idxForm.origName === ix.name) closeIdxModal()
+  toast('已删除索引 ' + ix.name + '（应用更改后生效）', 'i-x')
+}
+
+/* ---------- 外键 ---------- */
+async function loadRefTables() {
+  const c0 = conn.value; if (!c0) return
+  try {
+    const cid = await ensureOpen(c0)
+    const j = await api('/api/meta/tables?' + enc({ connection_id: cid, schema: fkForm.refSchema || schema.value }))
+    refTables.value = (j && j.tables || []).map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
+  } catch (e) { refTables.value = [] }
+}
+function onRefSchemaChange(e) {
+  fkForm.refSchema = e.target.value
+  fkForm.refColumns = []
+  loadRefTables().then(() => { if (fkForm.refTable) loadRefColumns() })
+}
+function onRefTableChange(e) {
+  fkForm.refTable = e.target.value
+  fkForm.refColumns = []
+  loadRefColumns()
+}
+async function loadRefColumns() {
+  refColumns.value = []
+  const c0 = conn.value; if (!c0 || !fkForm.refTable) return
+  refBusy.value = true
+  try {
+    const cid = await ensureOpen(c0)
+    const j = await api('/api/meta/columns?' + enc({ connection_id: cid, schema: fkForm.refSchema || schema.value, table: fkForm.refTable }))
+    if (j && j.ok !== false) refColumns.value = (j.columns || []).map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
+  } catch (e) { fkErr.value = e.message || String(e) }
+  finally { refBusy.value = false }
+}
+function openFkModal(mode, fk) {
+  fkErr.value = ''
+  if (mode === 'add') Object.assign(fkForm, { open: true, mode: 'add', origName: null, name: '', columns: [], refSchema: schema.value, refTable: '', refColumns: [], onUpdate: '', onDelete: '' })
+  else Object.assign(fkForm, { open: true, mode: 'edit', origName: fk.name, name: fk.name, columns: (fk.columns || []).slice(), refSchema: fk.ref_schema || schema.value, refTable: fk.ref_table || '', refColumns: (fk.ref_columns || []).slice(), onUpdate: fk.on_update || '', onDelete: fk.on_delete || '' })
+  loadRefTables().then(() => { if (fkForm.refTable) loadRefColumns() })
+}
+function closeFkModal() { fkForm.open = false; fkErr.value = '' }
+function toggleFkCol(list, name, checked) {
+  if (checked) { if (!list.includes(name)) list.push(name) } else {
+    const i = list.indexOf(name); if (i >= 0) list.splice(i, 1)
+  }
+  fkErr.value = ''
+}
+function validateFkForm() {
+  fkErr.value = ''
+  const nm = String(fkForm.name || '').trim()
+  if (!nm) { fkErr.value = '请输入外键名称'; return false }
+  if (!/^[A-Za-z_][A-Za-z0-9_$-]*$/.test(nm)) { fkErr.value = '外键名称需以字母或下划线开头，只能包含字母、数字、_、$、-'; return false }
+  const dup = fks.value.find(x => x.name.toLowerCase() === nm.toLowerCase() && x.name !== fkForm.origName)
+  if (dup) { fkErr.value = '已存在同名外键：' + dup.name; return false }
+  if (!fkForm.columns.length) { fkErr.value = '请至少选择一个本地列'; return false }
+  if (!String(fkForm.refTable || '').trim()) { fkErr.value = '请选择引用表'; return false }
+  if (fkForm.refColumns.length !== fkForm.columns.length) { fkErr.value = '引用列数量需与本地列数量一致（当前本地 ' + fkForm.columns.length + ' 列，引用 ' + fkForm.refColumns.length + ' 列）'; return false }
+  return true
+}
+function saveFkForm() {
+  if (!validateFkForm()) return
+  const obj = {
+    name: String(fkForm.name).trim(), columns: fkForm.columns.slice(),
+    ref_schema: fkForm.refSchema || schema.value, ref_table: String(fkForm.refTable).trim(),
+    ref_columns: fkForm.refColumns.slice(), on_update: fkForm.onUpdate || '', on_delete: fkForm.onDelete || ''
+  }
+  if (fkForm.mode === 'add') {
+    fkState.value.current.push(obj)
+    toast('已添加外键 ' + obj.name + '（应用更改后生效）', 'i-check')
+  } else {
+    fkState.value.current = fkState.value.current.map(x => x.name === fkForm.origName ? obj : x)
+    toast('已更新外键 ' + fkForm.origName + '（应用更改后生效）', 'i-check')
+  }
+  closeFkModal()
+}
+function deleteFk(fk) {
+  fkState.value.current = fkState.value.current.filter(x => x.name !== fk.name)
+  toast('已删除外键 ' + fk.name + '（应用更改后生效）', 'i-x')
+}
+
+/* ---------- 计划 / 预览 / 应用 ---------- */
+const planInfo = computed(() => {
+  if (!colState.value || !idxState.value || !fkState.value) return { plan: {}, renameSql: [], newComments: [], errors: [], count: 0 }
+  return D.buildAlterPlan(engine.value, schema.value || '', tab.name, colState.value.initial, colState.value.current, idxState.value.initial, idxState.value.current, fkState.value.initial, fkState.value.current, { renames: Object.assign({}, renames), primaryName: primaryName.value })
+})
+const totalOps = computed(() => planInfo.value.count)
+/** 后端 add_foreign_keys 不允许与当前已有外键同名（即使同一 plan 里先 drop）；同名校改拆成两批 */
+function planBatches(plan, comments) {
+  const out = []
+  const finish = () => {
+    if (comments && comments.length) out.push({ column_comments: comments })
+    return out
+  }
+  let rest = Object.assign({}, plan)
+  // 1) 同外键改名修改：后端 add_foreign_keys 会与旧外键冲突，先 drop 再 add
+  let conflictFks = []
+  const dropsFk = rest.drop_foreign_keys || []
+  const addsFk = rest.add_foreign_keys || []
+  if (dropsFk.length && addsFk.length) {
+    const dropSet = new Set(dropsFk.map(x => String(x).toUpperCase()))
+    conflictFks = addsFk.filter(a => dropSet.has(String(a.name || '').toUpperCase()))
+    if (conflictFks.length) {
+      const keepAdds = addsFk.filter(a => !dropSet.has(String(a.name || '').toUpperCase()))
+      if (keepAdds.length) rest.add_foreign_keys = keepAdds; else delete rest.add_foreign_keys
+    }
+  }
+  // 2) 主键替换：后端校验 add_constraints.primary_key 时仍认为旧主键存在，先 drop 再 add
+  let laterConstraints = null
+  const dropCons = rest.drop_constraints || []
+  const addCons = rest.add_constraints || []
+  if (dropCons.length && addCons.length) {
+    laterConstraints = addCons
+    delete rest.add_constraints
+  }
+  if (Object.keys(rest).length) out.push(rest)
+  if (conflictFks.length) out.push({ add_foreign_keys: conflictFks })
+  if (laterConstraints) out.push({ add_constraints: laterConstraints })
+  return finish()
+}
+const previewText = computed(() => {
+  if (previewState.loading) return '// 正在请求 /api/alter/table/preview …'
+  const lines = []
+  if (planInfo.value.count === 0) {
+    if (ddlError.value) return '// 读取当前表定义失败：' + ddlError.value
+    return '-- 当前表定义（GET /api/meta/ddl）\n' + (initialDdl.value || '-- 无')
+  }
+  if (previewState.error) lines.push('-- 后端预览失败：' + previewState.error)
+  if (planInfo.value.errors.length) planInfo.value.errors.forEach(e => lines.push('-- 校验错误：' + e))
+  if (planInfo.value.renameSql.length) {
+    lines.push('-- 字段重命名（应用时先通过 POST /api/query 执行）')
+    lines.push(...planInfo.value.renameSql)
+    lines.push('')
+  }
+  if (previewState.sql) lines.push(...previewState.sql.replace(/^\n+|\n+$/g, '').split('\n'))
+  if (previewState.warnings && previewState.warnings.length) {
+    lines.push('')
+    previewState.warnings.forEach(w => lines.push('-- 警告：' + w))
+  }
+  return lines.join('\n')
+})
+const previewHtml = computed(() => highlightSQL(previewText.value))
+
+function localPlanSQL(info, plan) {
+  const eng = engine.value, T = D.designQTable(eng, schema.value, tab.name)
+  const q = n => D.designQIdent(eng, n)
+  const lines = []
+  const mappedInitial = (colState.value.initial || []).map(c => Object.assign({}, c, { name: renames[c.name] || c.name }))
+  const colSql = D.columnDiffSQL(eng, schema.value, tab.name, mappedInitial, colState.value.current)
+  if (colSql) lines.push(colSql)
+  if (plan.drop_indexes && plan.drop_indexes.length) {
+    const map = {}
+    idxState.value.initial.forEach(ix => { map[ix.name] = ix })
+    plan.drop_indexes.forEach(nm => lines.push(D.indexDropSQL(eng, schema.value, tab.name, map[nm] || { name: nm })))
+  }
+  if (plan.add_indexes && plan.add_indexes.length) {
+    plan.add_indexes.forEach(ix => lines.push(D.indexCreateSQL(eng, schema.value, tab.name, { name: ix.name, cols: ix.columns || [], unique: !!ix.unique, method: '' })))
+  }
+  if (plan.drop_constraints && plan.drop_constraints.length) {
+    plan.drop_constraints.forEach(nm => {
+      if (eng === 'mysql' || eng === 'mariadb') {
+        lines.push(String(nm).toUpperCase() === 'PRIMARY' ? 'ALTER TABLE ' + T + ' DROP PRIMARY KEY;' : 'ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';')
+      } else lines.push('ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';')
+    })
+  }
+  if (plan.add_constraints && plan.add_constraints.length) {
+    plan.add_constraints.forEach(c => {
+      const cols = (c.columns || []).map(q).join(', ')
+      if (c.kind === 'primary_key') {
+        lines.push(eng === 'mysql' || eng === 'mariadb' ? 'ALTER TABLE ' + T + ' ADD PRIMARY KEY (' + cols + ');' : 'ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' PRIMARY KEY (' + cols + ');')
+      } else if (c.kind === 'unique') lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' UNIQUE (' + cols + ');')
+      else lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' CHECK (' + (c.expression || '') + ');')
+    })
+  }
+  if (plan.drop_foreign_keys && plan.drop_foreign_keys.length) {
+    plan.drop_foreign_keys.forEach(nm => lines.push(eng === 'mysql' || eng === 'mariadb' ? 'ALTER TABLE ' + T + ' DROP FOREIGN KEY ' + q(nm) + ';' : 'ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';'))
+  }
+  if (plan.add_foreign_keys && plan.add_foreign_keys.length) {
+    plan.add_foreign_keys.forEach(fk => {
+      const ref = D.designQTable(eng, fk.ref_schema || schema.value, fk.ref_table)
+      const cols = (fk.columns || []).map(q).join(', ')
+      const refCols = (fk.ref_columns || []).map(q).join(', ')
+      let sql = 'ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(fk.name) + ' FOREIGN KEY (' + cols + ') REFERENCES ' + ref + ' (' + refCols + ')'
+      if (fk.on_update) sql += ' ON UPDATE ' + fk.on_update
+      if (fk.on_delete) sql += ' ON DELETE ' + fk.on_delete
+      lines.push(sql + ';')
+    })
+  }
+  return lines.join('\n')
+}
+function schedulePreview() {
+  if (previewTimer) clearTimeout(previewTimer)
+  previewTimer = setTimeout(runPreview, 280)
+}
+async function runPreview() {
+  const info = planInfo.value
+  if (!colState.value) return
+  const my = ++previewSeq
+  previewState.loading = true; previewState.error = ''; previewState.warnings = []
+  try {
+    const c0 = conn.value
+    if (!c0) throw new Error('连接不存在')
+    const cid = await ensureOpen(c0)
+    const basePlan = Object.assign({}, info.plan)
+    if (engine.value === 'sqlite' && (basePlan.modify_columns || basePlan.drop_columns)) basePlan.rebuild = true
+    const batches = planBatches(basePlan, info.newComments)
+    if (!batches.length) {
+      if (my === previewSeq) { previewState.sql = ''; previewState.error = ''; previewState.loading = false }
+      return
+    }
+    if (info.renameSql.length || ((basePlan.drop_constraints || []).length && (basePlan.add_constraints || []).length)) {
+      // 后端 preview 无状态：无法模拟 RENAME COLUMN 或先 DROP 再 ADD 主键的连续变更；这类多批变更按同一方言生成本地预览
+      if (my !== previewSeq) return
+      previewState.sql = localPlanSQL(info, basePlan)
+      previewState.warnings = [(info.renameSql.length ? '含字段重命名：重命名在应用时先通过 /api/query 执行' : '含主键替换：应用时按 DROP → ADD 分两批执行') + '；其余 SQL 由本地方言生成，应用时以后端校验结果为准']
+      previewState.error = ''
+      return
+    }
+    const allSql = [], allWarn = []
+    for (const plan of batches) {
+      const j = await api('/api/alter/table/preview', { method: 'POST', body: { connection_id: cid, schema: schema.value, table: tab.name, plan } })
+      if (my !== previewSeq) return
+      if (!j || j.ok === false) {
+        previewState.error = ((j && j.code) ? '[' + j.code + '] ' : '') + ((j && (j.error || j.message)) || '预览失败')
+        previewState.sql = ''; previewState.warnings = []
+        return
+      }
+      allSql.push(...(j.sql || (j.steps ? j.steps.map(s => s.sql) : [])))
+      allWarn.push(...(j.warnings || []))
+    }
+    previewState.sql = allSql.join('\n')
+    previewState.warnings = allWarn
+  } catch (e) {
+    if (my === previewSeq) { previewState.error = e.message || String(e); previewState.sql = '' }
+  } finally {
+    if (my === previewSeq) previewState.loading = false
+  }
+}
+watch(() => [planInfo.value.count, JSON.stringify(planInfo.value.plan), JSON.stringify(planInfo.value.renameSql), planInfo.value.errors.join('|')], () => {
+  previewState.error = ''
+  if (planInfo.value.count === 0) { previewState.loading = false; previewState.sql = ''; previewState.warnings = [] }
+  else schedulePreview()
+})
+
+function copySql() {
+  const txt = previewText.value
+  const done = () => toast('SQL 已复制（' + engName.value + '）', 'i-check')
+  const fallback = () => {
+    try {
+      const ta = document.createElement('textarea'); ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0'
+      document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); done()
+    } catch (e) { toast('复制失败，请手动选择 SQL', 'i-x') }
+  }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done, fallback)
+    else fallback()
+  } catch (e) { fallback() }
+}
+
+async function applyChanges() {
+  if (applying.value) return
+  const info = planInfo.value
+  if (info.errors.length) { applyError.value = info.errors.join('\n'); toast('应用失败：' + applyError.value, 'i-x'); return }
+  if (info.count === 0) { toast('没有需要应用的变更', 'i-info'); return }
+  const c0 = conn.value
+  if (!c0) { applyError.value = '连接不存在'; return }
+  applyError.value = ''; appliedMsg.value = ''
+  applying.value = true
+  let renamedDone = false
+  try {
+    const cid = await ensureOpen(c0)
+    // 1) 列重命名（后端 /api/alter/table 无重命名动作；使用真实 /api/query 执行）
+    for (const sql of info.renameSql) {
+      const r = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+      if (!r || r.ok === false) throw new Error('列重命名失败（' + sql + '）：' + ((r && r.error) || '未知错误'))
+      renamedDone = true
+    }
+    let execCount = 0
+    // 2) 主计划
+    const basePlan = Object.assign({}, info.plan)
+    if (engine.value === 'sqlite' && (basePlan.modify_columns || basePlan.drop_columns)) basePlan.rebuild = true
+    for (const plan of planBatches(basePlan, info.newComments)) {
+      const j = await api('/api/alter/table', { method: 'POST', body: { connection_id: cid, schema: schema.value, table: tab.name, plan } })
+      if (!j || j.ok === false) throw new Error(((j && j.code) ? '[' + j.code + '] ' : '') + ((j && (j.error || j.message)) || '应用失败'))
+      const nSql = (j.sql && j.sql.length) || (j.steps && j.steps.length) || 0
+      execCount += nSql || Object.keys(plan).reduce((n, k) => n + (Array.isArray(plan[k]) ? plan[k].length : 0), 0)
+    }
+    const okMsg = '已应用 ' + info.count + ' 项变更（字段 / 索引 / 外键 / 主键），后台执行 ' + execCount + ' 条 SQL（' + engName.value + '）'
+    toast(okMsg, 'i-check')
+    await loadMeta(true)
+    if (c0) await refreshConnTree(c0, schema.value)
+    appliedMsg.value = okMsg
+  } catch (e) {
+    applyError.value = e.message || String(e)
+    toast('应用失败：' + applyError.value, 'i-x')
+    if (renamedDone) { try { await loadMeta(true) } catch (_e) {} }
+  } finally {
+    applying.value = false
+  }
+}
+
+async function discardAndClose() {
+  if (planInfo.value.count > 0) {
+    const ok = await askConfirm({
+      title: '放弃未应用的更改？', msg: '当前设计表有 ' + planInfo.value.count + ' 项变更尚未应用，关闭标签会丢弃这些草稿（不会修改数据库）。',
+      detail: '草稿仅存在于当前页面；重新打开设计表会重新读取真实表结构。', action: '关闭设计表', okText: '放弃并关闭', danger: true
+    })
+    if (!ok) return
+  }
+  emit('close')
+}
+
+onMounted(() => { loadMeta(false) })
+onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq++ })
+</script>
+
+<template>
+  <div class="pane active" role="tabpanel" :data-tab="tab.id" :data-name="tab.name">
+    <div class="pane-body">
+      <div class="card">
+        <div class="card-h idx-head">
+          <svg class="ic" style="color:var(--warn)"><use href="#i-edit"/></svg>设计表
+          <span class="muted dsg-sum">{{ tab.name }} · {{ cols.length }} 列 · {{ idxCount }} 索引 · {{ fkCount }} 外键</span>
+          <span class="spacer"></span>
+          <button class="btn ghost" id="dsgReload" type="button" title="重新读取表结构（丢弃草稿）" @click="loadMeta(true)"><svg class="ic"><use href="#i-refresh"/></svg>重新读取</button>
+          <button class="btn ghost" id="dsgAddCol" type="button" data-cact="add" @click="startAddCol">
+            <svg class="ic"><use href="#i-plus"/></svg>添加字段
+          </button>
+          <span class="idx-engine">{{ engName }}</span>
+          <span class="type-src" :class="catalog.source === 'api' ? 'api' : 'builtin'" id="dsgTypeSrc"
+                :title="catalog.source === 'api' ? ('GET ' + catalog.endpoint) : '后台 /api/meta/datatypes 不可用，当前使用内置类型表'">
+            {{ catalog.source === 'api' ? '类型：后台接口' : (catalog.status === 'loading' ? '类型：加载中…' : '类型：内置（接口不可用）') }}
+          </span>
+        </div>
+        <div class="card-b" style="padding:0">
+          <div class="col-defs-wrap">
+            <div class="col-defs design-cols" id="dsgColDefs">
+              <template v-if="loading"><div class="col-err">正在读取表结构…</div></template>
+              <template v-else-if="loadError"><div class="col-err" id="dsgLoadError">读取失败：{{ loadError }}</div></template>
+              <template v-else>
+                <div class="h">列名</div><div class="h">类型</div><div class="h">长度</div><div class="h">可空</div><div class="h">默认</div><div class="h">主键</div><div class="h">自增</div><div class="h">注释</div><div class="h">字符集 / 排序规则</div><div class="h ops">操作</div>
+                <template v-for="(c, idx) in cols" :key="'c' + idx + c.name">
+                  <template v-if="editingCol === idx">
+                    <div class="col-editing"><input class="col-inp" data-cf="name" v-model="editDraft.name" placeholder="字段名" autocomplete="off" spellcheck="false"></div>
+                    <div class="col-editing"><input class="col-inp" data-cf="type" v-model="editDraft.typeBase" :list="'dsgTypeList_' + idx" placeholder="类型" autocomplete="off" spellcheck="false" @change="onTypeBaseChange"></div>
+                    <div class="col-editing"><input class="col-inp" data-cf="len" v-model="editDraft.typeLen" placeholder="长度/参数" autocomplete="off" spellcheck="false"></div>
+                    <div class="col-editing">
+                      <select class="col-inp" data-cf="notNull" :value="editDraft.notNull ? 'NOT NULL' : 'NULL'" @change="editDraft.notNull = $event.target.value === 'NOT NULL'">
+                        <option value="NULL">NULL</option><option value="NOT NULL">NOT NULL</option>
+                      </select>
+                    </div>
+                    <div class="col-editing"><input class="col-inp" data-cf="def" v-model="editDraft.def" placeholder="默认值" autocomplete="off" spellcheck="false"></div>
+                    <div class="col-editing"><label class="sw col-sw"><input type="checkbox" v-model="editDraft.pk"><span>PK</span></label></div>
+                    <div class="col-editing">
+                      <label class="sw col-sw" :title="editingCol === 'new' ? '新增字段可设置自增' : '后端 ALTER 接口不支持修改已有字段的自增属性'">
+                        <input type="checkbox" v-model="editDraft.autoInc" :disabled="editingCol !== 'new'"><span>AI</span>
+                      </label>
+                    </div>
+                    <div class="col-editing"><input class="col-inp" data-cf="comment" v-model="editDraft.comment" placeholder="字段注释" autocomplete="off"></div>
+                    <div class="col-editing col-charset">
+                      <template v-if="isMy">
+                        <select class="col-inp" v-model="editDraft.charset"><option value="">默认</option><option v-for="cs in charsets" :key="cs.charset" :value="cs.charset">{{ cs.charset }}</option></select>
+                        <input class="col-inp" v-model="editDraft.collation" placeholder="collation">
+                      </template>
+                      <input v-else-if="isPg" class="col-inp" v-model="editDraft.collation" placeholder="collation">
+                      <span v-else class="muted">—</span>
+                    </div>
+                    <div class="col-ops">
+                      <button class="btn run" type="button" data-cact="save" :data-ci="idx" title="保存字段" @click="saveCol"><svg class="ic"><use href="#i-check"/></svg></button>
+                      <button class="btn ghost" type="button" data-cact="cancel" :data-ci="idx" title="取消" @click="cancelEditCol"><svg class="ic"><use href="#i-x"/></svg></button>
+                    </div>
+                  </template>
+                  <template v-else>
+                    <div class="mono">{{ c.name }} <span v-if="c.pk" class="badge n" style="font-size:10px;padding:0 5px">PK</span></div>
+                    <div class="mono">{{ D.splitColType(c.type).base }}</div>
+                    <div class="mono">{{ D.splitColType(c.type).len || '—' }}</div>
+                    <div class="mono" :class="{ nn: c.notNull }">{{ c.notNull ? 'NOT NULL' : 'NULL' }}</div>
+                    <div class="mono">{{ c.def || '' }}</div>
+                    <div class="mono"><span v-if="c.pk" class="badge y" style="font-size:10px;padding:0 5px">主键</span><span v-else class="muted">—</span></div>
+                    <div class="mono"><span v-if="c.autoInc" class="badge g" style="font-size:10px;padding:0 5px">自增</span><span v-else class="muted">—</span></div>
+                    <div style="color:var(--fg-muted)">{{ c.comment || '' }}</div>
+                    <div class="mono" style="color:var(--fg-muted)">{{ (c.charset || c.collation) ? ((c.charset ? c.charset : '') + (c.charset && c.collation ? ' / ' : '') + (c.collation || '')) : '—' }}</div>
+                    <div class="col-ops">
+                      <button class="btn ghost" type="button" data-cact="edit" :data-ci="idx" @click="startEditCol(idx)"><svg class="ic"><use href="#i-edit"/></svg>编辑</button>
+                      <button class="btn ghost" type="button" data-cact="del" :data-ci="idx" :disabled="!!c.pk" :title="c.pk ? '主键字段不可删除' : ''" @click="deleteCol(idx)"><svg class="ic"><use href="#i-x"/></svg>删除</button>
+                    </div>
+                  </template>
+                </template>
+                <template v-if="editingCol === 'new'">
+                  <div class="col-editing"><input class="col-inp" data-cf="name" v-model="editDraft.name" placeholder="新字段名，如 remark" autocomplete="off" spellcheck="false"></div>
+                  <div class="col-editing"><input class="col-inp" data-cf="type" v-model="editDraft.typeBase" list="dsgTypeListNew" placeholder="类型" autocomplete="off" spellcheck="false" @change="onTypeBaseChange"></div>
+                  <div class="col-editing"><input class="col-inp" data-cf="len" v-model="editDraft.typeLen" placeholder="长度/参数" autocomplete="off" spellcheck="false"></div>
+                  <div class="col-editing">
+                    <select class="col-inp" data-cf="notNull" :value="editDraft.notNull ? 'NOT NULL' : 'NULL'" @change="editDraft.notNull = $event.target.value === 'NOT NULL'">
+                      <option value="NULL">NULL</option><option value="NOT NULL">NOT NULL</option>
+                    </select>
+                  </div>
+                  <div class="col-editing"><input class="col-inp" data-cf="def" v-model="editDraft.def" placeholder="默认值" autocomplete="off" spellcheck="false"></div>
+                  <div class="col-editing"><label class="sw col-sw"><input type="checkbox" v-model="editDraft.pk"><span>PK</span></label></div>
+                  <div class="col-editing"><label class="sw col-sw"><input type="checkbox" v-model="editDraft.autoInc"><span>AI</span></label></div>
+                  <div class="col-editing"><input class="col-inp" data-cf="comment" v-model="editDraft.comment" placeholder="字段注释" autocomplete="off"></div>
+                  <div class="col-editing col-charset">
+                    <template v-if="isMy">
+                      <select class="col-inp" v-model="editDraft.charset"><option value="">默认</option><option v-for="cs in charsets" :key="cs.charset" :value="cs.charset">{{ cs.charset }}</option></select>
+                      <input class="col-inp" v-model="editDraft.collation" placeholder="collation">
+                    </template>
+                    <input v-else-if="isPg" class="col-inp" v-model="editDraft.collation" placeholder="collation">
+                    <span v-else class="muted">—</span>
+                  </div>
+                  <div class="col-ops">
+                    <button class="btn run" type="button" data-cact="save" data-ci="new" title="保存字段" @click="saveCol"><svg class="ic"><use href="#i-check"/></svg></button>
+                    <button class="btn ghost" type="button" data-cact="cancel" data-ci="new" title="取消" @click="cancelEditCol"><svg class="ic"><use href="#i-x"/></svg></button>
+                  </div>
+                </template>
+                <div v-if="colErr" class="col-err">{{ colErr }}</div>
+              </template>
+            </div>
+            <datalist id="dsgTypeListNew"><option v-for="b in typeBases" :key="'tbnew' + b" :value="b"></option></datalist>
+            <template v-for="(c, idx) in cols" :key="'dl' + idx">
+              <datalist v-if="editingCol === idx" :id="'dsgTypeList_' + idx"><option v-for="b in typeBases" :key="'tb' + idx + b" :value="b"></option></datalist>
+            </template>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" id="dsgIdxCard">
+        <div class="card-h idx-head">
+          <svg class="ic ico-fn"><use href="#i-key"/></svg>键与索引
+          <span class="muted dsg-idxsum" style="font-family:var(--font-mono);font-size:11px">{{ idxSummary }}</span>
+          <span class="spacer"></span>
+          <span class="idx-note"><svg class="ic"><use href="#i-db"/></svg> {{ engName }} 语法：{{ D.DESIGN_INDEX_HINTS[engine] }}</span>
+          <button class="btn ghost" id="dsgIdxAdd" type="button" data-iact="add" @click="openIdxModal('add')"><svg class="ic"><use href="#i-plus"/></svg>添加索引</button>
+        </div>
+        <div class="card-b" id="dsgIdxBody">
+          <div v-if="!primaryRow && !idxs.length" class="idx-empty">暂无主键与索引，点击右上角「添加索引」创建，或编辑字段勾选主键。</div>
+          <div v-else class="idx-list">
+            <div v-if="primaryRow" class="idx-row primary-row" :data-idx="primaryRow.name">
+              <span class="idx-ic"><svg class="ic"><use href="#i-key"/></svg></span>
+              <div class="idx-main">
+                <div class="idx-name">
+                  {{ primaryRow.name }}
+                  <span class="badge idx-b p">{{ engine === 'mongo' ? '主键 _id' : '主键 PRIMARY' }}</span>
+                  <span class="badge idx-b u">UNIQUE</span>
+                </div>
+                <div class="idx-cols"><template v-for="(c, ci) in primaryRow.cols" :key="'pc' + c"><span v-if="ci" style="color:var(--fg-dim)">,</span><code>{{ c }}</code></template></div>
+              </div>
+              <div class="idx-acts"><span class="idx-lock">主键请在字段编辑中勾选 / 取消</span></div>
+            </div>
+            <div v-for="ix in idxs" :key="ix.name" class="idx-row" :data-idx="ix.name">
+              <span class="idx-ic"><svg class="ic"><use :href="ix.unique ? '#i-check' : '#i-filt'"/></svg></span>
+              <div class="idx-main">
+                <div class="idx-name">
+                  {{ ix.name }}
+                  <span v-if="ix.unique" class="badge idx-b u">UNIQUE</span>
+                  <span v-if="ix.method" class="badge idx-b m">{{ ix.method }}</span>
+                </div>
+                <div class="idx-cols"><template v-for="(c, ci) in (ix.cols || [])" :key="'ix' + ix.name + c"><span v-if="ci" style="color:var(--fg-dim)">,</span><code>{{ c }}</code></template></div>
+              </div>
+              <div class="idx-acts">
+                <button class="btn ghost" type="button" data-iact="edit" :data-idx="ix.name" @click="openIdxModal('edit', ix)"><svg class="ic"><use href="#i-edit"/></svg>编辑</button>
+                <button class="btn ghost" type="button" data-iact="del" :data-idx="ix.name" @click="deleteIdx(ix)"><svg class="ic"><use href="#i-x"/></svg>删除</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" id="dsgFkCard">
+        <div class="card-h idx-head">
+          <svg class="ic ico-fn"><use href="#i-key"/></svg>外键
+          <span class="muted" style="font-family:var(--font-mono);font-size:11px">{{ fks.length }} 个外键</span>
+          <span class="spacer"></span>
+          <span class="idx-note">后端 /api/meta/foreign_keys · ALTER plan add/drop_foreign_keys</span>
+          <button class="btn ghost" id="dsgFkAdd" type="button" @click="openFkModal('add')"><svg class="ic"><use href="#i-plus"/></svg>添加外键</button>
+        </div>
+        <div class="card-b" id="dsgFkBody">
+          <div v-if="!fks.length" class="idx-empty">暂无外键{{ engine === 'sqlite' ? '（SQLite 后端不支持通过 ALTER 增删外键）' : '' }}。</div>
+          <div v-else class="idx-list">
+            <div v-for="fk in fks" :key="fk.name" class="idx-row" :data-fk="fk.name">
+              <span class="idx-ic"><svg class="ic"><use href="#i-key"/></svg></span>
+              <div class="idx-main">
+                <div class="idx-name">{{ fk.name }}<span class="badge idx-b m">{{ (fk.columns || []).join(', ') }} → {{ fk.ref_table }}({{ (fk.ref_columns || []).join(', ') }})</span></div>
+                <div class="idx-cols">
+                  <span>引用 <code>{{ fk.ref_schema || schema }}.{{ fk.ref_table }}</code></span>
+                  <span v-if="fk.on_delete">ON DELETE <code>{{ fk.on_delete }}</code></span>
+                  <span v-if="fk.on_update">ON UPDATE <code>{{ fk.on_update }}</code></span>
+                </div>
+              </div>
+              <div class="idx-acts">
+                <button class="btn ghost" type="button" @click="openFkModal('edit', fk)"><svg class="ic"><use href="#i-edit"/></svg>编辑</button>
+                <button class="btn ghost" type="button" @click="deleteFk(fk)"><svg class="ic"><use href="#i-x"/></svg>删除</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-h">
+          <svg class="ic"><use href="#i-flask"/></svg>ALTER SQL 预览
+          <span class="muted">保存前先看后台真实生成的 SQL · 按 {{ engName }} 方言</span>
+          <span class="spacer"></span>
+          <span v-if="previewState.loading" class="muted"><span class="spin" style="display:inline-block;vertical-align:-2px"></span> 预览生成中…</span>
+        </div>
+        <div class="card-b">
+          <div v-if="previewState.error" class="idx-error-box" id="dsgPreviewError">后端预览失败：{{ previewState.error }}</div>
+          <pre class="sql-preview" id="dsgSqlPreview" v-html="previewHtml"></pre>
+        </div>
+        <div v-if="applyError" class="idx-error-box" id="dsgApplyError" style="margin:0 12px 10px">应用失败：{{ applyError }}</div>
+        <div v-if="appliedMsg" class="idx-ok-box" id="dsgApplied">{{ appliedMsg }}</div>
+        <div class="preview-actions">
+          <span class="muted" style="margin-right:auto;font-size:11.5px">
+            {{ catalog.source === 'api' ? '类型/索引目录来自 GET /api/meta/datatypes' : '类型目录回退内置表' }}
+            <template v-if="columnExtrasError"> · 字符集/排序规则读取失败：{{ columnExtrasError }}</template>
+          </span>
+          <button class="btn ghost" id="dsgCancel" @click="discardAndClose">取消</button>
+          <button class="btn ghost" id="dsgCopy" @click="copySql"><svg class="ic"><use href="#i-copy"/></svg>复制 SQL</button>
+          <button class="btn run" id="dsgApply" :disabled="applying || loading || !!loadError || planInfo.errors.length > 0" :class="{ 'is-running': applying }" @click="applyChanges">
+            <svg class="ic"><use href="#i-check"/></svg>{{ applying ? '正在应用…' : '应用更改' }}<template v-if="totalOps">（{{ totalOps }} 项）</template>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 索引弹窗 -->
+    <div v-if="idxForm.open" class="idx-modal" id="dsgIdxModal">
+      <div class="idx-modal-card" role="dialog" aria-modal="true" :aria-label="idxForm.mode === 'add' ? '添加索引' : '编辑索引'">
+        <div class="idx-modal-hd">
+          <svg class="ic"><use :href="idxForm.mode === 'add' ? '#i-plus' : '#i-edit'"/></svg>
+          <span>{{ idxForm.mode === 'add' ? '添加索引' : '编辑索引：' + idxForm.origName }}</span>
+          <span class="muted" style="font-weight:400;font-size:11.5px">{{ engName }} · {{ engine === 'mongo' ? '索引类型 / 方向' : '索引类型' }}</span>
+          <button class="dm-close" type="button" id="dsgIdxModalClose" aria-label="关闭" @click="closeIdxModal"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="idx-modal-b" id="dsgIdxForm">
+          <div class="idx-form-row">
+            <label class="fld">索引名称
+              <input class="inp mono" id="dsgIdxName" v-model="idxForm.name" :placeholder="'idx_' + ((formColsOrdered()[0]) || (cols[1] && cols[1].name) || 'col')" autocomplete="off" spellcheck="false" @input="idxErr = ''">
+            </label>
+            <label class="fld">{{ engine === 'mongo' ? '索引类型 / 方向' : '索引类型' }}
+              <select class="inp" id="dsgIdxMethod" v-model="idxForm.method">
+                <option v-for="m in methods" :key="m" :value="m">{{ m }}</option>
+              </select>
+            </label>
+            <label class="sw"><input type="checkbox" id="dsgIdxUnique" v-model="idxForm.unique"><span>{{ engine === 'mongo' ? '唯一索引 unique' : '唯一索引 UNIQUE' }}</span></label>
+          </div>
+          <div class="idx-note" style="margin-top:8px">后端 /api/alter/table 仅按列与唯一性创建索引；自定义方法仅用于参考预览，应用时由引擎默认方法创建。</div>
+          <div class="idx-col-pick">
+            <span>索引列（表字段可多选，按表字段顺序生成）</span>
+            <div class="idx-col-chks">
+              <label v-for="c in cols" :key="c.name" class="idx-col-chk" :class="{ on: idxForm.cols.includes(c.name) }">
+                <input type="checkbox" class="idx-col-box" :value="c.name" :checked="idxForm.cols.includes(c.name)" @change="toggleFormCol(c.name, $event.target.checked)"><span>{{ c.name }}</span>
+              </label>
+            </div>
+          </div>
+          <div class="idx-sql-hint">{{ idxHint }}</div>
+        </div>
+        <div class="idx-modal-ft">
+          <span class="idx-modal-tip">{{ engName }} 语法；保存后加入待应用变更</span>
+          <div class="idx-err" id="dsgIdxErr" :style="{ display: idxErr ? '' : 'none' }">{{ idxErr }}</div>
+          <button class="btn ghost" type="button" data-iact="cancel" id="dsgIdxCancel" @click="closeIdxModal">取消</button>
+          <button class="btn run" type="button" data-iact="save" id="dsgIdxSave" @click="saveIdxForm"><svg class="ic"><use href="#i-check"/></svg>保存索引</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 外键弹窗 -->
+    <div v-if="fkForm.open" class="idx-modal" id="dsgFkModal">
+      <div class="idx-modal-card" role="dialog" aria-modal="true" :aria-label="fkForm.mode === 'add' ? '添加外键' : '编辑外键'">
+        <div class="idx-modal-hd">
+          <svg class="ic"><use :href="fkForm.mode === 'add' ? '#i-plus' : '#i-edit'"/></svg>
+          <span>{{ fkForm.mode === 'add' ? '添加外键' : '编辑外键：' + fkForm.origName }}</span>
+          <span class="muted" style="font-weight:400;font-size:11.5px">{{ engName }} · REFERENCES 约束</span>
+          <button class="dm-close" type="button" aria-label="关闭" @click="closeFkModal"><svg class="ic"><use href="#i-x"/></svg></button>
+        </div>
+        <div class="idx-modal-b">
+          <div class="idx-form-row">
+            <label class="fld">外键名称
+              <input class="inp mono" v-model="fkForm.name" placeholder="fk_order_user" autocomplete="off" spellcheck="false" @input="fkErr = ''">
+            </label>
+            <label class="fld">引用 Schema
+              <input class="inp mono" :value="fkForm.refSchema" placeholder="默认当前库" @change="onRefSchemaChange">
+            </label>
+            <label class="fld">引用表
+              <select class="inp" :value="fkForm.refTable" @change="onRefTableChange">
+                <option value="">请选择引用表</option>
+                <option v-for="t in refTables" :key="t" :value="t">{{ t }}</option>
+              </select>
+            </label>
+          </div>
+          <div class="idx-note" style="margin-top:8px" v-if="refBusy">正在读取引用表字段…</div>
+          <div class="fk-pick-wrap">
+            <div class="idx-col-pick" style="flex:1;min-width:220px">
+              <span>本地列（可多选，与引用列顺序一一对应）</span>
+              <div class="idx-col-chks">
+                <label v-for="c in cols" :key="'fl' + c.name" class="idx-col-chk" :class="{ on: fkForm.columns.includes(c.name) }">
+                  <input type="checkbox" :checked="fkForm.columns.includes(c.name)" @change="toggleFkCol(fkForm.columns, c.name, $event.target.checked)"><span>{{ c.name }}</span>
+                </label>
+              </div>
+            </div>
+            <div class="idx-col-pick" style="flex:1;min-width:220px">
+              <span>引用列（可多选）</span>
+              <div class="idx-col-chks">
+                <label v-for="c in refColumns" :key="'rc' + c" class="idx-col-chk" :class="{ on: fkForm.refColumns.includes(c) }">
+                  <input type="checkbox" :checked="fkForm.refColumns.includes(c)" @change="toggleFkCol(fkForm.refColumns, c, $event.target.checked)"><span>{{ c }}</span>
+                </label>
+                <span v-if="!refColumns.length" class="muted" style="font-size:11.5px">选择引用表后加载字段</span>
+              </div>
+            </div>
+          </div>
+          <div class="idx-form-row" style="margin-top:10px">
+            <label class="fld">ON UPDATE
+              <select class="inp" v-model="fkForm.onUpdate"><option value="">默认（不指定）</option><option>NO ACTION</option><option>RESTRICT</option><option>CASCADE</option><option>SET NULL</option><option>SET DEFAULT</option></select>
+            </label>
+            <label class="fld">ON DELETE
+              <select class="inp" v-model="fkForm.onDelete"><option value="">默认（不指定）</option><option>NO ACTION</option><option>RESTRICT</option><option>CASCADE</option><option>SET NULL</option><option>SET DEFAULT</option></select>
+            </label>
+          </div>
+          <div v-if="fkErr" class="idx-err" style="display:block">{{ fkErr }}</div>
+        </div>
+        <div class="idx-modal-ft">
+          <span class="idx-modal-tip">{{ engName }} 语法；保存后加入待应用变更</span>
+          <button class="btn ghost" type="button" @click="closeFkModal">取消</button>
+          <button class="btn run" type="button" id="dsgFkSave" @click="saveFkForm"><svg class="ic"><use href="#i-check"/></svg>保存外键</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

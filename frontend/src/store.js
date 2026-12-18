@@ -111,6 +111,11 @@ export const S = reactive({
   historyTotal: 0,
   connModal: { open: false, conn: null },
   wsNew: { open: false },
+  sqlExport: { open: false, opts: null },
+  ddlModal: { open: false, title: '', subtitle: '', content: '', error: '', loading: false, endpoint: '' },
+  confirmModal: { open: false, title: '', msg: '', detail: '', target: '', action: '', okText: '确认', danger: true, ack: false, resolve: null },
+  createModal: { open: false, connId: '', schema: '', mode: '', title: '' },
+  objDesign: { open: false, connId: '', schema: '', type: '', name: '', loading: false, error: '', content: '', previewSql: '', previewError: '', applying: false, previewing: false },
   toasts: [],
   connPop: false,
   wsMenu: false,
@@ -293,7 +298,11 @@ export async function toggleConnTree(conn) {
       if (conn.dbname && schemas.includes(conn.dbname)) {
         schemas.sort((a, b) => (a === conn.dbname ? -1 : (b === conn.dbname ? 1 : 0)))
       }
-      conn.children = schemas.map(name => ({ type: 'db', name, open: false, children: null, _loaded: false }))
+      const rawSchemas = (j.schemas || [])
+      conn.children = rawSchemas.map(x => {
+        const o = (typeof x === 'string') ? { name: x } : x
+        return { type: 'db', name: o.name, charset: o.charset || '', collation: o.collation || '', open: false, children: null, _loaded: false }
+      }).filter(x => x.name)
     }
     conn._loaded = true
   } catch (e) {
@@ -332,16 +341,18 @@ export async function toggleDbNode(conn, dbNode) {
         eps.forEach((ep, i) => { by[ep] = res[i] })
         const listOf = (ep, rows) => (rows || []).map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
         const groups = []
-        const tables = listOf('tables', (by.tables && by.tables.tables) || [])
-        const views = listOf('views', (by.views && by.views.views) || [])
-        const routines = listOf('routines', (by.routines && by.routines.routines) || [])
-        const triggers = listOf('triggers', (by.triggers && by.triggers.triggers) || [])
-        const events = listOf('events', (by.events && by.events.events) || [])
+        const tableRows = (by.tables && by.tables.tables) || []
+        const tables = tableRows.filter(x => typeof x === 'string' || !x.type || String(x.type).toUpperCase() === 'BASE TABLE')
+          .map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
+        const viewRows = (by.views && by.views.views) || []
+        const routineRows = (by.routines && by.routines.routines) || []
+        const triggerRows = (by.triggers && by.triggers.triggers) || []
+        const eventRows = (by.events && by.events.events) || []
         groups.push(group('表', tables.map(n => ({ type: 'table', name: n }))))
-        groups.push(group('视图', views.map(n => ({ type: 'view', name: n }))))
-        if (conn.db !== 'sqlite') groups.push(group('存储过程', routines.map(n => ({ type: 'fn', name: n }))))
-        groups.push(group('触发器', triggers.map(n => ({ type: 'tr', name: n }))))
-        if (conn.db === 'mysql' || conn.db === 'mariadb') groups.push(group('事件', events.map(n => ({ type: 'ev', name: n }))))
+        groups.push(group('视图', viewRows.map(x => typeof x === 'string' ? { type: 'view', name: x } : { type: 'view', name: x.name, definition: x.definition || '', updatable: x.updatable || '' })))
+        if (conn.db !== 'sqlite') groups.push(group('存储过程', routineRows.map(x => typeof x === 'string' ? { type: 'fn', name: x } : { type: 'fn', name: x.name, routineType: x.type || '', ddl: x.ddl || '' })))
+        groups.push(group('触发器', triggerRows.map(x => typeof x === 'string' ? { type: 'tr', name: x } : { type: 'tr', name: x.name, table: x.table || '', timing: x.timing || '', event: x.event || '', statement: x.statement || '', ddl: x.ddl || '' })))
+        if (conn.db === 'mysql' || conn.db === 'mariadb') groups.push(group('事件', eventRows.map(x => typeof x === 'string' ? { type: 'ev', name: x } : { type: 'ev', name: x.name, status: x.status || '', ddl: x.ddl || '', body: x.body || '', comment: x.comment || '' })))
         dbNode.children = groups
       }
       dbNode._loaded = true
@@ -593,14 +604,33 @@ function newTableTab(conn, dbName, name, kind) {
   }
 }
 
-export function openTableTab(conn, dbName, name, kind) {
+export function openTableTab(conn, dbName, name, kind, opts) {
   const w = curWs(); if (!w) return
   if (!conn) conn = activeConn()
   if (!conn) { toast('请先打开一个数据库连接', 'i-x'); return }
+  opts = opts || {}
+  const sameTab = t => t.type === 'table' && t.name === name && t.connId === conn.id && t.db === (dbName || '')
+  const activateExisting = (ctx, exist) => {
+    if (opts.edit) exist._editUnlocked = true
+    ctx.activeTab = exist.id
+    if (!exist.rows && !exist.loading) loadTableTab(exist)
+    return exist
+  }
   if (S.connBarHidden) {
-    // open in owner's context
     const ctx = ensureCtx(w, conn.id)
+    const existH = ctx.tabs.find(sameTab)
+    if (existH) {
+      activateExisting(ctx, existH)
+      existH.__owner = conn.id
+      if (!S.hidden) buildHidden()
+      if (S.hidden && !S.hidden.tabs.find(x => x.id === existH.id)) S.hidden.tabs.push(existH)
+      if (S.hidden) S.hidden.activeTab = existH.id
+      w.activeConn = conn.id; switchConnection(conn)
+      S.tabRev = (S.tabRev || 0) + 1; wsSave()
+      return existH
+    }
     const tab = newTableTab(conn, dbName, name, kind); tab.__owner = conn.id
+    if (opts.edit) tab._editUnlocked = true
     ctx.tabs.push(tab); ctx.activeTab = tab.id
     if (!S.hidden) buildHidden()
     if (!S.hidden.tabs.find(x => x.id === tab.id)) S.hidden.tabs.push(tab)
@@ -615,15 +645,186 @@ export function openTableTab(conn, dbName, name, kind) {
     const ctx0 = ensureCtx(w, conn.id); w.activeConn = conn.id; switchConnection(conn)
   }
   const ctx = curCtx() || ensureCtx(w, conn.id)
-  const exist = ctx.tabs.find(t => t.type === 'table' && t.name === name && t.connId === conn.id && t.db === (dbName || ''))
-  if (exist) { ctx.activeTab = exist.id; S.tabRev = (S.tabRev || 0) + 1; return exist }
+  const exist = ctx.tabs.find(sameTab)
+  if (exist) { activateExisting(ctx, exist); S.tabRev = (S.tabRev || 0) + 1; wsSave(); return exist }
   const tab = newTableTab(conn, dbName, name, kind)
+  if (opts.edit) tab._editUnlocked = true
   ctx.tabs.push(tab); ctx.activeTab = tab.id
   S.tabRev = (S.tabRev || 0) + 1
   wsSave()
   // 传入响应式代理（ctx 是 reactive 代理，ctx.tabs 取到的是代理数组），直接改原始对象不会触发视图更新
   loadTableTab(ctx.tabs[ctx.tabs.length - 1])
   return tab
+}
+
+/** 设计表标签：{type:'design', name, title:'设计 · name', connId, engine, dbName} */
+function newDesignTab(conn, dbName, name) {
+  return {
+    id: 'dsg-' + conn.id + '-' + (dbName ? dbName + '-' : '') + name + '-' + Date.now(),
+    type: 'design', title: '设计 · ' + name, name,
+    connId: conn.id, engine: conn.db, dbName: dbName || conn.dbname || ''
+  }
+}
+
+export function openDesignTab(conn, dbName, name) {
+  const w = curWs(); if (!w) return
+  if (!conn) conn = activeConn()
+  if (!conn) { toast('请先打开一个数据库连接', 'i-x'); return }
+  if (conn.db === 'redis') { toast('Redis 键没有表设计', 'i-x'); return }
+  const schema = dbName || (S.treeCurDb && S.treeCurDb.connId === conn.id ? S.treeCurDb.name : '') || conn.dbname || ''
+  const same = t => t.type === 'design' && t.name === name && t.connId === conn.id && (t.dbName || '') === schema
+  const ensureTab = ctx => {
+    let tab = ctx.tabs.find(same)
+    if (!tab) {
+      tab = newDesignTab(conn, schema, name)
+      if (S.connBarHidden) tab.__owner = conn.id
+      ctx.tabs.push(tab)
+    }
+    ctx.activeTab = tab.id
+    return tab
+  }
+  if (S.connBarHidden) {
+    const ctx = ensureCtx(w, conn.id)
+    const tab = ensureTab(ctx)
+    if (!S.hidden) buildHidden()
+    if (!S.hidden.tabs.find(x => x.id === tab.id)) S.hidden.tabs.push(tab)
+    S.hidden.activeTab = tab.id
+    w.activeConn = conn.id; switchConnection(conn)
+    S.tabRev = (S.tabRev || 0) + 1; wsSave()
+    return tab
+  }
+  if (w.activeConn === SYS_ID) { ensureCtx(w, conn.id); w.activeConn = conn.id; switchConnection(conn) }
+  const ctx = curCtx() || ensureCtx(w, conn.id)
+  const tab = ensureTab(ctx)
+  S.tabRev = (S.tabRev || 0) + 1; wsSave()
+  return tab
+}
+
+/** ER 图标签：按连接+schema 打开，真实读取 /api/meta/relations */
+export function openErTab(conn, dbName) {
+  const w = curWs(); if (!w) return
+  if (!conn) conn = activeConn()
+  if (!conn) { toast('请先打开一个数据库连接', 'i-x'); return }
+  const schema = dbName || (S.treeCurDb && S.treeCurDb.connId === conn.id ? S.treeCurDb.name : '') || conn.dbname || ''
+  const tid = 'er-' + conn.id + '-' + (schema || 'default')
+  const mk = () => ({ id: tid, type: 'er', title: 'ER 图' + (schema ? ' · ' + schema : ''), closable: true, connId: conn.id, engine: conn.db, dbName: schema })
+  if (S.connBarHidden) {
+    const ctx = ensureCtx(w, conn.id)
+    let tab = ctx.tabs.find(t => t.type === 'er' && t.connId === conn.id && (t.dbName || '') === schema)
+    if (!tab) { tab = mk(); tab.__owner = conn.id; ctx.tabs.push(tab) }
+    ctx.activeTab = tab.id
+    if (!S.hidden) buildHidden()
+    if (!S.hidden.tabs.find(x => x.id === tab.id)) S.hidden.tabs.push(tab)
+    S.hidden.activeTab = tab.id
+    w.activeConn = conn.id; switchConnection(conn)
+    S.tabRev = (S.tabRev || 0) + 1; wsSave()
+    return tab
+  }
+  if (w.activeConn === SYS_ID) { ensureCtx(w, conn.id); w.activeConn = conn.id; switchConnection(conn) }
+  const ctx = curCtx() || ensureCtx(w, conn.id)
+  let tab = ctx.tabs.find(t => t.type === 'er' && t.connId === conn.id && (t.dbName || '') === schema)
+  if (!tab) { tab = mk(); ctx.tabs.push(tab) }
+  ctx.activeTab = tab.id
+  S.tabRev = (S.tabRev || 0) + 1; wsSave()
+  return tab
+}
+
+/** 重新读取某连接 / 库的对象树（DDL / 新建 / 删除后刷新） */
+export async function refreshConnTree(conn, dbName, opts) {
+  if (!conn) return
+  opts = opts || {}
+  const wasOpen = conn.open || opts.forceOpen
+  conn._loaded = false
+  conn.children = []
+  conn.open = false
+  conn._error = ''
+  await toggleConnTree(conn)
+  if (!conn.open && !conn._error) conn.open = true
+  const wantDb = dbName || conn.dbname || ''
+  const dbNode = (conn.children || []).find(x => x.type === 'db' && x.name === wantDb && typeof x.name === 'string' && !x.name.startsWith('__'))
+  const anyDb = (conn.children || []).find(x => x.type === 'db')
+  const target = dbNode || anyDb
+  if (target && (wasOpen || opts.expand !== false)) {
+    if (!target.open) await toggleDbNode(conn, target)
+    const g = (target.children || []).find(x => x.type === 'group' && /^表|^集合/.test(x.name))
+    if (g) g.open = true
+    if (opts.expandObject) {
+      const og = (target.children || []).find(x => x.type === 'group' && (x.children || []).some(k => k.name === opts.expandObject))
+      if (og) { og.open = true; S.treeCurDb = { connId: conn.id, name: target.name } }
+    }
+  }
+  S.tabRev = (S.tabRev || 0) + 1
+}
+
+export function openSqlExport(opts) {
+  S.sqlExport = { open: true, opts: opts || {} }
+}
+
+export async function openDdlModal(conn, dbName, name, type) {
+  const schema = dbName || (conn && conn.dbname) || ''
+  const kind = type || 'table'
+  const labels = { table: '表', view: '视图', fn: '例程', tr: '触发器', ev: '事件', collection: '集合' }
+  S.ddlModal = { open: true, title: name, subtitle: (conn ? conn.name : '') + ' · ' + schema + ' · ' + (labels[kind] || kind), content: '', error: '', loading: true, endpoint: '' }
+  try {
+    const cid = await ensureOpen(conn)
+    let j = null
+    if (kind === 'table' || kind === 'view') {
+      const endpoint = '/api/meta/ddl?' + enc({ connection_id: cid, schema, table: name })
+      S.ddlModal.endpoint = endpoint
+      j = await api(endpoint)
+      if (j && j.ok !== false && j.ddl) { S.ddlModal.content = j.ddl; return }
+      if (kind === 'table') {
+        if (j && j.ok === false && j.error) { S.ddlModal.error = j.error; return }
+      }
+    }
+    // 例程 / 触发器 / 事件 / 视图：从对应元数据接口取真实 DDL/定义
+    const epMap = { view: 'views', fn: 'routines', tr: 'triggers', ev: 'events' }
+    const ep = epMap[kind]
+    if (ep) {
+      const endpoint = '/api/meta/' + ep + '?' + enc({ connection_id: cid, schema })
+      S.ddlModal.endpoint = endpoint
+      const mj = await api(endpoint)
+      if (!mj || mj.ok === false) { S.ddlModal.error = (mj && mj.error) || '读取对象定义失败'; return }
+      const listKey = ep
+      const list = mj[listKey] || []
+      const hit = list.find(x => (typeof x === 'string' ? x : x.name) === name)
+      if (!hit) { S.ddlModal.error = '未在 ' + endpoint + ' 返回列表中找到 ' + name; return }
+      if (typeof hit === 'object') {
+        if (hit.ddl) { S.ddlModal.content = hit.ddl; return }
+        if (hit.definition && kind === 'view') { S.ddlModal.content = 'CREATE VIEW ' + schema + '.' + name + ' AS\n' + hit.definition; return }
+        S.ddlModal.content = JSON.stringify(hit, null, 2); return
+      }
+    }
+    S.ddlModal.error = (j && j.error) || '读取对象定义失败'
+  } catch (e) {
+    S.ddlModal.error = e.message || String(e)
+  } finally {
+    S.ddlModal.loading = false
+  }
+}
+
+/** 敏感操作二次确认框：返回 Promise<boolean>，确认前需勾选确认项 */
+export function askConfirm(opts) {
+  return new Promise(resolve => {
+    S.confirmModal = Object.assign({
+      open: true, title: '确认操作', msg: '该操作属于敏感数据库操作，执行后可能无法撤销，请确认后继续。',
+      detail: '', target: '', action: '', okText: '确认执行', danger: true, ack: false, resolve
+    }, opts || {}, { resolve })
+  })
+}
+export function resolveConfirm(ok) {
+  const r = S.confirmModal.resolve
+  S.confirmModal.open = false; S.confirmModal.resolve = null
+  if (typeof r === 'function') r(!!ok)
+}
+
+export function openCreateModal(conn, schema, mode, presets) {
+  S.createModal = { open: true, connId: conn ? conn.id : '', schema: schema || (conn ? conn.dbname : '') || '', mode: mode || 'database', title: '', presets: presets || {} }
+}
+export function closeCreateModal() { S.createModal.open = false }
+
+export function openObjectDesign(conn, schema, type, name) {
+  S.objDesign = { open: true, connId: conn ? conn.id : '', schema: schema || '', type, name, loading: false, error: '', content: '', previewSql: '', previewError: '', applying: false, previewing: false }
 }
 
 function guessMongoType(docs, key) {
