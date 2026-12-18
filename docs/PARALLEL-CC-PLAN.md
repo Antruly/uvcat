@@ -65,7 +65,7 @@
 - [x] **P7 数据字典 + BI 图表共享模块（PR #50）**：CC 提交 `76e2e8a`，Hermes 审核通过并合并 `140b387`，部署到 8730（Vue 构建 `index-C9Pkm6nn.js`）。实测：数据字典页真实读取 `/api/dictionary` 返回 devdb 表 14/列 34/索引 8、文档 12,552 字节、耗时 15 ms，含视图/例程/触发器/索引/外键选项、CSV 导出；BI 图表页真实读 `/api/bi/charts` 0 图表、耗时 4 ms，新建图表表单含连接/Schema/表/指标真实元数据；`npm build` 成功。
 - [x] **P8 数据脱敏 + 数据剖析共享模块（PR #52）**：CC 提交 `f379e2d`，Hermes 审核通过并合并 `d8156e2`，部署到 8730（Vue 构建 `index-Bwu6NmBV.js`）。实测：数据脱敏页真实元数据（连接/库/表/列、表脱敏/脱敏模板(0)/隐私模式/库脱敏/脱敏传输页签、六种策略选择与 dry_run 说明）；数据剖析页真实连接/库/表/列多选与参数（sample_limit/top_n/where）、已保存 Profile、`POST /api/profile/table` 入口；`npm build` 成功，live 页面渲染正常。
 - [x] **P9 结构对比共享模块（PR #53）**：CC 提交 `f5b9527`，Hermes 审核通过并合并 `be0bbcc`，部署到 8730（Vue 构建 `index-CKeCpq1o.js`）。实测：结构对比页真实读取源/目标连接与库列表，含交换按钮、对象范围/包含 DROP 选项、开始比对/同步 SQL 预览与二次确认执行控件；`npm build` 成功。
-- [ ] **M7 数据同步传输共享模块（PR，CC 会话 A）**：进行中（`shared/sync-data.vue`）。
+- [x] **M7 数据同步传输共享模块（PR #54）**：CC 提交 `b966961`，Hermes 审核通过并合并 `ea9ade8`，部署到 8730（Vue 构建 `index-B0trAOd4.js`）。实测：页面真实读取源/目标连接与库表列表（devdb 15 张表/行数），含新建传输/后台任务/传输模板页签、结构/数据/缺表创建/清空/自动映射/内容校验/冲突策略等真实选项与 `/api/transfer/template`、`/api/transfer/apply` 入口；`npm build` 成功。
 - [ ] **P10 导出 SQL 文件 + 数据生成共享模块（PR，CC 会话 B）**：进行中（`shared/sqldump.vue`、`shared/generate.vue`）。
 - [ ] 后续引擎：SQL Server、Oracle、SQLite、MongoDB、Redis 按同样双会话/PR 流程推进。
 - [ ] 全局 Vue3 模块清单继续按 `docs/WEB-VUE3-PLAN.md` 完成 100% 还原。
