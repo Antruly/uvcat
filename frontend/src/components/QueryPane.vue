@@ -1,16 +1,33 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
-  S, connById, activeConn, runQueryTab, stopQueryTab, openQueryTab, toast
+  S, connById, activeConn, ensureOpen, runQueryTab, stopQueryTab, openQueryTab, toast
 } from '../store'
 import { highlightSQL, formatSQL, fetchExplain, exportResultCsv, connOfTab, escHtml } from '../query'
+import { api } from '../api'
 import { fmtElapsed, fmtClock, fmtFull, isNullVal, isNumCol } from '../format'
 import { fitTable } from '../gridfit'
 import SnippetModal from './SnippetModal.vue'
 import ExplainModal from './ExplainModal.vue'
+import ExtBox from './ExtBox.vue'
+import {
+  isBinaryColumn, fmtBytes, byteLen, base64ToBytes, hexDump, detectValue, valueText
+} from './grid/ext'
 
 const props = defineProps({ tab: { type: Object, required: true } })
 const tab = props.tab
+
+function defaultQueryUi() {
+  return { view: 'grid', extOpen: false, sel: { i: null, j: null }, extHeight: null, blobMeta: {}, blobSeq: 0 }
+}
+if (!tab._uv || typeof tab._uv !== 'object') tab._uv = defaultQueryUi()
+const ui = tab._uv
+if (ui.view !== 'form') ui.view = 'grid'
+if (!ui.sel || typeof ui.sel !== 'object') ui.sel = { i: null, j: null }
+if (!ui.blobMeta || typeof ui.blobMeta !== 'object') ui.blobMeta = {}
+if (typeof ui.blobSeq !== 'number') ui.blobSeq = 0
+if (ui.extHeight === undefined) ui.extHeight = null
+if (ui.extOpen === undefined) ui.extOpen = false
 
 const MAX_DOM_ROWS = 500
 
@@ -379,7 +396,237 @@ async function exportCsv() {
 const rows = computed(() => (tab.result && tab.result.rows) || [])
 const visibleRows = computed(() => rows.value.slice(0, MAX_DOM_ROWS))
 const cols = computed(() => (tab.result && tab.result.columns) || [])
-watch(() => tab.result, () => { selRow.value = -1; nextTick(scheduleFit) })
+const hasGrid = computed(() => !!tab.result && cols.value.length > 0)
+let qPrefetchAlive = true
+const MAX_BLOB_PREFETCH = 200
+
+function isBinaryCol(c) { return isBinaryColumn(c) }
+function blobMetaKey(ri, ci) { return ri + ':' + ci }
+function binMetaAt(ri, ci) { return ui.blobMeta[blobMetaKey(ri, ci)] || null }
+function clearBlobMeta() {
+  ui.blobSeq++
+  ui.blobMeta = {}
+}
+function binIsNull(ri, ci, v) {
+  const m = binMetaAt(ri, ci)
+  if (m && !m.loading) return !!m.is_null
+  return isNullVal(v)
+}
+function binPlaceholderText(ri, ci, v) {
+  const m = binMetaAt(ri, ci)
+  if (m && !m.loading) {
+    if (m.is_null) return 'NULL'
+    if (m.size !== undefined && m.size !== null) return '◧ BLOB · ' + fmtBytes(m.size)
+    return '◧ BLOB'
+  }
+  if (isNullVal(v)) return 'NULL'
+  if (typeof v === 'string' && /^0x[0-9a-f]+$/i.test(v)) return '◧ BLOB · ' + fmtBytes(byteLen(v))
+  return '◧ BLOB'
+}
+async function loadBlobMeta(ri, ci, forcedSeq) {
+  const row = visibleRows.value[ri]
+  const col = cols.value[ci]
+  if (!row || !col || !isBinaryCol(col)) return null
+  const key = blobMetaKey(ri, ci)
+  const cur = ui.blobMeta[key]
+  if (cur && (cur.loading || cur.loaded)) return cur
+  if (isNullVal(row[ci])) {
+    const m = { loading: false, loaded: true, is_null: true, size: 0, base64: '' }
+    ui.blobMeta[key] = m
+    return m
+  }
+  const seq = forcedSeq !== undefined ? forcedSeq : ui.blobSeq
+  ui.blobMeta[key] = { loading: true }
+  try {
+    const r = tab.result
+    if (!r) throw new Error('当前没有查询结果')
+    const sql = r.sql || ''
+    if (!sql) throw new Error('缺少查询 SQL，无法读取二进制单元格')
+    const c0 = connOfTab(tab)
+    if (!c0) throw new Error('连接不存在')
+    const cid = await ensureOpen(c0)
+    const j2 = await apiCallCellBlob(cid, sql, ri, ci)
+    if (seq !== ui.blobSeq) return null
+    if (!j2 || j2.ok === false) {
+      const msg = (j2 && j2.error) || '读取二进制单元格失败'
+      const mm = /单元格大小\s*(\d+)\s*字节/.exec(msg)
+      if (mm) {
+        const meta = { loading: false, loaded: true, is_null: false, size: Number(mm[1]), base64: '', error: msg, tooLarge: true }
+        ui.blobMeta[key] = meta
+        return meta
+      }
+      throw new Error(msg)
+    }
+    const meta = { loading: false, loaded: true, is_null: !!j2.is_null, size: Number(j2.size) || 0, base64: j2.base64 || '' }
+    ui.blobMeta[key] = meta
+    return meta
+  } catch (e) {
+    if (seq !== ui.blobSeq) return null
+    const meta = { loading: false, loaded: false, error: e.message || String(e) }
+    ui.blobMeta[key] = meta
+    return meta
+  }
+}
+function apiCallCellBlob(cid, sql, row, col) {
+  return api('/api/cell/blob', { method: 'POST', body: { connection_id: cid, sql, params: [], row, column: col, format: 'json', max_bytes: 8 * 1024 * 1024 } })
+}
+function ensureBlobLoaded(ri, ci) {
+  const row = visibleRows.value[ri]
+  const col = cols.value[ci]
+  if (!row || !col || !isBinaryCol(col)) return
+  if (isNullVal(row[ci])) return
+  const m = binMetaAt(ri, ci)
+  if (m && (m.loading || m.loaded)) return
+  loadBlobMeta(ri, ci)
+}
+async function prefetchBlobs() {
+  if (!qPrefetchAlive) return
+  const seq = ui.blobSeq
+  const rs = visibleRows.value || []
+  const cs = cols.value || []
+  const jobs = []
+  outer:
+  for (let ri = 0; ri < rs.length; ri++) {
+    const row = rs[ri]
+    for (let ci = 0; ci < cs.length; ci++) {
+      if (!isBinaryCol(cs[ci])) continue
+      if (isNullVal(row[ci])) continue
+      jobs.push([ri, ci])
+      if (jobs.length >= MAX_BLOB_PREFETCH) break outer
+    }
+  }
+  if (!jobs.length) return
+  let idx = 0
+  const worker = async () => {
+    while (idx < jobs.length) {
+      const k = idx++
+      if (!qPrefetchAlive || seq !== ui.blobSeq) return
+      const [ri, ci] = jobs[k]
+      await loadBlobMeta(ri, ci, seq)
+    }
+  }
+  const n = Math.min(4, jobs.length)
+  await Promise.all(Array.from({ length: n }, () => worker()))
+}
+
+/* ---------- 表单视图 / 扩展框 ---------- */
+const qFormRowIndex = computed(() => {
+  const rs = visibleRows.value || []
+  const i = ui.sel ? ui.sel.i : null
+  if (i !== null && i !== undefined && i >= 0 && i < rs.length) return i
+  return rs.length ? 0 : -1
+})
+const qFormRow = computed(() => {
+  const rs = visibleRows.value || []
+  return qFormRowIndex.value >= 0 ? rs[qFormRowIndex.value] : null
+})
+const qExtFootInfo = computed(() => {
+  const rs = visibleRows.value || []
+  const i = ui.sel ? ui.sel.i : null
+  if (i === null || i === undefined || i < 0 || i >= rs.length) return '未选择单元格'
+  const j = ui.sel ? ui.sel.j : null
+  const col = (j !== null && j !== undefined) ? (cols.value || [])[j] : null
+  return '行 ' + (i + 1) + (col ? ' · ' + col.name : '')
+})
+function setQView(v) {
+  ui.view = v === 'form' ? 'form' : 'grid'
+  if (ui.view === 'form' && visibleRows.value.length) {
+    const i = ui.sel ? ui.sel.i : null
+    if (!(i !== null && i !== undefined && i >= 0 && i < visibleRows.value.length)) {
+      ui.sel = { i: 0, j: null }
+    }
+  }
+}
+function qFormNav(delta) {
+  const rs = visibleRows.value || []
+  if (!rs.length) return
+  const cur = qFormRowIndex.value >= 0 ? qFormRowIndex.value : 0
+  const n = Math.max(0, Math.min(rs.length - 1, cur + delta))
+  ui.sel = { i: n, j: null }
+  selRow.value = n
+}
+function openQExtCell(ri, ci) {
+  ui.sel = { i: ri, j: ci }
+  ui.extOpen = true
+  ensureBlobLoaded(ri, ci)
+}
+function onResultRowClick(e, ri) {
+  selRow.value = ri
+  const td = e.target && e.target.closest ? e.target.closest('td[data-j]') : null
+  const j = td ? Number(td.getAttribute('data-j')) : null
+  ui.sel = { i: ri, j: (j !== null && !isNaN(j)) ? j : null }
+  if (j !== null && !isNaN(j)) {
+    const col = cols.value[j]
+    if (col && isBinaryCol(col)) {
+      ui.extOpen = true
+      ensureBlobLoaded(ri, j)
+    }
+  }
+}
+const qExtInfo = computed(() => {
+  const rs = visibleRows.value || []
+  const cs = cols.value || []
+  const sel = ui.sel || {}
+  let i = (sel.i !== null && sel.i !== undefined) ? Number(sel.i) : -1
+  let j = (sel.j !== null && sel.j !== undefined) ? Number(sel.j) : -1
+  if (!(i >= 0 && i < rs.length)) i = -1
+  if (!(j >= 0 && j < cs.length)) j = -1
+  let fmt = { mode: 'TEXT', text: '' }
+  let meta = '查询结果', hint = '查询结果只读 · 单击单元格查看', status = '只读', statusErr = false, error = ''
+  let isBinary = false, byteLenVal = 0
+  if (i >= 0 && j >= 0) {
+    const row = rs[i], col = cs[j]
+    if (isBinaryCol(col)) {
+      isBinary = true
+      const m = binMetaAt(i, j)
+      if (m && !m.loading && !m.error) {
+        const bytes = m.is_null ? new Uint8Array(0) : base64ToBytes(m.base64 || '')
+        byteLenVal = bytes.length
+        fmt = { mode: 'HEX', text: hexDump(bytes), isBinary: true }
+      } else if (m && m.error) {
+        fmt = { mode: 'HEX', text: '', isBinary: true }
+        error = '读取二进制数据失败：' + m.error
+        status = '读取失败'; statusErr = true
+      } else if (isNullVal(row[j])) {
+        fmt = { mode: 'HEX', text: '', isBinary: true }
+      } else {
+        fmt = { mode: 'HEX', text: '正在读取二进制数据…', isBinary: true }
+      }
+      if (!error) status = 'HEX · ' + byteLenVal + ' 字节'
+    } else {
+      fmt = detectValue(row[j], col, false)
+    }
+    meta = '查询结果 · 行 ' + (i + 1) + ' · ' + col.name
+    hint = '查询结果只读'
+  } else if (i >= 0) {
+    meta = '查询结果'
+    fmt = { mode: 'TEXT', text: '单击结果表中的单元格，在此查看完整内容（只读）' }
+  } else {
+    meta = '查询结果'
+    fmt = { mode: 'TEXT', text: '单击结果表中的单元格，在此查看完整内容（只读）' }
+  }
+  const badge = fmt.mode + (isBinary ? ' · ' + fmtBytes(byteLenVal) : '')
+  const badgeClass = 'm-' + fmt.mode + ' ro'
+  return { meta, mode: fmt.mode, text: fmt.text, badge, badgeClass, hint, status, statusErr, error, docMode: false }
+})
+function qFormInput(v) { return isNullVal(v) ? '' : valueText(v) }
+
+watch(() => tab.result, () => {
+  selRow.value = -1
+  ui.sel = { i: null, j: null }
+  clearBlobMeta()
+  prefetchBlobs()
+  nextTick(scheduleFit)
+})
+watch(() => [ui.extOpen, ui.sel && ui.sel.i, ui.sel && ui.sel.j], () => {
+  if (!ui.extOpen) return
+  const i = ui.sel ? ui.sel.i : null
+  const j = ui.sel ? ui.sel.j : null
+  if (i !== null && i !== undefined && j !== null && j !== undefined && i >= 0 && j >= 0) {
+    const col = cols.value[j]
+    if (col && isBinaryCol(col)) ensureBlobLoaded(i, j)
+  }
+})
 
 function cellText(v) { return isNullVal(v) ? 'NULL' : String(v) }
 function cellClass(col, v) {
@@ -471,9 +718,13 @@ onMounted(() => {
   renderHighlight()
   updateCursor(); updateSel()
   setTimeout(() => { const ta = taRef.value; if (ta) ta.focus() }, 0)
+  qPrefetchAlive = true
+  if (tab.result) prefetchBlobs()
   scheduleFit()
 })
 onBeforeUnmount(() => {
+  qPrefetchAlive = false
+  ui.blobSeq++
   window.removeEventListener('resize', onResize)
   document.removeEventListener('selectionchange', onDocSelectionChange)
   stopTick()
@@ -530,7 +781,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="results" id="results">
+    <div class="results" id="results" :class="{ 'uv-form-mode': ui.view === 'form' && hasGrid, 'uv-ext-open': ui.extOpen }">
       <!-- running -->
       <template v-if="tab.running">
         <div class="res-bar">
@@ -600,6 +851,10 @@ onBeforeUnmount(() => {
           <span v-if="tab.result.selected" class="pill" style="color:var(--accent);border-color:var(--accent)">选中片段 {{ tab.result.len }} 字符</span>
           <span v-if="tab.result.multi > 1" class="pill">{{ tab.result.multi }} 条语句</span>
           <span v-if="rows.length > MAX_DOM_ROWS" class="pill">仅渲染前 {{ MAX_DOM_ROWS }} 行</span>
+          <div v-if="cols.length" class="uv-view-switch" role="group" aria-label="结果视图">
+            <button type="button" :class="{ on: ui.view === 'grid' }" @click="setQView('grid')">网格视图</button>
+            <button type="button" :class="{ on: ui.view === 'form' }" @click="setQView('form')">表单视图</button>
+          </div>
           <span class="spacer"></span>
           <button class="btn ghost" id="btnExportRes" style="height:22px" :disabled="exporting" @click="exportCsv"><svg class="ic"><use href="#i-down"/></svg>导出</button>
         </div>
@@ -617,16 +872,66 @@ onBeforeUnmount(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(row, ri) in visibleRows" :key="ri" :data-i="ri" :class="{ sel: selRow === ri }" @click="selRow = ri">
+              <tr v-for="(row, ri) in visibleRows" :key="ri" :data-i="ri"
+                  :class="{ sel: selRow === ri, 'uv-q-row-sel': ui.sel && ui.sel.i === ri }" @click="onResultRowClick($event, ri)">
                 <td class="rowno">{{ ri + 1 }}</td>
-                <td v-for="(v, ci) in row" :key="ci" :class="cellClass(cols[ci], v)" :title="cellTitle(v)">
-                  <span v-if="isBadgeCell(cols[ci], v)" class="badge" :class="badgeClass(v)">{{ v }}</span>
+                <td v-for="(v, ci) in row" :key="ci" :data-j="ci"
+                    :class="[cellClass(cols[ci], v), isBinaryCol(cols[ci]) ? 'bin' : '', (ui.sel && ui.sel.i === ri && ui.sel.j === ci) ? 'uv-q-cell-sel' : '']"
+                    :title="isBinaryCol(cols[ci]) ? '二进制数据 · 点击在扩展框中查看 HEX' : cellTitle(v)">
+                  <template v-if="isBinaryCol(cols[ci])">
+                    <span v-if="binIsNull(ri, ci, v)" class="nul">NULL</span>
+                    <span v-else class="bin-ph">{{ binPlaceholderText(ri, ci, v) }}</span>
+                  </template>
+                  <template v-else-if="isBadgeCell(cols[ci], v)"><span class="badge" :class="badgeClass(v)">{{ v }}</span></template>
                   <template v-else>{{ cellText(v) }}</template>
                 </td>
               </tr>
             </tbody>
           </table>
         </div>
+        <template v-if="cols.length">
+          <div v-if="ui.view === 'form'" id="uvQForm" class="uv-form-view uv-q-form">
+            <div class="uv-form-head">
+              <span><svg class="ic"><use href="#i-edit"/></svg> <b>表单视图</b></span>
+              <span class="uv-form-meta">查询结果 · 只读</span>
+              <span class="badge" style="font:600 10.5px var(--font-mono);border:1px solid var(--border);border-radius:99px;padding:1px 8px;background:transparent;color:var(--fg)">行 {{ qFormRowIndex + 1 }} / {{ visibleRows.length }}</span>
+              <button type="button" class="btn ghost" title="上一行" @click="qFormNav(-1)">↑ 上一行</button>
+              <button type="button" class="btn ghost" title="下一行" @click="qFormNav(1)">↓ 下一行</button>
+              <span class="spacer"></span>
+            </div>
+            <div v-if="!qFormRow" class="uv-form-empty">查询结果没有数据行</div>
+            <div v-else class="uv-form-body">
+              <div v-for="(c, ci) in cols" :key="c.name + ':' + ci" class="uv-form-item">
+                <div class="uv-form-label">
+                  <b>{{ c.name }}</b>
+                  <span v-if="c.type || c.type_name" class="uv-form-type">{{ c.type || c.type_name }}</span>
+                </div>
+                <div class="uv-form-val" :class="{ nul: isNullVal(qFormRow[ci]) }">
+                  <button v-if="isBinaryCol(c)" type="button" class="btn ghost uv-form-btn uv-q-bin uv-bin-open" @click="openQExtCell(qFormRowIndex, ci)">
+                    <span v-if="binIsNull(qFormRowIndex, ci, qFormRow[ci])" class="nul">NULL</span>
+                    <span v-else class="bin-ph">{{ binPlaceholderText(qFormRowIndex, ci, qFormRow[ci]) }}</span>
+                  </button>
+                  <template v-else>{{ isNullVal(qFormRow[ci]) ? 'NULL' : valueText(qFormRow[ci]) }}</template>
+                </div>
+              </div>
+            </div>
+          </div>
+          <ExtBox :open="ui.extOpen" :height="ui.extHeight" :meta="qExtInfo.meta" :mode="qExtInfo.mode"
+                  :badge="qExtInfo.badge" :badge-class="qExtInfo.badgeClass" :text="qExtInfo.text"
+                  :read-only="true" :is-binary="qExtInfo.mode === 'HEX'" :hint="qExtInfo.hint"
+                  :status="qExtInfo.status" :status-err="qExtInfo.statusErr" :error="qExtInfo.error"
+                  :show-save="false" :show-submit="false" :doc-switch="false" :doc-mode="false" :layout-key="ui.view"
+                  @close="ui.extOpen = false" @update:height="v => ui.extHeight = v" @reset-height="ui.extHeight = null" />
+          <div class="uv-ext-foot-bar">
+            <button type="button" class="btn ghost uv-ext-toggle" :class="{ on: ui.extOpen }"
+                    title="打开/关闭扩展框（点击二进制单元格会自动打开）" @click="ui.extOpen = !ui.extOpen">
+              <svg class="ic"><use href="#i-edit"/></svg><span>{{ ui.extOpen ? '关闭扩展框' : '扩展框' }}</span>
+            </button>
+            <span class="uv-ext-foot-info">{{ qExtFootInfo }}</span>
+            <span class="spacer"></span>
+            <span class="uv-ext-foot-hint">单击结果单元格查看；二进制自动以 HEX 打开；查询结果只读</span>
+          </div>
+        </template>
       </template>
     </div>
 

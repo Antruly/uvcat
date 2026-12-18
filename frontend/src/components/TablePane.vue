@@ -7,6 +7,12 @@ import { fmtElapsed, fmtClock, fmtFull, isNullVal, isNumCol } from '../format'
 import { fitTable } from '../gridfit'
 import * as TB from '../table'
 import FilterNode from './FilterNode.vue'
+import ExtBox from './ExtBox.vue'
+import RawRowModal from './grid/RawRowModal.vue'
+import {
+  isBinaryColumn, fmtBytes, byteLen, bytesEqual, base64ToBytes, bytesToBase64,
+  hexDump, parseHexDump, detectValue, valueText
+} from './grid/ext'
 
 const props = defineProps({ tab: { type: Object, required: true } })
 const tab = props.tab
@@ -21,6 +27,8 @@ const disp = ref(TB.displayPrefs())
 const editing = ref(null)
 const submitting = ref(false)
 const formulaVal = ref('')
+const rawOpen = ref(false)
+const rawText = ref('')
 const cellAll = ref(false)
 const smInfo = ref('')
 const smSelLen = ref(0)
@@ -40,12 +48,20 @@ const colMenu = reactive({ open: false, x: 0, y: 0, j: 0 })
 const dispMenu = reactive({ open: false, top: 0, left: 0 })
 const blob = reactive({ open: false, loading: false, error: '', col: null, ri: 0, data: null, hex: '', text: '', isText: false, downloading: false })
 
+function defaultUi() {
+  return {
+    view: 'grid', extOpen: false, sel: { i: null, j: null }, mode: 'cell', docMode: false,
+    extHeight: null, blobMeta: {}, blobSeq: 0, extError: '', extStatus: ''
+  }
+}
 function sanitize() {
+  if (!Array.isArray(tab.columns)) tab.columns = []
   if (!(tab._edits instanceof Map)) tab._edits = new Map()
   if (!(tab._delSet instanceof Set)) tab._delSet = new Set()
   if (!(tab._selSet instanceof Set)) tab._selSet = new Set()
   if (!(tab._cellMap instanceof Map)) tab._cellMap = new Map()
   if (!(tab._colSels instanceof Set)) tab._colSels = new Set()
+  if (!(tab._blobEdits instanceof Map)) tab._blobEdits = new Map()
   if (!Array.isArray(tab.pending)) tab.pending = []
   if (!tab.filter || typeof tab.filter !== 'object') tab.filter = { items: [] }
   if (!Array.isArray(tab.filter.items)) tab.filter.items = []
@@ -53,8 +69,21 @@ function sanitize() {
   if (tab.mode === undefined) tab.mode = null
   if (tab.sql === undefined) tab.sql = ''
   if (tab.page === undefined) tab.page = 1
+  if (!tab._uv || typeof tab._uv !== 'object') tab._uv = defaultUi()
+  const u = tab._uv
+  if (u.view !== 'form') u.view = 'grid'
+  if (!u.sel || typeof u.sel !== 'object') u.sel = { i: null, j: null }
+  if (u.mode !== 'doc') u.mode = 'cell'
+  if (!u.blobMeta || typeof u.blobMeta !== 'object') u.blobMeta = {}
+  if (typeof u.blobSeq !== 'number') u.blobSeq = 0
+  if (u.extError === undefined) u.extError = ''
+  if (u.extStatus === undefined) u.extStatus = ''
+  if (u.extHeight === undefined) u.extHeight = null
+  if (u.docMode === undefined) u.docMode = (u.mode === 'doc')
+  if (u.extOpen === undefined) u.extOpen = false
 }
 sanitize()
+const ui = tab._uv
 
 const conn = computed(() => connById(tab.connId) || activeConn())
 const eng = computed(() => TB.tableEngine(tab, conn.value))
@@ -127,7 +156,29 @@ function cellCount() {
   return n
 }
 function clearCells() { tab._cellMap = new Map(); tab._cellAnchor = null; cellAll.value = false }
+function isBinaryCol(c) { return isBinaryColumn(c) }
+function blobMetaKey(ri, j) { return ri + ':' + j }
+function binMetaAt(ri, j) { return ui.blobMeta[blobMetaKey(ri, j)] || null }
+function blobEditOf(row, j) {
+  const m = tab._blobEdits && tab._blobEdits.get(row)
+  return m ? m.get(j) : null
+}
+function blobRowEdits(row) {
+  const m = tab._blobEdits && tab._blobEdits.get(row)
+  return m || null
+}
+function setBlobEdit(row, j, bytes) {
+  let map = tab._blobEdits.get(row)
+  if (!map) { map = new Map(); tab._blobEdits.set(row, map) }
+  map.set(j, { bytes, b64: bytesToBase64(bytes) })
+  if (!tab._edits.has(row)) tab._edits.set(row, row.slice())
+}
+function clearBlobMeta() {
+  ui.blobSeq++
+  ui.blobMeta = {}
+}
 function isDirty(r, j) {
+  if (blobEditOf(r, j)) return true
   const orig = tab._edits ? tab._edits.get(r) : null
   return !!orig && String(orig[j]) !== String(r[j])
 }
@@ -152,10 +203,19 @@ function stopTick() { if (tickTimer) { clearInterval(tickTimer); tickTimer = nul
 
 /* ---------- 刷新 / 分页 ---------- */
 /** 重新查询前丢弃未提交的改动（数据行会换成后端新结果，旧行对象上的标记不再有效） */
+function resetUiSelection() {
+  ui.sel = { i: null, j: null }
+  ui.extError = ''
+  ui.extStatus = ''
+  formulaVal.value = ''
+}
 function resetChanges(silent) {
   const n = ((tab._edits ? tab._edits.size : 0) + (tab._delSet ? tab._delSet.size : 0) + (tab.pending || []).length)
   tab._edits = new Map(); tab._delSet = new Set(); tab._selSet = new Set(); tab.pending = []
+  tab._blobEdits = new Map()
   clearCells()
+  clearBlobMeta()
+  resetUiSelection()
   if (n && !silent) toast('已重新加载并丢弃 ' + n + ' 项未提交的更改', 'i-x')
   return n
 }
@@ -412,18 +472,32 @@ function startEditCell(r, ri, j) {
     if (el) { el.focus(); try { el.select() } catch (e) {} }
   })
 }
+function normalizeCellText(text) {
+  const s = text == null ? '' : String(text)
+  const t = s.trim()
+  if (t === '' || t.toUpperCase() === 'NULL') return '\\N'
+  return s
+}
+function setCellValue(row, j, nv) {
+  if (!tab._editUnlocked) { toast('编辑已锁定：请先解锁编辑', 'i-x'); return false }
+  if (tab._delSet.has(row)) { toast('该行已标记删除，请回滚后再编辑', 'i-x'); return false }
+  const col = cols.value[j]
+  if (!col) return false
+  if (String(nv) === String(row[j])) return false
+  const em = tab._edits
+  if (!em.has(row)) em.set(row, row.slice())
+  row[j] = nv
+  if (ui.sel && ui.sel.i !== null && pageRows.value[ui.sel.i] === row) setFormula(row)
+  return true
+}
 function finishEdit(save) {
   const ed = editing.value
   if (!ed) return
   editing.value = null
   if (!save) return
-  const rawTxt = ed.value == null ? '' : String(ed.value)
-  const isNul = rawTxt.trim() === '' || rawTxt.trim().toUpperCase() === 'NULL'
-  const nv = isNul ? '\\N' : rawTxt
+  const nv = normalizeCellText(ed.value)
   if (nv === ed.origRaw) return
-  const em = tab._edits
-  if (!em.has(ed.row)) em.set(ed.row, ed.row.slice())
-  ed.row[ed.j] = nv
+  if (!setCellValue(ed.row, ed.j, nv)) return
   toast('已修改单元格（未提交）：' + ed.col.name + ' → ' + (nv === '\\N' ? 'NULL' : nv))
 }
 function onEditKey(e) {
@@ -436,11 +510,33 @@ function onEditKey(e) {
 function setFormula(r) {
   formulaVal.value = cols.value.map((c, j) => c.name + '=' + JSON.stringify(isNullVal(r[j]) ? null : r[j])).join('  ')
 }
+function openRawRow() {
+  rawText.value = formulaVal.value || '点击单元格选择'
+  rawOpen.value = true
+}
+function selectUiCell(ri, j, col) {
+  ui.sel = { i: ri, j: j === undefined ? null : j }
+  ui.extError = ''
+  ui.extStatus = ''
+  if (j !== null && j !== undefined && col && isBinaryCol(col)) {
+    ui.extOpen = true
+    ui.mode = 'cell'
+    ui.docMode = false
+    ensureBlobLoaded(ri, j)
+  } else if (j === null || j === undefined) {
+    if (eng.value === 'mongo') { ui.mode = 'doc'; ui.docMode = true; ui.extOpen = true }
+    else { ui.mode = 'cell'; ui.docMode = false }
+  } else {
+    ui.mode = 'cell'
+    ui.docMode = false
+  }
+}
 function onRowClick(e, r, ri) {
   const td = e.target.closest ? e.target.closest('td.cell') : null
   const gh = gridRef.value
   if (td) {
     const j = +td.getAttribute('data-j')
+    const col = cols.value[j]
     if ((tab._colSel !== undefined && tab._colSel !== null) || (tab._colSels && tab._colSels.size)) {
       tab._colSel = null; tab._colSels = new Set()
     }
@@ -452,6 +548,7 @@ function onRowClick(e, r, ri) {
       if (set.has(j)) set.delete(j); else set.add(j)
       if (set.size) cm.set(r, set); else cm.delete(r)
       tab._cellAnchor = { r, j }
+      selectUiCell(ri, j, col)
       const nc = cellCount()
       toast(nc ? ('已选 ' + nc + ' 个单元格（Ctrl 多选，Ctrl+C 复制，再选位置 Ctrl+V 粘贴）') : '已取消单元格选择')
       return
@@ -470,6 +567,7 @@ function onRowClick(e, r, ri) {
         nm.set(rowsArr[rr], st2)
       }
       tab._cellMap = nm
+      selectUiCell(ri, j, col)
       toast('已连选单元格 ' + (rhi - rlo + 1) + ' 行 × ' + (chi - clo + 1) + ' 列（Shift 连选，Ctrl+C 复制）')
       return
     }
@@ -481,6 +579,7 @@ function onRowClick(e, r, ri) {
     tab._selSet.clear()
     if (!tab._delSet.has(r)) tab._selSet.add(r)
     cellAll.value = false
+    selectUiCell(ri, j, col)
     setFormula(r)
     return
   }
@@ -492,6 +591,7 @@ function onRowClick(e, r, ri) {
     const lo = Math.min(a, b), hi = Math.max(a, b)
     tab._selSet.clear()
     for (let k = lo; k <= hi; k++) { if (!tab._delSet.has(rowsArr[k])) tab._selSet.add(rowsArr[k]) }
+    selectUiCell(ri, null)
     toast('已连选 ' + (hi - lo + 1) + ' 行（Shift 连选，可右键复制 / 删除）')
     return
   }
@@ -500,6 +600,7 @@ function onRowClick(e, r, ri) {
     clearCells()
     if (tab._selSet.has(r)) tab._selSet.delete(r); else tab._selSet.add(r)
     tab._rowAnchor = r
+    selectUiCell(ri, null)
     toast(tab._selSet.size ? ('已选 ' + tab._selSet.size + ' 行（Ctrl 多选，可右键复制 / 删除）') : '已取消行选择')
     return
   }
@@ -508,13 +609,14 @@ function onRowClick(e, r, ri) {
   tab._selSet.clear()
   if (!tab._delSet.has(r)) tab._selSet.add(r)
   if ((tab._colSel !== undefined && tab._colSel !== null) || (tab._colSels && tab._colSels.size)) { tab._colSel = null; tab._colSels = new Set() }
+  selectUiCell(ri, null)
   setFormula(r)
   toast('已选中第 ' + (ri + 1) + ' 行（Ctrl/Shift 点击行号可多选，右键复制/删除）')
 }
 function onCellDblClick(e, r, ri, j) {
   e.preventDefault(); e.stopPropagation()
   const c = cols.value[j]
-  if (isBlobCell(c, r[j])) { openBlob(ri, j); return }
+  if (isBinaryCol(c)) { openBlob(ri, j); return }
   if (!tab._editUnlocked) { toast('编辑已锁定：请点击工具栏「编辑已锁定」图标解锁后再编辑', 'i-x'); return }
   if (tab._delSet.has(r)) { toast('该行已标记删除，请回滚后再编辑', 'i-x'); return }
   startEditCell(r, ri, j)
@@ -607,10 +709,97 @@ function pendingInsertObject(p) {
   })
   return o
 }
+function mongoIdFilter(v) {
+  if (v === null || v === undefined || v === '\\N') return null
+  const s = String(v)
+  if (/^[0-9a-fA-F]{24}$/.test(s)) return { $oid: s }
+  return s
+}
+function mongoValueForCommit(col, v) {
+  if (isNullVal(v)) return null
+  const t = String((col && col.type) || '')
+  const s = String(v)
+  if (/Array|Object/i.test(t)) {
+    try { return JSON.parse(s) } catch (e) { return s }
+  }
+  if (/Int|Double|Decimal|Number|Long/i.test(t) && s.trim() !== '' && !isNaN(Number(s))) return Number(s)
+  if (/Bool/i.test(t)) return (s === 'true' || s === '1' || s === 'True')
+  return s
+}
+function mongoDocFromPending(p) {
+  const doc = {}
+  cols.value.forEach((col, j) => {
+    const raw = p.values[j] === undefined ? '' : String(p.values[j])
+    if (raw === '' && (TB.autoCol(col, eng.value) || String(col.def || '').trim() !== '')) return
+    if (raw === '' || raw.trim().toUpperCase() === 'NULL') {
+      if (col.name !== '_id') doc[col.name] = null
+      return
+    }
+    doc[col.name] = mongoValueForCommit(col, raw)
+  })
+  return doc
+}
+async function commitMongoAll() {
+  const em = tab._edits, dm = tab._delSet
+  const c = conn.value
+  const idIdx = Math.max(0, cols.value.findIndex(x => x.name === '_id' || x.pk))
+  const updates = [], dels = [], inserts = []
+  em.forEach((orig, row) => {
+    const set = {}
+    let any = false
+    cols.value.forEach((col, j) => {
+      if (j === idIdx) return
+      if (String(row[j]) === String(orig[j])) return
+      set[col.name] = mongoValueForCommit(col, row[j])
+      any = true
+    })
+    if (!any) return
+    const id = mongoIdFilter(orig[idIdx])
+    if (id === null) return
+    updates.push({ filter: { _id: id }, update: { $set: set } })
+  })
+  dm.forEach(row => {
+    const orig = em.get(row) || row
+    const id = mongoIdFilter(orig[idIdx])
+    if (id !== null) dels.push({ filter: { _id: id } })
+  })
+  const pend = (tab.pending || []).slice()
+  pend.forEach(p => {
+    p.err = false
+    const doc = mongoDocFromPending(p)
+    if (!Object.keys(doc).length) { p.err = true; return }
+    inserts.push(doc)
+  })
+  if (pend.some(p => p.err)) { toast('新增文档没有任何字段', 'i-x'); return }
+  if (!updates.length && !dels.length && !inserts.length) { toast('没有待提交的更改', 'i-x'); return }
+  submitting.value = true
+  try {
+    const cid = await ensureOpen(c)
+    for (const u of updates) {
+      const r = await api('/api/mongo/update', { method: 'POST', body: { connection_id: cid, collection: tab.name, filter: u.filter, update: u.update, upsert: false, multi: false } })
+      if (!r || r.ok === false) throw new Error((r && r.error) || 'MongoDB 更新失败')
+      if (r.matched === 0) throw new Error('未匹配到要更新的文档（_id 可能已变化）')
+    }
+    for (const d of dels) {
+      const r = await api('/api/mongo/delete', { method: 'POST', body: { connection_id: cid, collection: tab.name, filter: d.filter, multi: false } })
+      if (!r || r.ok === false) throw new Error((r && r.error) || 'MongoDB 删除失败')
+    }
+    if (inserts.length) {
+      const r = await api('/api/mongo/insert', { method: 'POST', body: { connection_id: cid, collection: tab.name, documents: inserts } })
+      if (!r || r.ok === false) throw new Error((r && r.error) || 'MongoDB 插入失败')
+    }
+    tab._edits = new Map(); tab._delSet = new Set(); tab._selSet = new Set()
+    tab.pending = []; clearCells()
+    await loadTableTab(tab)
+    toast('提交成功：新增 ' + inserts.length + ' 行 · 修改 ' + updates.length + ' 行 · 删除 ' + dels.length + ' 行')
+  } catch (e) {
+    toast('提交失败：' + (e.message || e), 'i-x')
+  } finally { submitting.value = false }
+}
 async function commitAllNow() {
   if (submitting.value) return
   if (!tab._editUnlocked) { toast('编辑已锁定：请先解锁编辑', 'i-x'); return }
-  if (eng.value === 'mongo') { toast('MongoDB 集合编辑在「MongoDB 工作台」模块提供，当前后端 /api/edit/batch 不支持该后端', 'i-x'); return }
+  if (eng.value === 'mongo') { await commitMongoAll(); return }
   const em = tab._edits, dm = tab._delSet
   const c = conn.value
   const s = schema.value
@@ -635,6 +824,24 @@ async function commitAllNow() {
     actions.push({ op: 'delete_row', schema: s, table: tname, key_columns: kv.key_columns, key_values: kv.key_values })
     nDel++
   })
+  const blobTodo = []
+  if (tab._blobEdits && tab._blobEdits.size) {
+    tab._blobEdits.forEach((m, row) => {
+      if (dm.has(row)) return
+      const orig = em.get(row) || row
+      const kv = TB.keyValues(cols.value, orig)
+      m.forEach((e, j) => {
+        const col = cols.value[j]
+        if (!col) return
+        blobTodo.push({
+          schema: s, table: tname, column: col.name,
+          key_columns: kv.key_columns, key_values: kv.key_values,
+          value_base64: e.b64 || bytesToBase64(e.bytes), is_null: false, force: false, preview: false
+        })
+        nEdit++
+      })
+    })
+  }
   const pend = (tab.pending || []).slice()
   const pendStart = actions.length
   const emptyIdx = []
@@ -646,28 +853,38 @@ async function commitAllNow() {
     nAdd++
   })
   if (emptyIdx.length) { toast('新增行没有任何值：第 ' + emptyIdx.join('、') + ' 行', 'i-x'); return }
-  if (!actions.length) { toast('没有待提交的更改', 'i-x'); return }
+  if (!actions.length && !blobTodo.length) { toast('没有待提交的更改', 'i-x'); return }
   submitting.value = true
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/edit/batch', { method: 'POST', body: { connection_id: cid, actions, preview: false, use_transaction: true } })
-    if (!j || j.ok === false) {
-      let msg = (j && j.error) || '提交失败'
-      const steps = (j && j.steps) || []
-      const badIdx = steps.findIndex(x => x && x.ok === false)
-      if (badIdx >= 0) {
-        const st = steps[badIdx]
-        if (badIdx >= pendStart) {
-          const pi = badIdx - pendStart
-          if (tab.pending[pi]) tab.pending[pi].err = true
+    if (actions.length) {
+      const j = await api('/api/edit/batch', { method: 'POST', body: { connection_id: cid, actions, preview: false, use_transaction: true } })
+      if (!j || j.ok === false) {
+        let msg = (j && j.error) || '提交失败'
+        const steps = (j && j.steps) || []
+        const badIdx = steps.findIndex(x => x && x.ok === false)
+        if (badIdx >= 0) {
+          const st = steps[badIdx]
+          if (badIdx >= pendStart) {
+            const pi = badIdx - pendStart
+            if (tab.pending[pi]) tab.pending[pi].err = true
+          }
+          if (st.error) msg = st.error
         }
-        if (st.error) msg = st.error
+        toast('提交失败：' + msg, 'i-x')
+        return
       }
-      toast('提交失败：' + msg, 'i-x')
-      return
+    }
+    for (const b of blobTodo) {
+      const r = await api('/api/edit/blob', { method: 'POST', body: Object.assign({ connection_id: cid }, b) })
+      if (!r || r.ok === false) {
+        toast('提交失败：' + ((r && r.error) || '二进制单元格写入失败'), 'i-x')
+        return
+      }
     }
     tab._edits = new Map(); tab._delSet = new Set(); tab._selSet = new Set()
-    tab.pending = []; clearCells()
+    tab._blobEdits = new Map(); tab.pending = []; clearCells()
+    ui.extError = ''; ui.extStatus = ''
     await loadTableTab(tab, { page: 1, count: true })
     toast('提交成功：新增 ' + nAdd + ' 行 · 修改 ' + nEdit + ' 行 · 删除 ' + nDel + ' 行')
   } catch (e) {
@@ -680,7 +897,11 @@ function rollbackAll() {
   em.forEach((orig, row) => { ne++; for (let j = 0; j < orig.length; j++) row[j] = orig[j] })
   const nd = tab._delSet.size, np = (tab.pending || []).length
   tab._edits = new Map(); tab._delSet = new Set(); tab._selSet = new Set(); tab.pending = []
+  tab._blobEdits = new Map()
   clearCells()
+  ui.extError = ''; ui.extStatus = ''
+  clearBlobMeta()
+  prefetchBlobs()
   toast('已回滚：移除 ' + np + ' 行新增，还原 ' + ne + ' 行修改 / ' + nd + ' 行删除')
 }
 
@@ -937,6 +1158,393 @@ function onColMenuClick(e) {
   closeColMenu()
 }
 
+/* ---------- 二进制元数据（真实 /api/cell/blob） ---------- */
+let prefetchAlive = true
+const MAX_BLOB_PREFETCH = 200
+function binIsNull(ri, j, row) {
+  const m = binMetaAt(ri, j)
+  if (m && !m.loading) return !!m.is_null
+  if (!row) return false
+  const v = row[j]
+  return isNullVal(v)
+}
+function binPlaceholderText(ri, j, row) {
+  const m = binMetaAt(ri, j)
+  if (m && !m.loading) {
+    if (m.is_null) return 'NULL'
+    if (m.size !== undefined && m.size !== null) return '◧ BLOB · ' + fmtBytes(m.size)
+    return '◧ BLOB'
+  }
+  if (row) {
+    const v = row[j]
+    if (!isNullVal(v) && typeof v === 'string' && v !== '[BLOB]' && /^0x[0-9a-f]+$/i.test(v)) {
+      return '◧ BLOB · ' + fmtBytes(byteLen(v))
+    }
+  }
+  return '◧ BLOB'
+}
+async function loadBlobMeta(ri, j, forcedSeq) {
+  const row = pageRows.value[ri]
+  const col = cols.value[j]
+  if (!row || !col || !isBinaryCol(col)) return null
+  const key = blobMetaKey(ri, j)
+  const cur = ui.blobMeta[key]
+  if (cur && (cur.loading || cur.loaded)) return cur
+  const edit = blobEditOf(row, j)
+  if (edit) {
+    const m = { loading: false, loaded: true, is_null: false, size: edit.bytes.length, base64: edit.b64 || bytesToBase64(edit.bytes) }
+    ui.blobMeta[key] = m
+    return m
+  }
+  const seq = forcedSeq !== undefined ? forcedSeq : ui.blobSeq
+  ui.blobMeta[key] = { loading: true }
+  try {
+    if (eng.value === 'mongo') throw new Error('MongoDB 集合不支持二进制单元格')
+    const c0 = conn.value
+    if (!c0) throw new Error('连接不存在')
+    const cid = await ensureOpen(c0)
+    const sql = tab.dataSource === 'sql' ? (tab.querySql || '') : TB.blobSQL(tab, c0, col.name)
+    if (!sql) throw new Error('无法生成读取二进制的 SQL')
+    const rowIdx = tab.dataSource === 'sql' ? ri : ((Math.max(1, tab.page) - 1) * TB.PAGE_SIZE + ri)
+    const j2 = await api('/api/cell/blob', { method: 'POST', body: { connection_id: cid, sql, params: [], row: rowIdx, column: col.name, format: 'json', max_bytes: 8 * 1024 * 1024 } })
+    if (seq !== ui.blobSeq) return null
+    if (!j2 || j2.ok === false) {
+      const msg = (j2 && j2.error) || '读取二进制单元格失败'
+      const mm = /单元格大小\s*(\d+)\s*字节/.exec(msg)
+      if (mm) {
+        const meta = { loading: false, loaded: true, is_null: false, size: Number(mm[1]), base64: '', error: msg, tooLarge: true }
+        ui.blobMeta[key] = meta
+        return meta
+      }
+      throw new Error(msg)
+    }
+    const meta = { loading: false, loaded: true, is_null: !!j2.is_null, size: Number(j2.size) || 0, base64: j2.base64 || '' }
+    ui.blobMeta[key] = meta
+    return meta
+  } catch (e) {
+    if (seq !== ui.blobSeq) return null
+    const meta = { loading: false, loaded: false, error: e.message || String(e) }
+    ui.blobMeta[key] = meta
+    return meta
+  }
+}
+function ensureBlobLoaded(ri, j) {
+  if (eng.value === 'mongo') return
+  const row = pageRows.value[ri]
+  const col = cols.value[j]
+  if (!row || !col || !isBinaryCol(col)) return
+  if (blobEditOf(row, j)) return
+  const m = binMetaAt(ri, j)
+  if (m && (m.loading || m.loaded)) return
+  loadBlobMeta(ri, j)
+}
+async function prefetchBlobs() {
+  if (!prefetchAlive) return
+  const seq = ui.blobSeq
+  const rs = pageRows.value || []
+  const cs = cols.value || []
+  const jobs = []
+  if (eng.value !== 'mongo') {
+    outer:
+    for (let ri = 0; ri < rs.length; ri++) {
+      for (let j = 0; j < cs.length; j++) {
+        if (!isBinaryCol(cs[j])) continue
+        jobs.push([ri, j])
+        if (jobs.length >= MAX_BLOB_PREFETCH) break outer
+      }
+    }
+  }
+  if (!jobs.length) return
+  let idx = 0
+  const worker = async () => {
+    while (idx < jobs.length) {
+      const k = idx++
+      if (!prefetchAlive || seq !== ui.blobSeq) return
+      const [ri, j] = jobs[k]
+      await loadBlobMeta(ri, j, seq)
+    }
+  }
+  const n = Math.min(4, jobs.length)
+  await Promise.all(Array.from({ length: n }, () => worker()))
+}
+
+/* ---------- 表单视图 ---------- */
+const formRowIndex = computed(() => {
+  const rs = pageRows.value || []
+  const i = ui.sel ? ui.sel.i : null
+  if (i !== null && i !== undefined && i >= 0 && i < rs.length) return i
+  return rs.length ? 0 : -1
+})
+const formRow = computed(() => {
+  const rs = pageRows.value || []
+  return formRowIndex.value >= 0 ? rs[formRowIndex.value] : null
+})
+const extFootInfo = computed(() => {
+  const rs = pageRows.value || []
+  const i = ui.sel ? ui.sel.i : null
+  if (i === null || i === undefined || i < 0 || i >= rs.length) return '未选择单元格'
+  const j = ui.sel ? ui.sel.j : null
+  const col = (j !== null && j !== undefined) ? (cols.value || [])[j] : null
+  return '行 ' + (i + 1) + (col ? ' · ' + col.name : '')
+})
+function formInputText(v) { return isNullVal(v) ? '' : valueText(v) }
+function formRowsFor(v) {
+  const s = formInputText(v)
+  return (s.length > 80 || s.indexOf('\n') >= 0) ? 2 : 1
+}
+function setFormSelection(ri) {
+  const rs = pageRows.value || []
+  const row = rs[ri]
+  tab._selSet.clear()
+  if (row && !tab._delSet.has(row)) tab._selSet.add(row)
+  clearCells()
+  if (row) setFormula(row)
+}
+function formNav(delta) {
+  const rs = pageRows.value || []
+  if (!rs.length) return
+  const cur = formRowIndex.value >= 0 ? formRowIndex.value : 0
+  const n = Math.max(0, Math.min(rs.length - 1, cur + delta))
+  ui.sel = { i: n, j: null }
+  ui.mode = 'cell'; ui.docMode = false; ui.extError = ''; ui.extStatus = ''
+  setFormSelection(n)
+}
+function openExtCell(ri, j) {
+  ui.sel = { i: ri, j }
+  ui.mode = 'cell'; ui.docMode = false; ui.extOpen = true
+  ui.extError = ''; ui.extStatus = ''
+  ensureBlobLoaded(ri, j)
+}
+function openDocFromForm() {
+  const i = formRowIndex.value
+  if (i < 0) { toast('当前没有可编辑的文档行', 'i-x'); return }
+  ui.sel = { i, j: null }
+  ui.mode = 'doc'; ui.docMode = true; ui.extOpen = true
+  ui.extError = ''; ui.extStatus = ''
+  setFormSelection(i)
+}
+function onFormFieldChange(ri, j, e) {
+  const row = pageRows.value[ri]
+  if (!row) return
+  const col = cols.value[j]
+  if (!tab._editUnlocked) {
+    toast('编辑已锁定：请先点击工具栏「编辑已锁定」解锁后再编辑', 'i-x')
+    e.target.value = formInputText(row[j])
+    return
+  }
+  if (tab._delSet.has(row)) {
+    toast('该行已标记删除，请回滚后再编辑', 'i-x')
+    e.target.value = formInputText(row[j])
+    return
+  }
+  const nv = normalizeCellText(e.target.value)
+  if (!setCellValue(row, j, nv)) {
+    e.target.value = formInputText(row[j])
+    return
+  }
+  toast('已修改字段（未提交）：' + (col ? col.name : ''))
+}
+function onFormFieldKey(e, ri, j) {
+  if (e.key === 'Enter' && !e.shiftKey && e.target.rows === 1) { e.preventDefault(); e.target.blur(); return }
+  if (e.key === 'Escape') {
+    const row = pageRows.value[ri]
+    if (row) e.target.value = formInputText(row[j])
+    e.target.blur()
+  }
+}
+function setView(v) {
+  ui.view = v === 'form' ? 'form' : 'grid'
+  ui.extError = ''; ui.extStatus = ''
+  if (ui.view === 'form' && pageRows.value.length) {
+    const i = ui.sel ? ui.sel.i : null
+    if (!(i !== null && i !== undefined && i >= 0 && i < pageRows.value.length)) {
+      ui.sel = { i: 0, j: null }
+      setFormSelection(0)
+    }
+  }
+}
+function rowDocOf(colsArr, row) {
+  const o = {}
+  ;(colsArr || []).forEach((c, j) => {
+    const v = row[j]
+    if (isNullVal(v)) { o[c.name] = null; return }
+    if (typeof v === 'string') {
+      const t = v.trim()
+      if ((t.charAt(0) === '{' && t.charAt(t.length - 1) === '}') || (t.charAt(0) === '[' && t.charAt(t.length - 1) === ']')) {
+        try { o[c.name] = JSON.parse(t); return } catch (e) {}
+      }
+    }
+    const ty = String((c && c.type) || '')
+    const sv = String(v)
+    if (/Array|Object/i.test(ty)) {
+      try { o[c.name] = JSON.parse(sv); return } catch (e) {}
+    }
+    if (/Int|Double|Decimal|Number|Long/i.test(ty) && sv.trim() !== '' && !isNaN(Number(sv))) { o[c.name] = Number(sv); return }
+    if (/Bool/i.test(ty)) { o[c.name] = (sv === 'true' || sv === '1' || sv === 'True'); return }
+    o[c.name] = v
+  })
+  return o
+}
+
+/* ---------- 扩展框内容 ---------- */
+const extInfo = computed(() => {
+  const rs = pageRows.value || []
+  const cs = cols.value || []
+  const editable = !!tab._editUnlocked
+  const isMongo = eng.value === 'mongo'
+  const sel = ui.sel || {}
+  let i = (sel.i !== null && sel.i !== undefined) ? Number(sel.i) : -1
+  let j = (sel.j !== null && sel.j !== undefined) ? Number(sel.j) : -1
+  if (!(i >= 0 && i < rs.length)) i = -1
+  if (!(j >= 0 && j < cs.length)) j = -1
+  const docMode = isMongo && ui.mode === 'doc'
+  let fmt = { mode: 'TEXT', text: '' }
+  let readOnly = true, isBinary = false, meta = '', hint = '', status = '', statusErr = false, err = ''
+  let byteLenVal = 0, hasCell = false
+  if (docMode) {
+    let di = i
+    if (di < 0) di = rs.length ? 0 : -1
+    if (di >= 0 && rs[di]) {
+      hasCell = true
+      const row = rs[di]
+      fmt = { mode: 'JSON', text: JSON.stringify(rowDocOf(cs, row), null, 2) }
+      meta = '编辑文档 · 行 ' + (di + 1) + ' · ' + (schema.value || tab.db || '') + '.' + tab.name
+      readOnly = !editable
+      hint = editable ? '可编辑 JSON 文档 · Ctrl+S 保存修改' : '只读 · 编辑已锁定'
+      status = editable ? '可编辑（未提交修改需点击「提交」写入数据库）' : '只读'
+    } else {
+      meta = '编辑文档'; fmt = { mode: 'JSON', text: '' }; hint = '请选择一行'; status = '只读'
+    }
+  } else if (i >= 0 && j >= 0) {
+    const row = rs[i], col = cs[j]
+    hasCell = true
+    if (isBinaryCol(col)) {
+      isBinary = true
+      const m = binMetaAt(i, j)
+      const edit = blobEditOf(row, j)
+      if (edit) {
+        byteLenVal = edit.bytes.length
+        fmt = { mode: 'HEX', text: hexDump(edit.bytes), isBinary: true }
+      } else if (m && !m.loading && !m.error) {
+        const bytes = m.is_null ? new Uint8Array(0) : base64ToBytes(m.base64 || '')
+        byteLenVal = bytes.length
+        fmt = { mode: 'HEX', text: hexDump(bytes), isBinary: true }
+      } else if (m && m.error) {
+        byteLenVal = 0; fmt = { mode: 'HEX', text: '', isBinary: true }; err = '读取二进制数据失败：' + m.error
+      } else {
+        byteLenVal = 0; fmt = { mode: 'HEX', text: '正在读取二进制数据…', isBinary: true }
+      }
+      meta = 'HEX · 单元格 · 行 ' + (i + 1) + ' · ' + col.name + (col.type ? ' · ' + col.type : '')
+      readOnly = !editable
+      hint = editable ? 'HEX 可直接编辑十六进制字节 · Ctrl+S 保存修改' : '只读 · 编辑已锁定（请先在工具栏解锁）'
+      status = err ? '读取失败' : ('HEX · ' + byteLenVal + ' 字节')
+      statusErr = !!err
+    } else {
+      fmt = detectValue(row[j], col, false)
+      meta = '单元格 · 行 ' + (i + 1) + ' · ' + col.name + (col.type ? ' · ' + col.type : '')
+      readOnly = !editable
+      hint = editable ? '可编辑 · Ctrl+S 保存修改' : '只读 · 编辑已锁定（请先在工具栏解锁）'
+      status = readOnly ? '只读' : '可编辑（未提交修改需点击「提交」写入数据库）'
+    }
+  } else if (i >= 0) {
+    meta = '行 ' + (i + 1)
+    fmt = { mode: 'TEXT', text: 'SQL 数据库仅支持单元格扩展编辑：请点击一个单元格（MongoDB 集合可点「编辑文档」）' }
+    hint = '请选择单元格'
+    status = '只读'
+  } else {
+    meta = '未选择'
+    fmt = { mode: 'TEXT', text: '单击单元格查看或编辑完整内容；点击二进制单元格自动打开 HEX' }
+    hint = '单击单元格查看'
+    status = '只读'
+  }
+  if (!fmt) fmt = { mode: 'TEXT', text: '' }
+  const badge = fmt.mode + (isBinary ? ' · ' + fmtBytes(byteLenVal) : '') + (readOnly ? ' · 只读' : '')
+  const badgeClass = 'm-' + fmt.mode + (readOnly ? ' ro' : '')
+  return {
+    meta, mode: fmt.mode, text: fmt.text, readOnly, isBinary, byteLen: byteLenVal,
+    hint, status: ui.extStatus || status, statusErr: statusErr || ui.extStatus === '保存失败',
+    error: ui.extError || err, badge, badgeClass, editable, docMode, i, j, hasCell
+  }
+})
+
+function onDocMode(mode) {
+  ui.mode = mode === 'doc' ? 'doc' : 'cell'
+  ui.docMode = ui.mode === 'doc'
+  ui.extError = ''; ui.extStatus = ''
+}
+function onExtSubmit() {
+  if (pendingSummary.value.total) commitAllNow()
+  else toast('当前没有可提交的修改', 'i-info')
+}
+function onExtSave(text) {
+  if (!tab._editUnlocked) { toast('编辑已锁定：请先点击工具栏「编辑已锁定」解锁后再编辑', 'i-x'); return }
+  const rs = pageRows.value || []
+  const cs = cols.value || []
+  const sel = ui.sel || {}
+  let i = (sel.i !== null && sel.i !== undefined) ? Number(sel.i) : -1
+  let j = (sel.j !== null && sel.j !== undefined) ? Number(sel.j) : -1
+  if (!(i >= 0 && i < rs.length)) i = -1
+  if (!(j >= 0 && j < cs.length)) j = -1
+  const docMode = eng.value === 'mongo' && ui.mode === 'doc'
+  ui.extError = ''
+  try {
+    if (docMode) {
+      let di = i; if (di < 0) di = rs.length ? 0 : -1
+      if (di < 0 || !rs[di]) return
+      let obj
+      try { obj = JSON.parse(text) } catch (e) { throw new Error('JSON 解析失败：' + (e.message || e)) }
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('文档必须是 JSON 对象（{...}）')
+      const row = rs[di]
+      const next = {}
+      cs.forEach((c, j2) => {
+        if (!Object.prototype.hasOwnProperty.call(obj, c.name)) return
+        const v = obj[c.name]
+        next[j2] = (v === null || v === undefined) ? '\\N' : (typeof v === 'object' ? JSON.stringify(v) : String(v))
+      })
+      let changed = false
+      for (const key of Object.keys(next)) {
+        const j2 = Number(key)
+        if (String(next[j2]) === String(row[j2])) continue
+        if (!tab._edits.has(row)) tab._edits.set(row, row.slice())
+        row[j2] = next[j2]; changed = true
+      }
+      if (!changed) { ui.extStatus = '内容无变化'; return }
+      toast('已保存文档修改（未提交）')
+      ui.extStatus = '已保存到单元格（未提交）'
+      if (ui.sel && ui.sel.i !== null && pageRows.value[ui.sel.i] === row) setFormula(row)
+      return
+    }
+    if (i < 0 || j < 0 || !rs[i] || !cs[j]) return
+    const row = rs[i], col = cs[j]
+    if (tab._delSet.has(row)) throw new Error('该行已标记删除，请回滚后再编辑')
+    if (isBinaryCol(col)) {
+      const bytes = parseHexDump(text)
+      const edit = blobEditOf(row, j)
+      const m = binMetaAt(i, j)
+      let curBytes = null
+      if (edit) curBytes = edit.bytes
+      else if (m && !m.loading && !m.error) curBytes = m.is_null ? new Uint8Array(0) : base64ToBytes(m.base64 || '')
+      if (curBytes && bytesEqual(bytes, curBytes)) { ui.extStatus = '内容无变化'; return }
+      setBlobEdit(row, j, bytes)
+      ui.blobMeta[blobMetaKey(i, j)] = { loading: false, loaded: true, is_null: false, size: bytes.length, base64: bytesToBase64(bytes) }
+      toast('已保存修改（未提交）：' + col.name)
+    } else {
+      if (ui.mode !== 'doc' && extInfo.value.mode === 'JSON') {
+        try { JSON.parse(text) } catch (e) { throw new Error((e && e.message) || 'JSON 格式错误') }
+      }
+      const nv = normalizeCellText(text)
+      if (!setCellValue(row, j, nv)) { ui.extStatus = '内容无变化'; return }
+      toast('已保存修改（未提交）：' + col.name)
+    }
+    ui.extStatus = '已保存到单元格（未提交）'
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e)
+    ui.extError = '保存失败：' + msg
+    ui.extStatus = '保存失败'
+    toast('保存失败：' + msg, 'i-x')
+  }
+}
+
 /* ---------- Blob 查看（真实 /api/cell/blob） ---------- */
 function bytesToHex(u8, maxN) {
   const n = Math.min(u8.length, maxN || 256)
@@ -1070,18 +1678,39 @@ function attachRo(el) {
   }
 }
 
-watch(() => [tab.rows, tab.columns.length, tab.page, tab._paged, tab._editUnlocked, disp.value, tab.pending.length], () => { nextTick(scheduleFit) })
+watch(() => [tab.rows, tab.columns, tab.page, tab.dataSource, tab.querySql], () => {
+  if (!prefetchAlive) return
+  clearBlobMeta()
+  prefetchBlobs()
+})
+watch(() => [ui.extOpen, ui.sel && ui.sel.i, ui.sel && ui.sel.j, ui.mode], () => {
+  ui.extError = ''
+  ui.extStatus = ''
+  if (!ui.extOpen || ui.mode === 'doc') return
+  const i = ui.sel ? ui.sel.i : null
+  const j = ui.sel ? ui.sel.j : null
+  if (i !== null && i !== undefined && j !== null && j !== undefined && i >= 0 && j >= 0) {
+    const row = pageRows.value[i]
+    const col = cols.value[j]
+    if (row && col && isBinaryCol(col)) ensureBlobLoaded(i, j)
+  }
+})
+watch(() => [tab.rows, (tab.columns || []).length, tab.page, tab._paged, tab._editUnlocked, disp.value, tab.pending.length], () => { nextTick(scheduleFit) })
 watch(gridScrollRef, el => attachRo(el))
 
 onMounted(() => {
   sanitize()
+  prefetchAlive = true
   if (!tab.rows && !tab.loading) loadTableTab(tab)
+  else if (tab.rows) prefetchBlobs()
   document.addEventListener('keydown', onDocKey, true)
   document.addEventListener('paste', onDocPaste, true)
   document.addEventListener('click', onDocClick)
   nextTick(scheduleFit)
 })
 onBeforeUnmount(() => {
+  prefetchAlive = false
+  ui.blobSeq++
   document.removeEventListener('keydown', onDocKey, true)
   document.removeEventListener('paste', onDocPaste, true)
   document.removeEventListener('click', onDocClick)
@@ -1091,7 +1720,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="pane active" role="tabpanel" :data-tab="tab.id">
+  <div class="pane active" role="tabpanel" :data-tab="tab.id" :class="{ 'uv-form-mode': ui.view === 'form', 'uv-ext-open': ui.extOpen }">
     <div class="toolbar">
       <button class="btn lockbtn" :class="{ on: tab._editUnlocked }" id="tbEditLock" type="button" :title="lockTitle" @click="toggleLock">
         <svg class="ic"><use :href="tab._editUnlocked ? '#i-edit' : '#i-lock'"/></svg><span>{{ tab._editUnlocked ? '编辑已解锁' : '编辑已锁定' }}</span>
@@ -1122,6 +1751,10 @@ onBeforeUnmount(() => {
         <button class="btn" :class="{ on: tab.mode === 'sql' }" id="modeSql" @click="toggleMode('sql')">
           <svg class="ic"><use href="#i-edit"/></svg>SQL
         </button>
+      </div>
+      <div class="uv-view-switch" role="group" aria-label="结果视图">
+        <button type="button" :class="{ on: ui.view === 'grid' }" @click="setView('grid')">网格视图</button>
+        <button type="button" :class="{ on: ui.view === 'form' }" @click="setView('form')">表单视图</button>
       </div>
       <button class="btn ghost stop-btn" id="tbStop" title="停止当前执行（Esc）" :disabled="!running" @click="stopExec">■ 停止</button>
       <span class="exec-stat" :class="{ running: running, stopped: !running && tab.tbLastRun && tab.tbLastRun.canceled }" id="tbExecStat" :title="execStatTitle">
@@ -1191,10 +1824,10 @@ onBeforeUnmount(() => {
       <div class="sm-foot"><span id="smInfo">{{ smInfo }}</span><span class="spacer"></span><span class="dim" id="smSel">{{ smSelText }}</span></div>
     </div>
 
-    <div class="formula-bar">
+    <div class="formula-bar" @dblclick="openRawRow">
       <span class="tag">{{ schema }}.{{ tab.name }}</span>
       <span class="tag">列 {{ cols.length }}</span>
-      <span class="val" id="formulaVal">{{ formulaVal || '点击单元格选择' }}</span>
+      <span class="val" id="formulaVal" :title="formulaVal || '点击单元格选择'">{{ formulaVal || '点击单元格选择' }}</span>
     </div>
 
     <div class="grid-scroll" id="tbGrid" ref="gridScrollRef">
@@ -1239,15 +1872,16 @@ onBeforeUnmount(() => {
               @click="onRowClick($event, r, ri)" @contextmenu.prevent.stop="openRowMenu($event, r, ri)">
             <td v-if="disp.rowno" class="rowno">{{ ri + 1 }}</td>
             <td v-for="(c, j) in cols" :key="j" class="cell"
-                :class="[cellKind(c, r[j]), tab._editUnlocked ? 'editable' : '', isDirty(r, j) ? 'cell-dirty' : '',
+                :class="[cellKind(c, r[j]), isBinaryCol(c) ? 'bin' : '', tab._editUnlocked ? 'editable' : '', isDirty(r, j) ? 'cell-dirty' : '',
                          colSelHas(j) ? 'col-sel' : '', (cellAll && tab._selSet.has(r)) ? 'cell-sel cell-allsel' : (cellHas(r, j) ? 'cell-sel' : '')]"
-                :data-j="j" :title="editing && editing.ri === ri && editing.j === j ? '' : cellTitle(r[j])"
+                :data-j="j" :title="editing && editing.ri === ri && editing.j === j ? '' : (isBinaryCol(c) ? '二进制数据 · 点击在扩展框中查看 / 编辑 HEX' : cellTitle(r[j]))"
                 @dblclick="onCellDblClick($event, r, ri, j)">
               <template v-if="editing && editing.ri === ri && editing.j === j">
                 <input class="cell-editor" :aria-label="'编辑 ' + c.name" v-model="editing.value" @keydown="onEditKey" @blur="finishEdit(true)" />
               </template>
-              <template v-else-if="isBlobCell(c, r[j])">
-                <span class="badge n" title="双击查看 / 下载 Blob" @dblclick.stop="openBlob(ri, j)">BLOB</span>
+              <template v-else-if="isBinaryCol(c)">
+                <span v-if="binIsNull(ri, j, r)" class="nul">NULL</span>
+                <span v-else class="bin-ph">{{ binPlaceholderText(ri, j, r) }}</span>
               </template>
               <template v-else-if="isNullVal(r[j])">NULL</template>
               <template v-else-if="c.name === 'status'"><span class="badge" :class="statusClass(r[j])">{{ r[j] }}</span></template>
@@ -1257,6 +1891,74 @@ onBeforeUnmount(() => {
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <!-- 表单视图 -->
+    <div v-if="ui.view === 'form'" id="uvTbForm" class="uv-form-view">
+      <div class="uv-form-head">
+        <span><svg class="ic"><use href="#i-edit"/></svg> <b>表单视图</b></span>
+        <span class="uv-form-meta">{{ (schema || tab.db || '') + '.' + tab.name }}</span>
+        <span class="badge" style="font:600 10.5px var(--font-mono);border:1px solid var(--border);border-radius:99px;padding:1px 8px;background:transparent;color:var(--fg)">行 {{ formRowIndex + 1 }} / {{ pageRows.length }}</span>
+        <button type="button" class="btn ghost" title="上一行" @click="formNav(-1)">↑ 上一行</button>
+        <button type="button" class="btn ghost" title="下一行" @click="formNav(1)">↓ 下一行</button>
+        <template v-if="!tab._editUnlocked">
+          <button type="button" class="btn ghost" title="解锁编辑" @click="toggleLock"><svg class="ic"><use href="#i-edit"/></svg>解锁编辑</button>
+          <span class="uv-form-lock"><svg class="ic"><use href="#i-lock"/></svg>编辑已锁定（与网格编辑规则一致）</span>
+        </template>
+        <span v-else class="uv-form-lock" style="color:var(--accent)"><svg class="ic"><use href="#i-edit"/></svg>编辑已解锁</span>
+        <button v-if="eng === 'mongo'" type="button" class="btn ghost" @click="openDocFromForm">编辑文档</button>
+        <span class="spacer"></span>
+      </div>
+      <div v-if="!pageRows.length" class="uv-form-empty">当前结果没有数据行</div>
+      <div v-else-if="!formRow" class="uv-form-empty">请选择一行查看表单</div>
+      <div v-else class="uv-form-body">
+        <div v-for="(c, j) in cols" :key="c.name + ':' + j" class="uv-form-item">
+          <div class="uv-form-label">
+            <b>{{ c.name }}</b>
+            <span v-if="c.type" class="uv-form-type">{{ c.type }}</span>
+            <span v-if="c.pk" class="badge y" style="font-size:10px;padding:0 6px">PK</span>
+            <span v-if="isDirty(formRow, j)" class="uv-form-dirty">未提交</span>
+          </div>
+          <div v-if="isBinaryCol(c)" class="uv-form-val">
+            <button type="button" class="btn ghost uv-form-btn uv-bin-open" title="在扩展框查看/编辑 HEX"
+                    @click="openExtCell(formRowIndex, j)">
+              <span v-if="binIsNull(formRowIndex, j, formRow)" class="nul">NULL</span>
+              <template v-else>
+                <span class="bin-ph">{{ binPlaceholderText(formRowIndex, j, formRow) }}</span>
+                <span style="font-size:11px;margin-left:4px">在扩展框中查看 / 编辑 HEX</span>
+              </template>
+            </button>
+          </div>
+          <div v-else-if="!tab._editUnlocked" class="uv-form-val" :class="{ nul: isNullVal(formRow[j]) }">
+            {{ isNullVal(formRow[j]) ? 'NULL' : valueText(formRow[j]) }}
+          </div>
+          <textarea v-else class="uv-form-inp" :data-j="j"
+                    :rows="formRowsFor(formRow[j])" :placeholder="isNullVal(formRow[j]) ? 'NULL' : ''"
+                    :value="formInputText(formRow[j])"
+                    @change="onFormFieldChange(formRowIndex, j, $event)"
+                    @keydown="onFormFieldKey($event, formRowIndex, j)"></textarea>
+        </div>
+      </div>
+    </div>
+
+    <ExtBox :open="ui.extOpen" :height="ui.extHeight" :meta="extInfo.meta" :mode="extInfo.mode"
+            :badge="extInfo.badge" :badge-class="extInfo.badgeClass" :text="extInfo.text"
+            :read-only="extInfo.readOnly" :is-binary="extInfo.isBinary" :byte-len="extInfo.byteLen"
+            :hint="extInfo.hint" :status="extInfo.status" :status-err="extInfo.statusErr"
+            :error="extInfo.error" :show-save="true" :save-disabled="!extInfo.editable || !extInfo.hasCell"
+            :show-submit="true" :submit-disabled="false"
+            :doc-switch="eng === 'mongo'" :doc-mode="ui.mode === 'doc'" :layout-key="ui.view"
+            @save="onExtSave" @submit="onExtSubmit" @close="ui.extOpen = false"
+            @docmode="onDocMode" @update:height="v => ui.extHeight = v" @reset-height="ui.extHeight = null" />
+
+    <div class="uv-ext-foot-bar">
+      <button type="button" class="btn ghost uv-ext-toggle" :class="{ on: ui.extOpen }"
+              title="打开/关闭扩展框（点击二进制单元格会自动打开）" @click="ui.extOpen = !ui.extOpen">
+        <svg class="ic"><use href="#i-edit"/></svg><span>{{ ui.extOpen ? '关闭扩展框' : '扩展框' }}</span>
+      </button>
+      <span class="uv-ext-foot-info">{{ extFootInfo }}</span>
+      <span class="spacer"></span>
+      <span class="uv-ext-foot-hint">单击单元格查看；二进制自动以 HEX 打开；双击公式栏查看原始行数据</span>
     </div>
 
     <!-- 行 / 待提交行 右键菜单 -->
@@ -1322,6 +2024,8 @@ onBeforeUnmount(() => {
       </label>
       <div class="dm-foot">仅影响当前会话的表格列显示，设置会自动记住。</div>
     </div>
+
+    <RawRowModal v-if="rawOpen" :text="rawText" @close="rawOpen = false" />
 
     <!-- Blob 查看 -->
     <div v-if="blob.open" class="modal-backdrop" id="blobModal" @click.self="closeBlob">
