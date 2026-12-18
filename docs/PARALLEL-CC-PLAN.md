@@ -67,8 +67,9 @@
 - [x] **P9 结构对比共享模块（PR #53）**：CC 提交 `f5b9527`，Hermes 审核通过并合并 `be0bbcc`，部署到 8730（Vue 构建 `index-CKeCpq1o.js`）。实测：结构对比页真实读取源/目标连接与库列表，含交换按钮、对象范围/包含 DROP 选项、开始比对/同步 SQL 预览与二次确认执行控件；`npm build` 成功。
 - [x] **M7 数据同步传输共享模块（PR #54）**：CC 提交 `b966961`，Hermes 审核通过并合并 `ea9ade8`，部署到 8730（Vue 构建 `index-B0trAOd4.js`）。实测：页面真实读取源/目标连接与库表列表（devdb 15 张表/行数），含新建传输/后台任务/传输模板页签、结构/数据/缺表创建/清空/自动映射/内容校验/冲突策略等真实选项与 `/api/transfer/template`、`/api/transfer/apply` 入口；`npm build` 成功。
 - [x] **P10 导出 SQL 文件 + 数据生成共享模块（PR #55）**：CC 提交 `d8c37d2`，Hermes 审核通过并合并 `99af380`，部署到 8730（Vue 构建 `index-CtLnoZgR.js`）。实测：导出 SQL 文件页真实读取连接/库/表（含 15 表勾选与后台读取负载提示）、范围/仅结构/结构+数据/仅数据/DROP 选项与预览/复制/下载；数据生成页真实读取列配置（2 列/生成器目录/参数/唯一/null_percent）与 `/api/generate/table`、profiles 入口；`npm build` 成功。
-- [ ] **M8 代码片段 + 数据模型共享模块（PR，CC 会话 A）**：进行中（`shared/snippets.vue`、`shared/models.vue`）。
+- [x] **M8 代码片段 + 数据模型共享模块（PR #56）**：CC 提交 `a5ceeaf`，Hermes 审核通过并合并 `4a1368a`，部署到 8730（Vue 构建 `index-ZUr-jPY7.js`）。实测：代码片段页真实读取 `/api/snippets` 共 39 条内置片段（通用/MySQL 等分类、占位符、插入查询/复制按钮）；数据模型页真实显示连接/库/模型列表（0 个模型）、逆向/正向工程、保存与新建空白模型控件；`npm build` 成功。
 - [ ] **P11 SQL 命令窗口 + Redis 命令窗口共享模块（PR，CC 会话 B）**：进行中（`shared/sqlcmd.vue`、`shared/rediscli.vue`）。
+- [ ] **M9 MongoDB 命令窗口 mongosh + 帮助与关于共享模块（PR，CC 会话 A）**：进行中（`shared/mongosh.vue`、`shared/help-about.vue`）。
 - [ ] 后续引擎：SQL Server、Oracle、SQLite、MongoDB、Redis 按同样双会话/PR 流程推进。
 - [ ] 全局 Vue3 模块清单继续按 `docs/WEB-VUE3-PLAN.md` 完成 100% 还原。
 
