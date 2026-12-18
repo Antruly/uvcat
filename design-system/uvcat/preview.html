@@ -9506,7 +9506,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var btn = e.target.closest && e.target.closest("button");
     if(!btn || btn.disabled) return;
     if(btn.closest("#confirmModal")) return;
-    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody, #gnProfDel, #mdList, #mdDetail")) return;
+    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody, #gnProfDel, #mdList, #mdDetail, #secBody")) return;
     if(btn.dataset.confirmed === "1"){ delete btn.dataset.confirmed; return; }
     var label = (btn.textContent || "").replace(/无权限/g, "").replace(/\s+/g, " ").trim();
     if(!label || !SENS.test(label)) return;
@@ -28767,6 +28767,1875 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     if(window.__uvBackend && sqlConns().length) return renderRealModels(t);
     if(window.__uvBackend) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
     return orig ? orig.call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+  };
+})();
+</script>
+
+<script>
+/* ===== 安全与审计（security）：真实后端 /api/audit · /api/approvals/* · /api/privacy · /api/skills · /api/security ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["security"];
+  var SEC_LIVE = {};
+  var SQL_KINDS = ["mysql","mariadb","postgres","oracle","sqlserver","sqlite"];
+  var TYPE_NAME = {mysql:"MySQL",mariadb:"MariaDB",postgres:"PostgreSQL",oracle:"Oracle",sqlserver:"SQL Server",sqlite:"SQLite",redis:"Redis",mongo:"MongoDB"};
+  var TABS = [
+    ["audit", "审计日志"],
+    ["approvals", "危险操作审批"],
+    ["privacy", "隐私模式"],
+    ["skills", "Skills"],
+    ["guard", "危险拦截"]
+  ];
+  var GUARD_RULES = [
+    { key:"guard_block_drop_database", dom:"secGuardBlockDropDatabase", label:"DROP DATABASE/SCHEMA 拦截" },
+    { key:"guard_block_delete_without_where", dom:"secGuardBlockDeleteWithoutWhere", label:"DELETE 无 WHERE 拦截" },
+    { key:"guard_block_update_without_where", dom:"secGuardBlockUpdateWithoutWhere", label:"UPDATE 无 WHERE 拦截" },
+    { key:"guard_block_truncate", dom:"secGuardBlockTruncate", label:"TRUNCATE 拦截" },
+    { key:"guard_block_system_settings", dom:"secGuardBlockSystemSettings", label:"系统设置（SET GLOBAL / ALTER SYSTEM）拦截" }
+  ];
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function enc(o){
+    var parts = [];
+    Object.keys(o || {}).forEach(function(k){
+      if(o[k] === undefined || o[k] === null) return;
+      parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(o[k]));
+    });
+    return parts.join("&");
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function pad2(n){ n = Number(n) || 0; return (n < 10 ? "0" : "") + n; }
+  function fmtDateObj(d){
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+      pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+  function fmtTs(v){
+    if(v === null || v === undefined || v === "") return "—";
+    if(typeof v === "number" || /^\d+$/.test(String(v))){
+      var n = Number(v);
+      if(!isFinite(n) || n <= 0) return "—";
+      var d = new Date(n);
+      return isNaN(d.getTime()) ? "—" : fmtDateObj(d);
+    }
+    var s = String(v);
+    var d2 = new Date(s);
+    if(!isNaN(d2.getTime())) return fmtDateObj(d2);
+    return s;
+  }
+  function fmtMs(ms){
+    var n = Number(ms);
+    if(!isFinite(n) || n <= 0) return "—";
+    var d = new Date(n);
+    return isNaN(d.getTime()) ? "—" : fmtDateObj(d);
+  }
+  function rawErr(j, fallback){
+    var status = (j && j.__status) ? j.__status : 0;
+    if(j && j.error != null && j.error !== ""){
+      var e = String(j.error);
+      if(status >= 400 && e.indexOf("HTTP") < 0) e += "（HTTP " + status + "）";
+      return e;
+    }
+    if(status) return fallback + "（HTTP " + status + "）";
+    return fallback;
+  }
+  function fmtErr(e){
+    if(e && e.message) return e.message;
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function apiCall(path, opts){
+    var fn = window.__uvApiCall;
+    if(typeof fn !== "function") return Promise.reject(new Error("后台接口未就绪"));
+    try{ return Promise.resolve(fn(path, opts)); }catch(e){ return Promise.reject(e); }
+  }
+  function cidOf(conn){
+    if(!conn) return Promise.reject(new Error("缺少连接"));
+    if(typeof window.__uvRealConnId !== "function") return Promise.reject(new Error("后台连接未就绪"));
+    try{ return Promise.resolve(window.__uvRealConnId(conn)); }catch(e){ return Promise.reject(e); }
+  }
+  function confirmDlg(opts){
+    if(typeof window.uvConfirm === "function"){
+      try{ return Promise.resolve(window.uvConfirm(opts)).catch(function(e){ return false; }); }catch(e){ return Promise.resolve(false); }
+    }
+    try{ return Promise.resolve(window.confirm(opts.title + "\n\n" + (opts.target || "") + "\n\n" + (opts.message || ""))); }
+    catch(e){ return Promise.resolve(false); }
+  }
+  function engineOf(c){ return String((c && c.db) || "").toLowerCase(); }
+  function allConns(){
+    try{ return (typeof TREE !== "undefined" && TREE && TREE.connections) ? TREE.connections : []; }
+    catch(e){ return []; }
+  }
+  function sqlConns(){
+    return allConns().filter(function(c){ return c && c._real && SQL_KINDS.indexOf(engineOf(c)) >= 0; });
+  }
+  function realConns(){
+    return allConns().filter(function(c){ return !!(c && c._real); });
+  }
+  function connLabel(c){
+    var eng = engineOf(c);
+    return txt(c && (c.name || c.id)) + " · " + (TYPE_NAME[eng] || eng);
+  }
+  function badge(t, cls){
+    return '<span class="badge ' + (cls || "n") + '">' + escH(txt(t)) + '</span>';
+  }
+  function actorBadge(t){
+    var s = txt(t);
+    if(!s) return "";
+    var c = s === "user" ? "g" : (s === "api_key" ? "y" : "n");
+    return badge(s, c);
+  }
+  function riskBadge(r){
+    var s = txt(r);
+    if(!s) return '<span class="muted">—</span>';
+    var l = s.toLowerCase();
+    if(l === "high") return badge("高", "r");
+    if(l === "medium" || l === "med" || l === "mid") return badge("中", "y");
+    if(l === "low") return badge("低", "g");
+    return badge(s, "n");
+  }
+  function statusBadge(st){
+    var s = txt(st) || "—";
+    if(s === "pending") return badge(s, "y");
+    if(s === "approved") return badge(s, "sec-blue");
+    if(s === "executed") return badge(s, "sec-green");
+    if(s === "rejected") return badge(s, "n");
+    if(s === "failed") return badge(s, "r");
+    return badge(s, "n");
+  }
+  function byteLen(s){
+    s = String(s == null ? "" : s);
+    try{ if(typeof TextEncoder !== "undefined") return new TextEncoder().encode(s).length; }catch(e){}
+    try{ return new Blob([s]).size; }catch(e){}
+    var n = 0;
+    for(var i = 0; i < s.length; i++){
+      var c = s.charCodeAt(i);
+      if(c < 0x80) n += 1;
+      else if(c < 0x800) n += 2;
+      else if(c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length){
+        var d = s.charCodeAt(i + 1);
+        if(d >= 0xDC00 && d <= 0xDFFF){ n += 4; i++; } else n += 3;
+      } else n += 3;
+    }
+    return n;
+  }
+  function readToken(){
+    try{ return localStorage.getItem("uvcat.token") || sessionStorage.getItem("uvcat.token") || ""; }
+    catch(e){ return ""; }
+  }
+  function fetchText(path){
+    var headers = {};
+    var tk = readToken();
+    if(tk) headers["Authorization"] = "Bearer " + tk;
+    return fetch(path, { method:"GET", headers: headers, credentials:"same-origin" }).then(function(r){
+      return r.text().then(function(body){
+        if(r.ok) return body;
+        var msg = body ? body.trim() : "";
+        try{
+          var j = JSON.parse(body);
+          if(j && j.error) msg = String(j.error);
+        }catch(e){}
+        if(!msg) msg = "请求失败";
+        if(r.status >= 400 && msg.indexOf("HTTP") < 0) msg += "（HTTP " + r.status + "）";
+        var err = new Error(msg);
+        err.__http = r.status;
+        throw err;
+      });
+    });
+  }
+  function encJson(v){
+    try{ return JSON.stringify(v, null, 2); }catch(e){ return String(v); }
+  }
+
+  function renderRealSecurity(t){
+    var S = t._secReal;
+    if(!S || S._live !== SEC_LIVE){
+      S = t._secReal = {
+        _live: SEC_LIVE,
+        tab: "audit",
+        audit: {
+          filters: { actor:"", action:"", connection_id:"", ok:"", limit:"100" },
+          items: [], hasMore: false, nextBeforeId: null,
+          loading: false, loaded: false, err: "", storage: "",
+          seq: 0, detailId: null, replay: null, replayConnId: "",
+          clearBusy: false, timer: null
+        },
+        approvals: {
+          status: "", items: [], loading: false, loaded: false, seq: 0, err: "",
+          busyId: null, busyOp: "", opNotice: null,
+          form: { connId:"", schema:"", sql:"", reason:"" },
+          formBusy: false, formErr: "", formResult: null,
+          modalEl: null, _rejectId: null, _rejectNote: "", _rejectBusy: false
+        },
+        privacy: {
+          loaded: false, data: null, templates: [], loading: false, busy: false,
+          err: "", tplErr: "", seq: 0, selTpl: undefined
+        },
+        skills: {
+          items: [], loaded: false, loading: false, err: "", seq: 0,
+          detail: null, detailLoadingName: "", detailSeq: 0,
+          busyName: "", busyOp: "", downloadBusy: "", modalEl: null
+        },
+        guard: {
+          loaded: false, cfg: null, loading: false, busy: false, err: "", seq: 0, meta: null
+        },
+        mount: null
+      };
+    }
+    window.__uvSecState = S;
+
+    var styleHtml =
+      '<style>' +
+        '.sec-err{color:var(--danger);font-size:12px;white-space:pre-wrap;word-break:break-word;display:none;margin:8px 0}' +
+        '.sec-err.on{display:block}' +
+        '.sec-sql{display:inline-block;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}' +
+        '.sec-pre{margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px;font-family:var(--font-mono)}' +
+        '.sec-blue{background:color-mix(in srgb,var(--accent) 15%,transparent);color:var(--accent);border-color:color-mix(in srgb,var(--accent) 35%,transparent)}' +
+        '.sec-green{background:rgba(52,211,153,.14);color:#34d399;border-color:rgba(52,211,153,.35)}' +
+        '[data-theme="light"] .sec-green{color:#118a63;background:rgba(17,138,99,.10);border-color:rgba(17,138,99,.30)}' +
+        '.sec-meta{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;font-size:12px;margin-bottom:8px}' +
+        '.sec-kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px 14px;font-size:12px;margin-bottom:8px}' +
+        '.sec-mono-sql{font-family:var(--font-mono)}' +
+        '.sec-textarea{width:100%;box-sizing:border-box;height:auto;padding:6px 8px;font-family:var(--font-mono);resize:vertical}' +
+        '.sec-filters{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:8px}' +
+        '.sec-rowacts{white-space:nowrap}' +
+        '.sec-rowacts .btn{font-size:11px;padding:3px 8px;margin-left:4px}' +
+      '</style>';
+
+    var tabsHtml = '<div class="tabs2" id="secTabs" role="tablist">' +
+      TABS.map(function(tb, i){
+        return '<button type="button" class="sec-tab-btn' + (tb[0] === S.tab ? ' on' : '') + '" data-sec-tab="' + tb[0] + '" role="tab">' + escH(tb[1]) + '</button>';
+      }).join("") +
+    '</div>';
+
+    var rootHtml =
+      styleHtml +
+      '<div id="secBody">' +
+        '<div class="muted" style="font-size:12px;margin-bottom:8px">真实 /api/audit · /api/audit/replay · /api/approvals/* · /api/privacy · /api/skills · /api/security/config</div>' +
+        tabsHtml +
+        '<div id="secTabBody"></div>' +
+      '</div>';
+
+    var p = paneWrap(rootHtml);
+    S.mount = { p: p };
+
+    function activePane(){
+      return (S.mount && S.mount.p === p) ? p : null;
+    }
+    function q(sel){ return p.querySelector(sel); }
+
+    /* ===================== 1. 审计日志 ===================== */
+    function normalizeAudit(e){
+      e = e || {};
+      return {
+        id: e.id,
+        ts: e.ts,
+        actor: txt(e.actor),
+        actor_type: txt(e.actor_type),
+        action: txt(e.action),
+        connection_id: txt(e.connection_id),
+        schema: txt(e.schema),
+        sql: txt(e.sql),
+        ok: !!e.ok,
+        code: txt(e.code),
+        error: txt(e.error),
+        elapsed_ms: e.elapsed_ms,
+        detail: txt(e.detail)
+      };
+    }
+    function auditStatHtml(A){
+      var h = '共 ' + A.items.length + ' 条（本页）';
+      if(A.storage){
+        h += ' · <span class="mono" title="' + escH(A.storage) + '" style="display:inline-block;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom">' + escH(A.storage) + '</span>';
+      }
+      if(A.loading) h += ' · 加载中…';
+      return h;
+    }
+    function mountAudit(host){
+      var A = S.audit, f = A.filters;
+      host.innerHTML =
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-hist") + '审计日志 <span class="muted">GET /api/audit · POST /api/audit/replay</span>' +
+            '<span class="spacer"></span><span id="secAudStat" class="muted" style="font-size:12px"></span>' +
+            '<button type="button" class="btn ghost" id="secAudRefresh" data-sec-act="audit-refresh">' + ico("i-refresh") + '刷新</button>' +
+            '<button type="button" class="btn ghost" id="secAudClear" data-sec-act="audit-clear">' + ico("i-tr") + '清空</button>' +
+          '</div>' +
+          '<div class="card-b">' +
+            '<div class="sec-filters">' +
+              '<label class="field">用户 actor<input class="inp" id="secAudActor" value="' + escH(f.actor) + '" placeholder="如 local" autocomplete="off" style="width:140px"></label>' +
+              '<label class="field">动作 action<input class="inp" id="secAudAction" value="' + escH(f.action) + '" placeholder="如 query" autocomplete="off" style="width:130px"></label>' +
+              '<label class="field">连接 connection_id<input class="inp" id="secAudConn" value="' + escH(f.connection_id) + '" placeholder="如 c161，留空=全部" autocomplete="off" style="width:170px"></label>' +
+              '<label class="field">结果<select class="inp" id="secAudOk">' +
+                [["","全部"],["1","ok=1"],["0","ok=0"]].map(function(o){
+                  return '<option value="' + o[0] + '"' + (txt(f.ok) === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+                }).join("") +
+              '</select></label>' +
+              '<label class="field">每页条数<select class="inp" id="secAudLimit">' +
+                ["50","100","200"].map(function(n){
+                  return '<option value="' + n + '"' + (txt(f.limit) === n ? ' selected' : '') + '>' + n + '</option>';
+                }).join("") +
+              '</select></label>' +
+            '</div>' +
+            '<div id="secAudErr" class="sec-err"></div>' +
+            '<div id="secAudTable"></div>' +
+            '<div id="secAudDetail"></div>' +
+          '</div>' +
+        '</div>';
+      paintAudit();
+    }
+    function paintAudit(){
+      var pane = activePane();
+      if(!pane || S.tab !== "audit") return;
+      var A = S.audit;
+      var statEl = pane.querySelector("#secAudStat");
+      if(statEl) statEl.innerHTML = auditStatHtml(A);
+      var refBtn = pane.querySelector("#secAudRefresh");
+      if(refBtn){
+        refBtn.disabled = !!A.loading;
+        refBtn.innerHTML = A.loading ? '<span class="spin"></span>加载中…' : ico("i-refresh") + '刷新';
+      }
+      var clrBtn = pane.querySelector("#secAudClear");
+      if(clrBtn){
+        clrBtn.disabled = !!A.clearBusy;
+        clrBtn.innerHTML = A.clearBusy ? '<span class="spin"></span>清空中…' : ico("i-tr") + '清空';
+      }
+      var errEl = pane.querySelector("#secAudErr");
+      if(errEl){
+        errEl.textContent = A.err || "";
+        if(A.err) errEl.classList.add("on"); else errEl.classList.remove("on");
+      }
+      var tbl = pane.querySelector("#secAudTable");
+      if(tbl){
+        if(A.loading && !A.items.length){
+          tbl.innerHTML = '<div class="muted" style="padding:10px 4px">加载中…</div>';
+        } else if(!A.items.length){
+          tbl.innerHTML = '<div class="muted" style="padding:10px 4px">暂无审计记录</div>';
+        } else {
+          var shown = A.items.slice(0, 300);
+          var rows = shown.map(function(e){
+            var detOn = A.detailId != null && String(A.detailId) === String(e.id);
+            var resHtml = e.ok ? badge("ok", "g") : badge(e.code || "失败", "r");
+            return '<tr data-aud-id="' + escH(txt(e.id)) + '">' +
+              '<td class="mono dim" style="white-space:nowrap">' + escH(fmtTs(e.ts)) + '</td>' +
+              '<td>' + escH(e.actor || "—") + (e.actor_type ? ' ' + actorBadge(e.actor_type) : '') + '</td>' +
+              '<td class="mono">' + escH(e.action || "—") + '</td>' +
+              '<td class="mono">' + escH(e.connection_id || "—") + '</td>' +
+              '<td class="mono dim">' + escH(e.schema || "—") + '</td>' +
+              '<td><span class="mono sec-sql" title="' + escH(e.sql) + '">' + escH(e.sql || "—") + '</span></td>' +
+              '<td class="mono" style="white-space:nowrap">' + (e.elapsed_ms === undefined || e.elapsed_ms === null ? "—" : escH(txt(e.elapsed_ms)) + ' ms') + '</td>' +
+              '<td>' + resHtml + '</td>' +
+              '<td class="right"><button type="button" class="btn ghost" data-sec-act="audit-detail" data-id="' + escH(txt(e.id)) + '">' + (detOn ? '收起' : '详情') + '</button></td>' +
+            '</tr>';
+          }).join("");
+          var moreHtml = "";
+          if(A.items.length > 300){
+            moreHtml += '<div class="muted" style="font-size:12px;margin-top:6px">仅显示前 300 条，请用筛选缩小范围</div>';
+          }
+          if(A.hasMore){
+            moreHtml += '<div style="margin-top:8px"><button type="button" class="btn ghost" id="secAudMore" data-sec-act="audit-more"' + (A.loading ? ' disabled' : '') + '>' +
+              (A.loading ? '<span class="spin"></span>加载中…' : '加载更早') + '</button></div>';
+          }
+          tbl.innerHTML = '<div style="overflow:auto"><table class="mini">' +
+            '<thead><tr><th>时间</th><th>用户</th><th>动作</th><th>连接</th><th>schema</th><th>SQL 摘要</th><th>耗时</th><th>结果</th><th></th></tr></thead>' +
+            '<tbody>' + rows + '</tbody></table></div>' + moreHtml;
+        }
+      }
+      paintAuditDetail();
+    }
+    function findAudit(id){
+      var A = S.audit;
+      for(var i = 0; i < A.items.length; i++){
+        if(String(A.items[i].id) === String(id)) return A.items[i];
+      }
+      return null;
+    }
+    function paintAuditDetail(){
+      var pane = activePane();
+      if(!pane || S.tab !== "audit") return;
+      var A = S.audit;
+      var box = pane.querySelector("#secAudDetail");
+      if(!box) return;
+      var e = A.detailId != null ? findAudit(A.detailId) : null;
+      if(!e){ box.innerHTML = ""; return; }
+      var conns = sqlConns();
+      var connOpts = conns.map(function(c){
+        return '<option value="' + escH(c.id) + '"' + (A.replayConnId === c.id ? ' selected' : '') + '>' + escH(connLabel(c)) + '</option>';
+      }).join("");
+      var busy = A.replay && A.replay.busy ? A.replay.busy : false;
+      var busyMode = busy ? (A.replay.mode || "") : "";
+      var dis = busy ? ' disabled' : '';
+      var previewLabel = busyMode === "preview" ? '<span class="spin"></span>加载中…' : '回放预览';
+      var execLabel = busyMode === "execute" ? '<span class="spin"></span>执行中…' : '回放执行';
+      var detailFields =
+        '<div class="sec-kv">' +
+          '<div><span class="muted">编号：</span><span class="mono">#' + escH(txt(e.id)) + '</span></div>' +
+          '<div><span class="muted">时间：</span><span class="mono">' + escH(fmtTs(e.ts)) + '</span></div>' +
+          '<div><span class="muted">用户：</span>' + escH(e.actor || "—") + (e.actor_type ? ' ' + actorBadge(e.actor_type) : '') + '</div>' +
+          '<div><span class="muted">动作：</span><span class="mono">' + escH(e.action || "—") + '</span></div>' +
+          '<div><span class="muted">连接：</span><span class="mono">' + escH(e.connection_id || "—") + '</span></div>' +
+          '<div><span class="muted">schema：</span><span class="mono">' + escH(e.schema || "—") + '</span></div>' +
+          '<div><span class="muted">耗时：</span><span class="mono">' + (e.elapsed_ms === undefined || e.elapsed_ms === null ? "—" : escH(txt(e.elapsed_ms)) + ' ms') + '</span></div>' +
+          '<div><span class="muted">结果：</span>' + (e.ok ? badge("ok", "g") : badge(e.code || "失败", "r")) + '</div>' +
+        '</div>' +
+        (e.error ? '<div style="margin-bottom:6px"><span class="muted">error：</span><span style="color:var(--danger);white-space:pre-wrap">' + escH(e.error) + '</span></div>' : '') +
+        (e.detail ? '<div style="margin-bottom:6px"><span class="muted">detail：</span><span class="mono" style="white-space:pre-wrap">' + escH(e.detail) + '</span></div>' : '') +
+        '<div class="muted" style="font-size:12px;margin-bottom:4px">完整 SQL</div>' +
+        '<pre class="sec-pre">' + escH(e.sql || "—") + '</pre>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:10px">' +
+          '<label class="field">回放连接（可选）<select class="inp" id="secAudReplayConn" style="min-width:200px">' +
+            '<option value="">（默认：记录中的 connection_id ' + escH(e.connection_id || "—") + '）</option>' + connOpts +
+          '</select></label>' +
+          '<button type="button" class="btn ghost" id="secAudPreviewBtn" data-sec-act="audit-preview"' + dis + '>' + previewLabel + '</button>' +
+          '<button type="button" class="btn run" id="secAudExecuteBtn" data-sec-act="audit-execute"' + dis + '>' + execLabel + '</button>' +
+        '</div>' +
+        '<div id="secAudReplayOut" style="margin-top:8px">' + renderAuditReplayOut(A, e.id) + '</div>';
+      box.innerHTML =
+        '<div class="card" style="margin-top:10px">' +
+          '<div class="card-h">' + ico("i-hist") + '审计详情 <span class="mono">#' + escH(txt(e.id)) + '</span>' +
+            '<span class="spacer"></span><button type="button" class="btn ghost" data-sec-act="audit-detail-close">收起</button>' +
+          '</div>' +
+          '<div class="card-b">' + detailFields + '</div>' +
+        '</div>';
+    }
+    function renderAuditReplayOut(A, id){
+      var R = A.replay;
+      if(!R || String(R.id) !== String(id)) return "";
+      if(R.busy){
+        return '<div class="muted" style="font-size:12px">' + (R.mode === "execute" ? "执行中…" : "加载中…") + '</div>';
+      }
+      if(R.error){
+        return '<div class="sec-err on">' + escH(R.error) + '</div>' +
+          (R.sql ? '<pre class="sec-pre" style="margin-top:6px">' + escH(R.sql) + '</pre>' : '');
+      }
+      if(R.mode === "preview"){
+        return '<div><span class="badge sec-blue">未执行（预览）</span> <span class="muted mono" style="font-size:12px">executed:false</span></div>' +
+          '<pre class="sec-pre" style="margin-top:6px">' + escH(txt(R.sql)) + '</pre>';
+      }
+      var res = R.result || {};
+      var rows = Array.isArray(res.rows) ? res.rows.length : 0;
+      var aff = (res.affected_rows !== undefined && res.affected_rows !== null) ? res.affected_rows : (R.affected_rows !== undefined ? R.affected_rows : "—");
+      var ems = (res.elapsed_ms !== undefined && res.elapsed_ms !== null) ? res.elapsed_ms : (R.elapsed_ms !== undefined ? R.elapsed_ms : "—");
+      return '<div>' +
+        '<span class="badge sec-green">executed:true</span> ' +
+        '<span class="badge ' + (R.masked ? "y" : "n") + '">masked:' + (R.masked ? "true" : "false") + '</span> ' +
+        '<span class="muted mono" style="font-size:12px">rows=' + rows + ' · affected_rows=' + escH(txt(aff)) + ' · elapsed_ms=' + escH(txt(ems)) + '</span>' +
+      '</div>' +
+      (R.sql ? '<pre class="sec-pre" style="margin-top:6px">' + escH(R.sql) + '</pre>' : '');
+    }
+    function loadAudit(reset, opts){
+      opts = opts || {};
+      var A = S.audit;
+      if(reset && A.timer){ clearTimeout(A.timer); A.timer = null; }
+      if(!reset && A.loading) return;
+      var f = A.filters;
+      var params = {};
+      var actor = txt(f.actor).trim();
+      var action = txt(f.action).trim();
+      var connId = txt(f.connection_id).trim();
+      if(actor) params.actor = actor;
+      if(action) params.action = action;
+      if(connId) params.connection_id = connId;
+      if(txt(f.ok) !== "") params.ok = txt(f.ok);
+      if(txt(f.limit) !== "") params.limit = txt(f.limit);
+      if(!reset && opts.beforeId !== undefined && opts.beforeId !== null) params.before_id = opts.beforeId;
+      var qs = enc(params);
+      var seq = ++A.seq;
+      A.loading = true;
+      A.err = "";
+      if(reset){ A.items = []; A.hasMore = false; A.nextBeforeId = null; }
+      if(S.tab === "audit") paintAudit();
+      apiCall("/api/audit" + (qs ? ("?" + qs) : ""), { method: "GET" }).then(function(j){
+        if(seq !== A.seq) return;
+        A.loading = false;
+        A.loaded = true;
+        if(!j || j.ok !== true){
+          A.err = rawErr(j, "加载审计日志失败");
+          if(S.tab === "audit") paintAudit();
+          return;
+        }
+        var arr = Array.isArray(j.entries) ? j.entries.map(normalizeAudit) : [];
+        A.items = reset ? arr : A.items.concat(arr);
+        A.hasMore = !!j.has_more;
+        A.nextBeforeId = (j.next_before_id !== undefined && j.next_before_id !== null)
+          ? j.next_before_id
+          : (arr.length ? arr[arr.length - 1].id : null);
+        if(j.storage !== undefined && j.storage !== null && txt(j.storage) !== "") A.storage = txt(j.storage);
+        if(A.detailId != null && !findAudit(A.detailId)){ A.detailId = null; A.replay = null; }
+        if(S.tab === "audit") paintAudit();
+      }, function(e){
+        if(seq !== A.seq) return;
+        A.loading = false;
+        A.loaded = true;
+        A.err = fmtErr(e);
+        if(S.tab === "audit") paintAudit();
+      });
+    }
+    function scheduleAuditReload(){
+      var A = S.audit;
+      if(A.timer){ clearTimeout(A.timer); A.timer = null; }
+      A.timer = setTimeout(function(){
+        A.timer = null;
+        loadAudit(true);
+      }, 250);
+    }
+    function loadMoreAudit(){
+      var A = S.audit;
+      if(A.loading || !A.hasMore) return;
+      var before = A.nextBeforeId;
+      if(before === null || before === undefined){
+        if(A.items.length) before = A.items[A.items.length - 1].id;
+      }
+      if(before === null || before === undefined) return;
+      loadAudit(false, { beforeId: before });
+    }
+    function openAuditDetail(id){
+      var A = S.audit;
+      if(A.detailId != null && String(A.detailId) === String(id)){
+        A.detailId = null;
+      } else {
+        A.detailId = id;
+        A.replay = null;
+        A.replayConnId = "";
+      }
+      paintAudit();
+    }
+    function doAuditReplay(item, execute){
+      var A = S.audit;
+      var connId = txt(A.replayConnId).trim();
+      var body = { id: item.id, execute: !!execute };
+      if(connId) body.connection_id = connId;
+      A.replay = { id: item.id, mode: execute ? "execute" : "preview", busy: true };
+      paintAudit();
+      apiCall("/api/audit/replay", { method: "POST", body: body }).then(function(j){
+        var R = A.replay = { id: item.id, mode: execute ? "execute" : "preview", busy: false };
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, execute ? "回放执行失败" : "回放预览失败");
+          R.ok = false;
+          R.error = msg;
+          if(j && j.sql !== undefined && j.sql !== null) R.sql = txt(j.sql);
+          if(execute){
+            R.executed = !!(j && j.executed);
+            R.result = (j && j.result) ? j.result : null;
+          }
+          window.__uvLastAuditReplay = { id: item.id, mode: execute ? "execute" : "preview", ok: false, error: msg };
+          if(S.tab === "audit") paintAudit();
+          return;
+        }
+        R.ok = true;
+        R.sql = txt(j.sql);
+        if(!execute){
+          R.executed = false;
+          window.__uvLastAuditReplay = { id: item.id, mode: "preview", ok: true, sql: R.sql };
+          if(S.tab === "audit") paintAudit();
+          return;
+        }
+        R.executed = !!j.executed;
+        R.masked = !!j.masked;
+        R.result = j.result || {};
+        var rows = Array.isArray(R.result.rows) ? R.result.rows.length : 0;
+        var aff = R.result.affected_rows;
+        var ems = (R.result.elapsed_ms !== undefined && R.result.elapsed_ms !== null) ? R.result.elapsed_ms : j.elapsed_ms;
+        R.rows = rows;
+        R.affected_rows = aff;
+        R.elapsed_ms = ems;
+        var last = { id: item.id, mode: "execute", ok: true, rows: rows, masked: R.masked };
+        if(aff !== undefined) last.affected_rows = aff;
+        if(ems !== undefined && ems !== null) last.elapsed_ms = ems;
+        window.__uvLastAuditReplay = last;
+        if(S.tab === "audit") paintAudit();
+      }, function(e){
+        var msg = fmtErr(e);
+        A.replay = { id: item.id, mode: execute ? "execute" : "preview", busy: false, ok: false, error: msg };
+        window.__uvLastAuditReplay = { id: item.id, mode: execute ? "execute" : "preview", ok: false, error: msg };
+        if(S.tab === "audit") paintAudit();
+      });
+    }
+    function requestAuditReplay(execute){
+      var A = S.audit;
+      if(!A.detailId && A.detailId !== 0) return;
+      var item = findAudit(A.detailId);
+      if(!item) return;
+      if(A.replay && A.replay.busy) return;
+      if(!execute){ doAuditReplay(item, false); return; }
+      confirmDlg({
+        title: "回放执行审计记录",
+        target: "审计记录 #" + txt(item.id) + (item.connection_id ? " · " + item.connection_id : ""),
+        message: "将用当前连接重新执行该条审计记录的 SQL，可能修改数据，请确认。",
+        detail: item.sql,
+        okText: "回放执行",
+        danger: true
+      }).then(function(yes){
+        if(!yes) return;
+        doAuditReplay(item, true);
+      });
+    }
+    function clearAudit(){
+      var A = S.audit;
+      if(A.clearBusy) return;
+      confirmDlg({
+        title: "清空审计日志",
+        target: A.storage || "（后端默认审计文件）",
+        message: "将清空全部审计日志记录，操作不可恢复。",
+        okText: "确认清空",
+        danger: true
+      }).then(function(yes){
+        if(!yes) return;
+        A.clearBusy = true;
+        A.err = "";
+        paintAudit();
+        apiCall("/api/audit/clear", { method: "POST", body: {} }).then(function(j){
+          A.clearBusy = false;
+          if(!j || j.ok !== true){
+            var msg = rawErr(j, "清空审计日志失败");
+            A.err = msg;
+            toast("清空审计日志失败：" + msg.slice(0, 120), "i-x");
+            if(S.tab === "audit") paintAudit();
+            return;
+          }
+          toast("审计日志已清空（cleared=true）", "i-check");
+          A.items = [];
+          A.hasMore = false;
+          A.nextBeforeId = null;
+          A.detailId = null;
+          A.replay = null;
+          loadAudit(true);
+        }, function(e){
+          A.clearBusy = false;
+          var msg = fmtErr(e);
+          A.err = msg;
+          toast("清空审计日志失败：" + msg.slice(0, 120), "i-x");
+          if(S.tab === "audit") paintAudit();
+        });
+      });
+    }
+    /* ===================== 2. 危险操作审批 ===================== */
+    function findApproval(id){
+      var A = S.approvals;
+      for(var i = 0; i < A.items.length; i++){
+        if(String(A.items[i].id) === String(id)) return A.items[i];
+      }
+      return null;
+    }
+    function ensureAprFormConn(){
+      var F = S.approvals.form;
+      var list = realConns();
+      var exists = false;
+      for(var i = 0; i < list.length; i++){ if(list[i].id === F.connId){ exists = true; break; } }
+      if(F.connId && exists) return;
+      var chosen = null;
+      try{
+        if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN._real){
+          for(var j = 0; j < list.length; j++){ if(list[j].id === CUUR_CONN.id){ chosen = list[j]; break; } }
+        }
+      }catch(e){}
+      if(!chosen) chosen = list[0] || null;
+      F.connId = chosen ? chosen.id : "";
+    }
+    function mountApprovals(host){
+      var A = S.approvals;
+      ensureAprFormConn();
+      var conns = realConns();
+      var F = A.form;
+      var connOpts = conns.map(function(c){
+        return '<option value="' + escH(c.id) + '"' + (c.id === F.connId ? ' selected' : '') + '>' + escH(connLabel(c)) + '</option>';
+      }).join("");
+      if(!connOpts) connOpts = '<option value="">（没有可用的真实连接）</option>';
+      host.innerHTML =
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-plan") + '危险操作审批 <span class="muted">GET /api/approvals · approve / reject / execute</span>' +
+            '<span class="spacer"></span><span id="secAprCount" class="muted" style="font-size:12px"></span>' +
+            '<label class="sw" style="gap:4px"><select class="inp" id="secAprStatus" style="height:26px">' +
+              [["","全部"],["pending","pending"],["approved","approved"],["rejected","rejected"],["executed","executed"],["failed","failed"]].map(function(o){
+                return '<option value="' + o[0] + '"' + (txt(A.status) === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+              }).join("") +
+            '</select></label>' +
+            '<button type="button" class="btn ghost" id="secAprRefresh" data-sec-act="apr-refresh">' + ico("i-refresh") + '刷新</button>' +
+          '</div>' +
+          '<div class="card-b">' +
+            '<div id="secAprErr" class="sec-err"></div>' +
+            '<div id="secAprOp" class="sec-err"></div>' +
+            '<div id="secAprList"></div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="card" style="margin-top:12px">' +
+          '<div class="card-h">' + ico("i-plus") + '提交审批申请 <span class="muted">POST /api/approvals/request</span></div>' +
+          '<div class="card-b">' +
+            '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+              '<label class="field" style="min-width:230px">连接<select class="inp" id="secAprReqConn">' + connOpts + '</select></label>' +
+              '<label class="field" style="min-width:180px">schema（可空）<input class="inp" id="secAprReqSchema" value="' + escH(F.schema) + '" placeholder="MySQL/PG 留空用默认库" autocomplete="off"></label>' +
+            '</div>' +
+            '<label class="field" style="margin-top:8px">SQL<textarea class="inp sec-textarea" id="secAprReqSql" rows="4" placeholder="例如：ALTER TABLE users ADD COLUMN remark VARCHAR(255)">' + escH(F.sql) + '</textarea></label>' +
+            '<label class="field" style="margin-top:8px">申请原因<input class="inp" id="secAprReqReason" value="' + escH(F.reason) + '" placeholder="可选：说明为什么要执行该 SQL" autocomplete="off" style="width:100%;box-sizing:border-box"></label>' +
+            '<div style="display:flex;gap:8px;align-items:center;margin-top:10px">' +
+              '<button type="button" class="btn run" id="secAprReqSubmit" data-sec-act="apr-request">' + ico("i-check") + '提交审批申请</button>' +
+              '<span class="muted" style="font-size:11px">提交后由管理员审批；通过后仍需单独执行。</span>' +
+            '</div>' +
+            '<div id="secAprReqResult" style="margin-top:10px"></div>' +
+          '</div>' +
+        '</div>';
+      paintApprovalsList();
+      paintApprovalForm();
+    }
+    function paintApprovalsList(){
+      var pane = activePane();
+      if(!pane || S.tab !== "approvals") return;
+      var A = S.approvals;
+      var cnt = pane.querySelector("#secAprCount");
+      if(cnt){
+        if(A.loading) cnt.textContent = "加载中…";
+        else cnt.textContent = A.loaded ? ("共 " + A.items.length + " 条") : "";
+      }
+      var refBtn = pane.querySelector("#secAprRefresh");
+      if(refBtn){
+        refBtn.disabled = !!A.loading;
+        refBtn.innerHTML = A.loading ? '<span class="spin"></span>加载中…' : ico("i-refresh") + '刷新';
+      }
+      var errEl = pane.querySelector("#secAprErr");
+      if(errEl){
+        errEl.textContent = A.err || "";
+        if(A.err) errEl.classList.add("on"); else errEl.classList.remove("on");
+      }
+      var opEl = pane.querySelector("#secAprOp");
+      if(opEl){
+        if(A.opNotice && A.opNotice.text){
+          opEl.textContent = A.opNotice.text;
+          opEl.style.color = A.opNotice.ok ? "var(--accent)" : "var(--danger)";
+          opEl.classList.add("on");
+        } else {
+          opEl.textContent = "";
+          opEl.classList.remove("on");
+        }
+      }
+      var list = pane.querySelector("#secAprList");
+      if(!list) return;
+      if(A.loading && !A.items.length){
+        list.innerHTML = '<div class="muted" style="padding:10px 4px">加载中…</div>';
+        return;
+      }
+      if(!A.items.length){
+        list.innerHTML = '<div class="muted" style="padding:10px 4px">暂无审批记录</div>';
+        return;
+      }
+      var shown = A.items.slice(0, 200);
+      var rows = shown.map(function(a){
+        a = a || {};
+        var idStr = txt(a.id);
+        var reqHtml = escH(a.requester || "—");
+        if(a.requester_type) reqHtml += ' ' + actorBadge(a.requester_type);
+        if(a.api_key_name) reqHtml += '<div class="mono dim" style="font-size:11px">' + escH(a.api_key_name) + '</div>';
+        var connHtml = '<span class="mono">' + escH(a.connection_id || "—") + '</span>' +
+          (a.schema ? '<div class="mono dim" style="font-size:11px">' + escH(a.schema) + '</div>' : '');
+        var whoHtml = [];
+        if(a.approver) whoHtml.push('<span class="mono">' + escH(a.approver) + '</span>');
+        if(a.note) whoHtml.push('<span class="muted">' + escH(a.note) + '</span>');
+        if(!whoHtml.length) whoHtml.push('<span class="dim">—</span>');
+        var resHtml = "";
+        if(a.result_summary) resHtml += '<span class="mono">' + escH(a.result_summary) + '</span>';
+        if(a.error) resHtml += (resHtml ? '<br>' : '') + '<span style="color:var(--danger);white-space:pre-wrap">' + escH(a.error) + '</span>';
+        if(!resHtml) resHtml = '<span class="dim">—</span>';
+        var busyRow = A.busyId != null && String(A.busyId) === idStr;
+        var acts = '<span class="muted">—</span>';
+        if(txt(a.status) === "pending"){
+          var approveLabel = (busyRow && A.busyOp === "approve") ? '<span class="spin"></span>提交中…' : '通过';
+          acts =
+            '<button type="button" class="btn ghost" data-sec-act="apr-approve" data-id="' + escH(idStr) + '"' + (busyRow ? ' disabled' : '') + '>' + approveLabel + '</button>' +
+            '<button type="button" class="btn ghost" data-sec-act="apr-reject" data-id="' + escH(idStr) + '"' + (busyRow ? ' disabled' : '') + '>拒绝</button>' +
+            '<button type="button" class="btn ghost" disabled title="需先通过审批（pending → approved）后单独执行">执行</button>';
+        } else if(txt(a.status) === "approved"){
+          var execLabel = (busyRow && A.busyOp === "execute") ? '<span class="spin"></span>执行中…' : '执行';
+          acts = '<button type="button" class="btn run" data-sec-act="apr-execute" data-id="' + escH(idStr) + '"' + (busyRow ? ' disabled' : '') + '>' + execLabel + '</button>';
+        }
+        return '<tr>' +
+          '<td class="mono">#' + escH(idStr || "—") + '</td>' +
+          '<td class="mono dim" style="white-space:nowrap">' + escH(fmtTs(a.ts)) + '</td>' +
+          '<td>' + reqHtml + '</td>' +
+          '<td>' + connHtml + '</td>' +
+          '<td>' + riskBadge(a.risk) + '</td>' +
+          '<td>' + statusBadge(a.status) + '</td>' +
+          '<td><span class="mono sec-sql" title="' + escH(txt(a.sql)) + '">' + escH(a.sql || "—") + '</span></td>' +
+          '<td>' + whoHtml.join('<br>') + '</td>' +
+          '<td>' + resHtml + '</td>' +
+          '<td class="right sec-rowacts">' + acts + '</td>' +
+        '</tr>';
+      }).join("");
+      var note = A.items.length > 200 ? '<div class="muted" style="font-size:12px;margin-bottom:6px">仅显示前 200 条（共 ' + A.items.length + ' 条）</div>' : "";
+      list.innerHTML = note +
+        '<div style="overflow:auto"><table class="mini">' +
+          '<thead><tr><th>编号</th><th>时间</th><th>申请人</th><th>连接 / schema</th><th>风险</th><th>状态</th><th>SQL 摘要</th><th>审批人 / 备注</th><th>结果</th><th></th></tr></thead>' +
+          '<tbody>' + rows + '</tbody>' +
+        '</table></div>';
+    }
+    function paintApprovalForm(){
+      var pane = activePane();
+      if(!pane || S.tab !== "approvals") return;
+      var A = S.approvals;
+      var btn = pane.querySelector("#secAprReqSubmit");
+      if(btn){
+        btn.disabled = !!A.formBusy;
+        btn.innerHTML = A.formBusy ? '<span class="spin"></span>提交中…' : ico("i-check") + '提交审批申请';
+      }
+      var box = pane.querySelector("#secAprReqResult");
+      if(!box) return;
+      if(A.formErr){
+        box.innerHTML = '<div class="sec-err on">' + escH(A.formErr) + '</div>';
+        return;
+      }
+      if(!A.formResult){ box.innerHTML = ""; return; }
+      var ap = A.formResult;
+      box.innerHTML =
+        '<div class="card" style="box-shadow:none;border:1px solid var(--border-soft)">' +
+          '<div class="card-h" style="font-size:12px">' + ico("i-check") + '已提交审批申请 <span class="mono">#' + escH(txt(ap.id)) + '</span> ' + statusBadge(ap.status || "pending") + '</div>' +
+          '<div class="card-b">' +
+            '<div class="sec-kv">' +
+              '<div><span class="muted">编号：</span><span class="mono">#' + escH(txt(ap.id)) + '</span></div>' +
+              '<div><span class="muted">状态：</span>' + statusBadge(ap.status || "pending") + '</div>' +
+              '<div><span class="muted">风险 risk：</span>' + riskBadge(ap.risk) + ' <span class="mono dim">' + escH(txt(ap.risk) || "—") + '</span></div>' +
+              '<div><span class="muted">拦截规则 guard_rule：</span><span class="mono">' + escH(txt(ap.guard_rule) || "—") + '</span></div>' +
+              '<div><span class="muted">连接：</span><span class="mono">' + escH(txt(ap.connection_id) || "—") + (ap.schema ? " / " + escH(txt(ap.schema)) : "") + '</span></div>' +
+              '<div><span class="muted">申请人：</span>' + escH(txt(ap.requester) || "—") + (ap.reason ? ' · <span class="muted">' + escH(txt(ap.reason)) + '</span>' : '') + '</div>' +
+            '</div>' +
+            '<pre class="sec-pre">' + escH(txt(ap.sql) || "—") + '</pre>' +
+          '</div>' +
+        '</div>';
+    }
+    function loadApprovals(){
+      var A = S.approvals;
+      var seq = ++A.seq;
+      A.loading = true;
+      A.err = "";
+      if(S.tab === "approvals") paintApprovalsList();
+      var qs = txt(A.status) ? ("?status=" + encodeURIComponent(txt(A.status))) : "";
+      apiCall("/api/approvals" + qs, { method: "GET" }).then(function(j){
+        if(seq !== A.seq) return;
+        A.loading = false;
+        A.loaded = true;
+        if(!j || j.ok !== true){
+          A.err = rawErr(j, "加载审批列表失败");
+          if(S.tab === "approvals") paintApprovalsList();
+          return;
+        }
+        var arr = Array.isArray(j.approvals) ? j.approvals : [];
+        A.items = arr.map(function(a){ return a && typeof a === "object" ? a : {}; });
+        if(S.tab === "approvals") paintApprovalsList();
+      }, function(e){
+        if(seq !== A.seq) return;
+        A.loading = false;
+        A.loaded = true;
+        A.err = fmtErr(e);
+        if(S.tab === "approvals") paintApprovalsList();
+      });
+    }
+    function approveRow(id){
+      var A = S.approvals;
+      if(A.busyId != null) return;
+      var item = findApproval(id);
+      if(!item || txt(item.status) !== "pending") return;
+      confirmDlg({
+        title: "通过审批申请 #" + txt(item.id),
+        target: txt(item.connection_id) + (item.schema ? " · " + txt(item.schema) : ""),
+        message: "通过后状态变为 approved，不会立即执行（execute=false）；之后可在列表中点击『执行』单独执行。",
+        detail: item.sql,
+        okText: "确认通过",
+        danger: false
+      }).then(function(yes){
+        if(!yes) return;
+        if(A.busyId != null) return;
+        A.busyId = item.id;
+        A.busyOp = "approve";
+        A.err = "";
+        A.opNotice = null;
+        paintApprovalsList();
+        apiCall("/api/approvals/approve", { method: "POST", body: { id: item.id, execute: false } }).then(function(j){
+          A.busyId = null;
+          A.busyOp = "";
+          if(!j || j.ok !== true){
+            var msg = rawErr(j, "通过审批失败");
+            A.opNotice = { ok: false, text: msg };
+            window.__uvLastApproval = { op: "approve", id: item.id, ok: false, error: msg };
+            toast("通过审批失败：" + msg.slice(0, 120), "i-x");
+            if(S.tab === "approvals") paintApprovalsList();
+            return;
+          }
+          var ap = j.approval || {};
+          var st = txt(ap.status) || "approved";
+          A.opNotice = { ok: true, text: "已通过申请 #" + txt(item.id) + "（status=" + st + "）" };
+          window.__uvLastApproval = { op: "approve", id: item.id, ok: true, status: st };
+          toast("已通过申请 #" + txt(item.id), "i-check");
+          if(S.tab === "approvals") paintApprovalsList();
+          loadApprovals();
+        }, function(e){
+          A.busyId = null;
+          A.busyOp = "";
+          var msg = fmtErr(e);
+          A.opNotice = { ok: false, text: msg };
+          window.__uvLastApproval = { op: "approve", id: item.id, ok: false, error: msg };
+          toast("通过审批失败：" + msg.slice(0, 120), "i-x");
+          if(S.tab === "approvals") paintApprovalsList();
+        });
+      });
+    }
+    function closeRejectModal(){
+      var A = S.approvals;
+      if(A.modalEl && A.modalEl.parentNode) A.modalEl.parentNode.removeChild(A.modalEl);
+      A.modalEl = null;
+      A._rejectId = null;
+      A._rejectBusy = false;
+    }
+    function openRejectModal(id){
+      var A = S.approvals;
+      var item = findApproval(id);
+      if(!item) return;
+      closeRejectModal();
+      var back = document.createElement("div");
+      back.className = "modal-backdrop";
+      back.id = "secAprRejectModal";
+      back.style.zIndex = "130";
+      back.innerHTML =
+        '<div class="modal" style="width:440px" role="dialog" aria-modal="true">' +
+          '<div class="modal-h"><span>' + ico("i-x") + '拒绝审批申请 #' + escH(txt(item.id)) + '</span><span class="spacer"></span><button type="button" class="icon-btn" data-rej="close">' + ico("i-x") + '</button></div>' +
+          '<div class="modal-b">' +
+            '<div class="muted mono" style="font-size:12px;margin-bottom:8px;white-space:pre-wrap;word-break:break-word">' + escH(txt(item.sql) || "—") + '</div>' +
+            '<label class="field">拒绝备注（可选）<textarea class="inp sec-textarea" id="secAprRejectNote" rows="3" style="font-family:var(--font-sans)" placeholder="说明拒绝原因">' + escH(A._rejectNote || "") + '</textarea></label>' +
+            '<div id="secAprRejectErr" class="sec-err"></div>' +
+            '<div class="muted" style="font-size:11px;margin-top:6px">POST /api/approvals/reject · 仅 pending / approved 可驳回</div>' +
+          '</div>' +
+          '<div class="modal-f"><button type="button" class="btn ghost" data-rej="cancel">取消</button><span class="spacer"></span><button type="button" class="btn danger" id="secAprRejectSubmit">' + ico("i-check") + '<span>确认驳回</span></button></div>' +
+        '</div>';
+      document.body.appendChild(back);
+      A.modalEl = back;
+      A._rejectId = item.id;
+      A._rejectBusy = false;
+      var noteEl = back.querySelector("#secAprRejectNote");
+      var subBtn = back.querySelector("#secAprRejectSubmit");
+      var errEl = back.querySelector("#secAprRejectErr");
+      back.querySelector('[data-rej="close"]').onclick = closeRejectModal;
+      back.querySelector('[data-rej="cancel"]').onclick = closeRejectModal;
+      back.addEventListener("click", function(ev){ if(ev.target === back) closeRejectModal(); });
+      noteEl.addEventListener("input", function(){ A._rejectNote = noteEl.value; });
+      subBtn.onclick = function(){
+        if(A._rejectBusy) return;
+        var note = txt(noteEl.value).trim();
+        var body = { id: item.id };
+        if(note) body.note = note;
+        A._rejectBusy = true;
+        subBtn.disabled = true;
+        subBtn.innerHTML = '<span class="spin"></span>提交中…';
+        errEl.textContent = "";
+        errEl.classList.remove("on");
+        apiCall("/api/approvals/reject", { method: "POST", body: body }).then(function(j){
+          A._rejectBusy = false;
+          if(!j || j.ok !== true){
+            var msg = rawErr(j, "驳回审批失败");
+            errEl.textContent = msg;
+            errEl.classList.add("on");
+            subBtn.disabled = false;
+            subBtn.innerHTML = ico("i-check") + '<span>确认驳回</span>';
+            window.__uvLastApproval = { op: "reject", id: item.id, ok: false, error: msg };
+            toast("驳回审批失败：" + msg.slice(0, 120), "i-x");
+            return;
+          }
+          var ap = j.approval || {};
+          var st = txt(ap.status) || "rejected";
+          window.__uvLastApproval = { op: "reject", id: item.id, ok: true, status: st };
+          toast("已驳回申请 #" + txt(item.id), "i-check");
+          A.opNotice = { ok: true, text: "已驳回申请 #" + txt(item.id) + "（status=" + st + "）" };
+          closeRejectModal();
+          if(S.tab === "approvals") paintApprovalsList();
+          loadApprovals();
+        }, function(e){
+          A._rejectBusy = false;
+          var msg = fmtErr(e);
+          errEl.textContent = msg;
+          errEl.classList.add("on");
+          subBtn.disabled = false;
+          subBtn.innerHTML = ico("i-check") + '<span>确认驳回</span>';
+          window.__uvLastApproval = { op: "reject", id: item.id, ok: false, error: msg };
+          toast("驳回审批失败：" + msg.slice(0, 120), "i-x");
+        });
+      };
+      try{ noteEl.focus(); }catch(e){}
+    }
+    function executeRow(id){
+      var A = S.approvals;
+      if(A.busyId != null) return;
+      var item = findApproval(id);
+      if(!item || txt(item.status) !== "approved") return;
+      confirmDlg({
+        title: "执行审批 SQL #" + txt(item.id),
+        target: txt(item.connection_id) + (item.schema ? " · " + txt(item.schema) : ""),
+        message: "将执行已通过的审批 SQL，操作不可撤销，请确认。",
+        detail: item.sql,
+        okText: "确认执行",
+        danger: true
+      }).then(function(yes){
+        if(!yes) return;
+        if(A.busyId != null) return;
+        A.busyId = item.id;
+        A.busyOp = "execute";
+        A.err = "";
+        A.opNotice = null;
+        paintApprovalsList();
+        apiCall("/api/approvals/execute", { method: "POST", body: { id: item.id } }).then(function(j){
+          A.busyId = null;
+          A.busyOp = "";
+          if(!j || j.ok !== true){
+            var msg = rawErr(j, "执行审批失败");
+            A.opNotice = { ok: false, text: msg };
+            window.__uvLastApproval = { op: "execute", id: item.id, ok: false, error: msg };
+            toast("执行审批失败：" + msg.slice(0, 120), "i-x");
+            if(S.tab === "approvals") paintApprovalsList();
+            loadApprovals();
+            return;
+          }
+          var res = j.result || {};
+          var rows = Array.isArray(res.rows) ? res.rows.length : 0;
+          var aff = (res.affected_rows !== undefined && res.affected_rows !== null) ? res.affected_rows : "—";
+          var st = (j.approval && j.approval.status) ? txt(j.approval.status) : "executed";
+          A.opNotice = { ok: true, text: "已执行申请 #" + txt(item.id) + "（status=" + st + "，affected_rows=" + txt(aff) + "，rows=" + rows + "）" };
+          window.__uvLastApproval = { op: "execute", id: item.id, ok: true, status: st };
+          toast("已执行申请 #" + txt(item.id) + "（affected_rows=" + txt(aff) + "）", "i-check");
+          if(S.tab === "approvals") paintApprovalsList();
+          loadApprovals();
+        }, function(e){
+          A.busyId = null;
+          A.busyOp = "";
+          var msg = fmtErr(e);
+          A.opNotice = { ok: false, text: msg };
+          window.__uvLastApproval = { op: "execute", id: item.id, ok: false, error: msg };
+          toast("执行审批失败：" + msg.slice(0, 120), "i-x");
+          if(S.tab === "approvals") paintApprovalsList();
+        });
+      });
+    }
+    function submitApprovalRequest(){
+      var A = S.approvals;
+      if(A.formBusy) return;
+      var F = A.form;
+      var sql = txt(F.sql).trim();
+      A.formErr = "";
+      A.formResult = null;
+      if(!sql){
+        A.formErr = "请输入 SQL（不能为空）";
+        window.__uvLastApproval = { op: "request", id: null, ok: false, error: A.formErr };
+        paintApprovalForm();
+        return;
+      }
+      ensureAprFormConn();
+      var list = realConns();
+      var conn = null;
+      for(var i = 0; i < list.length; i++){ if(list[i].id === F.connId){ conn = list[i]; break; } }
+      if(!conn){
+        A.formErr = "请选择连接";
+        window.__uvLastApproval = { op: "request", id: null, ok: false, error: A.formErr };
+        paintApprovalForm();
+        return;
+      }
+      A.formBusy = true;
+      paintApprovalForm();
+      var schema = txt(F.schema).trim();
+      var reason = txt(F.reason).trim();
+      cidOf(conn).then(function(cid){
+        var body = { connection_id: cid, sql: sql };
+        if(reason) body.reason = reason;
+        if(schema) body.schema = schema;
+        return apiCall("/api/approvals/request", { method: "POST", body: body });
+      }).then(function(j){
+        A.formBusy = false;
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, "提交审批申请失败");
+          A.formErr = msg;
+          A.formResult = null;
+          var rid = (j && j.approval && j.approval.id !== undefined && j.approval.id !== null) ? j.approval.id : null;
+          window.__uvLastApproval = { op: "request", id: rid, ok: false, error: msg };
+          toast("提交审批申请失败：" + msg.slice(0, 120), "i-x");
+          paintApprovalForm();
+          return;
+        }
+        var ap = j.approval || {};
+        A.formErr = "";
+        A.formResult = ap;
+        window.__uvLastApproval = { op: "request", id: (ap.id !== undefined && ap.id !== null) ? ap.id : null, ok: true, status: txt(ap.status) || "pending" };
+        toast("已提交审批申请 #" + txt(ap.id), "i-check");
+        paintApprovalForm();
+        loadApprovals();
+      }, function(e){
+        A.formBusy = false;
+        var msg = fmtErr(e);
+        A.formErr = msg;
+        A.formResult = null;
+        window.__uvLastApproval = { op: "request", id: null, ok: false, error: msg };
+        toast("提交审批申请失败：" + msg.slice(0, 120), "i-x");
+        paintApprovalForm();
+      });
+    }
+    /* ===================== 3. 隐私模式 ===================== */
+    function renderPrivacyView(){
+      var pane = activePane();
+      if(!pane || S.tab !== "privacy") return;
+      var host = pane.querySelector("#secTabBody");
+      if(!host) return;
+      var P = S.privacy;
+      var D = P.data;
+      var errHtml = "";
+      var errs = [];
+      if(P.err) errs.push(P.err);
+      if(P.tplErr) errs.push(P.tplErr);
+      if(errs.length) errHtml = escH(errs.join("；"));
+      var head =
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-key") + '隐私模式 <span class="muted">GET /api/privacy · POST /api/privacy</span>' +
+            '<span class="spacer"></span>' +
+            '<button type="button" class="btn ghost" id="secPrivRefresh" data-sec-act="priv-refresh"' + (P.loading ? ' disabled' : '') + '>' +
+              (P.loading ? '<span class="spin"></span>加载中…' : ico("i-refresh") + '刷新') +
+            '</button>' +
+          '</div>' +
+          '<div class="card-b">' +
+            '<div id="secPrivErr" class="sec-err' + (errs.length ? ' on' : '') + '">' + errHtml + '</div>';
+      if(!D){
+        if(P.loading || !P.loaded){
+          host.innerHTML = head + '<div class="muted" style="padding:10px 4px">加载中…</div></div></div>';
+        } else {
+          host.innerHTML = head + '<div class="muted" style="padding:10px 4px">暂无隐私模式数据</div></div></div>';
+        }
+        return;
+      }
+      var enabled = !!D.enabled;
+      var user = D.user || {};
+      var perms = Array.isArray(user.permissions) ? user.permissions : [];
+      var names = [], seen = {};
+      P.templates.forEach(function(x){
+        var n = txt(x && x.name);
+        if(n && !seen[n]){ seen[n] = 1; names.push(n); }
+      });
+      var cur = P.selTpl !== undefined ? txt(P.selTpl) : txt(D.template || "");
+      var opts = '<option value=""' + (cur === "" ? ' selected' : '') + '>（不使用模板）</option>';
+      names.forEach(function(n){
+        opts += '<option value="' + escH(n) + '"' + (n === cur ? ' selected' : '') + '>' + escH(n) + '</option>';
+      });
+      if(cur && !seen[cur]){
+        opts += '<option value="' + escH(cur) + '" selected>' + escH(cur) + '（当前）</option>';
+      }
+      var tplError = P.tplErr ? '<div class="sec-err on">' + escH(P.tplErr) + '</div>' : '';
+      var toggleBtn =
+        '<button type="button" class="btn ' + (enabled ? 'ghost' : 'run') + '" id="secPrivToggle" data-sec-act="priv-toggle"' + (P.busy || P.loading ? ' disabled' : '') + '>' +
+          (P.busy ? '<span class="spin"></span>提交中…' : ico(enabled ? "i-x" : "i-check") + (enabled ? '关闭隐私模式' : '启用隐私模式')) +
+        '</button>';
+      host.innerHTML = head +
+        '<div class="sec-meta">' +
+          '<span class="badge ' + (enabled ? 'sec-green' : 'n') + '" style="font-size:13px;padding:4px 14px">隐私模式：' + (enabled ? '开启' : '关闭') + '</span>' +
+          '<span>' + (D.auth_enabled ? badge("auth_enabled · 已启用", "g") : badge("auth_enabled · 未启用", "n")) + '</span>' +
+          '<span class="muted">当前生效模板：</span><span class="mono">' + escH(D.template || "未设置") + '</span>' +
+        '</div>' +
+        '<div class="sec-kv" style="margin-bottom:10px">' +
+          '<div><span class="muted">当前用户：</span><span class="mono">' + escH(txt(user.username) || "—") + '</span>' +
+            (user.role ? ' ' + badge(txt(user.role), "y") : '') + '</div>' +
+          '<div><span class="muted">权限：</span>' + (perms.length ? perms.map(function(x){ return badge(x, "n"); }).join(" ") : '<span class="dim">—</span>') + '</div>' +
+        '</div>' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+          '<label class="field" style="min-width:240px">脱敏模板<select class="inp" id="secPrivTpl"' + (P.busy || P.loading ? ' disabled' : '') + '>' + opts + '</select></label>' +
+          toggleBtn +
+        '</div>' +
+        tplError +
+        '<div class="muted" style="font-size:12px;margin-top:10px;line-height:1.6">隐私模式开启后，查询 / 回放结果的敏感列按当前激活的脱敏模板自动遮蔽；关闭后返回原始数据。模板列表来自 GET /api/mask/templates，可在数据脱敏模块中管理。</div>' +
+      '</div></div>';
+    }
+    function loadPrivacy(){
+      var P = S.privacy;
+      var seq = ++P.seq;
+      P.loading = true;
+      P.err = "";
+      P.tplErr = "";
+      if(S.tab === "privacy") renderPrivacyView();
+      var q1 = apiCall("/api/privacy").then(function(j){ return { j: j }; }, function(e){ return { err: e }; });
+      var q2 = apiCall("/api/mask/templates").then(function(j){ return { j: j }; }, function(e){ return { err: e }; });
+      Promise.all([q1, q2]).then(function(res){
+        if(seq !== P.seq) return;
+        if(!S.mount || S.mount.p !== p) return;
+        P.loading = false;
+        P.loaded = true;
+        var r1 = res[0] || {}, r2 = res[1] || {};
+        if(r1.err){
+          P.err = fmtErr(r1.err);
+        } else if(!r1.j || r1.j.ok !== true){
+          P.err = rawErr(r1.j, "加载隐私模式失败");
+        } else {
+          P.data = r1.j;
+          if(P.selTpl === undefined || P.selTpl === null) P.selTpl = txt(r1.j.template || "");
+        }
+        if(r2.err){
+          P.tplErr = fmtErr(r2.err);
+        } else if(!r2.j || r2.j.ok !== true){
+          P.tplErr = rawErr(r2.j, "加载脱敏模板失败");
+        } else {
+          var arr = Array.isArray(r2.j.templates) ? r2.j.templates : [];
+          P.templates = arr.map(function(x){ return typeof x === "string" ? { name: x } : x; }).filter(function(x){ return x && txt(x.name); });
+        }
+        if(S.tab === "privacy") renderPrivacyView();
+      });
+    }
+    function togglePrivacy(){
+      var P = S.privacy;
+      if(P.busy || !P.data) return;
+      var target = !P.data.enabled;
+      var sel = P.selTpl !== undefined ? txt(P.selTpl) : txt(P.data.template || "");
+      confirmDlg({
+        title: target ? "启用隐私模式" : "关闭隐私模式",
+        target: sel ? ("脱敏模板：" + sel) : "（不使用模板）",
+        message: target ? "开启后，查询 / 回放结果的敏感列将按激活的脱敏模板自动遮蔽。" : "关闭后，查询 / 回放结果将不再自动按脱敏模板遮蔽敏感列。",
+        okText: target ? "确认启用" : "确认关闭",
+        danger: !target
+      }).then(function(yes){
+        if(!yes) return;
+        if(P.busy) return;
+        P.busy = true;
+        P.err = "";
+        if(S.tab === "privacy") renderPrivacyView();
+        apiCall("/api/privacy", { method: "POST", body: { enabled: target, template: sel } }).then(function(j){
+          P.busy = false;
+          if(!j || j.ok !== true){
+            var msg = rawErr(j, "设置隐私模式失败");
+            P.err = msg;
+            window.__uvLastPrivacy = { ok: false, enabled: target, template: sel, error: msg };
+            toast("设置隐私模式失败：" + msg.slice(0, 120), "i-x");
+            if(S.tab === "privacy") renderPrivacyView();
+            return;
+          }
+          var en = (j.enabled !== undefined) ? !!j.enabled : target;
+          var tpl = (j.template !== undefined) ? txt(j.template) : sel;
+          P.selTpl = tpl;
+          if(P.data){ P.data.enabled = en; P.data.template = tpl; }
+          window.__uvLastPrivacy = { ok: true, enabled: en, template: tpl };
+          toast(en ? "隐私模式已开启" : "隐私模式已关闭", "i-check");
+          if(S.tab === "privacy") renderPrivacyView();
+          loadPrivacy();
+        }, function(e){
+          P.busy = false;
+          var msg = fmtErr(e);
+          P.err = msg;
+          window.__uvLastPrivacy = { ok: false, enabled: target, template: sel, error: msg };
+          toast("设置隐私模式失败：" + msg.slice(0, 120), "i-x");
+          if(S.tab === "privacy") renderPrivacyView();
+        });
+      });
+    }
+
+    /* ===================== 4. Skills ===================== */
+    function closeSkillModal(){
+      var K = S.skills;
+      if(K.modalEl && K.modalEl.parentNode) K.modalEl.parentNode.removeChild(K.modalEl);
+      K.modalEl = null;
+      K.detail = null;
+      K.detailLoadingName = "";
+      K.detailSeq++;
+      if(S.tab === "skills") paintSkills();
+    }
+    function openSkillModal(){
+      var K = S.skills;
+      closeSkillModal();
+      var back = document.createElement("div");
+      back.className = "modal-backdrop";
+      back.id = "secSkillModal";
+      back.style.zIndex = "130";
+      back.innerHTML =
+        '<div class="modal" style="width:min(760px,92vw)" role="dialog" aria-modal="true">' +
+          '<div class="modal-h"><span id="secSkillModalTitle">技能内容</span><span class="spacer"></span><button type="button" class="icon-btn" id="secSkillModalClose">' + ico("i-x") + '</button></div>' +
+          '<div class="modal-b" id="secSkillModalBody" style="max-height:70vh;overflow:auto"></div>' +
+        '</div>';
+      document.body.appendChild(back);
+      K.modalEl = back;
+      back.querySelector("#secSkillModalClose").onclick = closeSkillModal;
+      back.addEventListener("click", function(ev){ if(ev.target === back) closeSkillModal(); });
+    }
+    function paintSkillModal(){
+      var K = S.skills;
+      if(!K.modalEl) return;
+      var title = K.modalEl.querySelector("#secSkillModalTitle");
+      var bod = K.modalEl.querySelector("#secSkillModalBody");
+      if(!title || !bod) return;
+      var D = K.detail;
+      if(!D){ title.textContent = "技能内容"; bod.innerHTML = ""; return; }
+      title.textContent = "技能内容 · " + txt(D.name);
+      if(D.loading){
+        bod.innerHTML = '<div class="muted" style="padding:10px 4px">加载中…</div>';
+        return;
+      }
+      if(D.error){
+        bod.innerHTML = '<div class="sec-err on">' + escH(D.error) + '</div>';
+        return;
+      }
+      var sk = D.skill || {};
+      bod.innerHTML =
+        '<div class="muted" style="font-size:12px;margin-bottom:8px">字节数：' + escH(txt(D.bytes)) +
+          (sk.version ? ' · 版本 ' + escH(txt(sk.version)) : '') +
+          (sk.source ? ' · 来源 ' + escH(txt(sk.source)) : '') +
+        '</div>' +
+        '<pre id="secSkillPre" class="sec-pre">' + escH(txt(D.content)) + '</pre>';
+    }
+    function viewSkill(name){
+      var K = S.skills;
+      if(!name) return;
+      openSkillModal();
+      var seq = ++K.detailSeq;
+      K.detailLoadingName = name;
+      K.detail = { name: name, loading: true };
+      paintSkillModal();
+      paintSkills();
+      apiCall("/api/skills?name=" + encodeURIComponent(name) + "&include_content=1", { method: "GET" }).then(function(j){
+        if(seq !== K.detailSeq) return;
+        K.detailLoadingName = "";
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, "加载技能内容失败");
+          K.detail = { name: name, error: msg };
+          paintSkillModal();
+          paintSkills();
+          return;
+        }
+        var sk = j.skill || {};
+        var content = txt(sk.content);
+        K.detail = { name: name, content: content, bytes: byteLen(content), skill: sk };
+        paintSkillModal();
+        paintSkills();
+      }, function(e){
+        if(seq !== K.detailSeq) return;
+        K.detailLoadingName = "";
+        K.detail = { name: name, error: fmtErr(e) };
+        paintSkillModal();
+        paintSkills();
+      });
+    }
+    function downloadSkill(name){
+      var K = S.skills;
+      if(!name || K.downloadBusy) return;
+      K.downloadBusy = name;
+      K.err = "";
+      paintSkills();
+      fetchText("/api/skills/download?name=" + encodeURIComponent(name)).then(function(text){
+        if(K.downloadBusy === name) K.downloadBusy = "";
+        var bytes = byteLen(text);
+        var filename = name + "-SKILL.md";
+        try{
+          var blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          a.style.display = "none";
+          document.body.appendChild(a);
+          a.click();
+          if(a.parentNode) a.parentNode.removeChild(a);
+          setTimeout(function(){ try{ URL.revokeObjectURL(url); }catch(e){} }, 1000);
+        }catch(e){}
+        window.__uvLastSkillDownload = { name: name, bytes: bytes, filename: filename };
+        toast("已下载 " + filename + "（" + bytes + " 字节）", "i-check");
+        paintSkills();
+      }, function(e){
+        if(K.downloadBusy === name) K.downloadBusy = "";
+        var msg = fmtErr(e);
+        K.err = msg;
+        toast("下载技能失败：" + msg.slice(0, 120), "i-x");
+        paintSkills();
+      });
+    }
+    function toggleSkill(name, enable){
+      var K = S.skills;
+      if(!name || K.busyName) return;
+      K.busyName = name;
+      K.busyOp = "toggle";
+      K.err = "";
+      paintSkills();
+      apiCall("/api/skills/enable", { method: "POST", body: { name: name, enabled: !!enable } }).then(function(j){
+        K.busyName = "";
+        K.busyOp = "";
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, "设置技能状态失败");
+          K.err = msg;
+          toast("设置技能状态失败：" + msg.slice(0, 120), "i-x");
+          paintSkills();
+          return;
+        }
+        toast(enable ? ("已启用技能 " + name) : ("已停用技能 " + name), "i-check");
+        loadSkills();
+      }, function(e){
+        K.busyName = "";
+        K.busyOp = "";
+        var msg = fmtErr(e);
+        K.err = msg;
+        toast("设置技能状态失败：" + msg.slice(0, 120), "i-x");
+        paintSkills();
+      });
+    }
+    function installSkill(name){
+      var K = S.skills;
+      if(!name || K.busyName) return;
+      K.busyName = name;
+      K.busyOp = "install";
+      K.err = "";
+      paintSkills();
+      apiCall("/api/skills/install", { method: "POST", body: { name: name } }).then(function(j){
+        K.busyName = "";
+        K.busyOp = "";
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, "安装技能失败");
+          K.err = msg;
+          toast("安装技能失败：" + msg.slice(0, 120), "i-x");
+          paintSkills();
+          return;
+        }
+        toast("已安装技能 " + name, "i-check");
+        loadSkills();
+      }, function(e){
+        K.busyName = "";
+        K.busyOp = "";
+        var msg = fmtErr(e);
+        K.err = msg;
+        toast("安装技能失败：" + msg.slice(0, 120), "i-x");
+        paintSkills();
+      });
+    }
+    function loadSkills(){
+      var K = S.skills;
+      var seq = ++K.seq;
+      K.loading = true;
+      K.err = "";
+      if(S.tab === "skills") paintSkills();
+      apiCall("/api/skills", { method: "GET" }).then(function(j){
+        if(seq !== K.seq) return;
+        K.loading = false;
+        K.loaded = true;
+        if(!j || j.ok !== true){
+          K.err = rawErr(j, "加载 Skills 失败");
+          if(S.tab === "skills") paintSkills();
+          return;
+        }
+        var arr = Array.isArray(j.skills) ? j.skills : [];
+        K.items = arr.map(function(x){ return x && typeof x === "object" ? x : {}; });
+        if(S.tab === "skills") paintSkills();
+      }, function(e){
+        if(seq !== K.seq) return;
+        K.loading = false;
+        K.loaded = true;
+        K.err = fmtErr(e);
+        if(S.tab === "skills") paintSkills();
+      });
+    }
+    function paintSkills(){
+      var pane = activePane();
+      if(!pane || S.tab !== "skills") return;
+      var host = pane.querySelector("#secTabBody");
+      if(!host) return;
+      var K = S.skills;
+      var refBtn = pane.querySelector("#secSkillsRefresh");
+      var headHtml =
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-cat") + 'Skills 技能包 <span class="muted">GET /api/skills · enable · install · download</span>' +
+            '<span class="spacer"></span><span id="secSkillsCount" class="muted" style="font-size:12px">' +
+              (K.loading ? "加载中…" : (K.loaded ? "共 " + K.items.length + " 个" : "")) +
+            '</span>' +
+            '<button type="button" class="btn ghost" id="secSkillsRefresh" data-sec-act="skills-refresh"' + (K.loading ? ' disabled' : '') + '>' +
+              (K.loading ? '<span class="spin"></span>加载中…' : ico("i-refresh") + '刷新') +
+            '</button>' +
+          '</div>' +
+          '<div class="card-b">' +
+            '<div id="secSkillsErr" class="sec-err' + (K.err ? ' on' : '') + '">' + escH(K.err || "") + '</div>';
+      if(!K.items.length){
+        if(K.loading || !K.loaded){
+          host.innerHTML = headHtml + '<div class="muted" style="padding:10px 4px">加载中…</div></div></div>';
+        } else {
+          host.innerHTML = headHtml + '<div class="muted" style="padding:10px 4px">暂无 Skills</div></div></div>';
+        }
+        return;
+      }
+      var shown = K.items.slice(0, 200);
+      var rows = shown.map(function(sk){
+        var name = txt(sk.name);
+        var installed = !!sk.installed;
+        var enabled = !!sk.enabled;
+        var source = txt(sk.source);
+        var busyRow = K.busyName === name;
+        var viewLoading = K.detailLoadingName === name;
+        var dlBusy = K.downloadBusy === name;
+        var acts =
+          '<button type="button" class="btn ghost" data-sec-act="skill-view" data-name="' + escH(name) + '"' + (viewLoading ? ' disabled' : '') + '>' +
+            (viewLoading ? '<span class="spin"></span>加载中…' : '查看') + '</button>' +
+          '<button type="button" class="btn ghost" data-sec-act="skill-download" data-name="' + escH(name) + '"' + (dlBusy ? ' disabled' : '') + '>' +
+            (dlBusy ? '<span class="spin"></span>加载中…' : '下载') + '</button>';
+        if(source === "official" && !installed){
+          acts += '<button type="button" class="btn run" data-sec-act="skill-install" data-name="' + escH(name) + '"' + (busyRow ? ' disabled' : '') + '>' +
+            (busyRow && K.busyOp === "install" ? '<span class="spin"></span>提交中…' : '安装') + '</button>';
+        } else {
+          acts += '<button type="button" class="btn ghost" data-sec-act="skill-toggle" data-name="' + escH(name) + '" data-enable="' + (enabled ? "0" : "1") + '"' + (busyRow ? ' disabled' : '') + '>' +
+            (busyRow && K.busyOp === "toggle" ? '<span class="spin"></span>提交中…' : (enabled ? '停用' : '启用')) + '</button>';
+        }
+        return '<tr>' +
+          '<td><span class="mono">' + escH(name || "—") + '</span> ' + (installed ? badge("installed", "g") : badge("未安装", "n")) + '</td>' +
+          '<td>' + escH(txt(sk.title) || "—") + '</td>' +
+          '<td class="mono dim">' + escH(txt(sk.version) || "—") + '</td>' +
+          '<td>' + badge(source || "—", source === "official" ? "y" : "n") + '</td>' +
+          '<td>' + (enabled ? badge("启用", "g") : badge("停用", "n")) + '</td>' +
+          '<td class="mono dim" style="white-space:nowrap">' + escH(sk.updated_at_ms ? fmtTs(sk.updated_at_ms) : "—") + '</td>' +
+          '<td>' + escH(txt(sk.description) || "—") + '</td>' +
+          '<td class="right sec-rowacts">' + acts + '</td>' +
+        '</tr>';
+      }).join("");
+      var note = K.items.length > 200 ? '<div class="muted" style="font-size:12px;margin-bottom:6px">仅显示前 200 条（共 ' + K.items.length + ' 条）</div>' : "";
+      host.innerHTML = headHtml + note +
+        '<div style="overflow:auto"><table class="mini">' +
+          '<thead><tr><th>名称</th><th>标题</th><th>版本</th><th>来源</th><th>状态</th><th>更新时间</th><th>描述</th><th></th></tr></thead>' +
+          '<tbody>' + rows + '</tbody>' +
+        '</table></div>' +
+        '<div class="muted" style="font-size:11px;margin-top:8px">仅展示列表；未安装的官方技能可点击『安装』，上传 / 删除由后续功能提供。</div>' +
+      '</div></div>';
+    }
+
+    /* ===================== 5. 危险拦截（guard） ===================== */
+    function pickGuardCfg(src, fb){
+      src = src || {};
+      fb = fb || {};
+      var g = (src.guard && typeof src.guard === "object") ? src.guard : src;
+      function pick(k, alt, defVal){
+        if(src[k] !== undefined && src[k] !== null) return !!src[k];
+        if(g[k] !== undefined && g[k] !== null) return !!g[k];
+        if(alt && g[alt] !== undefined && g[alt] !== null) return !!g[alt];
+        if(alt && src[alt] !== undefined && src[alt] !== null) return !!src[alt];
+        return !!defVal;
+      }
+      return {
+        guard_enabled: pick("guard_enabled", "enabled", fb.guard_enabled),
+        guard_block_drop_database: pick("guard_block_drop_database", "block_drop_database", fb.guard_block_drop_database),
+        guard_block_delete_without_where: pick("guard_block_delete_without_where", "block_delete_without_where", fb.guard_block_delete_without_where),
+        guard_block_update_without_where: pick("guard_block_update_without_where", "block_update_without_where", fb.guard_block_update_without_where),
+        guard_block_truncate: pick("guard_block_truncate", "block_truncate", fb.guard_block_truncate),
+        guard_block_system_settings: pick("guard_block_system_settings", "block_system_settings", fb.guard_block_system_settings)
+      };
+    }
+    function renderGuardView(){
+      var pane = activePane();
+      if(!pane || S.tab !== "guard") return;
+      var host = pane.querySelector("#secTabBody");
+      if(!host) return;
+      var G = S.guard;
+      var errHtml = '<div id="secGuardErr" class="sec-err' + (G.err ? ' on' : '') + '">' + escH(G.err || "") + '</div>';
+      var headHtml =
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-tr") + '危险拦截（guard） <span class="muted">GET /api/security/status · POST /api/security/config</span>' +
+            '<span class="spacer"></span>' +
+            '<button type="button" class="btn ghost" id="secGuardRefresh" data-sec-act="guard-refresh"' + (G.loading ? ' disabled' : '') + '>' +
+              (G.loading ? '<span class="spin"></span>加载中…' : ico("i-refresh") + '刷新') +
+            '</button>' +
+          '</div>' +
+          '<div class="card-b">' + errHtml;
+      if(!G.cfg){
+        if(G.loading || !G.loaded){
+          host.innerHTML = headHtml + '<div class="muted" style="padding:10px 4px">加载中…</div></div></div>';
+        } else {
+          host.innerHTML = headHtml + '<div class="muted" style="padding:10px 4px">暂无安全配置数据</div></div></div>';
+        }
+        return;
+      }
+      var meta = G.meta || {};
+      var metaHtml = '<div class="sec-meta">' +
+        '<span>' + (meta.auth_enabled ? badge("auth_enabled · 已启用", "g") : badge("auth_enabled · 未启用", "n")) + '</span>' +
+        '<span>' + (meta.privacy_mode ? badge("隐私模式 · 开启", "sec-green") : badge("隐私模式 · 关闭", "n")) + '</span>' +
+        '<span class="muted">当前模板：</span><span class="mono">' + escH(txt(meta.active_template) || "未设置") + '</span>' +
+        (meta.user && meta.user.username ? '<span class="muted">用户：</span><span class="mono">' + escH(txt(meta.user.username)) + '</span>' + (meta.user.role ? ' ' + badge(txt(meta.user.role), "y") : '') : '') +
+      '</div>';
+      var cfg = G.cfg;
+      var rulesHtml = GUARD_RULES.map(function(r){
+        return '<tr>' +
+          '<td class="mono">' + escH(r.key) + '</td>' +
+          '<td>' + escH(r.label) + '</td>' +
+          '<td style="text-align:center"><input type="checkbox" id="' + r.dom + '" data-guard="' + r.key + '"' + (cfg[r.key] ? ' checked' : '') + '></td>' +
+        '</tr>';
+      }).join("");
+      host.innerHTML = headHtml + metaHtml +
+        '<div class="sec-meta"><label class="sw" style="color:var(--fg)"><input type="checkbox" id="secGuardEnabled" data-guard="guard_enabled"' + (cfg.guard_enabled ? ' checked' : '') + '>启用危险拦截（guard_enabled）</label></div>' +
+        '<div class="muted" style="font-size:12px;margin-bottom:8px">规则只在 guard_enabled=true 时生效。</div>' +
+        '<div style="overflow:auto"><table class="mini">' +
+          '<thead><tr><th>配置键</th><th>拦截规则</th><th style="width:80px">启用</th></tr></thead>' +
+          '<tbody>' + rulesHtml + '</tbody>' +
+        '</table></div>' +
+        '<div style="display:flex;gap:8px;align-items:center;margin-top:10px">' +
+          '<button type="button" class="btn run" id="secGuardSave" data-sec-act="guard-save"' + (G.busy ? ' disabled' : '') + '>' +
+            (G.busy ? '<span class="spin"></span>提交中…' : ico("i-check") + '保存规则') +
+          '</button>' +
+          '<span class="muted" style="font-size:11px">POST /api/security/config 只提交这 6 个布尔键，不影响 auth_enabled / privacy_mode。</span>' +
+        '</div>' +
+      '</div></div>';
+    }
+    function paintGuardStatus(){
+      var pane = activePane();
+      if(!pane || S.tab !== "guard") return;
+      var G = S.guard;
+      var errEl = pane.querySelector("#secGuardErr");
+      if(errEl){
+        errEl.textContent = G.err || "";
+        if(G.err) errEl.classList.add("on"); else errEl.classList.remove("on");
+      }
+      var refBtn = pane.querySelector("#secGuardRefresh");
+      if(refBtn){
+        refBtn.disabled = !!G.loading;
+        refBtn.innerHTML = G.loading ? '<span class="spin"></span>加载中…' : ico("i-refresh") + '刷新';
+      }
+      var saveBtn = pane.querySelector("#secGuardSave");
+      if(saveBtn){
+        saveBtn.disabled = !!(G.busy || G.loading || !G.cfg);
+        saveBtn.innerHTML = G.busy ? '<span class="spin"></span>提交中…' : ico("i-check") + '保存规则';
+      }
+    }
+    function loadGuard(){
+      var G = S.guard;
+      var seq = ++G.seq;
+      G.loading = true;
+      G.err = "";
+      if(S.tab === "guard") paintGuardStatus();
+      apiCall("/api/security/status", { method: "GET" }).then(function(j){
+        if(seq !== G.seq) return;
+        G.loading = false;
+        G.loaded = true;
+        if(!j || j.ok !== true){
+          G.err = rawErr(j, "加载安全配置失败");
+          if(S.tab === "guard") paintGuardStatus();
+          return;
+        }
+        G.cfg = pickGuardCfg(j, {
+          guard_enabled: false,
+          guard_block_drop_database: true,
+          guard_block_delete_without_where: true,
+          guard_block_update_without_where: true,
+          guard_block_truncate: true,
+          guard_block_system_settings: true
+        });
+        G.meta = {
+          auth_enabled: !!j.auth_enabled,
+          active_template: txt(j.active_template || ""),
+          privacy_mode: !!j.privacy_mode,
+          user: j.user || null
+        };
+        if(S.tab === "guard") renderGuardView();
+      }, function(e){
+        if(seq !== G.seq) return;
+        G.loading = false;
+        G.loaded = true;
+        G.err = fmtErr(e);
+        if(S.tab === "guard") paintGuardStatus();
+      });
+    }
+    function saveGuard(){
+      var G = S.guard;
+      if(G.busy) return;
+      function chk(id){ var el = p.querySelector("#" + id); return !!(el && el.checked); }
+      var body = {
+        guard_enabled: chk("secGuardEnabled"),
+        guard_block_drop_database: chk("secGuardBlockDropDatabase"),
+        guard_block_delete_without_where: chk("secGuardBlockDeleteWithoutWhere"),
+        guard_block_update_without_where: chk("secGuardBlockUpdateWithoutWhere"),
+        guard_block_truncate: chk("secGuardBlockTruncate"),
+        guard_block_system_settings: chk("secGuardBlockSystemSettings")
+      };
+      G.busy = true;
+      G.err = "";
+      paintGuardStatus();
+      apiCall("/api/security/config", { method: "POST", body: body }).then(function(j){
+        G.busy = false;
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, "保存危险拦截规则失败");
+          G.err = msg;
+          window.__uvLastGuard = { ok: false, config: body, error: msg };
+          toast("保存危险拦截规则失败：" + msg.slice(0, 120), "i-x");
+          paintGuardStatus();
+          return;
+        }
+        var cfgOut = pickGuardCfg(j.config || j, body);
+        window.__uvLastGuard = { ok: true, config: cfgOut };
+        toast("危险拦截规则已保存", "i-check");
+        G.cfg = cfgOut;
+        loadGuard();
+      }, function(e){
+        G.busy = false;
+        var msg = fmtErr(e);
+        G.err = msg;
+        window.__uvLastGuard = { ok: false, config: body, error: msg };
+        toast("保存危险拦截规则失败：" + msg.slice(0, 120), "i-x");
+        paintGuardStatus();
+      });
+    }
+    /* ===================== 页签切换与初始化 ===================== */
+    function renderCurrentTab(){
+      var pane = activePane();
+      if(!pane) return;
+      var host = pane.querySelector("#secTabBody");
+      if(!host) return;
+      if(S.tab === "audit"){
+        mountAudit(host);
+        if(!S.audit.loaded && !S.audit.loading) loadAudit(true);
+      } else if(S.tab === "approvals"){
+        mountApprovals(host);
+        if(!S.approvals.loaded && !S.approvals.loading) loadApprovals();
+      } else if(S.tab === "privacy"){
+        renderPrivacyView();
+        if(!S.privacy.loaded && !S.privacy.loading) loadPrivacy();
+      } else if(S.tab === "skills"){
+        paintSkills();
+        if(!S.skills.loaded && !S.skills.loading) loadSkills();
+      } else if(S.tab === "guard"){
+        renderGuardView();
+        if(!S.guard.loaded && !S.guard.loading) loadGuard();
+      }
+    }
+    function switchTab(k){
+      if(!k || k === S.tab) return;
+      var found = false;
+      for(var i = 0; i < TABS.length; i++){ if(TABS[i][0] === k){ found = true; break; } }
+      if(!found) return;
+      S.tab = k;
+      var bar = p.querySelector("#secTabs");
+      if(bar){
+        bar.querySelectorAll("[data-sec-tab]").forEach(function(b){
+          b.classList.toggle("on", b.getAttribute("data-sec-tab") === k);
+        });
+      }
+      renderCurrentTab();
+    }
+
+    /* ---------- 事件委托（只在 pane 上绑定一次，重绘内容区不会叠加） ---------- */
+    p.addEventListener("click", function(ev){
+      var tgt = ev.target;
+      if(!tgt || !tgt.closest) return;
+      var tabBtn = tgt.closest("[data-sec-tab]");
+      if(tabBtn && p.contains(tabBtn)){
+        switchTab(tabBtn.getAttribute("data-sec-tab"));
+        return;
+      }
+      var btn = tgt.closest("[data-sec-act]");
+      if(!btn || !p.contains(btn) || btn.disabled) return;
+      var act = btn.getAttribute("data-sec-act");
+      var idAttr = btn.getAttribute("data-id");
+      var name = btn.getAttribute("data-name") || "";
+      if(act === "audit-refresh") loadAudit(true);
+      else if(act === "audit-clear") clearAudit();
+      else if(act === "audit-more") loadMoreAudit();
+      else if(act === "audit-detail") openAuditDetail(idAttr);
+      else if(act === "audit-detail-close"){ S.audit.detailId = null; paintAudit(); }
+      else if(act === "audit-preview") requestAuditReplay(false);
+      else if(act === "audit-execute") requestAuditReplay(true);
+      else if(act === "apr-refresh") loadApprovals();
+      else if(act === "apr-approve") approveRow(idAttr);
+      else if(act === "apr-reject") openRejectModal(idAttr);
+      else if(act === "apr-execute") executeRow(idAttr);
+      else if(act === "apr-request") submitApprovalRequest();
+      else if(act === "priv-refresh") loadPrivacy();
+      else if(act === "priv-toggle") togglePrivacy();
+      else if(act === "skills-refresh") loadSkills();
+      else if(act === "skill-view") viewSkill(name);
+      else if(act === "skill-download") downloadSkill(name);
+      else if(act === "skill-toggle") toggleSkill(name, btn.getAttribute("data-enable") === "1");
+      else if(act === "skill-install") installSkill(name);
+      else if(act === "guard-refresh") loadGuard();
+      else if(act === "guard-save") saveGuard();
+    });
+    p.addEventListener("input", function(ev){
+      var tgt = ev.target;
+      if(!tgt || !tgt.id) return;
+      var id = tgt.id;
+      if(id === "secAudActor"){
+        S.audit.filters.actor = tgt.value;
+        scheduleAuditReload();
+      } else if(id === "secAudAction"){
+        S.audit.filters.action = tgt.value;
+        scheduleAuditReload();
+      } else if(id === "secAudConn"){
+        S.audit.filters.connection_id = tgt.value;
+        scheduleAuditReload();
+      } else if(id === "secAprReqSchema"){
+        S.approvals.form.schema = tgt.value;
+      } else if(id === "secAprReqSql"){
+        S.approvals.form.sql = tgt.value;
+      } else if(id === "secAprReqReason"){
+        S.approvals.form.reason = tgt.value;
+      }
+    });
+    p.addEventListener("change", function(ev){
+      var tgt = ev.target;
+      if(!tgt || !tgt.id) return;
+      var id = tgt.id;
+      if(id === "secAudOk"){
+        S.audit.filters.ok = tgt.value;
+        loadAudit(true);
+      } else if(id === "secAudLimit"){
+        S.audit.filters.limit = tgt.value;
+        loadAudit(true);
+      } else if(id === "secAudReplayConn"){
+        S.audit.replayConnId = tgt.value;
+      } else if(id === "secAprStatus"){
+        S.approvals.status = tgt.value;
+        S.approvals.opNotice = null;
+        loadApprovals();
+      } else if(id === "secAprReqConn"){
+        S.approvals.form.connId = tgt.value;
+      } else if(id === "secPrivTpl"){
+        S.privacy.selTpl = tgt.value;
+      }
+    });
+
+    function cleanup(){
+      if(!S.mount || S.mount.p !== p) return;
+      S.mount = null;
+      var A = S.audit;
+      if(A.timer){ clearTimeout(A.timer); A.timer = null; }
+      A.seq++;
+      A.loading = false;
+      A.clearBusy = false;
+      var AP = S.approvals;
+      AP.seq++;
+      AP.loading = false;
+      AP.busyId = null;
+      AP.busyOp = "";
+      AP.formBusy = false;
+      if(AP.modalEl && AP.modalEl.parentNode) AP.modalEl.parentNode.removeChild(AP.modalEl);
+      AP.modalEl = null;
+      AP._rejectId = null;
+      AP._rejectBusy = false;
+      var P = S.privacy;
+      P.seq++;
+      P.loading = false;
+      P.busy = false;
+      var K = S.skills;
+      K.seq++;
+      K.detailSeq++;
+      K.loading = false;
+      K.busyName = "";
+      K.busyOp = "";
+      K.downloadBusy = "";
+      K.detailLoadingName = "";
+      if(K.modalEl && K.modalEl.parentNode) K.modalEl.parentNode.removeChild(K.modalEl);
+      K.modalEl = null;
+      K.detail = null;
+      var G = S.guard;
+      G.seq++;
+      G.loading = false;
+      G.busy = false;
+    }
+    p.addEventListener("uvcat:dispose", cleanup);
+    var _origRemove = p.remove;
+    p.remove = function(){
+      cleanup();
+      return _origRemove.call(this);
+    };
+
+    /* ---------- 启动 ---------- */
+    var validTab = false;
+    for(var ti = 0; ti < TABS.length; ti++){ if(TABS[ti][0] === S.tab) validTab = true; }
+    if(!validTab) S.tab = "audit";
+    renderCurrentTab();
+    return p;
+  }
+
+  MODULE_RENDER["security"] = function(t){
+    if(window.__uvBackend) return renderRealSecurity(t);
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
   };
 })();
 </script>
