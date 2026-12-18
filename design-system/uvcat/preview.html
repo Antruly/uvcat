@@ -9506,7 +9506,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var btn = e.target.closest && e.target.closest("button");
     if(!btn || btn.disabled) return;
     if(btn.closest("#confirmModal")) return;
-    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody")) return;
+    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear")) return;
     if(btn.dataset.confirmed === "1"){ delete btn.dataset.confirmed; return; }
     var label = (btn.textContent || "").replace(/无权限/g, "").replace(/\s+/g, " ").trim();
     if(!label || !SENS.test(label)) return;
@@ -22137,6 +22137,1218 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   MODULE_RENDER["monitor"] = function(t){
     if(!window.__uvBackend) return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
     return renderRealMonitor(t);
+  };
+})();
+</script>
+<script>
+/* ===== 任务调度：真实 /api/schedule/list|add|remove|enable|run_now + /api/tasks/runs|clear ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["schedule"];
+  var API = window.__uvApiCall;
+  var SQL_KINDS = ["mysql","mariadb","postgres","sqlserver","oracle","sqlite"];
+  var KIND_INFO = {
+    schema: { label:"整库备份", cls:"y" },
+    dump_sql: { label:"SQL 导出", cls:"y" },
+    native: { label:"原生工具备份", cls:"y" },
+    query: { label:"查询", cls:"g" },
+    export: { label:"导出文件", cls:"g" },
+    import: { label:"导入文件", cls:"g" },
+    sync_structure: { label:"结构同步", cls:"n" },
+    sync_data: { label:"数据同步", cls:"n" },
+    transfer: { label:"传输", cls:"n" },
+    transfer_template: { label:"模板传输", cls:"n" }
+  };
+  var KIND_OPTIONS = [
+    ["schema","整库备份"],
+    ["dump_sql","SQL 导出"],
+    ["native","原生工具备份"],
+    ["query","查询"],
+    ["export","导出文件"],
+    ["import","导入文件"],
+    ["sync_structure","结构同步"],
+    ["sync_data","数据同步"],
+    ["transfer","传输"],
+    ["transfer_template","模板传输"]
+  ];
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function enc(o){
+    o = o || {};
+    return Object.keys(o).map(function(k){
+      return encodeURIComponent(k) + "=" + encodeURIComponent(o[k] == null ? "" : o[k]);
+    }).join("&");
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function rawErr(j, fallback){
+    var status = (j && j.__status) ? j.__status : 0;
+    if(j && j.error != null && j.error !== ""){
+      var e = String(j.error);
+      if(status >= 400 && e.indexOf("HTTP " + status) < 0) e += "（HTTP " + status + "）";
+      return e;
+    }
+    if(status) return fallback + "（HTTP " + status + "）";
+    return fallback;
+  }
+  function fmtErr(e){
+    if(e && e.message) return e.message;
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function pad2(n){ return (n < 10 ? "0" : "") + n; }
+  function fmtTime(s){
+    if(s == null || s === "") return "—";
+    var d;
+    if(s instanceof Date) d = s;
+    else if(typeof s === "number" || /^\d+$/.test(String(s))){
+      var n = Number(s);
+      if(!isFinite(n)) return "—";
+      d = new Date(n < 1e12 ? n * 1000 : n);
+    } else {
+      d = new Date(s);
+    }
+    if(!d || isNaN(d.getTime())) return "—";
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+      pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+  function fmtLocal(iso){
+    if(!iso) return "—";
+    var s = String(iso).trim();
+    if(!s) return "—";
+    var s2 = s.replace(" ", "T");
+    if(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s2)) s2 += "Z";
+    var d = new Date(s2);
+    if(isNaN(d.getTime())) return s;
+    return fmtTime(d);
+  }
+  function allTreeConns(){
+    try{ return (TREE && TREE.connections) ? TREE.connections : []; }catch(e){ return []; }
+  }
+  function sqlConns(){
+    return allTreeConns().filter(function(c){
+      return c && c._real && SQL_KINDS.indexOf(String(c.db || "").toLowerCase()) >= 0;
+    });
+  }
+  function findSqlConn(id){
+    var list = sqlConns();
+    for(var i = 0; i < list.length; i++){
+      if(list[i].id === id) return list[i];
+    }
+    return null;
+  }
+  function apiName(conn){
+    if(!conn) return "";
+    return conn._apiName || (conn._saved && conn._saved.name) || conn.name || "";
+  }
+  function cid(conn){
+    try{
+      if(typeof window.__uvRealConnId !== "function") return Promise.reject(new Error("后台连接未就绪"));
+      return Promise.resolve(window.__uvRealConnId(conn));
+    }catch(e){ return Promise.reject(e); }
+  }
+  function findTaskConn(c){
+    if(!c) return null;
+    var kind = txt(c.kind).toLowerCase();
+    var db = txt(c.database).toLowerCase();
+    var host = txt(c.host).toLowerCase();
+    var port = txt(c.port).toLowerCase();
+    if(port === "0") port = "";
+    var user = txt(c.user).toLowerCase();
+    var list = allTreeConns();
+    for(var i = 0; i < list.length; i++){
+      var x = list[i];
+      if(!x || !x._real) continue;
+      if(txt(x.db).toLowerCase() !== kind) continue;
+      var xdb = txt(x.dbname || (x._saved && x._saved.database) || "").toLowerCase();
+      if(xdb !== db) continue;
+      if(kind === "sqlite") return x;
+      var xh = txt(x.host).toLowerCase();
+      var xp = txt(x.port).toLowerCase();
+      if(xp === "0") xp = "";
+      var xu = txt(x.user).toLowerCase();
+      if(xh === host && xp === port && xu === user) return x;
+    }
+    return null;
+  }
+  function kindBadge(k){
+    var key = txt(k);
+    var info = KIND_INFO[key];
+    var label = info ? info.label : "";
+    return '<span title="' + escH(key + (label ? " · " + label : "")) + '">' +
+      bdg(key || "—", info ? info.cls : "n") +
+      (label ? ' <span class="muted" style="font-size:11px">' + escH(label) + '</span>' : '') +
+      '</span>';
+  }
+  function fmtInterval(sec){
+    var n = Number(sec);
+    if(!isFinite(n) || n <= 0) return "—";
+    if(n % 60 === 0) return "每 " + (n / 60) + " 分钟";
+    return "每 " + n + " 秒";
+  }
+  function taskConnHtml(c){
+    c = c || {};
+    var kind = txt(c.kind);
+    var matched = findTaskConn(c);
+    if(matched){
+      return '<b>' + escH(txt(matched.name)) + '</b> <span class="muted">· ' + escH(kind || txt(matched.db)) + '</span>';
+    }
+    if(kind.toLowerCase() === "sqlite"){
+      return '<span class="mono">sqlite · ' + escH(txt(c.database) || "—") + '</span>';
+    }
+    var hp = txt(c.host) + (c.port != null && txt(c.port) !== "" ? ":" + txt(c.port) : "");
+    return '<span class="mono">' + escH(kind || "—") + ' · ' + escH(txt(c.user) || "—") + '@' + escH(hp || "—") + '/' + escH(txt(c.database) || "—") + '</span>';
+  }
+  function setErr(el, msg){
+    if(!el) return;
+    el.textContent = msg || "";
+    el.style.display = msg ? "block" : "none";
+  }
+  function clearErr(el){ setErr(el, ""); }
+  function clampLimit(v){
+    var n = parseInt(v, 10);
+    if(!isFinite(n)) return 50;
+    if(n < 1) return 1;
+    if(n > 200) return 200;
+    return n;
+  }
+
+  function renderRealSchedule(t){
+    var kindOptions = KIND_OPTIONS.map(function(o){
+      return '<option value="' + escH(o[0]) + '"' + (o[0] === "schema" ? " selected" : "") + '>' + escH(o[0] + " — " + o[1]) + '</option>';
+    }).join("");
+    var errStyle = 'color:var(--bad);white-space:pre-wrap;display:none;font-size:12px';
+    var html =
+      '<style>' +
+        '.sch-grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}' +
+        '.sch-grid2 .field{min-width:0}' +
+        '.sch-grid2 .inp{width:100%;min-width:0}' +
+        '.sch-grid2 textarea.inp{height:auto;min-height:72px;padding:8px;white-space:pre;font:12.5px/1.55 var(--font-mono)}' +
+        '@media(max-width:720px){.sch-grid2{grid-template-columns:1fr!important}}' +
+        '.sch-running{animation:schPulse 1s infinite alternate}' +
+        '@keyframes schPulse{from{opacity:1}to{opacity:.45}}' +
+      '</style>' +
+      '<div class="card">' +
+        '<div class="card-h">' + ico("i-hist") + '任务调度 <span class="muted">GET /api/schedule/list · POST /api/schedule/add|remove|enable|run_now · GET /api/tasks/runs|clear</span><span class="spacer"></span>' +
+          '<button type="button" class="btn ghost" id="schRefresh">' + ico("i-refresh") + '刷新</button>' +
+        '</div>' +
+        '<div class="card-b" style="padding-top:8px;padding-bottom:8px">' +
+          '<div class="muted" style="font-size:12px">真实数据来自后端 /api/schedule/* 与 /api/tasks/runs</div>' +
+        '</div>' +
+      '</div>' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;margin:12px 0 10px">' +
+        '<button type="button" class="tb-btn on" data-sch-tab="tasks">任务列表</button>' +
+        '<button type="button" class="tb-btn" data-sch-tab="new">新建任务</button>' +
+        '<button type="button" class="tb-btn" data-sch-tab="runs">运行历史</button>' +
+      '</div>' +
+      '<div id="schErr" class="mono" style="' + errStyle + ';margin-bottom:8px"></div>' +
+
+      /* 任务列表 */
+      '<div class="sch-sec" data-sch-sec="tasks">' +
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-hist") + '定时任务列表 <span class="muted">GET /api/schedule/list</span></div>' +
+          '<div class="card-b">' +
+            '<div id="schTaskStat" class="muted" style="font-size:12px;margin-bottom:8px">加载中…</div>' +
+            '<div id="schTaskBody"><div class="muted" style="font-size:12px">加载中…</div></div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+
+      /* 新建任务 */
+      '<div class="sch-sec" data-sch-sec="new" style="display:none">' +
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-plus") + '新建任务 <span class="muted">POST /api/schedule/add</span></div>' +
+          '<div class="card-b">' +
+            '<div class="sch-grid2">' +
+              '<label class="field">名称<input class="inp" id="schTaskName" placeholder="留空由后端按 kind-schema 生成"></label>' +
+              '<label class="field">类型<select class="inp" id="schTaskKind">' + kindOptions + '</select></label>' +
+              '<label class="field">连接<select class="inp" id="schConn"><option value="">加载中…</option></select></label>' +
+              '<div class="field">schema<div id="schSchemaWrap"><select class="inp" id="schSchema"><option value="">加载中…</option></select></div><div id="schSchemaHint" style="color:var(--fg-muted);font-size:11px;white-space:pre-wrap"></div></div>' +
+              '<label class="field">间隔(秒)<input class="inp" id="schInterval" type="number" min="60" step="60" value="60"><span class="muted" style="font-size:11px">最小 60 秒，后端按 interval_sec 周期执行</span></label>' +
+              '<div class="field">立即启用<div style="height:28px;display:flex;align-items:center"><label class="sw"><input type="checkbox" id="schEnabled" checked> enabled</label></div></div>' +
+              '<label class="field" style="grid-column:1/-1">输出目录<input class="inp" id="schOutDir" placeholder="留空由后端生成（&lt;data-dir>/backup-&lt;schema> 或 schedule-&lt;kind>-&lt;schema>"></label>' +
+            '</div>' +
+            '<div id="schKindFields" class="sch-grid2" style="margin-top:10px"></div>' +
+            '<div id="schFormErr" class="mono" style="color:var(--bad);white-space:pre-wrap;display:none;font-size:12px;margin-top:10px"></div>' +
+            '<div style="display:flex;gap:8px;align-items:center;margin-top:10px">' +
+              '<button type="button" class="btn run" id="schAdd">' + ico("i-check") + '<span>保存任务</span></button>' +
+              '<button type="button" class="btn ghost" id="schReset">重置</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+
+      /* 运行历史 */
+      '<div class="sch-sec" data-sch-sec="runs" style="display:none">' +
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-hist") + '运行历史 <span class="muted">GET /api/tasks/runs · POST /api/tasks/runs/clear</span></div>' +
+          '<div class="card-b">' +
+            '<div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:8px">' +
+              '<label class="field">状态<select class="inp" id="schRunStatus">' +
+                '<option value="">全部状态</option><option value="ok">成功</option><option value="error">失败</option><option value="skipped">跳过</option>' +
+              '</select></label>' +
+              '<label class="field">来源<select class="inp" id="schRunSource">' +
+                '<option value="">全部来源</option><option value="timer">定时</option><option value="manual">手动</option>' +
+              '</select></label>' +
+              '<label class="field">任务<select class="inp" id="schRunTask"><option value="">全部任务</option></select></label>' +
+              '<label class="field">每页<input class="inp" id="schRunLimit" type="number" min="1" max="200" value="50" style="width:84px"></label>' +
+              '<label class="field" style="flex:1;min-width:200px">搜索<input class="inp" id="schRunQ" placeholder="本地过滤已加载记录（任务名/输出/错误）"></label>' +
+              '<button type="button" class="btn ghost" id="schRunClear">清空记录</button>' +
+            '</div>' +
+            '<div id="schRunErr" class="mono" style="' + errStyle + ';margin-bottom:8px"></div>' +
+            '<div id="schRunStat" class="muted" style="font-size:12px;margin-bottom:8px">尚未加载</div>' +
+            '<div id="schRunBody"></div>' +
+            '<div style="display:flex;gap:8px;align-items:center;margin-top:8px">' +
+              '<button type="button" class="btn ghost" id="schRunMore" disabled>下一页（更早）</button>' +
+              '<span id="schRunMoreHint" class="muted" style="font-size:11px"></span>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+    var p = paneWrap(html);
+    var S = {
+      tab: "tasks",
+      busy: 0,
+      tasks: [],
+      tasksLoaded: false,
+      tasksLoading: false,
+      tasksSeq: 0,
+      tasksElapsed: 0,
+      runningIds: {},
+      pollTimer: null,
+      pollId: null,
+      pollTries: 0,
+      runLoaded: false,
+      runLoading: false,
+      runMoreLoading: false,
+      runLastFailed: false,
+      runSeq: 0,
+      runs: [],
+      runTotal: 0,
+      runHasMore: false,
+      runNextBefore: 0,
+      runElapsed: 0,
+      runFilterTimer: null,
+      runClearing: false,
+      newLoaded: false,
+      adding: false,
+      newSchemaSeq: 0,
+      tplSeq: 0,
+      tplLoaded: false,
+      tplNames: []
+    };
+    p.__sch = S;
+
+    var els = {
+      refresh: p.querySelector("#schRefresh"),
+      err: p.querySelector("#schErr"),
+      taskStat: p.querySelector("#schTaskStat"),
+      taskBody: p.querySelector("#schTaskBody"),
+      taskName: p.querySelector("#schTaskName"),
+      kindSel: p.querySelector("#schTaskKind"),
+      connSel: p.querySelector("#schConn"),
+      schemaWrap: p.querySelector("#schSchemaWrap"),
+      schemaHint: p.querySelector("#schSchemaHint"),
+      interval: p.querySelector("#schInterval"),
+      enabled: p.querySelector("#schEnabled"),
+      outDir: p.querySelector("#schOutDir"),
+      kindFields: p.querySelector("#schKindFields"),
+      formErr: p.querySelector("#schFormErr"),
+      addBtn: p.querySelector("#schAdd"),
+      resetBtn: p.querySelector("#schReset"),
+      runStatus: p.querySelector("#schRunStatus"),
+      runSource: p.querySelector("#schRunSource"),
+      runTask: p.querySelector("#schRunTask"),
+      runLimit: p.querySelector("#schRunLimit"),
+      runQ: p.querySelector("#schRunQ"),
+      runClear: p.querySelector("#schRunClear"),
+      runErr: p.querySelector("#schRunErr"),
+      runStat: p.querySelector("#schRunStat"),
+      runBody: p.querySelector("#schRunBody"),
+      runMore: p.querySelector("#schRunMore"),
+      runMoreHint: p.querySelector("#schRunMoreHint")
+    };
+
+    function beginBusy(){
+      S.busy++;
+      paintRefreshBtn();
+    }
+    function endBusy(){
+      if(S.busy > 0) S.busy--;
+      paintRefreshBtn();
+    }
+    function paintRefreshBtn(){
+      if(!els.refresh) return;
+      var busy = S.busy > 0;
+      els.refresh.disabled = busy;
+      els.refresh.innerHTML = ico("i-refresh") + (busy ? "刷新中…" : "刷新");
+    }
+
+    /* ---------- 任务列表 ---------- */
+    function findTask(id){
+      for(var i = 0; i < S.tasks.length; i++){
+        if(S.tasks[i] && txt(S.tasks[i].id) === txt(id)) return S.tasks[i];
+      }
+      return null;
+    }
+    function setRowDisabled(id, disabled){
+      if(!els.taskBody) return;
+      var btns = els.taskBody.querySelectorAll("button[data-id]");
+      for(var i = 0; i < btns.length; i++){
+        if(btns[i].getAttribute("data-id") === txt(id)) btns[i].disabled = !!disabled;
+      }
+    }
+    function syncRunTaskOptions(){
+      if(!els.runTask) return;
+      var cur = els.runTask.value;
+      var opts = ['<option value="">全部任务</option>'];
+      for(var i = 0; i < S.tasks.length; i++){
+        var x = S.tasks[i] || {};
+        var id = txt(x.id);
+        opts.push('<option value="' + escH(id) + '">' + escH(txt(x.name) + " (" + id + ")") + '</option>');
+      }
+      els.runTask.innerHTML = opts.join("");
+      var keep = false;
+      if(cur){
+        for(var j = 0; j < S.tasks.length; j++){
+          if(S.tasks[j] && txt(S.tasks[j].id) === cur){ keep = true; break; }
+        }
+      }
+      els.runTask.value = keep ? cur : "";
+    }
+    function renderTasksTable(){
+      if(!els.taskBody) return;
+      var tasks = S.tasks || [];
+      var n = tasks.length;
+      var en = 0;
+      for(var i = 0; i < n; i++){ if(tasks[i] && tasks[i].enabled) en++; }
+      if(els.taskStat){
+        els.taskStat.textContent = "共 " + n + " 个任务 · 启用 " + en + " · 停用 " + (n - en) + " · 后端耗时 " + (S.tasksElapsed || 0) + "ms";
+      }
+      syncRunTaskOptions();
+      if(!n){
+        els.taskBody.innerHTML = '<div class="empty" style="padding:18px">暂无定时任务，切到「新建任务」创建</div>';
+        return;
+      }
+      var shown = tasks.slice(0, 200);
+      var rows = shown.map(function(x){
+        x = x || {};
+        var id = txt(x.id), name = txt(x.name), kind = txt(x.kind);
+        var enabled = !!x.enabled;
+        var running = !!S.runningIds[id];
+        var status = txt(x.last_status);
+        var statusHtml = "—";
+        if(status === "ok") statusHtml = bdg("成功", "g");
+        else if(status === "error") statusHtml = bdg("失败", "r");
+        else if(status === "running") statusHtml = '<span class="badge y sch-running">运行中</span>';
+        else if(status === "skipped") statusHtml = bdg("跳过", "n");
+        else if(status) statusHtml = bdg(status, "n");
+        var errHtml = "";
+        if(x.last_error){
+          errHtml = '<div class="mono" style="color:var(--bad);font-size:11px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px" title="' + escH(x.last_error) + '">' + escH(x.last_error) + '</div>';
+        }
+        var dis = running ? " disabled" : "";
+        var runLabel = running ? "执行中…" : "立即执行";
+        return '<tr>' +
+          '<td class="mono">' + escH(id || "—") + '</td>' +
+          '<td>' + escH(name || "—") + '</td>' +
+          '<td>' + kindBadge(kind) + '</td>' +
+          '<td>' + taskConnHtml(x.connection) + '</td>' +
+          '<td class="mono">' + escH(txt(x.schema) || "—") + '</td>' +
+          '<td class="mono">' + escH(fmtInterval(x.interval_sec)) + '</td>' +
+          '<td>' + (enabled ? bdg("启用", "g") : bdg("停用", "n")) + '</td>' +
+          '<td class="mono">' + escH(fmtLocal(x.last_run)) + '</td>' +
+          '<td>' + statusHtml + errHtml + '</td>' +
+          '<td class="right" style="white-space:nowrap">' +
+            '<button type="button" class="btn ghost" data-sch-enable="1" data-id="' + escH(id) + '"' + dis + '>' + (enabled ? "停用" : "启用") + '</button> ' +
+            '<button type="button" class="btn ghost" data-sch-run="1" data-id="' + escH(id) + '"' + dis + '>' + runLabel + '</button> ' +
+            '<button type="button" class="btn ghost" data-sch-del="1" data-id="' + escH(id) + '"' + dis + '>删除</button>' +
+          '</td>' +
+        '</tr>';
+      }).join("");
+      var extra = tasks.length > 200 ? '<div class="muted" style="font-size:12px;margin-top:8px">仅显示前 200 个任务（共 ' + n + ' 个）</div>' : '';
+      els.taskBody.innerHTML = '<div style="overflow-x:auto"><table class="mini"><thead><tr>' +
+        '<th>id</th><th>名称</th><th>类型</th><th>连接</th><th>schema</th><th>间隔</th><th>启用</th><th>上次运行</th><th>上次结果</th><th>操作</th>' +
+        '</tr></thead><tbody>' + rows + '</tbody></table></div>' + extra;
+      els.taskBody.querySelectorAll("[data-sch-enable]").forEach(function(btn){
+        btn.onclick = function(){ doEnable(txt(btn.getAttribute("data-id"))); };
+      });
+      els.taskBody.querySelectorAll("[data-sch-run]").forEach(function(btn){
+        btn.onclick = function(){ doRun(txt(btn.getAttribute("data-id"))); };
+      });
+      els.taskBody.querySelectorAll("[data-sch-del]").forEach(function(btn){
+        btn.onclick = function(){ doDelete(txt(btn.getAttribute("data-id"))); };
+      });
+    }
+    function loadTasks(force){
+      if(!force && (S.tasksLoaded || S.tasksLoading)) return;
+      S.tasksLoading = true;
+      var my = ++S.tasksSeq;
+      var t0 = Date.now();
+      beginBusy();
+      if(!S.tasksLoaded){
+        if(els.taskStat) els.taskStat.textContent = "加载中…";
+        if(els.taskBody) els.taskBody.innerHTML = '<div class="muted" style="font-size:12px">加载中…</div>';
+      } else if(els.taskStat){
+        els.taskStat.textContent = "加载中…";
+      }
+      API("/api/schedule/list").then(function(j){
+        if(my !== S.tasksSeq) return;
+        if(!(j && j.ok === true)) throw new Error(rawErr(j, "读取任务列表失败"));
+        S.tasksElapsed = Date.now() - t0;
+        S.tasks = Array.isArray(j.tasks) ? j.tasks : [];
+        S.tasksLoaded = true;
+        S.tasksLoading = false;
+        clearErr(els.err);
+        renderTasksTable();
+      }).catch(function(e){
+        if(my !== S.tasksSeq) return;
+        S.tasksLoading = false;
+        setErr(els.err, fmtErr(e));
+        if(els.taskStat) els.taskStat.textContent = "加载失败";
+        if(els.taskBody && !S.tasks.length) els.taskBody.innerHTML = '<div class="muted" style="font-size:12px">加载失败</div>';
+        else if(S.tasks.length) renderTasksTable();
+      }).then(function(){
+        endBusy();
+      });
+    }
+    function doEnable(id){
+      var task = findTask(id);
+      if(!task){ toast("任务不存在", "i-x"); return; }
+      var want = !task.enabled;
+      setRowDisabled(id, true);
+      API("/api/schedule/enable", { method:"POST", body:{ id: txt(id), enabled: want } }).then(function(j){
+        if(!(j && j.ok === true)) throw new Error(rawErr(j, "切换启用状态失败"));
+        clearErr(els.err);
+        toast((want ? "已启用 " : "已停用 ") + txt(task.name));
+        loadTasks(true);
+      }).catch(function(e){
+        setErr(els.err, fmtErr(e));
+        renderTasksTable();
+      });
+    }
+    function doDelete(id){
+      var task = findTask(id);
+      if(!task){ toast("任务不存在", "i-x"); return; }
+      var id2 = txt(task.id), name = txt(task.name);
+      var opts = {
+        action: "删除定时任务",
+        title: "删除定时任务",
+        target: id2 + " · " + name,
+        message: "删除后不再自动执行，已运行的备份文件不会被删除。",
+        okText: "确认删除",
+        danger: true
+      };
+      function exec(){
+        setRowDisabled(id2, true);
+        API("/api/schedule/remove", { method:"POST", body:{ id: id2 } }).then(function(j){
+          if(!(j && j.ok === true)) throw new Error(rawErr(j, "删除任务失败"));
+          clearErr(els.err);
+          toast("已删除任务：" + name);
+          loadTasks(true);
+        }).catch(function(e){
+          setErr(els.err, fmtErr(e));
+          renderTasksTable();
+        });
+      }
+      if(typeof window.uvConfirm === "function"){
+        Promise.resolve(window.uvConfirm(opts)).then(function(yes){
+          if(yes) exec();
+        }).catch(function(e){
+          setErr(els.err, fmtErr(e));
+        });
+      } else {
+        try{
+          if(window.confirm("删除定时任务：" + id2 + " · " + name + "？删除后不再自动执行，已运行的备份文件不会被删除。")) exec();
+        }catch(e){}
+      }
+    }
+    function stopPoll(releaseId){
+      if(S.pollTimer){ clearInterval(S.pollTimer); S.pollTimer = null; }
+      if(releaseId && S.pollId){ delete S.runningIds[S.pollId]; }
+      S.pollId = null;
+      S.pollTries = 0;
+    }
+    function finishPoll(id){
+      if(S.pollTimer){ clearInterval(S.pollTimer); S.pollTimer = null; }
+      delete S.runningIds[id];
+      if(S.pollId === id) S.pollId = null;
+      S.pollTries = 0;
+      renderTasksTable();
+      loadTasks(true);
+      loadRuns(true);
+    }
+    function startPoll(id, prevLastRun){
+      if(S.pollTimer){ clearInterval(S.pollTimer); S.pollTimer = null; }
+      if(S.pollId && S.pollId !== id) delete S.runningIds[S.pollId];
+      S.pollId = id;
+      S.pollTries = 0;
+      S.pollTimer = setInterval(function(){
+        if(!p.isConnected){
+          stopPoll(true);
+          return;
+        }
+        if(S.pollId !== id){
+          return;
+        }
+        S.pollTries++;
+        var tries = S.pollTries;
+        var t0 = Date.now();
+        API("/api/schedule/list").then(function(j){
+          if(!p.isConnected || S.pollId !== id) return;
+          if(!(j && j.ok === true)) throw new Error(rawErr(j, "轮询任务状态失败"));
+          S.tasksElapsed = Date.now() - t0;
+          S.tasks = Array.isArray(j.tasks) ? j.tasks : [];
+          renderTasksTable();
+          var t = findTask(id);
+          var st = t ? txt(t.last_status) : "";
+          var lr = t ? txt(t.last_run) : "";
+          var changed = lr !== prevLastRun;
+          var doneStatus = (st === "ok" || st === "error" || st === "skipped");
+          if(!t || (st !== "running" && (changed || doneStatus)) || tries >= 25){
+            finishPoll(id);
+          }
+        }).catch(function(e){
+          if(!p.isConnected || S.pollId !== id) return;
+          stopPoll(true);
+          setErr(els.err, fmtErr(e));
+          renderTasksTable();
+        });
+      }, 800);
+    }
+    function doRun(id){
+      var task = findTask(id);
+      if(!task){ toast("任务不存在", "i-x"); return; }
+      if(S.runningIds[id]) return;
+      stopPoll(true);
+      S.runningIds[id] = true;
+      var prevLastRun = txt(task.last_run);
+      var name = txt(task.name);
+      renderTasksTable();
+      API("/api/schedule/run_now", { method:"POST", body:{ id: txt(id) } }).then(function(j){
+        if(!(j && j.ok === true)) throw new Error(rawErr(j, "触发执行失败"));
+        clearErr(els.err);
+        toast("已触发执行：" + name);
+        startPoll(txt(id), prevLastRun);
+      }).catch(function(e){
+        delete S.runningIds[id];
+        setErr(els.err, fmtErr(e));
+        renderTasksTable();
+      });
+    }
+
+    /* ---------- 新建任务 ---------- */
+    function selectedSourceConn(){
+      return findSqlConn(els.connSel ? els.connSel.value : "");
+    }
+    function fmtOptions(list, selected){
+      return list.map(function(o){
+        var v = typeof o === "string" ? o : o[0];
+        var l = typeof o === "string" ? o : o[1];
+        return '<option value="' + escH(v) + '"' + (v === selected ? " selected" : "") + '>' + escH(l) + '</option>';
+      }).join("");
+    }
+    function nativeHint(src){
+      var k = src ? String(src.db || "").toLowerCase() : "";
+      if(k === "postgres") return "当前连接：PostgreSQL，推荐 pg_custom（也可选 sql_dump）";
+      if(k === "sqlserver") return "当前连接：SQL Server，推荐 mssql_bak";
+      if(k === "sqlite") return "当前连接：SQLite，推荐 sqlite_file";
+      if(k === "mysql" || k === "mariadb") return "当前连接：MySQL / MariaDB，推荐 sql_dump";
+      return "默认 sql_dump；PostgreSQL 可用 pg_custom，SQL Server 用 mssql_bak，SQLite 用 sqlite_file";
+    }
+    function updateNativeHint(){
+      var h = p.querySelector("#schNativeHint");
+      if(h) h.textContent = nativeHint(selectedSourceConn());
+    }
+    function targetOptionsHtml(src){
+      var list = sqlConns().filter(function(c){ return !src || c.id !== src.id; });
+      if(!list.length) return '<option value="">（无可选 SQL 连接）</option>';
+      return list.map(function(c){
+        return '<option value="' + escH(c.id) + '">' + escH(txt(c.name) + " · " + txt(c.db)) + '</option>';
+      }).join("");
+    }
+    function fillTargetSelect(src){
+      var sel = p.querySelector("#schTargetConn");
+      if(!sel) return;
+      var cur = sel.value;
+      sel.innerHTML = targetOptionsHtml(src);
+      if(cur){
+        var found = false;
+        for(var i = 0; i < sel.options.length; i++){
+          if(sel.options[i].value === cur){ found = true; break; }
+        }
+        if(found) sel.value = cur;
+      }
+    }
+    function paintTemplateSelect(names){
+      var wrap = p.querySelector("#schTemplateWrap");
+      if(!wrap) return;
+      wrap.innerHTML = '<select class="inp" id="schTemplate">' + names.map(function(n){
+        return '<option value="' + escH(n) + '">' + escH(n) + '</option>';
+      }).join("") + '</select>';
+    }
+    function loadTemplates(){
+      var my = ++S.tplSeq;
+      var wrap = p.querySelector("#schTemplateWrap");
+      var hint = p.querySelector("#schTemplateHint");
+      if(wrap) wrap.innerHTML = '<select class="inp" id="schTemplate" disabled><option value="">加载模板中…</option></select>';
+      if(hint) hint.textContent = "加载模板中…";
+      API("/api/transfer/templates").then(function(j){
+        if(my !== S.tplSeq) return;
+        if(!(j && j.ok === true)) throw new Error(rawErr(j, "读取传输模板失败"));
+        var arr = Array.isArray(j.templates) ? j.templates : [];
+        var names = arr.map(function(x){ return txt(x && x.name).trim(); }).filter(Boolean);
+        S.tplNames = names;
+        S.tplLoaded = true;
+        wrap = p.querySelector("#schTemplateWrap");
+        hint = p.querySelector("#schTemplateHint");
+        if(!wrap) return;
+        if(!names.length){
+          wrap.innerHTML = '<input class="inp" id="schTemplate" placeholder="手填模板名">';
+          if(hint) hint.textContent = "暂无传输模板，请先在「数据同步 / 传输」中保存模板";
+          return;
+        }
+        paintTemplateSelect(names);
+        if(hint) hint.textContent = "";
+      }).catch(function(e){
+        if(my !== S.tplSeq) return;
+        S.tplLoaded = false;
+        S.tplNames = [];
+        wrap = p.querySelector("#schTemplateWrap");
+        hint = p.querySelector("#schTemplateHint");
+        if(wrap) wrap.innerHTML = '<input class="inp" id="schTemplate" placeholder="手填模板名">';
+        if(hint) hint.textContent = "暂无传输模板，请先在「数据同步 / 传输」中保存模板（" + fmtErr(e) + "）";
+      });
+    }
+    function renderKindFields(){
+      var box = p.querySelector("#schKindFields");
+      if(!box) return;
+      var kind = els.kindSel ? els.kindSel.value : "schema";
+      var src = selectedSourceConn();
+      var html = "";
+      if(kind === "query"){
+        html = '<label class="field" style="grid-column:1/-1">SQL<textarea class="inp mono" id="schSql" rows="4" spellcheck="false" placeholder="SELECT COUNT(*) FROM users"></textarea></label>';
+      } else if(kind === "export"){
+        html = '<label class="field" style="grid-column:1/-1">SQL<textarea class="inp mono" id="schSql" rows="4" spellcheck="false" placeholder="SELECT * FROM users"></textarea></label>' +
+          '<label class="field">格式<select class="inp" id="schFormat">' + fmtOptions(["csv","json","xml","sql","txt","tsv"], "csv") + '</select></label>' +
+          '<label class="field">表名<input class="inp" id="schTable" placeholder="format=sql 时必填"></label>';
+      } else if(kind === "import"){
+        html = '<label class="field" style="grid-column:1/-1">服务端文件路径<input class="inp mono" id="schFile" placeholder="/tmp/xxx.csv"></label>' +
+          '<label class="field">格式<select class="inp" id="schFormat">' + fmtOptions(["csv","json","xml","sql","txt"], "csv") + '</select></label>' +
+          '<label class="field">表名<input class="inp" id="schTable" placeholder="format != sql 时必填"></label>' +
+          '<div class="field" style="grid-column:1/-1"><label class="sw"><input type="checkbox" id="schHasHeader" checked> has_header（首行是列名）</label></div>';
+      } else if(kind === "native"){
+        html = '<label class="field">格式<select class="inp" id="schFormat">' +
+          fmtOptions([["sql_dump","sql_dump（逻辑 SQL 转储）"],["pg_custom","pg_custom（PostgreSQL 自定义格式）"],["mssql_bak","mssql_bak（SQL Server 备份）"],["sqlite_file","sqlite_file（SQLite 文件）"]], "sql_dump") +
+          '</select></label>' +
+          '<div class="field">引擎提示<div id="schNativeHint" class="muted" style="font-size:12px">' + escH(nativeHint(src)) + '</div></div>';
+      } else if(kind === "schema" || kind === "dump_sql"){
+        html = '<div class="muted" style="grid-column:1/-1;font-size:12px">整库备份到输出目录</div>';
+      } else if(kind === "sync_structure" || kind === "sync_data" || kind === "transfer"){
+        var withDel = (kind === "sync_data" || kind === "transfer");
+        var withDrops = (kind === "sync_structure" || kind === "transfer");
+        html = '<label class="field">目标连接<select class="inp" id="schTargetConn"></select></label>' +
+          '<label class="field">目标 schema<input class="inp" id="schTargetSchema" placeholder="留空=目标连接 database"></label>' +
+          '<div class="field" style="grid-column:1/-1;flex-direction:row;align-items:center;gap:14px;flex-wrap:wrap">' +
+            (withDel ? '<label class="sw"><input type="checkbox" id="schIncludeDeletes"> include_deletes（同步删除）</label>' : '') +
+            (withDrops ? '<label class="sw"><input type="checkbox" id="schIncludeDrops"> include_drops（包含 DROP）</label>' : '') +
+          '</div>';
+      } else if(kind === "transfer_template"){
+        html = '<label class="field">目标连接<select class="inp" id="schTargetConn"></select></label>' +
+          '<div class="field">模板名<div id="schTemplateWrap"><select class="inp" id="schTemplate" disabled><option value="">加载模板中…</option></select></div><div id="schTemplateHint" class="muted" style="font-size:11px;white-space:pre-wrap"></div></div>';
+      }
+      box.innerHTML = html;
+      if(kind === "sync_structure" || kind === "sync_data" || kind === "transfer" || kind === "transfer_template"){
+        fillTargetSelect(src);
+      }
+      if(kind === "transfer_template"){
+        if(S.tplLoaded && S.tplNames.length){
+          paintTemplateSelect(S.tplNames);
+          var h = p.querySelector("#schTemplateHint");
+          if(h) h.textContent = "";
+        } else {
+          loadTemplates();
+        }
+      }
+    }
+    function loadNewSchemas(conn){
+      var wrap = els.schemaWrap;
+      var hint = els.schemaHint;
+      var my = ++S.newSchemaSeq;
+      if(!wrap) return;
+      if(!conn){
+        wrap.innerHTML = '<input class="inp" id="schSchema" value="" placeholder="schema">';
+        if(hint) hint.textContent = "";
+        return;
+      }
+      var isSqlite = String(conn.db || "").toLowerCase() === "sqlite";
+      var dbDefault = txt(conn.dbname || (conn._saved && conn._saved.database) || "");
+      wrap.innerHTML = '<select class="inp" id="schSchema"><option value="">加载库中…</option></select>';
+      if(hint) hint.textContent = "加载库中…";
+      cid(conn).then(function(c){
+        return API("/api/meta/schemas?" + enc({ connection_id: c }));
+      }).then(function(j){
+        if(my !== S.newSchemaSeq) return;
+        if(!j) throw new Error("读取库列表失败");
+        var arr = [];
+        if(Array.isArray(j)) arr = j;
+        else if(j.ok === false) throw new Error(rawErr(j, "读取库列表失败"));
+        else arr = j.schemas || j.items || [];
+        if(!Array.isArray(arr)) arr = [];
+        var names = arr.map(function(x){
+          return typeof x === "string" ? x : (x && (x.name || x.schema || x.database)) || "";
+        }).filter(Boolean);
+        if(!names.length){
+          wrap.innerHTML = '<input class="inp" id="schSchema" value="' + escH(dbDefault) + '" placeholder="schema">';
+          if(hint) hint.textContent = "";
+          return;
+        }
+        var pick = "";
+        if(isSqlite && names.indexOf("main") >= 0) pick = "main";
+        else if(dbDefault && names.indexOf(dbDefault) >= 0) pick = dbDefault;
+        else pick = names[0];
+        wrap.innerHTML = '<select class="inp" id="schSchema">' + names.map(function(n){
+          return '<option value="' + escH(n) + '"' + (n === pick ? " selected" : "") + '>' + escH(n) + '</option>';
+        }).join("") + '</select>';
+        if(hint) hint.textContent = "";
+      }).catch(function(e){
+        if(my !== S.newSchemaSeq) return;
+        wrap.innerHTML = '<input class="inp" id="schSchema" value="' + escH(dbDefault) + '" placeholder="schema">';
+        if(hint) hint.textContent = fmtErr(e);
+      });
+    }
+    function initNewTab(force){
+      S.newLoaded = true;
+      if(force){
+        S.tplLoaded = false;
+        S.tplNames = [];
+        S.tplSeq++;
+        S.newSchemaSeq++;
+      }
+      var sel = els.connSel;
+      if(!sel) return;
+      var prev = sel.value;
+      var conns = sqlConns();
+      if(!conns.length){
+        sel.innerHTML = '<option value="">没有可用的 SQL 连接</option>';
+        sel.value = "";
+      } else {
+        sel.innerHTML = conns.map(function(c){
+          return '<option value="' + escH(c.id) + '">' + escH(txt(c.name) + " · " + txt(c.db)) + '</option>';
+        }).join("");
+        if(prev && findSqlConn(prev)) sel.value = prev;
+        else {
+          var pickId = "";
+          try{
+            if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && findSqlConn(CUUR_CONN.id)) pickId = CUUR_CONN.id;
+          }catch(e){}
+          sel.value = pickId || conns[0].id;
+        }
+      }
+      loadNewSchemas(selectedSourceConn());
+      renderKindFields();
+    }
+    function valOf(id){
+      var el = p.querySelector(id);
+      return el ? el.value : "";
+    }
+    function buildPayload(){
+      var kind = valOf("#schTaskKind");
+      var conn = selectedSourceConn();
+      var payload = {
+        name: valOf("#schTaskName").trim(),
+        kind: kind,
+        connection_id: apiName(conn),
+        schema: valOf("#schSchema").trim(),
+        interval_sec: Number(valOf("#schInterval")),
+        enabled: !!(p.querySelector("#schEnabled") && p.querySelector("#schEnabled").checked)
+      };
+      var outDir = valOf("#schOutDir").trim();
+      if(outDir) payload.out_dir = outDir;
+      if(kind === "query" || kind === "export"){
+        var sql = valOf("#schSql").trim();
+        if(sql) payload.sql = sql;
+      }
+      if(kind === "export" || kind === "import" || kind === "native"){
+        var fmt = valOf("#schFormat").trim();
+        if(fmt) payload.format = fmt;
+      }
+      if(kind === "export" || kind === "import"){
+        var table = valOf("#schTable").trim();
+        if(table) payload.table = table;
+      }
+      if(kind === "import"){
+        var file = valOf("#schFile").trim();
+        if(file) payload.file = file;
+        var hh = p.querySelector("#schHasHeader");
+        payload.has_header = hh ? !!hh.checked : true;
+      }
+      if(kind === "sync_structure" || kind === "sync_data" || kind === "transfer" || kind === "transfer_template"){
+        var tgt = findSqlConn(valOf("#schTargetConn"));
+        var tname = apiName(tgt);
+        if(tname) payload.target_connection_id = tname;
+        if(kind === "transfer_template"){
+          var tpl = valOf("#schTemplate").trim();
+          if(tpl) payload.template_name = tpl;
+        } else {
+          var ts = valOf("#schTargetSchema").trim();
+          if(ts) payload.target_schema = ts;
+        }
+      }
+      if(kind === "sync_data" || kind === "transfer"){
+        var del = p.querySelector("#schIncludeDeletes");
+        payload.include_deletes = del ? !!del.checked : false;
+      }
+      if(kind === "sync_structure" || kind === "transfer"){
+        var drp = p.querySelector("#schIncludeDrops");
+        payload.include_drops = drp ? !!drp.checked : false;
+      }
+      return payload;
+    }
+    function submitAdd(){
+      if(S.adding) return;
+      clearErr(els.formErr);
+      var ivRaw = valOf("#schInterval").trim();
+      var iv = Number(ivRaw);
+      if(ivRaw === "" || !isFinite(iv) || iv < 60){
+        setErr(els.formErr, "interval_sec 不能小于 60");
+        try{ if(els.interval) els.interval.focus(); }catch(e){}
+        return;
+      }
+      var payload = buildPayload();
+      payload.interval_sec = iv;
+      S.adding = true;
+      if(els.addBtn){
+        els.addBtn.disabled = true;
+        els.addBtn.textContent = "保存中…";
+      }
+      API("/api/schedule/add", { method:"POST", body: payload }).then(function(j){
+        if(!(j && j.ok === true)) throw new Error(rawErr(j, "创建任务失败"));
+        clearErr(els.formErr);
+        var nm = payload.name || ((payload.kind || "") + "-" + (payload.schema || ""));
+        toast("已创建任务：" + (nm || txt(j.id)));
+        switchTab("tasks", true);
+      }).catch(function(e){
+        var msg = fmtErr(e);
+        setErr(els.formErr, msg);
+        try{ toast(msg, "i-x"); }catch(_){}
+      }).then(function(){
+        S.adding = false;
+        if(els.addBtn){
+          els.addBtn.disabled = false;
+          els.addBtn.innerHTML = ico("i-check") + '<span>保存任务</span>';
+        }
+      });
+    }
+    function resetForm(){
+      if(S.adding) return;
+      if(els.taskName) els.taskName.value = "";
+      if(els.kindSel) els.kindSel.value = "schema";
+      if(els.interval) els.interval.value = "60";
+      if(els.enabled) els.enabled.checked = true;
+      if(els.outDir) els.outDir.value = "";
+      clearErr(els.formErr);
+      S.tplLoaded = false;
+      S.tplNames = [];
+      S.tplSeq++;
+      loadNewSchemas(selectedSourceConn());
+      renderKindFields();
+    }
+
+    /* ---------- 运行历史 ---------- */
+    function runFilterParams(){
+      var o = {};
+      var st = els.runStatus ? els.runStatus.value : "";
+      var src = els.runSource ? els.runSource.value : "";
+      var tk = els.runTask ? els.runTask.value : "";
+      if(st) o.status = st;
+      if(src) o.source = src;
+      if(tk) o.task_id = tk;
+      o.limit = clampLimit(els.runLimit ? els.runLimit.value : 50);
+      return o;
+    }
+    function paintRunMore(){
+      if(!els.runMore) return;
+      var capped = S.runs.length >= 200;
+      var canMore = !!S.runHasMore && S.runNextBefore > 0 && !capped && !S.runLoading;
+      if(S.runMoreLoading){
+        els.runMore.disabled = true;
+        els.runMore.textContent = "加载中…";
+      } else {
+        els.runMore.disabled = !canMore;
+        els.runMore.textContent = "下一页（更早）";
+      }
+      if(els.runMoreHint){
+        els.runMoreHint.textContent = capped ? "已显示最近 200 条，请用筛选缩小范围" : "";
+      }
+    }
+    function renderRuns(){
+      if(!els.runBody) return;
+      var q = els.runQ ? String(els.runQ.value || "").trim().toLowerCase() : "";
+      var all = Array.isArray(S.runs) ? S.runs : [];
+      var filtered = all;
+      if(q){
+        filtered = all.filter(function(r){
+          if(!r) return false;
+          var hay = [txt(r.task_name), txt(r.kind), txt(r.output), txt(r.error), txt(r.schema)].join("\n").toLowerCase();
+          return hay.indexOf(q) >= 0;
+        });
+      }
+      var shown = filtered.slice(0, 200);
+      if(els.runStat){
+        var stat = "共 " + (S.runTotal || 0) + " 条历史 · 当前显示 " + shown.length + " 条 · 后端耗时 " + (S.runElapsed || 0) + "ms";
+        if(S.runHasMore && all.length < 200) stat += " · 还有更多";
+        els.runStat.textContent = stat;
+      }
+      paintRunMore();
+      if(!all.length){
+        els.runBody.innerHTML = S.runLastFailed
+          ? '<div class="muted" style="font-size:12px">加载失败</div>'
+          : '<div class="empty" style="padding:18px">暂无运行记录（触发一次「立即执行」后这里会出现记录）</div>';
+        return;
+      }
+      if(!shown.length){
+        els.runBody.innerHTML = '<div class="empty" style="padding:18px">没有匹配的已加载记录</div>';
+        return;
+      }
+      var rows = shown.map(function(r){
+        r = r || {};
+        var err = txt(r.error);
+        var out = txt(r.output);
+        var outHtml;
+        if(err){
+          outHtml = '<span class="mono" style="color:var(--bad);display:inline-block;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom" title="' + escH(err) + '">' + escH(err) + '</span>';
+        } else if(out){
+          outHtml = '<span class="mono" style="display:inline-block;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom" title="' + escH(out) + '">' + escH(out) + '</span>';
+        } else {
+          outHtml = "—";
+        }
+        var stKey = txt(r.status);
+        var stHtml = stKey === "ok" ? bdg("成功", "g")
+          : stKey === "error" ? bdg("失败", "r")
+          : stKey === "skipped" ? bdg("跳过", "n")
+          : (stKey ? bdg(stKey, "n") : "—");
+        var srcKey = txt(r.source);
+        var srcHtml = bdg(srcKey === "manual" ? "手动" : "定时", srcKey === "manual" ? "y" : "n");
+        var dur = Number(r.duration_ms);
+        if(!isFinite(dur) || dur < 0) dur = 0;
+        return '<tr>' +
+          '<td class="mono" title="' + escH(txt(r.ts)) + '">' + escH(fmtLocal(r.ts)) + '</td>' +
+          '<td>' + escH(txt(r.task_name) || txt(r.task_id) || "—") + '</td>' +
+          '<td>' + kindBadge(r.kind) + '</td>' +
+          '<td class="mono">' + escH(txt(r.schema) || "—") + '</td>' +
+          '<td>' + srcHtml + '</td>' +
+          '<td>' + stHtml + '</td>' +
+          '<td class="mono">' + dur + ' ms</td>' +
+          '<td>' + outHtml + '</td>' +
+        '</tr>';
+      }).join("");
+      els.runBody.innerHTML = '<div style="overflow-x:auto"><table class="mini"><thead><tr>' +
+        '<th>时间</th><th>任务</th><th>类型</th><th>库</th><th>来源</th><th>状态</th><th>耗时</th><th>输出 / 错误</th>' +
+        '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    }
+    function loadRuns(force, more){
+      var isMore = !!more;
+      if(isMore){
+        if(S.runLoading) return;
+        if(!S.runHasMore || !S.runNextBefore || S.runs.length >= 200){
+          renderRuns();
+          return;
+        }
+      } else if(!force && (S.runLoaded || S.runLoading)){
+        return;
+      }
+      var my = ++S.runSeq;
+      S.runLoading = true;
+      S.runMoreLoading = isMore;
+      var params = runFilterParams();
+      if(isMore) params.before_id = S.runNextBefore;
+      var t0 = Date.now();
+      beginBusy();
+      if(!isMore){
+        if(!S.runLoaded && els.runBody) els.runBody.innerHTML = '<div class="muted" style="font-size:12px">加载中…</div>';
+        if(els.runStat) els.runStat.textContent = "加载中…";
+      }
+      paintRunMore();
+      API("/api/tasks/runs?" + enc(params)).then(function(j){
+        if(my !== S.runSeq) return;
+        if(!(j && j.ok === true)) throw new Error(rawErr(j, "读取运行历史失败"));
+        var elapsed = Date.now() - t0;
+        var list = Array.isArray(j.runs) ? j.runs : [];
+        if(isMore) S.runs = S.runs.concat(list).slice(0, 200);
+        else S.runs = list.slice(0, 200);
+        S.runElapsed = elapsed;
+        S.runTotal = (j.total != null) ? Number(j.total) : S.runs.length;
+        S.runHasMore = !!j.has_more && list.length > 0 && S.runs.length < 200;
+        S.runNextBefore = (j.next_before_id != null) ? Number(j.next_before_id) : 0;
+        S.runLastFailed = false;
+        S.runLoaded = true;
+        S.runLoading = false;
+        S.runMoreLoading = false;
+        clearErr(els.runErr);
+        renderRuns();
+      }).catch(function(e){
+        if(my !== S.runSeq) return;
+        S.runLoading = false;
+        S.runMoreLoading = false;
+        S.runLastFailed = true;
+        setErr(els.runErr, fmtErr(e));
+        if(!isMore){
+          S.runs = [];
+          S.runTotal = 0;
+          S.runHasMore = false;
+          S.runNextBefore = 0;
+          S.runLoaded = false;
+        }
+        renderRuns();
+      }).then(function(){
+        endBusy();
+      });
+    }
+    function clearRuns(){
+      if(S.runClearing) return;
+      var opts = {
+        action: "清空运行历史",
+        title: "清空运行历史",
+        target: "全部任务运行历史",
+        message: "将清空全部任务的运行历史记录，此操作不可恢复。",
+        okText: "确认清空",
+        danger: true
+      };
+      function exec(){
+        if(S.runClearing) return;
+        S.runClearing = true;
+        if(els.runClear) els.runClear.disabled = true;
+        clearErr(els.runErr);
+        API("/api/tasks/runs/clear", { method:"POST", body:{} }).then(function(j){
+          if(!(j && j.ok === true)) throw new Error(rawErr(j, "清空运行历史失败"));
+          clearErr(els.runErr);
+          toast("已清空运行历史");
+          S.runs = [];
+          S.runTotal = 0;
+          S.runHasMore = false;
+          S.runNextBefore = 0;
+          S.runElapsed = 0;
+          S.runLastFailed = false;
+          S.runLoaded = true;
+          renderRuns();
+          loadRuns(true);
+        }).catch(function(e){
+          setErr(els.runErr, fmtErr(e));
+          renderRuns();
+        }).then(function(){
+          S.runClearing = false;
+          if(els.runClear) els.runClear.disabled = false;
+        });
+      }
+      if(typeof window.uvConfirm === "function"){
+        Promise.resolve(window.uvConfirm(opts)).then(function(yes){
+          if(yes) exec();
+        }).catch(function(e){
+          setErr(els.runErr, fmtErr(e));
+        });
+      } else {
+        try{
+          if(window.confirm("清空运行历史？全部任务运行历史将被清空，不可恢复。")) exec();
+        }catch(e){}
+      }
+    }
+
+    /* ---------- 页签与刷新 ---------- */
+    function switchTab(name, force){
+      if(name !== "tasks" && name !== "new" && name !== "runs") name = "tasks";
+      S.tab = name;
+      p.querySelectorAll("[data-sch-tab]").forEach(function(btn){
+        btn.classList.toggle("on", btn.getAttribute("data-sch-tab") === name);
+      });
+      p.querySelectorAll(".sch-sec").forEach(function(sec){
+        sec.style.display = sec.getAttribute("data-sch-sec") === name ? "" : "none";
+      });
+      if(name === "tasks"){
+        if(force || (!S.tasksLoaded && !S.tasksLoading)) loadTasks(!!force);
+      } else if(name === "new"){
+        if(force || !S.newLoaded) initNewTab(!!force);
+      } else if(name === "runs"){
+        if(force) loadRuns(true);
+        else if(!S.runLoaded && !S.runLoading) loadRuns(false);
+      }
+    }
+    function onRefresh(){
+      if(S.busy > 0) return;
+      if(S.tab === "new"){
+        loadTasks(true);
+        initNewTab(true);
+      } else if(S.tab === "runs"){
+        loadTasks(true);
+        loadRuns(true);
+      } else {
+        loadTasks(true);
+      }
+    }
+
+    /* ---------- 绑定事件（仅限 p 内） ---------- */
+    if(els.refresh) els.refresh.onclick = onRefresh;
+    p.querySelectorAll("[data-sch-tab]").forEach(function(btn){
+      btn.onclick = function(){ switchTab(btn.getAttribute("data-sch-tab")); };
+    });
+    if(els.connSel){
+      els.connSel.onchange = function(){
+        var src = selectedSourceConn();
+        loadNewSchemas(src);
+        if(p.querySelector("#schTargetConn")) fillTargetSelect(src);
+        updateNativeHint();
+      };
+    }
+    if(els.kindSel){
+      els.kindSel.onchange = function(){
+        S.tplLoaded = false;
+        S.tplNames = [];
+        S.tplSeq++;
+        renderKindFields();
+      };
+    }
+    if(els.addBtn) els.addBtn.onclick = submitAdd;
+    if(els.resetBtn) els.resetBtn.onclick = resetForm;
+    if(els.runStatus) els.runStatus.onchange = function(){ loadRuns(true); };
+    if(els.runSource) els.runSource.onchange = function(){ loadRuns(true); };
+    if(els.runTask) els.runTask.onchange = function(){ loadRuns(true); };
+    if(els.runLimit){
+      els.runLimit.onchange = function(){
+        var v = clampLimit(els.runLimit.value);
+        els.runLimit.value = v;
+        loadRuns(true);
+      };
+    }
+    if(els.runQ){
+      els.runQ.oninput = function(){
+        clearTimeout(S.runFilterTimer);
+        var mySeq = S.runSeq;
+        S.runFilterTimer = setTimeout(function(){
+          if(!p.isConnected) return;
+          if(mySeq !== S.runSeq) return;
+          renderRuns();
+        }, 220);
+      };
+    }
+    if(els.runMore){
+      els.runMore.onclick = function(){
+        if(S.runLoading) return;
+        loadRuns(false, true);
+      };
+    }
+    if(els.runClear) els.runClear.onclick = clearRuns;
+
+    switchTab("tasks");
+    return p;
+  }
+
+  MODULE_RENDER["schedule"] = function(t){
+    if(!window.__uvBackend) return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
+    return renderRealSchedule(t);
   };
 })();
 </script>

@@ -14839,8 +14839,21 @@ class UvcatServer::Impl {
         try { t.connection.port = (uint16_t)std::stoul(ps); } catch (...) {}
       }
       if (t.connection.host.empty()) t.connection.host = "127.0.0.1";
-      if (t.schema.empty() && t.kind != "transfer_template")
-        t.schema = t.connection.database;
+
+      // 也接受已保存连接的 connection_id / target_connection_id：口令保存在
+      // 服务端 ConnectionStore 里，前端拿不到明文口令，只传连接名。
+      const std::string saved_cid = json_get(body, "connection_id");
+      if (!saved_cid.empty()) {
+        ConnectionSpec saved;
+        if (!connections_.get(saved_cid, &saved)) {
+          resp.status(400).json_str(
+              "{\"ok\":false,\"error\":\"连接不存在：" +
+              json_escape(saved_cid) + "\"}");
+          resp.end();
+          return;
+        }
+        t.connection = saved;
+      }
 
       // 目标连接（sync_data / sync_structure / transfer）
       const std::string tgt = json_get_object(body, "target");
@@ -14862,6 +14875,21 @@ class UvcatServer::Impl {
           if (t.target.kind != DbKind::SQLite) t.target.host = "127.0.0.1";
         }
       }
+      const std::string saved_tcid = json_get(body, "target_connection_id");
+      if (!saved_tcid.empty()) {
+        ConnectionSpec saved_t;
+        if (!connections_.get(saved_tcid, &saved_t)) {
+          resp.status(400).json_str(
+              "{\"ok\":false,\"error\":\"目标连接不存在：" +
+              json_escape(saved_tcid) + "\"}");
+          resp.end();
+          return;
+        }
+        t.target = saved_t;
+        t.has_target = true;
+      }
+      if (t.schema.empty() && t.kind != "transfer_template")
+        t.schema = t.connection.database;
       if (t.kind == "sync_data" || t.kind == "sync_structure" ||
           t.kind == "transfer") {
         if (t.has_target && t.target_schema.empty() &&
