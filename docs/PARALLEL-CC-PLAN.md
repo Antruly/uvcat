@@ -1,0 +1,64 @@
+# 双 Claude Code 会话并行开发 + PR 审核计划（按引擎）
+
+## 目标
+
+用 **两个并行 Claude Code CLI 会话**分别开发不同数据库引擎的 Vue3 数据库功能：
+- 会话 A：**MySQL / MariaDB 数据库功能**（分支 `feat/vue3-mysql-db`，worktree `/home/zwy/dev/uvcat-cc-mysql`）
+- 会话 B：**PostgreSQL 数据库功能**（分支 `feat/vue3-pg-db`，worktree `/home/zwy/dev/uvcat-cc-pg`）
+
+每个会话独立在 worktree 开发、只提交本地 commit，不推送、不动线上服务；Hermes 轮训负责：
+1. 把分支推送到远端并创建 PR（`master` 为 base）；
+2. 审核 PR 代码/截图/真实接口/测试/性能，写审核意见；
+3. 小问题 Hermes 直接在 PR 分支修并推送；
+4. 大问题通过评论 + 新任务文件让对应 CC 会话继续修改（`claude -p` 在同一 worktree 追加提交）；
+5. PR 通过后合并，构建 Vue3 前端与后端，部署到本地服务 `http://127.0.0.1:8730` 供用户随时抽查；
+6. 每轮更新本文件状态与证据，向用户汇报进度。
+
+参考效果 HTML 保持只读：`design-system/uvcat/preview.html`（基准 `6d01732`；运行时 `/static/reference.html`）。真实前端是 `frontend/`（Vue3 + Vite），构建输出 `web/`，CMake 拷到 `build/web/`。
+
+## 并行文件边界（避免冲突）
+
+- 共享脚手架（Hermes 维护，分支不要改）：`frontend/src/App.vue`、`engineModules/index.js`、`components/EngineFeatureHost.vue`、`store.js`（除确需补充通用 API 外）。
+- MySQL 分支只改/新增：`frontend/src/engineModules/mysql.js`、`frontend/src/components/modules/mysql/*`；必要时 C++ 后端的 MySQL 专用分支文件。
+- PostgreSQL 分支只改/新增：`frontend/src/engineModules/pg.js`、`frontend/src/components/modules/pg/*`；必要时 C++ 后端的 PostgreSQL 专用分支文件。
+- 两边不要修改 `design-system/uvcat/preview.html`；不要 `uvcat-restart.sh` 重启线上服务；不要 push 远端。测试后端改动时可用独立端口/临时数据目录起临时实例，不得干扰 127.0.0.1:8730。
+
+## 功能范围（第一阶段：数据库引擎功能）
+
+每个引擎都按参考 HTML 中对应引擎的页面 100% 还原布局/交互/文案/列/弹窗，并接真实后端：
+
+### MySQL 会话（A）
+1. **db-users 数据库用户（MySQL/MariaDB）**：用户列表（用户名/主机/插件/权限）、创建用户（用户名/主机/%/口令/认证插件）、删除用户、修改口令、授权（GRANT/REVOKE 或权限勾选）；真实接口 `/api/meta/users`、`/api/create/user`、`/api/user/alter`、`/api/meta/grant`、`/api/meta/privileges`、`/api/meta/user_details`。
+2. **tablespace 表空间（MySQL/MariaDB）**：真实列表 `/api/meta/tablespaces`、创建/维护 `/api/maintenance`（按后端支持）。
+3. **events 事件（MySQL/MariaDB）**：真实列表 `/api/meta/events`、新建/修改/启用/禁用/删除 `/api/alter/event`。
+4. **triggers 触发器（MySQL/MariaDB）**：真实列表/DDL 预览 `/api/meta/triggers`、新建/删除 `/api/alter/trigger`。
+5. **设计表 MySQL 方言**：数据类型目录 `/api/meta/datatypes?engine=mysql`、字符集/排序规则、注释、索引/主键/自增、DDL 预览与应用（`/api/alter/table*`）。
+
+### PostgreSQL 会话（B）
+1. **db-users 数据库用户（PostgreSQL）**：角色/用户列表、创建（LOGIN/PASSWORD）、删除、改密/权限、授权；真实接口 `/api/meta/users`、`/api/create/user`、`/api/user/alter`、`/api/meta/grant`、`/api/meta/privileges`。
+2. **tablespace 表空间（PostgreSQL）**：真实列表 `/api/meta/tablespaces`、维护；PG 专属字段（owner/location 等按后端真实返回）。
+3. **events 事件（PostgreSQL）**：PG 无事件——页面如实展示后端 unsupported 原文，不伪造；对照参考页空态/提示。
+4. **triggers 触发器（PostgreSQL）**：真实列表/DDL/创建/删除 `/api/meta/triggers`、`/api/alter/trigger`（PG trigger function 语法按后端返回）。
+5. **设计表 PostgreSQL 方言**：类型目录 `/api/meta/datatypes?engine=postgres`、serial/identity/默认值/schema 限定、DDL 预览与应用。
+
+## 验收门槛（PR 合并前）
+
+- 参考截图 vs Vue 页截图（1440×900，必要时 375px），布局/控件/样式/文案/交互对照一致；
+- 真实后端请求证据 + 相关 `scripts/verify_*.py`/`ctest`（FAIL 0）+ `verify_perf` + `check_routes_docs`；
+- Vue 构建：`npm --prefix frontend run build`，`web/` 同步到 `build/web/`；根路径 `/` 为 Vue 构建；无 JS 错误、longtask 0、交互耗时记录；
+- 代码结构可维护（组件、API、状态分层清楚），不删减参考功能；冲突/不支持能力如实显示并记录。
+
+## 工作流与状态
+
+- [ ] **M1 MySQL db-users 模块（PR）**：待 CC 会话 A 完成、Hermes 审核合并并部署。
+- [ ] **M2 MySQL tablespace/events/triggers（PR）**：依赖 M1 架构，按顺序推进。
+- [ ] **M3 MySQL 设计表方言（PR）**。
+- [ ] **P1 PostgreSQL db-users 模块（PR）**。
+- [ ] **P2 PostgreSQL tablespace/triggers/events-unsupported（PR）**。
+- [ ] **P3 PostgreSQL 设计表方言（PR）**。
+- [ ] 后续引擎：SQL Server、Oracle、SQLite、MongoDB、Redis 按同样双会话/PR 流程推进。
+- [ ] 全局 Vue3 模块清单继续按 `docs/WEB-VUE3-PLAN.md` 完成 100% 还原。
+
+## 审核与问题流转记录
+
+（每轮记录：PR 号/分支、审核结论、Hermes 小修提交、退回 CC 的大问题、合并提交、部署验证与用户可见状态）

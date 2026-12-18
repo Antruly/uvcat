@@ -18,6 +18,7 @@ import ConnModal from './components/ConnModal.vue'
 import DbIcon from './components/DbIcon.vue'
 import QueryPane from './components/QueryPane.vue'
 import TablePane from './components/TablePane.vue'
+import EngineFeatureHost from './components/EngineFeatureHost.vue'
 
 const clock = ref('--:--:--')
 let clockTimer = null
@@ -351,20 +352,8 @@ onBeforeUnmount(() => {
             <!-- table data tab -->
             <TablePane v-else-if="active.type === 'table'" :key="active.id" :tab="active" />
 
-            <!-- module tab placeholder (modules are migrated one by one in later plan items) -->
-            <div v-else class="pane active" :data-tab="active.id">
-              <div style="padding:16px">
-                <div class="card">
-                  <div class="card-h">
-                    <svg class="ic"><use href="#i-proc"/></svg>
-                    <span class="bk-ttl">{{ moduleTitle(active) }}</span>
-                    <span class="muted">{{ moduleDesc(active) }}</span>
-                    <span class="spacer"></span>
-                    <a class="btn ghost" href="/static/reference.html" target="_blank" rel="noopener">参考页对照</a>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <!-- module tab: engine-specific registry + generic placeholder -->
+            <EngineFeatureHost v-else :key="active.id" :tab="active" />
           </template>
           <div v-else class="pane-empty" style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--fg-muted)">
             <svg class="ic" style="width:26px;height:26px;color:var(--fg-dim)"><use href="#i-plan"/></svg>
