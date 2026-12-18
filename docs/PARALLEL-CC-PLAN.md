@@ -50,11 +50,11 @@
 
 ## 工作流与状态
 
-- [ ] **M1 MySQL db-users 模块（PR）**：待 CC 会话 A 完成、Hermes 审核合并并部署。
-- [ ] **M2 MySQL tablespace/events/triggers（PR）**：依赖 M1 架构，按顺序推进。
+- [x] **M1 MySQL db-users 模块（PR #41）**：CC 提交 `6aa4ebe`，Hermes 审核通过并合并 `f0ee585`，部署到 8730（Vue 构建 `index--IaU2Fuy.js` 355,725 B）。实测：真实 MySQL 用户列表 12 行、UI 创建/删除测试用户成功、GRANT/REVOKE/改密 API 成功；`npm build` 成功。已为本地 `dev` 增加 GRANT OPTION 以支持授权操作。
+- [ ] **M2 MySQL tablespace/events/triggers（PR）**：进行中（第二轮 CC 会话）。
 - [ ] **M3 MySQL 设计表方言（PR）**。
-- [ ] **P1 PostgreSQL db-users 模块（PR）**。
-- [ ] **P2 PostgreSQL tablespace/triggers/events-unsupported（PR）**。
+- [x] **P1 PostgreSQL db-users 模块（PR #42）**：CC 提交 `b3a6c8d`，Hermes 审核修复 `4569ba9`（创建成功提示口令脱敏、清空表单后不再显示示例角色 SQL），合并 `46b64fa`，部署到 8730（Vue 构建 `index-C98n2UW7.js` 395,541 B）。实测：PG 角色列表 2 行（dev/uvcpp），UI 创建/删除测试角色成功且口令脱敏，构建成功。
+- [ ] **P2 PostgreSQL tablespace/triggers/events-unsupported（PR）**：进行中（第二轮 CC 会话）。
 - [ ] **P3 PostgreSQL 设计表方言（PR）**。
 - [ ] 后续引擎：SQL Server、Oracle、SQLite、MongoDB、Redis 按同样双会话/PR 流程推进。
 - [ ] 全局 Vue3 模块清单继续按 `docs/WEB-VUE3-PLAN.md` 完成 100% 还原。
