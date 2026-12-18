@@ -59,7 +59,7 @@
 - [ ] **P3 PostgreSQL 设计表方言（PR）**。
 - [x] **P4 通用导入向导与导出共享模块（PR #46）**：CC 提交 `84c4174`，Hermes 审核通过并合并 `94f53cd`，部署到 8730（Vue 构建 `index-BnCwmaOj.js`）。实测：导出页真实预览 `/api/export` 返回 `id,v / 901,ui-test`（devdb.dup1）并含多格式/列选/WHERE/LIMIT/输出路径/分批；导入向导真实表单（CSV/SQL/JSON/XML/TXT/DBF、目标库/表、字段映射、编码/分隔符/冲突策略/dry-run/预览/进度/取消）；`npm build` 成功。
 - [ ] **M5 安全与审计 + 用户角色共享模块（PR，CC 会话 A）**：进行中（`shared/security.vue`、`shared/user-roles.vue`）。
-- [ ] **P5 任务调度 + 服务器监控共享模块（PR，CC 会话 B）**：进行中（`shared/schedule.vue`、`shared/monitor.vue`）。
+- [x] **P5 任务调度 + 服务器监控共享模块（PR #47）**：CC 提交 `ae344c1`，Hermes 审核通过并合并 `0547cf6`，部署到 8730（Vue 构建 `index-44Tym2CS.js`）。实测：任务调度真实列表（`/api/schedule/list` 返回 0 个任务/后端耗时 6 ms，系统面板可达）与新建/运行历史控件完整；服务器监控真实数据：local-postgres 10 项指标（uptime_seconds=438074/connections_total=40/transactions_commit=644622）+ QPS 历史采样，local-mysql 18 项指标（uptime_seconds=438191/threads_connected=2/queries=26408843）；期间发现本地 MySQL 出现 `Too many connections`，重启 uvcat 释放旧会话后恢复。
 - [ ] 后续引擎：SQL Server、Oracle、SQLite、MongoDB、Redis 按同样双会话/PR 流程推进。
 - [ ] 全局 Vue3 模块清单继续按 `docs/WEB-VUE3-PLAN.md` 完成 100% 还原。
 
