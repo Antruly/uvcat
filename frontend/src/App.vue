@@ -5,7 +5,8 @@ import {
   closeTabsSide, closeAllTabs, openQueryTab, openConnTab, runQueryTab, loadTableTab, openTableTab, curWs, ctxOf, SYS_ID,
   activateCtx, closeConnCtx, openModuleTab, setPanelZone, resetLayout, togglePanel, applyLayout, saveSizes,
   zoneLabel, panelLabel, openDockMenuFor, wsSwitch, wsSave, loadHistory, loadConnections, toast, closeConnSessions,
-  toggleConnTree, toggleDbNode, MOD_TITLE, DB_TYPES, TYPE_NAME
+  toggleConnTree, toggleDbNode, MOD_TITLE, DB_TYPES, TYPE_NAME,
+  refreshTx, toggleTxReal, txBegin, txCommit, txRollback
 } from './store'
 import { api } from './api'
 import TopBar from './components/TopBar.vue'
@@ -15,6 +16,7 @@ import HistoryPanel from './components/HistoryPanel.vue'
 import DetailsPanel from './components/DetailsPanel.vue'
 import ConnModal from './components/ConnModal.vue'
 import DbIcon from './components/DbIcon.vue'
+import QueryPane from './components/QueryPane.vue'
 
 const clock = ref('--:--:--')
 let clockTimer = null
@@ -191,17 +193,19 @@ function dockStyle(z) {
 }
 
 /* ---------- status bar ---------- */
-const txOn = computed(() => {
+const txState = computed(() => {
   const c = curConn.value
-  if (!c) return true
-  if (c.autocommit === undefined) c.autocommit = (c.db !== 'oracle')
-  return c.autocommit
+  if (!c) return { autocommit: true, in_transaction: false }
+  if (S.tx && S.tx.connId === c.id) return S.tx
+  return { autocommit: c.db !== 'oracle', in_transaction: false }
 })
-function toggleTx() {
-  const c = curConn.value; if (!c) return
-  c.autocommit = !txOn.value
-  toast('已切换为 ' + (c.autocommit ? '自动提交' : '手动提交（需提交/回滚）'))
-}
+const txOn = computed(() => txState.value.autocommit !== false)
+const txInTx = computed(() => !!txState.value.in_transaction)
+const showTxAct = computed(() => !txOn.value || txInTx.value)
+watch(() => [curConn.value && curConn.value.id, S.ready], () => {
+  if (S.ready && curConn.value) refreshTx(curConn.value)
+})
+function toggleTx() { toggleTxReal() }
 function stamp() {
   const d = new Date()
   clock.value = [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
@@ -341,33 +345,7 @@ onBeforeUnmount(() => {
         <div class="panes" id="panes" style="flex:1;min-height:0;display:flex;flex-direction:column">
           <template v-if="active">
             <!-- query tab -->
-            <div v-if="active.type === 'query'" class="pane active" :data-tab="active.id">
-              <div class="toolbar">
-                <select class="inp" v-model="active.connId" style="width:200px" title="查询使用的连接">
-                  <option v-for="c in S.connections" :key="c.id" :value="c.id">{{ c.name }}</option>
-                </select>
-                <button class="btn run" :class="{ 'is-running': active.running }" :disabled="active.running" @click="runQueryTab(active)">
-                  <svg class="ic"><use href="#i-play"/></svg>{{ active.running ? '执行中…' : '运行' }}
-                </button>
-                <span class="muted" v-if="active.elapsed">{{ active.elapsed }} ms</span>
-                <span class="spacer"></span>
-                <span class="muted" style="font:11px var(--font-mono)">Ctrl+Enter 运行</span>
-              </div>
-              <textarea id="sqlInput" class="sql-editor" v-model="active.sql" spellcheck="false"
-                        @keydown.ctrl.enter.prevent="runQueryTab(active)" @keydown.meta.enter.prevent="runQueryTab(active)"></textarea>
-              <div v-if="active.error" class="err-box" style="padding:10px;color:var(--bad)">{{ active.error }}</div>
-              <div v-if="active.result" class="q-result" style="overflow:auto;flex:1;min-height:0;margin-top:8px">
-                <div class="muted" style="margin-bottom:4px">{{ (active.result.rows || []).length }} 行 · {{ active.result.elapsed_ms }} ms <span v-if="active.result.truncated">· 已截断</span></div>
-                <table class="grid">
-                  <thead><tr><th v-for="col in active.result.columns" :key="col.name || col">{{ col.name || col }}</th></tr></thead>
-                  <tbody>
-                    <tr v-for="(row, ri) in (active.result.rows || []).slice(0, 500)" :key="ri">
-                      <td v-for="(v, ci) in row" :key="ci" :class="{ dim: isNull(v) }">{{ fmtCell(v) }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
+            <QueryPane v-if="active.type === 'query'" :key="active.id" :tab="active" />
 
             <!-- table data tab -->
             <div v-else-if="active.type === 'table'" class="pane active" :data-tab="active.id">
@@ -447,13 +425,14 @@ onBeforeUnmount(() => {
     <span class="ok">● 已连接</span>
     <span id="stConn">{{ curConn ? curConn.name + ' / ' + (curConn.dbname || '') : '未连接' }}</span>
     <span id="stTx" role="button" tabindex="0" title="点击切换 自动提交 / 手动提交" @click="toggleTx">事务：{{ txOn ? '自动提交' : '手动提交' }}</span>
-    <span id="stTxAct" style="display:none;align-items:center;gap:6px">
-      <button id="stCommit" class="st-btn ok" title="提交暂存的变更">提交</button>
-      <button id="stRollback" class="st-btn no" title="回滚暂存的变更">回滚</button>
-      <span id="stPending" class="dim"></span>
+    <span id="stTxAct" :style="{ display: showTxAct ? 'flex' : 'none', alignItems: 'center', gap: '6px' }">
+      <button v-if="!txOn && !txInTx" id="stBegin" class="st-btn ok" title="开始事务" @click="txBegin">开始事务</button>
+      <button id="stCommit" class="st-btn ok" title="提交当前事务" :disabled="!txInTx" @click="txCommit">提交</button>
+      <button id="stRollback" class="st-btn no" title="回滚当前事务" :disabled="!txInTx" @click="txRollback">回滚</button>
+      <span id="stPending" class="dim">{{ txInTx ? '事务已开启' : '' }}</span>
     </span>
     <span class="right">
-      <span id="stCursor">Ln 1, Col 1</span>
+      <span id="stCursor">{{ S.cursor || 'Ln 1, Col 1' }}</span>
       <span>UTF-8</span>
       <span id="stClock">{{ clock }}</span>
     </span>

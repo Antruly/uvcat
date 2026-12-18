@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
 import { api, enc, rawFetch } from './api'
 import { DB_TYPES, DB_ICONS, TYPE_NAME, dbType } from './dbicons'
+import { fmtElapsed } from './format'
 
 export { DB_TYPES, DB_ICONS, TYPE_NAME, dbType }
 
@@ -67,8 +68,10 @@ function readJson(key, fallback) {
 function sanitizeTab(tab) {
   if (!tab || typeof tab !== 'object') return tab
   const out = {}
+  const drop = ['_edits', '_delSet', '_selSet', '_cellMap', '_cellAnchor', '_colSels', '_rows',
+    'result', 'error', 'ran', 'canceled', 'running', '_runToken', '_running', 'lastRun', 'explain', 'explainOpen']
   for (const k of Object.keys(tab)) {
-    if (['_edits', '_delSet', '_selSet', '_cellMap', '_cellAnchor', '_colSels', '_rows'].includes(k)) continue
+    if (drop.includes(k)) continue
     out[k] = tab[k]
   }
   if (out.pending !== undefined && !Array.isArray(out.pending)) delete out.pending
@@ -116,7 +119,10 @@ export const S = reactive({
   mobSheet: '',
   globalQuery: '',
   globalOpen: false,
-  layoutRev: 0
+  layoutRev: 0,
+  cursor: 'Ln 1, Col 1',
+  tx: { connId: '', autocommit: true, in_transaction: false, since_ms: 0, supported: true, loaded: false },
+  txBusy: false
 })
 
 export function toast(msg, icon) {
@@ -546,13 +552,12 @@ export function openQueryTab(conn, sql) {
     if (sql != null) { q.sql = sql; q.sqlInit = sql }
     ctx.tabs.push(q); ctx.activeTab = q.id
     if (!S.hidden) buildHidden()
-    const t = S.hidden.tabs.find(x => x.id === q.id)
-    if (!t) { S.hidden.tabs.push(q) }
+    if (!S.hidden.tabs.find(x => x.id === q.id)) S.hidden.tabs.push(q)
     S.hidden.activeTab = q.id
     w.activeConn = owner
     if (target) switchConnection(target)
     S.tabRev = (S.tabRev || 0) + 1
-    return q
+    return S.hidden.tabs.find(x => x.id === q.id) || q
   }
   let ctx
   if (w.activeConn === SYS_ID || !ctxOf(w, w.activeConn)) {
@@ -568,7 +573,7 @@ export function openQueryTab(conn, sql) {
   ctx.tabs.push(q); ctx.activeTab = q.id
   S.tabRev = (S.tabRev || 0) + 1
   wsSave()
-  return q
+  return ctx.tabs[ctx.tabs.length - 1]
 }
 
 export function openTableTab(conn, dbName, name, kind) {
@@ -646,18 +651,88 @@ export async function loadTableTab(tab) {
   } finally { tab.loading = false }
 }
 
-export async function runQueryTab(tab) {
+export async function runQueryTab(tab, opts = {}) {
   if (!tab || tab.running) return
-  tab.running = true; tab.error = ''; tab.startedAt = performance.now()
+  const sql = String(opts.sql != null ? opts.sql : (tab.sql || '')).trim()
+  if (!sql) { toast('SQL 为空', 'i-x'); return }
+  const token = (tab._runToken || 0) + 1
+  tab._runToken = token
+  tab.running = true
+  tab.error = ''
+  tab.canceled = false
+  tab.startedAt = Date.now()
+  let ms = 0
+  let ok = false
   try {
     const conn = connById(tab.connId) || activeConn()
     if (!conn) throw new Error('请选择连接')
     const cid = await ensureOpen(conn)
-    const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: tab.sql } })
-    tab.elapsed = Math.round(performance.now() - tab.startedAt)
-    if (!j || j.ok === false) { tab.result = null; tab.error = (j && j.error) || '查询失败'; tab.ran = true }
-    else { tab.result = j; tab.ran = true }
-  } catch (e) { tab.error = e.message || String(e); tab.result = null } finally { tab.running = false }
+    const t0 = performance.now()
+    const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+    if (tab._runToken !== token) return
+    ms = Math.max(0, Math.round(performance.now() - t0))
+    if (!j || j.ok === false) {
+      tab.result = null
+      tab.error = (j && (j.error || j.code)) || '查询失败'
+      tab.ran = true
+      tab.lastRun = { at: Date.now(), ms, ok: false, canceled: false }
+    } else {
+      ok = true
+      tab.error = ''
+      const cols = (j.columns || []).map(c => (typeof c === 'string') ? { name: c, type: '' } : c)
+      tab.result = {
+        columns: cols,
+        rows: j.rows || [],
+        elapsed_ms: j.elapsed_ms != null ? j.elapsed_ms : ms,
+        truncated: !!j.truncated,
+        affected_rows: j.affected_rows || 0,
+        multi: (j.results && j.results.length) || 0,
+        total: j.total || 0,
+        at: Date.now(),
+        ms,
+        sql,
+        selected: !!opts.selected,
+        len: opts.len || 0
+      }
+      tab.ran = true
+      tab.lastRun = { at: Date.now(), ms, ok: true, canceled: false }
+    }
+  } catch (e) {
+    if (tab._runToken !== token) return
+    tab.result = null
+    tab.error = e.message || String(e)
+    tab.ran = true
+    ms = Math.max(0, Date.now() - (tab.startedAt || Date.now()))
+    tab.lastRun = { at: Date.now(), ms, ok: false, canceled: false }
+  } finally {
+    if (tab._runToken === token) {
+      tab.running = false
+      tab.elapsed = Math.max(0, Math.round(Date.now() - (tab.startedAt || Date.now())))
+      loadHistory()
+    }
+  }
+  return ok
+}
+
+export async function stopQueryTab(tab) {
+  if (!tab || !tab.running) return
+  const ms = Math.max(0, Date.now() - (tab.startedAt || Date.now()))
+  tab._runToken = (tab._runToken || 0) + 1
+  tab.running = false
+  tab.canceled = true
+  tab.ran = false
+  tab.result = null
+  tab.error = ''
+  tab.lastRun = { at: Date.now(), ms, ok: false, canceled: true }
+  try {
+    const conn = connById(tab.connId) || activeConn()
+    if (conn) {
+      const cid = await ensureOpen(conn)
+      await api('/api/cancel', { method: 'POST', body: { connection_id: cid } })
+    }
+  } catch (e) {}
+  loadHistory()
+  toast('已停止查询 · 用时 ' + fmtElapsed(ms))
 }
 
 export function openModuleTab(key) {
@@ -957,6 +1032,105 @@ export function locateNode(conn, dbName, gtype, name, type) {
   S.treeFilter = ''
   S.globalQuery = ''
   if (type === 'table') openTableTab(conn, dbName, name)
+}
+
+/* ======================= transactions (real /api/tx/*) ======================= */
+export async function refreshTx(conn) {
+  const c = conn || activeConn()
+  if (!c) return
+  try {
+    const cid = await ensureOpen(c)
+    const j = await api('/api/tx/status?' + enc({ connection_id: cid }))
+    if (!j || j.ok === false) {
+      S.tx = { connId: c.id, autocommit: true, in_transaction: false, since_ms: 0, supported: false, loaded: true }
+      return
+    }
+    S.tx = {
+      connId: c.id,
+      autocommit: j.autocommit !== false,
+      in_transaction: !!j.in_transaction,
+      since_ms: j.since_ms || 0,
+      supported: true,
+      loaded: true
+    }
+  } catch (e) {
+    S.tx = { connId: c.id, autocommit: true, in_transaction: false, since_ms: 0, supported: false, loaded: true }
+  }
+}
+
+async function txCall(path, body) {
+  const c = activeConn(); if (!c) return null
+  const cid = await ensureOpen(c)
+  return api(path, { method: 'POST', body: Object.assign({ connection_id: cid }, body || {}) })
+}
+
+export async function toggleTxReal() {
+  if (S.txBusy) return
+  const c = activeConn(); if (!c) { toast('请先打开一个连接', 'i-x'); return }
+  S.txBusy = true
+  try {
+    const cid = await ensureOpen(c)
+    const st = await api('/api/tx/status?' + enc({ connection_id: cid }))
+    if (!st || st.ok === false) { toast((st && st.error) || '该后端不支持会话级事务', 'i-x'); return }
+    const auto = st.autocommit !== false
+    if (auto) {
+      const r1 = await api('/api/tx/autocommit', { method: 'POST', body: { connection_id: cid, enabled: false } })
+      if (!r1 || r1.ok === false) { toast((r1 && r1.error) || '切换事务模式失败', 'i-x'); return }
+      const r2 = await api('/api/tx/begin', { method: 'POST', body: { connection_id: cid } })
+      await refreshTx(c)
+      toast(r2 && r2.ok === false ? ((r2.error) || '开启事务失败') : '已切换为手动提交（事务已开始，需提交/回滚）', r2 && r2.ok === false ? 'i-x' : undefined)
+    } else {
+      if (st.in_transaction) await api('/api/tx/rollback', { method: 'POST', body: { connection_id: cid } })
+      const r = await api('/api/tx/autocommit', { method: 'POST', body: { connection_id: cid, enabled: true } })
+      if (!r || r.ok === false) { toast((r && r.error) || '切换事务模式失败', 'i-x'); return }
+      await refreshTx(c)
+      toast('已切换为自动提交')
+    }
+  } catch (e) { toast('事务切换失败：' + (e.message || e), 'i-x') }
+  finally { S.txBusy = false }
+}
+
+export async function txBegin() {
+  if (S.txBusy) return
+  const c = activeConn(); if (!c) return
+  S.txBusy = true
+  try {
+    const cid = await ensureOpen(c)
+    if (!S.tx.loaded || S.tx.connId !== c.id) await refreshTx(c)
+    if (S.tx.autocommit) {
+      const r0 = await api('/api/tx/autocommit', { method: 'POST', body: { connection_id: cid, enabled: false } })
+      if (!r0 || r0.ok === false) { toast((r0 && r0.error) || '关闭自动提交失败', 'i-x'); return }
+    }
+    const r = await api('/api/tx/begin', { method: 'POST', body: { connection_id: cid } })
+    await refreshTx(c)
+    if (r && r.ok === false) toast((r.error) || '开启事务失败', 'i-x')
+    else toast('事务已开始')
+  } catch (e) { toast('开启事务失败：' + (e.message || e), 'i-x') }
+  finally { S.txBusy = false }
+}
+
+export async function txCommit() {
+  if (S.txBusy) return
+  S.txBusy = true
+  try {
+    const r = await txCall('/api/tx/commit')
+    await refreshTx()
+    if (r && r.ok === false) toast((r.error) || '提交失败', 'i-x')
+    else toast('事务已提交')
+  } catch (e) { toast('提交失败：' + (e.message || e), 'i-x') }
+  finally { S.txBusy = false }
+}
+
+export async function txRollback() {
+  if (S.txBusy) return
+  S.txBusy = true
+  try {
+    const r = await txCall('/api/tx/rollback')
+    await refreshTx()
+    if (r && r.ok === false) toast((r.error) || '回滚失败', 'i-x')
+    else toast('事务已回滚')
+  } catch (e) { toast('回滚失败：' + (e.message || e), 'i-x') }
+  finally { S.txBusy = false }
 }
 
 /* ======================= boot ======================= */
