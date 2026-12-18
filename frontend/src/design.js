@@ -29,8 +29,8 @@ export const DESIGN_INDEX_HINTS = {
 }
 
 export const TYPE_BUILTIN = {
-  mysql: { column_types: ['INT', 'BIGINT', 'SMALLINT', 'TINYINT', 'MEDIUMINT', 'DECIMAL(12,2)', 'DECIMAL(10,2)', 'FLOAT', 'DOUBLE', 'CHAR(12)', 'VARCHAR(32)', 'VARCHAR(64)', 'VARCHAR(128)', 'VARCHAR(255)', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT', 'DATE', 'DATETIME', 'TIMESTAMP', 'TIME', 'YEAR', 'BOOLEAN', 'JSON', "ENUM('a','b')", 'BINARY(16)', 'VARBINARY(255)', 'BLOB', 'BIT(1)'], index_types: ['BTREE', 'HASH', 'FULLTEXT'] },
-  mariadb: { column_types: ['INT', 'BIGINT', 'SMALLINT', 'TINYINT', 'MEDIUMINT', 'DECIMAL(12,2)', 'DECIMAL(10,2)', 'FLOAT', 'DOUBLE', 'CHAR(12)', 'VARCHAR(32)', 'VARCHAR(64)', 'VARCHAR(128)', 'VARCHAR(255)', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT', 'DATE', 'DATETIME', 'TIMESTAMP', 'TIME', 'YEAR', 'BOOLEAN', 'JSON', "ENUM('a','b')", 'BINARY(16)', 'VARBINARY(255)', 'BLOB', 'BIT(1)'], index_types: ['BTREE', 'HASH', 'FULLTEXT'] },
+  mysql: { column_types: ['INT', 'BIGINT', 'SMALLINT', 'TINYINT', 'MEDIUMINT', 'DECIMAL(12,2)', 'DECIMAL(10,2)', 'FLOAT', 'DOUBLE', 'CHAR(12)', 'VARCHAR(32)', 'VARCHAR(64)', 'VARCHAR(128)', 'VARCHAR(255)', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT', 'DATE', 'DATETIME', 'TIMESTAMP', 'TIME', 'YEAR', 'BOOLEAN', 'JSON', "ENUM('a','b')", "SET('a','b')", 'BINARY(16)', 'VARBINARY(255)', 'BLOB', 'BIT(1)'], index_types: ['BTREE', 'HASH', 'FULLTEXT'] },
+  mariadb: { column_types: ['INT', 'BIGINT', 'SMALLINT', 'TINYINT', 'MEDIUMINT', 'DECIMAL(12,2)', 'DECIMAL(10,2)', 'FLOAT', 'DOUBLE', 'CHAR(12)', 'VARCHAR(32)', 'VARCHAR(64)', 'VARCHAR(128)', 'VARCHAR(255)', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT', 'DATE', 'DATETIME', 'TIMESTAMP', 'TIME', 'YEAR', 'BOOLEAN', 'JSON', "ENUM('a','b')", "SET('a','b')", 'BINARY(16)', 'VARBINARY(255)', 'BLOB', 'BIT(1)'], index_types: ['BTREE', 'HASH', 'FULLTEXT'] },
   postgres: { column_types: ['SMALLINT', 'INTEGER', 'BIGINT', 'SERIAL', 'BIGSERIAL', 'NUMERIC(12,2)', 'REAL', 'DOUBLE PRECISION', 'CHAR(12)', 'VARCHAR(32)', 'VARCHAR(64)', 'VARCHAR(128)', 'VARCHAR(255)', 'TEXT', 'BOOLEAN', 'DATE', 'TIME', 'TIMESTAMP', 'TIMESTAMPTZ', 'UUID', 'JSON', 'JSONB', 'BYTEA', 'INET', 'CIDR'], index_types: ['BTREE', 'HASH', 'GIN', 'GiST', 'BRIN', 'SP-GiST'] },
   oracle: { column_types: ['NUMBER(10)', 'NUMBER(12,2)', 'FLOAT', 'BINARY_FLOAT', 'BINARY_DOUBLE', 'CHAR(12)', 'VARCHAR2(32)', 'VARCHAR2(64)', 'VARCHAR2(128)', 'VARCHAR2(255)', 'VARCHAR2(4000)', 'CLOB', 'NCLOB', 'BLOB', 'RAW(16)', 'DATE', 'TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'INTERVAL DAY TO SECOND', 'ROWID'], index_types: ['BTREE', 'BITMAP'] },
   sqlserver: { column_types: ['BIT', 'TINYINT', 'SMALLINT', 'INT', 'BIGINT', 'DECIMAL(12,2)', 'NUMERIC(12,2)', 'MONEY', 'FLOAT', 'REAL', 'CHAR(12)', 'VARCHAR(32)', 'VARCHAR(64)', 'VARCHAR(128)', 'VARCHAR(255)', 'NVARCHAR(64)', 'NVARCHAR(128)', 'NVARCHAR(255)', 'NVARCHAR(MAX)', 'TEXT', 'NTEXT', 'DATE', 'TIME', 'DATETIME', 'DATETIME2', 'DATETIMEOFFSET', 'UNIQUEIDENTIFIER', 'VARBINARY(MAX)', 'XML'], index_types: ['NONCLUSTERED', 'CLUSTERED', 'COLUMNSTORE'] },
@@ -40,6 +40,19 @@ export const TYPE_BUILTIN = {
 
 export const typeCatalogCache = reactive({})
 
+/** MySQL / MariaDB 类型目录补充项：后台 /api/meta/datatypes 当前未列出 SET */
+const MY_TYPE_SUPPLEMENT = ["SET('a','b')"]
+
+function supplementMyTypes(engine, list) {
+  if (engine !== 'mysql' && engine !== 'mariadb') return list
+  const out = list.slice()
+  const seen = new Set(out.map(x => String(x).toLowerCase()))
+  MY_TYPE_SUPPLEMENT.forEach(t => {
+    if (!seen.has(t.toLowerCase())) { out.push(t); seen.add(t.toLowerCase()) }
+  })
+  return out
+}
+
 /** 后台类型目录：GET /api/meta/datatypes?engine=，失败回退内置表并标记 source */
 export function typeCatalog(eng) {
   const e = normDesignEngine(eng)
@@ -47,7 +60,7 @@ export function typeCatalog(eng) {
   if (!typeCatalogCache[e]) {
     typeCatalogCache[e] = {
       engine: e,
-      column_types: builtin.column_types.slice(),
+      column_types: supplementMyTypes(e, builtin.column_types.slice()),
       index_types: builtin.index_types.slice(),
       source: 'builtin', status: 'loading',
       endpoint: '/api/meta/datatypes?engine=' + encodeURIComponent(e)
@@ -56,7 +69,7 @@ export function typeCatalog(eng) {
     api(entry.endpoint).then(j => {
       const cols = j && (j.column_types || j.data_types || j.types)
       if (j && j.ok !== false && Array.isArray(cols) && cols.length) {
-        entry.column_types = cols.map(String)
+        entry.column_types = supplementMyTypes(e, cols.map(String))
         if (Array.isArray(j.index_types) && j.index_types.length) entry.index_types = j.index_types.map(String)
         entry.source = 'api'
       } else {
@@ -136,6 +149,31 @@ export function indexDropSQL(eng, schema, table, idx) {
 
 export function designSqlStr(v) { return "'" + String(v == null ? '' : v).replace(/'/g, "''") + "'" }
 
+/** 外键新增方言 SQL（MySQL/MariaDB: ON DELETE 在 ON UPDATE 之前） */
+export function foreignKeyAddSQL(eng, schema, table, fk) {
+  const T = designQTable(eng, schema, table)
+  const q = n => designQIdent(eng, n)
+  const ref = designQTable(eng, fk.ref_schema || schema, fk.ref_table)
+  const cols = (fk.columns || []).map(q).join(', ')
+  const refCols = (fk.ref_columns || []).map(q).join(', ')
+  let sql = 'ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(fk.name) + ' FOREIGN KEY (' + cols + ') REFERENCES ' + ref + ' (' + refCols + ')'
+  if (eng === 'mysql' || eng === 'mariadb') {
+    if (fk.on_delete) sql += ' ON DELETE ' + fk.on_delete
+    if (fk.on_update) sql += ' ON UPDATE ' + fk.on_update
+  } else {
+    if (fk.on_update) sql += ' ON UPDATE ' + fk.on_update
+    if (fk.on_delete) sql += ' ON DELETE ' + fk.on_delete
+  }
+  return sql + ';'
+}
+
+export function foreignKeyDropSQL(eng, schema, table, name) {
+  const T = designQTable(eng, schema, table)
+  const q = designQIdent(eng, name)
+  if (eng === 'mysql' || eng === 'mariadb') return 'ALTER TABLE ' + T + ' DROP FOREIGN KEY ' + q + ';'
+  return 'ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q + ';'
+}
+
 /** 拆分字段类型为 { base, len }：VARCHAR(255) -> VARCHAR / 255；ENUM('a','b') -> ENUM / 'a','b' */
 export function splitColType(t) {
   const s = String(t == null ? '' : t).trim()
@@ -151,6 +189,70 @@ export function joinColType(base, len) {
   return b + '(' + l + ')'
 }
 
+/** MySQL 类型解析：提取 UNSIGNED / ZEROFILL 并把类型名转大写（引号内字面量保持原样） */
+export function parseMyType(t) {
+  const s = String(t == null ? '' : t).trim()
+  let out = ''
+  let buf = ''
+  let inQuote = false
+  let unsigned = false
+  let zerofill = false
+  const flush = () => {
+    if (!buf) return
+    const up = buf.toUpperCase()
+    if (up === 'UNSIGNED') unsigned = true
+    else if (up === 'ZEROFILL') zerofill = true
+    else out += up
+    buf = ''
+  }
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (inQuote) {
+      out += ch
+      if (ch === "'") {
+        if (s[i + 1] === "'") { out += "'"; i++ } else inQuote = false
+      }
+      continue
+    }
+    if (ch === "'") { flush(); inQuote = true; out += ch; continue }
+    if (/[A-Za-z0-9_]/.test(ch)) { buf += ch; continue }
+    flush()
+    if (/\s/.test(ch)) {
+      const last = out.slice(-1)
+      if (out && !/\s$/.test(out) && last !== '(' && last !== ',') out += ' '
+      continue
+    }
+    if (ch === '(') { out = out.replace(/\s+$/, '') + '('; continue }
+    if (ch === ',') { out = out.replace(/\s+$/, '') + ','; continue }
+    if (ch === ')') { out = out.replace(/\s+$/, '') + ')'; continue }
+    out += ch
+  }
+  flush()
+  return { type: out.trim(), unsigned, zerofill }
+}
+
+export function upperMyType(t) { return parseMyType(t).type }
+
+export function formatMyType(type, unsigned, zerofill) {
+  const p = parseMyType(type)
+  let s = p.type
+  if (unsigned || p.unsigned) s += ' UNSIGNED'
+  if (zerofill || p.zerofill) s += ' ZEROFILL'
+  return s
+}
+
+/** MySQL 默认值规范化：关键字/表达式/数字/已加引号保持，裸字符串补单引号 */
+export function normalizeMyDefault(v) {
+  const s = String(v == null ? '' : v).trim()
+  if (!s) return ''
+  if (/^(NULL|CURRENT_TIMESTAMP(\(\d*\))?|CURRENT_DATE|CURRENT_TIME|LOCALTIME(\(\d*\))?|LOCALTIMESTAMP(\(\d*\))?|TRUE|FALSE)$/i.test(s)) return s.toUpperCase()
+  if (/^'(?:[^']|'')*'$/.test(s)) return s
+  if (/^[-+]?\d+(\.\d+)?$/.test(s)) return s
+  if (/^[A-Za-z_][A-Za-z0-9_]*\s*\([\s\S]*\)$/.test(s)) return s
+  if (/^\([\s\S]*\)$/.test(s)) return s
+  return "'" + s.replace(/'/g, "''") + "'"
+}
+
 export function colTypeFor(eng, t) {
   let s = String(t == null ? '' : t).trim()
   if (eng === 'oracle') s = s.replace(/^VARCHAR\b/i, 'VARCHAR2')
@@ -163,6 +265,25 @@ export function colNorm(eng, c) {
   let def = String(c0.def == null ? '' : c0.def).trim()
   let autoInc = !!c0.autoInc
   if (!autoInc && /^AUTO_INCREMENT$/i.test(def)) { autoInc = true; def = '' }
+  if (eng === 'mysql' || eng === 'mariadb') {
+    const parsed = parseMyType(colTypeFor(eng, c0.type))
+    const unsigned = !!(c0.unsigned || parsed.unsigned)
+    const zerofill = !!(c0.zerofill || parsed.zerofill)
+    if (!autoInc) def = normalizeMyDefault(def)
+    return {
+      name: String(c0.name || '').trim(),
+      type: parsed.type,
+      notNull: !!c0.notNull,
+      def,
+      comment: String(c0.comment || '').trim(),
+      pk: !!c0.pk,
+      autoInc,
+      unsigned,
+      zerofill,
+      charset: String(c0.charset || '').trim(),
+      collation: String(c0.collation || '').trim()
+    }
+  }
   if (/AUTO_INCREMENT/i.test(def) && eng !== 'mysql' && eng !== 'mariadb') autoInc = true
   return {
     name: String(c0.name || '').trim(),
@@ -188,19 +309,21 @@ export function colDefParts(eng, c) {
   return parts.join(' ')
 }
 
-/** 字段类型 + MySQL 字符集/排序规则（仅 mysql/mariadb 输出子句） */
+/** 字段类型 + MySQL 字符集/排序规则/UNSIGNED/ZEROFILL（仅 mysql/mariadb 输出） */
 export function colEffectiveType(eng, c) {
   const n = colNorm(eng, c)
   let t = n.type
-  if ((eng === 'mysql' || eng === 'mariadb') && (n.charset || n.collation)) {
+  if (eng === 'mysql' || eng === 'mariadb') {
+    if (n.unsigned) t += ' UNSIGNED'
+    if (n.zerofill) t += ' ZEROFILL'
     if (n.charset) t += ' CHARACTER SET ' + n.charset
     if (n.collation) t += ' COLLATE ' + n.collation
   }
   return t
 }
 
-/** 字段变更方言预览 SQL（与参考页 columnDiffSQL 对齐，用于本地提示；实际应用走真实后端） */
-export function columnDiffSQL(eng, schema, table, oldCols, newCols) {
+/** 字段变更方言预览 SQL（与参考页 columnDiffSQL 对齐；opts.renames 仅用于 MySQL 重命名列） */
+export function columnDiffSQL(eng, schema, table, oldCols, newCols, opts) {
   const oldN = oldCols.map(c => colNorm(eng, c))
   const newN = newCols.map(c => colNorm(eng, c))
   const oldMap = {}, newMap = {}
@@ -216,9 +339,24 @@ export function columnDiffSQL(eng, schema, table, oldCols, newCols) {
     return lines.join('\n')
   }
   if (eng === 'mysql' || eng === 'mariadb') {
+    const renames = (opts && opts.renames) || {}
+    const renamedTo = {}
+    Object.keys(renames).forEach(o => { const nn = renames[o]; if (nn && nn !== o) renamedTo[nn] = o })
     const clauses = []
-    oldN.forEach(o => { if (!newMap[o.name]) clauses.push('DROP COLUMN ' + designQIdent(eng, o.name)) })
+    oldN.forEach(o => {
+      if (!newMap[o.name]) {
+        const nn = renames[o.name]
+        if (nn && newMap[nn]) return
+        clauses.push('DROP COLUMN ' + designQIdent(eng, o.name))
+      }
+    })
     newN.forEach(n => {
+      const from = renamedTo[n.name]
+      if (from && oldMap[from]) {
+        const defstr = colDefParts(eng, n)
+        clauses.push('CHANGE COLUMN ' + designQIdent(eng, from) + ' ' + designQIdent(eng, n.name) + ' ' + colEffectiveType(eng, n) + (defstr ? ' ' + defstr : ''))
+        return
+      }
       const o = oldMap[n.name]
       const defstr = colDefParts(eng, n)
       if (o) {
@@ -387,7 +525,8 @@ export function buildAlterPlan(eng, schema, table, initCols, curCols, initIdx, c
       if (n.comment) newComments.push({ name: n.name, comment: n.comment })
       return
     }
-    const typeChanged = o.type !== n.type || o.charset !== n.charset || o.collation !== n.collation
+    const typeChanged = o.type !== n.type || o.charset !== n.charset || o.collation !== n.collation ||
+      !!o.unsigned !== !!n.unsigned || !!o.zerofill !== !!n.zerofill
     const nullChanged = o.notNull !== n.notNull
     const defChanged = o.def !== n.def
     if (n.autoInc !== o.autoInc) {
