@@ -53,4 +53,10 @@ INSERT INTO `users` (`id`, `name`, `email`, `age`, `balance`, `bio`, `avatar`, `
 INSERT INTO `users` (`id`, `name`, `email`, `age`, `balance`, `bio`, `avatar`, `is_active`, `created_at`, `updated_at`) VALUES ('3', '王五', NULL, '25', '0', '无邮箱', NULL, '0', '2026-12-10 21:45:08', '2026-12-10 21:56:11');
 
 
+
+-- 视图（元数据/编辑定位/备份测试需要）
+DROP VIEW IF EXISTS `v_active_users`;
+CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v_active_users` AS
+  SELECT `id`, `name`, `email`, `age`, `balance`, `is_active`, `created_at` FROM `users` WHERE (`is_active` = 1);
+
 SET FOREIGN_KEY_CHECKS=1;

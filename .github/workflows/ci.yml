@@ -55,6 +55,9 @@ jobs:
           echo "UVDB_MYSQL_ROOT_PASS=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
           echo "UVCAT_MYSQL_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
           echo "UVCAT_PG_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+          # 未启动的可选后端（SQL Server / Oracle）只需占位口令，脚本会按连接失败 SKIP
+          echo "UVCAT_MSSQL_PASSWORD=ci-unavailable" >> "$GITHUB_ENV"
+          echo "UVCAT_ORACLE_PASSWORD=ci-unavailable" >> "$GITHUB_ENV"
 
       - name: 起测试库（容器名与脚本一致）
         run: |
@@ -82,6 +85,10 @@ jobs:
         run: |
           sudo docker exec -i devdb-mysql mysql -uroot -p"$UVDB_MYSQL_ROOT_PASS" uvcat_test < tests/fixtures/schema_mysql.sql
           sudo docker exec devdb-mysql mysql -uroot -p"$UVDB_MYSQL_ROOT_PASS" -e "SELECT COUNT(*) FROM uvcat_test.users"
+          sudo docker exec -e PGPASSWORD="$UVCAT_PG_PASSWORD" devdb-postgres psql -U dev -d postgres -c "CREATE DATABASE uvcat_pg"
+          sudo docker exec -e PGPASSWORD="$UVCAT_PG_PASSWORD" devdb-postgres psql -U dev -d postgres -c "CREATE DATABASE devdb"
+          sudo docker exec -i -e PGPASSWORD="$UVCAT_PG_PASSWORD" devdb-postgres psql -U dev -d uvcat_pg < tests/fixtures/pg_uvcat_pg.sql >/dev/null
+          sudo docker exec -e PGPASSWORD="$UVCAT_PG_PASSWORD" devdb-postgres psql -U dev -d uvcat_pg -c "SELECT COUNT(*) FROM public.users"
 
       - name: 启动 uvcat
         run: |
