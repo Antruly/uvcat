@@ -4,6 +4,7 @@ import { S, connById, ensureOpen, refreshConnTree, toast, askConfirm } from '../
 import { api, enc } from '../api'
 import { highlightSQL } from '../query'
 import * as D from '../design'
+import { normalizePgDefault, pgCanonicalIndexMethod, pgIndexMethodSQL, pgIsAutoIncColumn, pgIsIntegerType, pgIsSerialType, pgNeedsMethodRebuild } from './design/pg'
 
 const props = defineProps({ tab: Object })
 const emit = defineEmits(['close'])
@@ -24,6 +25,7 @@ const ddlError = ref('')
 const charsets = ref([])
 const chars = ref([])
 const columnExtrasError = ref('')
+const pgIdxConstraints = ref({})
 
 const editingCol = ref(null) // null | 'new' | index
 const editDraft = reactive({ name: '', typeBase: '', typeLen: '', unsigned: false, zerofill: false, notNull: false, pk: false, autoInc: false, def: '', comment: '', charset: '', collation: '' })
@@ -76,7 +78,7 @@ const collationOptions = computed(() => {
   return out
 })
 const fkHint = computed(() => {
-  if (!fkForm.open || !isMy.value) return ''
+  if (!fkForm.open || !(isMy.value || isPg.value)) return ''
   return D.foreignKeyAddSQL(engine.value, schema.value, tab.name, {
     name: fkForm.name || 'fk_name',
     columns: fkForm.columns.length ? fkForm.columns : ['col'],
@@ -97,9 +99,9 @@ const idxCount = computed(() => idxs.value.length + (primaryRow.value ? 1 : 0))
 const typeBases = computed(() => {
   const list = catalog.value.column_types || []
   const set = new Set()
-  list.forEach(t => set.add(D.splitColType(t).base))
-  ;['INT', 'BIGINT', 'VARCHAR', 'TEXT', 'DECIMAL', 'DATE', 'DATETIME', 'TIMESTAMP', 'JSON', 'BOOLEAN'].forEach(x => set.add(x))
-  cols.value.forEach(c => { const b = D.splitColType(c.type).base; if (b) set.add(b) })
+  list.forEach(t => set.add(isPg.value ? t : D.splitColType(t).base))
+  if (!isPg.value) ['INT', 'BIGINT', 'VARCHAR', 'TEXT', 'DECIMAL', 'DATE', 'DATETIME', 'TIMESTAMP', 'JSON', 'BOOLEAN'].forEach(x => set.add(x))
+  cols.value.forEach(c => { const b = isPg.value ? c.type : D.splitColType(c.type).base; if (b) set.add(b) })
   return Array.from(set)
 })
 const idxSummary = computed(() => {
@@ -115,6 +117,7 @@ function truthyNullable(v) {
   return s === 'NO' || s === 'N' || s === 'FALSE' || s === '0'
 }
 function isAutoIncCol(c) {
+  if (isPg.value) return pgIsAutoIncColumn(c)
   const extra = String(c.extra || '').toLowerCase()
   const dflt = String(c.default == null ? '' : c.default).toLowerCase()
   return extra.includes('auto_increment') || extra.includes('identity') || extra.includes('generated') || dflt.includes('nextval')
@@ -152,7 +155,7 @@ async function loadColumnExtras(cid, tableName, colsList) {
       sql = 'SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ' + qs(schema.value) + ' AND TABLE_NAME = ' + qs(tableName) + ' ORDER BY ORDINAL_POSITION'
     } else if (isPg.value) {
       const qs = s => "'" + String(s).replace(/'/g, "''") + "'"
-      sql = 'SELECT a.attname, COALESCE(col.collname, \'\') FROM pg_attribute a LEFT JOIN pg_collation col ON col.oid = a.attcollation WHERE a.attrelid = ' + qs(D.designQTable('postgres', schema.value, tableName)) + '::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum'
+      sql = 'SELECT a.attname, COALESCE(col.collname, \'\') FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_collation col ON col.oid = a.attcollation WHERE n.nspname = ' + qs(schema.value) + ' AND c.relname = ' + qs(tableName) + ' AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum'
     }
     if (!sql) return
     const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
@@ -217,7 +220,7 @@ function initFromMeta(rawCols, rawIdx, rawFks, extrasMap, force) {
       type: myType ? myType.type : rawType,
       pk: c.key === 'PRI' || c.key === 'PK' || c.key === 'pkey' || c.key === 'PRIMARY',
       notNull: (c.key === 'PRI' || c.key === 'PK' || c.key === 'pkey' || c.key === 'PRIMARY') || truthyNullable(c.nullable),
-      def: isMy.value ? D.normalizeMyDefault(rawDef) : rawDef,
+      def: isMy.value ? D.normalizeMyDefault(rawDef) : (isPg.value ? normalizePgDefault(rawDef) : rawDef),
       comment: c.comment || '',
       autoInc: isAutoIncCol(c),
       charset: ex.charset || '',
@@ -240,6 +243,7 @@ function initFromMeta(rawCols, rawIdx, rawFks, extrasMap, force) {
     x.cols = x.cols.map(c => c.col)
     const isPkCols = x.unique && pkNames.length && x.cols.join('\u0001') === pkNames.join('\u0001')
     if (x.primary || isPkCols) { x.primary = true; initialPkName.value = x.name; x.method = '' }
+    else if (isPg.value && x.method) x.method = pgCanonicalIndexMethod(x.method, methods.value)
     return x
   })
   const prim = idxList.find(x => x.primary)
@@ -269,11 +273,21 @@ function initFromMeta(rawCols, rawIdx, rawFks, extrasMap, force) {
 
 async function loadMeta(force) {
   loading.value = true; loadError.value = ''; applyError.value = ''; appliedMsg.value = ''
+  columnExtrasError.value = ''; pgIdxConstraints.value = {}
   const c0 = conn.value
   try {
     if (!c0) throw new Error('连接不存在')
-    engine.value = D.normDesignEngine(tab.engine || c0.db)
-    schema.value = tab.dbName || (S.treeCurDb && S.treeCurDb.connId === c0.id ? S.treeCurDb.name : '') || c0.dbname || ''
+    const eng0 = D.normDesignEngine(tab.engine || c0.db)
+    engine.value = eng0
+    const treeDb = (S.treeCurDb && S.treeCurDb.connId === c0.id) ? S.treeCurDb.name : ''
+    let sch0 = tab.dbName || ''
+    if (eng0 === 'postgres') {
+      // PostgreSQL 的 schema 是命名空间（如 public），不能落回连接默认库名
+      if (!sch0 || sch0 === c0.dbname) sch0 = treeDb || 'public'
+    } else if (!sch0) {
+      sch0 = treeDb || c0.dbname || ''
+    }
+    schema.value = sch0
     const cid = await ensureOpen(c0)
     if (engine.value === 'mongo') {
       const j = await api('/api/mongo/find', { method: 'POST', body: { connection_id: cid, collection: tab.name, limit: 5 } })
@@ -308,14 +322,14 @@ async function loadMeta(force) {
     else { initialDdl.value = ''; ddlError.value = (dj && dj.error) || '读取表定义失败' }
     if (force) initialPkName.value = ''
     const rawCols = cj.columns || []
-    // 可选：读取字符集/排序规则（MySQL / PostgreSQL）
+    // 可选：读取字符集/排序规则（MySQL / PostgreSQL）与 PG 约束索引映射
     let extras = null
     if (isMy.value || isPg.value) {
       try {
         const qs = s => "'" + String(s).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'"
         let sql = ''
         if (isMy.value) sql = 'SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ' + qs(schema.value) + ' AND TABLE_NAME = ' + qs(tab.name) + ' ORDER BY ORDINAL_POSITION'
-        else sql = 'SELECT a.attname, COALESCE(col.collname, \'\') FROM pg_attribute a LEFT JOIN pg_collation col ON col.oid = a.attcollation WHERE a.attrelid = ' + qs(D.designQTable('postgres', schema.value, tab.name)) + '::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum'
+        else sql = 'SELECT a.attname, COALESCE(col.collname, \'\') FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_collation col ON col.oid = a.attcollation WHERE n.nspname = ' + qs(schema.value) + ' AND c.relname = ' + qs(tab.name) + ' AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum'
         const qj = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
         if (qj && qj.ok !== false) {
           extras = {}
@@ -327,6 +341,21 @@ async function loadMeta(force) {
               collation: cellStr(o['collation_name']) || cellStr(o['coalesce'])
             }
           })
+        } else if (qj && qj.error) {
+          columnExtrasError.value = qj.error
+        }
+        if (isPg.value) {
+          const csql = 'SELECT i.relname AS index_name, con.conname AS constraint_name FROM pg_constraint con JOIN pg_class i ON i.oid = con.conindid JOIN pg_namespace n ON n.oid = i.relnamespace WHERE n.nspname = ' + qs(schema.value) + " AND con.contype IN ('p','u')"
+          const cj2 = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: csql } })
+          if (cj2 && cj2.ok !== false) {
+            const cmap = {}
+            mapRowsByName(cj2).forEach(o => {
+              const ix = o['index_name'] != null ? String(o['index_name']) : ''
+              const cn = o['constraint_name'] != null ? String(o['constraint_name']) : ''
+              if (ix && cn) cmap[ix] = cn
+            })
+            pgIdxConstraints.value = cmap
+          }
         }
       } catch (e) { /* 忽略可选扩展元数据 */ }
     }
@@ -343,7 +372,14 @@ function typeOptions(cur) {
   const list = (catalog.value.column_types || []).slice()
   let c = String(cur == null ? '' : cur).trim()
   if (c && isMy.value) c = D.parseMyType(c).type
-  if (c && !list.some(t => String(t).toLowerCase() === c.toLowerCase())) list.unshift(c)
+  if (c) {
+    if (isPg.value) {
+      // 当前列旧类型（如 character varying(64) / jsonb）不在目录里时插到最前并保持选中
+      if (!list.includes(c)) list.unshift(c)
+    } else if (!list.some(t => String(t).toLowerCase() === c.toLowerCase())) {
+      list.unshift(c)
+    }
+  }
   return list
 }
 function colDisplayType(c) {
@@ -356,6 +392,7 @@ function onTypeSelectChange(val) {
   const sp = D.splitColType(val)
   editDraft.typeBase = sp.base
   editDraft.typeLen = sp.len
+  if (isPg.value && pgIsSerialType(val)) editDraft.autoInc = true
   colErr.value = ''
 }
 function onCharsetChange() {
@@ -432,12 +469,20 @@ function saveCol() {
   let fullType = D.joinColType(D.colTypeFor(engine.value, base), len)
   if (isMy.value) fullType = D.parseMyType(fullType).type
   const rawDef = String(editDraft.def || '').trim()
+  let autoIncVal = !!editDraft.autoInc
+  if (isPg.value) {
+    if (pgIsSerialType(fullType)) autoIncVal = true
+    if (autoIncVal && !pgIsSerialType(fullType) && !pgIsIntegerType(fullType)) {
+      colErr.value = 'PostgreSQL 自增字段需使用 SERIAL/BIGSERIAL 或整数类型（SMALLINT/INTEGER/BIGINT）'
+      return
+    }
+  }
   const obj = {
     name: nm, type: fullType,
-    pk: editingCol.value === 'new' ? !!editDraft.pk : !!editDraft.pk,
+    pk: !!editDraft.pk,
     notNull: !!editDraft.notNull || !!editDraft.pk,
-    autoInc: !!editDraft.autoInc,
-    def: isMy.value ? D.normalizeMyDefault(rawDef) : rawDef,
+    autoInc: autoIncVal,
+    def: isMy.value ? D.normalizeMyDefault(rawDef) : (isPg.value ? normalizePgDefault(rawDef) : rawDef),
     comment: String(editDraft.comment || '').trim(),
     charset: isMy.value ? String(editDraft.charset || '').trim() : '',
     collation: (isMy.value || isPg.value) ? String(editDraft.collation || '').trim() : ''
@@ -702,9 +747,20 @@ const previewText = computed(() => {
     if (ddlError.value) return '// 读取当前表定义失败：' + ddlError.value
     return '-- 当前表定义（GET /api/meta/ddl）\n' + (initialDdl.value || '-- 无')
   }
+  if (isPg.value) {
+    lines.push('-- PostgreSQL · 表 ' + D.designQTable('postgres', schema.value, tab.name))
+    if (initialDdl.value) {
+      lines.push('-- 当前表定义（GET /api/meta/ddl）')
+      initialDdl.value.split('\n').forEach(l => lines.push('-- ' + l))
+    } else if (ddlError.value) {
+      lines.push('-- 读取当前表定义失败：' + ddlError.value)
+    }
+    lines.push('')
+  }
   if (previewState.error) lines.push('-- 后端预览失败：' + previewState.error)
   if (planInfo.value.errors.length) planInfo.value.errors.forEach(e => lines.push('-- 校验错误：' + e))
   if (!isMy.value && planInfo.value.renameSql.length) {
+    if (isPg.value) lines.push('-- 注意：后端 /api/alter/table 不支持 rename 字段；若按删列+加列处理会导致删列丢数据，应用时先通过 POST /api/query 执行 ALTER TABLE ... RENAME COLUMN')
     lines.push('-- 字段重命名（应用时先通过 POST /api/query 执行）')
     lines.push(...planInfo.value.renameSql)
     lines.push('')
@@ -718,7 +774,79 @@ const previewText = computed(() => {
 })
 const previewHtml = computed(() => highlightSQL(previewText.value))
 
+function methodForAddedIndex(ix) {
+  if (ix && ix.method) return ix.method
+  const cur = (idxState.value ? idxState.value.current : []).find(x => x.name === (ix && ix.name))
+  return (cur && cur.method) || 'BTREE'
+}
+
+function pgLocalPlanSQL(info, plan) {
+  const eng = 'postgres'
+  const T = D.designQTable(eng, schema.value, tab.name)
+  const q = n => D.designQIdent(eng, n)
+  const lines = []
+  const mappedInitial = (colState.value ? colState.value.initial : []).map(c => Object.assign({}, c, { name: renames[c.name] || c.name }))
+  const colSql = D.columnDiffSQL(eng, schema.value, tab.name, mappedInitial, colState.value ? colState.value.current : [])
+  if (colSql) lines.push(colSql)
+  const consMap = pgIdxConstraints.value || {}
+  if (plan.drop_indexes && plan.drop_indexes.length) {
+    plan.drop_indexes.forEach(nm => {
+      const con = consMap[nm]
+      if (con) lines.push('ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(con) + ';')
+      else lines.push(D.indexDropSQL(eng, schema.value, tab.name, { name: nm }))
+    })
+  }
+  if (plan.add_indexes && plan.add_indexes.length) {
+    plan.add_indexes.forEach(ix => {
+      lines.push(D.indexCreateSQL(eng, schema.value, tab.name, {
+        name: ix.name, cols: ix.columns || [], unique: !!ix.unique, method: methodForAddedIndex(ix)
+      }))
+    })
+  }
+  if (plan.drop_constraints && plan.drop_constraints.length) {
+    plan.drop_constraints.forEach(nm => lines.push('ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';'))
+  }
+  if (plan.add_constraints && plan.add_constraints.length) {
+    plan.add_constraints.forEach(c => {
+      const cols = (c.columns || []).map(q).join(', ')
+      if (c.kind === 'primary_key') lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' PRIMARY KEY (' + cols + ');')
+      else if (c.kind === 'unique') lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' UNIQUE (' + cols + ');')
+      else lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' CHECK (' + (c.expression || '') + ');')
+    })
+  }
+  if (plan.drop_foreign_keys && plan.drop_foreign_keys.length) {
+    plan.drop_foreign_keys.forEach(nm => lines.push(D.foreignKeyDropSQL(eng, schema.value, tab.name, nm)))
+  }
+  if (plan.add_foreign_keys && plan.add_foreign_keys.length) {
+    plan.add_foreign_keys.forEach(fk => lines.push(D.foreignKeyAddSQL(eng, schema.value, tab.name, fk)))
+  }
+  return lines.join('\n')
+}
+
+/** 后端 preview 生成的 PG CREATE INDEX 不含 USING 方法：按当前索引选择重写为真实方法 */
+function pgRewriteIndexMethods(sqlList, plan) {
+  const map = {}
+  ;(plan.add_indexes || []).forEach(ix => {
+    map[String(ix.name).toLowerCase()] = {
+      name: ix.name,
+      cols: ix.columns || [],
+      unique: !!ix.unique,
+      method: methodForAddedIndex(ix)
+    }
+  })
+  return (sqlList || []).map(sql => {
+    const str = String(sql == null ? '' : sql)
+    const m = /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+"((?:[^"]|"")+)"\s+ON\s+/i.exec(str)
+    if (!m) return str
+    const nm = m[1].replace(/""/g, '"')
+    const ix = map[nm.toLowerCase()]
+    if (!ix) return str
+    return D.indexCreateSQL('postgres', schema.value, tab.name, ix)
+  })
+}
+
 function localPlanSQL(info, plan) {
+  if (engine.value === 'postgres') return pgLocalPlanSQL(info, plan)
   const eng = engine.value, T = D.designQTable(eng, schema.value, tab.name)
   const q = n => D.designQIdent(eng, n)
   const lines = []
@@ -855,7 +983,12 @@ async function runPreview() {
       // 后端 preview 无状态：无法模拟 RENAME COLUMN 或先 DROP 再 ADD 主键的连续变更；这类多批变更按同一方言生成本地预览
       if (my !== previewSeq) return
       previewState.sql = localPlanSQL(info, basePlan)
-      previewState.warnings = [(info.renameSql.length ? '含字段重命名：重命名在应用时先通过 /api/query 执行' : '含主键替换：应用时按 DROP → ADD 分两批执行') + '；其余 SQL 由本地方言生成，应用时以后端校验结果为准']
+      const localWarn = [(info.renameSql.length ? '含字段重命名：重命名在应用时先通过 /api/query 执行' : '含主键替换：应用时按 DROP → ADD 分两批执行') + '；其余 SQL 由本地方言生成，应用时以后端校验结果为准']
+      if (isPg.value) {
+        const nonBtree = (basePlan.add_indexes || []).filter(ix => pgNeedsMethodRebuild(methodForAddedIndex(ix)))
+        if (nonBtree.length) localWarn.push('索引方法 ' + Array.from(new Set(nonBtree.map(ix => pgIndexMethodSQL(methodForAddedIndex(ix))))).join('/') + '：/api/alter/table 先按默认方法创建，随后通过 POST /api/query 重建为所选方法')
+      }
+      previewState.warnings = localWarn
       previewState.error = ''
       return
     }
@@ -871,6 +1004,12 @@ async function runPreview() {
       allSql.push(...(j.sql || (j.steps ? j.steps.map(s => s.sql) : [])))
       allWarn.push(...(j.warnings || []))
     }
+    if (isPg.value) {
+      const rewritten = pgRewriteIndexMethods(allSql, basePlan)
+      allSql.length = 0; allSql.push(...rewritten)
+      const nonBtree = (basePlan.add_indexes || []).filter(ix => pgNeedsMethodRebuild(methodForAddedIndex(ix)))
+      if (nonBtree.length) allWarn.push('索引方法 ' + Array.from(new Set(nonBtree.map(ix => pgIndexMethodSQL(methodForAddedIndex(ix))))).join('/') + '：/api/alter/table 先按默认方法创建，随后通过 POST /api/query 重建为所选方法')
+    }
     previewState.sql = allSql.join('\n')
     previewState.warnings = allWarn
   } catch (e) {
@@ -881,7 +1020,7 @@ async function runPreview() {
 }
 watch(() => {
   const base = [planInfo.value.count, JSON.stringify(planInfo.value.plan), JSON.stringify(planInfo.value.renameSql), planInfo.value.errors.join('|')]
-  if (isMy.value) {
+  if (isMy.value || isPg.value) {
     base.push(JSON.stringify(planInfo.value.newComments || []),
       JSON.stringify(colState.value ? colState.value.current : []),
       JSON.stringify(idxState.value ? idxState.value.current : []),
@@ -943,6 +1082,22 @@ async function applyChanges() {
       const nSql = (j.sql && j.sql.length) || (j.steps && j.steps.length) || 0
       execCount += nSql || Object.keys(plan).reduce((n, k) => n + (Array.isArray(plan[k]) ? plan[k].length : 0), 0)
     }
+    // 3) PostgreSQL 索引方法：后端 add_indexes 按默认 btree 创建；非 btree 方法通过真实 /api/query 重建
+    if (isPg.value) {
+      for (const ix of (info.plan.add_indexes || [])) {
+        const method = methodForAddedIndex(ix)
+        if (!pgNeedsMethodRebuild(method)) continue
+        const methodName = pgIndexMethodSQL(method)
+        const dropSql = 'DROP INDEX ' + D.designQIdent('postgres', schema.value) + '.' + D.designQIdent('postgres', ix.name) + ';'
+        const createSql = D.indexCreateSQL('postgres', schema.value, tab.name, { name: ix.name, cols: ix.columns || [], unique: !!ix.unique, method })
+        const rd = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: dropSql } })
+        if (!rd || rd.ok === false) throw new Error('索引 ' + ix.name + ' 重建为 ' + methodName + ' 失败（DROP INDEX）：' + ((rd && rd.error) || '未知错误'))
+        anyDone = true; execCount++
+        const rc = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: createSql } })
+        if (!rc || rc.ok === false) throw new Error('索引 ' + ix.name + ' 重建为 ' + methodName + ' 失败（CREATE INDEX）：' + ((rc && rc.error) || '未知错误'))
+        anyDone = true; execCount++
+      }
+    }
     const okMsg = '已应用 ' + info.count + ' 项变更（字段 / 索引 / 外键 / 主键），后台执行 ' + execCount + ' 条 SQL（' + engName.value + '）'
     toast(okMsg, 'i-check')
     await loadMeta(true)
@@ -952,7 +1107,7 @@ async function applyChanges() {
     const msg = e.message || String(e)
     applyError.value = msg
     toast('应用失败：' + msg, 'i-x')
-    if (renamedDone || (isMy.value && anyDone)) {
+    if (renamedDone || ((isMy.value || isPg.value) && anyDone)) {
       try { await loadMeta(true) } catch (_e) {}
       try { if (c0) await refreshConnTree(c0, schema.value) } catch (_e) {}
       applyError.value = msg
@@ -1001,7 +1156,7 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
               <template v-if="loading"><div class="col-err">正在读取表结构…</div></template>
               <template v-else-if="loadError"><div class="col-err" id="dsgLoadError">读取失败：{{ loadError }}</div></template>
               <template v-else>
-                <div class="h">列名</div><div class="h">类型</div><div class="h">长度</div><div class="h">可空</div><div class="h">默认</div><div class="h">主键</div><div class="h">自增</div><div class="h">注释</div><div class="h">字符集 / 排序规则</div><div class="h ops">操作</div>
+                <div class="h">列名</div><div class="h">类型</div><div class="h">长度</div><div class="h">可空</div><div class="h">默认</div><div class="h">主键</div><div class="h">自增</div><div class="h">注释</div><div class="h">{{ isPg ? '排序规则' : '字符集 / 排序规则' }}</div><div class="h ops">操作</div>
                 <template v-for="(c, idx) in cols" :key="'c' + idx + c.name">
                   <template v-if="editingCol === idx">
                     <div class="col-editing"><input class="col-inp" data-cf="name" v-model="editDraft.name" placeholder="字段名" autocomplete="off" spellcheck="false"></div>
@@ -1015,6 +1170,9 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
                           <label class="sw col-sw" title="ZEROFILL（补零显示）"><input type="checkbox" data-cf="zerofill" v-model="editDraft.zerofill"><span style="font-size:10px">ZEROFILL</span></label>
                         </div>
                       </template>
+                      <select v-else-if="isPg" class="col-inp" data-cf="type" :value="draftTypeFull" :title="draftTypeFull" @change="onTypeSelectChange($event.target.value)">
+                        <option v-for="t in typeOptions(draftTypeFull)" :key="'pgopt' + idx + t" :value="t">{{ t }}</option>
+                      </select>
                       <input v-else class="col-inp" data-cf="type" v-model="editDraft.typeBase" :list="'dsgTypeList_' + idx" placeholder="类型" autocomplete="off" spellcheck="false" @change="onTypeBaseChange">
                     </div>
                     <div class="col-editing"><input class="col-inp" data-cf="len" v-model="editDraft.typeLen" placeholder="长度/参数" autocomplete="off" spellcheck="false"></div>
@@ -1072,6 +1230,9 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
                         <label class="sw col-sw" title="ZEROFILL（补零显示）"><input type="checkbox" data-cf="zerofill" v-model="editDraft.zerofill"><span style="font-size:10px">ZEROFILL</span></label>
                       </div>
                     </template>
+                    <select v-else-if="isPg" class="col-inp" data-cf="type" :value="draftTypeFull" :title="draftTypeFull" @change="onTypeSelectChange($event.target.value)">
+                      <option v-for="t in typeOptions(draftTypeFull)" :key="'pgoptnew' + t" :value="t">{{ t }}</option>
+                    </select>
                     <input v-else class="col-inp" data-cf="type" v-model="editDraft.typeBase" list="dsgTypeListNew" placeholder="类型" autocomplete="off" spellcheck="false" @change="onTypeBaseChange">
                   </div>
                   <div class="col-editing"><input class="col-inp" data-cf="len" v-model="editDraft.typeLen" placeholder="长度/参数" autocomplete="off" spellcheck="false"></div>
@@ -1229,7 +1390,7 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
             </label>
             <label class="sw"><input type="checkbox" id="dsgIdxUnique" v-model="idxForm.unique"><span>{{ engine === 'mongo' ? '唯一索引 unique' : '唯一索引 UNIQUE' }}</span></label>
           </div>
-          <div class="idx-note" style="margin-top:8px">后端 /api/alter/table 仅按列与唯一性创建索引；自定义方法仅用于参考预览，应用时由引擎默认方法创建。</div>
+          <div class="idx-note" style="margin-top:8px">{{ isPg ? '索引方法来自后台目录；btree 之外的 GIN/HASH/GiST/BRIN/SP-GiST 会在应用阶段真实重建为所选方法。' : '后端 /api/alter/table 仅按列与唯一性创建索引；自定义方法仅用于参考预览，应用时由引擎默认方法创建。' }}</div>
           <div class="idx-col-pick">
             <span>索引列（表字段可多选，按表字段顺序生成）</span>
             <div class="idx-col-chks">
@@ -1301,7 +1462,7 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
               <select class="inp" v-model="fkForm.onDelete"><option value="">默认（不指定）</option><option>NO ACTION</option><option>RESTRICT</option><option>CASCADE</option><option>SET NULL</option><option>SET DEFAULT</option></select>
             </label>
           </div>
-          <div v-if="isMy" class="idx-sql-hint" id="dsgFkHint">{{ fkHint }}</div>
+          <div v-if="isMy || isPg" class="idx-sql-hint" id="dsgFkHint">{{ fkHint }}</div>
           <div v-if="fkErr" class="idx-err" style="display:block">{{ fkErr }}</div>
         </div>
         <div class="idx-modal-ft">
