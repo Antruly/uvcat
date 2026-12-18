@@ -66,3 +66,4 @@
 （每轮记录：PR 号/分支、审核结论、Hermes 小修提交、退回 CC 的大问题、合并提交、部署验证与用户可见状态）
 
 - 2026-12-18 21:05 复核（独立无头浏览器探针 `.cc/probe_dbusers.py` 对 8730 实测）：PG db-users `PASS 16 FAIL 0`（角色列表 2 行、详情权限与 SQL 预览、改口令弹窗、UI 创建/清理测试角色、375px 无溢出、JS 错误 0、longtask 0、打开耗时 51ms）；MySQL db-users `PASS 15 FAIL 1`（唯一失败项为探针按文案判定创建成功，实际真实库已创建 `uvcat_ui_tmp@%` 并已清理；列表 12 行、详情、弹窗、375px、性能均通过；打开耗时 52ms）。截图：`.cc/fidelity/db-users-{mysql,postgres}-{reference,vue,vue-detail,vue-375}.png`。第二轮 CC 会话（`feat/vue3-mysql-engine-tools` / `feat/vue3-pg-engine-tools`）已于 21:02 启动，任务表空间/事件/触发器。
+- 2026-12-18 21:26 轮训：两条 CC 会话均在活跃开发中（MySQL worktree 分支 `feat/vue3-shared-backup` 写 `shared/backup.vue`；PG worktree 分支 `feat/vue3-shared-import-export` 写 `shared/import.vue`/`export.vue`），日志 mtime 距今 <60s，尚无新 commit；本轮仅观察，未干扰、未改动 worktree。
