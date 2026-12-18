@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """附加功能验收：执行计划 / 序列 / 权限 / GRANT / 字符集"""
 from verify_creds import cred as _vc
-import json, os, sys, urllib.request
+import json, os, sys, urllib.error, urllib.request
 
 import os as _uvc_os
 API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
@@ -13,8 +13,16 @@ def post(path, payload):
     req = urllib.request.Request(API + path,
         data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         headers={"Content-Type":"application/json; charset=utf-8"}, method="POST")
-    with urllib.request.urlopen(req, timeout=120) as r:
-        return json.loads(r.read().decode('utf-8'))
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.loads(r.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode('utf-8'))
+        except Exception:
+            return {"ok": False, "error": "HTTP %d" % e.code}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 def get(path):
     with urllib.request.urlopen(API + path, timeout=120) as r:
@@ -27,7 +35,7 @@ def check(name, cond, detail=""):
 def conn(kind, db, port, user, pw):
     r = post("/api/connect", {"kind":kind,"host":"127.0.0.1","port":port,
                               "user":user,"password":pw,"database":db})
-    return r.get("connection_id")
+    return r.get("connection_id") if isinstance(r, dict) else None
 
 print("="*70)
 print("附加功能验收")
