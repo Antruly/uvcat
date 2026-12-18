@@ -52,6 +52,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | 用户 / 事件 / 服务器权限 / 改密删用户 / 传输 / 取消（`verify_admin.py`） | ✅ |
 | 数据编辑：改单元格 / 删行 / 插入行（主键定位、无主键拒绝） | ；批量 `/api/edit/batch` 事务/preview | ✅ |
 | 备份：自有格式、SQL 导出、`mysqldump`/`pg_dump`/`mongodump`、SQL Server `.bak` | ✅ |
+| 表级 SQL 导出（`/api/table/export_sql`：结构 / 结构+数据 / 仅数据，按 MySQL/PostgreSQL/Oracle/SQL Server/SQLite 方言生成，可选 DROP，预览每表 12 行） | ✅ |
 | 还原：自有格式（dry-run、冲突检测）、官方工具还原 | ✅ |
 | 备份格式 `.uvb`：写、读、SHA1 校验（与 `.nb3` 同构，可被同类工具直接读取） | ✅ |
 | 离线校验命令行 `uvcat-verify`（`--json` / `--deep`，不连服务） | ✅ |
