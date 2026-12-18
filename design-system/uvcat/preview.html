@@ -16054,6 +16054,238 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     if(window.__uvOpenSqlExport) window.__uvOpenSqlExport({ connId:conn.id, engine:conn.db, dbName:ds.schema || conn.dbname || "", table:t.name });
   }, true);
 
+  /* ---------- Redis 工作台：真实 /api/redis/* 对接 ---------- */
+  function renderRealRedis(t, conn){
+    var host = paneWrap('<div id="rdWrap"></div>');
+    var wrap = host.querySelector("#rdWrap");
+    var st = t._rdReal || (t._rdReal = { q:"", ty:"", showAll:false, keys:[], key:"", data:null, loading:false, creating:false });
+    function dbLabel(){ return conn.dbname || "0"; }
+    function patOf(){
+      var p = (st.q || "").trim();
+      if(!p) return "*";
+      if(p.indexOf("*") < 0 && p.indexOf("?") < 0) return "*" + p + "*";
+      return p;
+    }
+    function loadKeys(selectKey){
+      if(st.loading) return;
+      st.loading = true;
+      ensureSession(conn).then(function(cid){
+        return apiCall("/api/redis/keys?" + enc({ connection_id:cid, pattern:patOf(), count:200, type:st.ty || "" }));
+      }).then(function(j){
+        st.loading = false;
+        if(!j || !j.ok) throw new Error((j && j.error) || "读取键列表失败");
+        st.keys = (j.keys || []).map(function(k){ return { k:k.key, ty:k.type || "", ttl:k.ttl }; });
+        st.done = !!j.done;
+        if(selectKey !== undefined){
+          st.key = selectKey || ""; st.data = null; st.creating = false;
+          render();
+          if(selectKey) openKey(selectKey);
+        } else {
+          render();
+          var first = st.keys.slice(0, 20).filter(function(k){ return k.k === st.key; })[0];
+          if(st.key && !first){ st.key = ""; st.data = null; }
+          if(!st.key && st.keys.length && !st.creating){ openKey(st.keys[0].k); }
+        }
+      }).catch(function(e){
+        st.loading = false;
+        var el = wrap.querySelector("#rdList");
+        if(el) el.innerHTML = '<div class="muted" style="font-size:12px;padding:6px 2px">读取键列表失败：' + escH(e && e.message || e) + '</div>';
+      });
+    }
+    function openKey(k){
+      st.key = k; st.creating = false; st.data = null; render();
+      ensureSession(conn).then(function(cid){
+        return apiCall("/api/redis/key?" + enc({ connection_id:cid, key:k, limit:1000 }));
+      }).then(function(j){
+        if(!j || !j.ok) throw new Error((j && j.error) || "读取键失败");
+        var d = { k:j.key, ty:j.type || "", ttl:j.ttl, exists:j.exists !== false, total:j.total || 0, truncated:!!j.truncated };
+        if(d.ty === "string"){ d.v = j.value || ""; }
+        else if(d.ty === "hash" || d.ty === "zset"){ d.v = (j.pairs || []).map(function(p){ return [p.field, p.value]; }); }
+        else if(d.ty === "list" || d.ty === "set"){ d.v = (j.items || []).slice(); }
+        else if(d.ty === "stream"){ d.v = (j.entries || []).map(function(e){ return { id:e.id, fields:(e.fields || []).map(function(f){ return f.field + "=" + f.value; }).join(" ") }; }); }
+        if(st.key === k){ st.data = d; render(); }
+      }).catch(function(e){
+        if(st.key === k){ st.data = { k:k, error:String(e && e.message || e) }; render(); }
+      });
+    }
+    function writeSeq(ops){
+      return ensureSession(conn).then(function(cid){
+        var chain = Promise.resolve();
+        ops.forEach(function(op){
+          chain = chain.then(function(){
+            return apiCall("/api/redis/key/write", { method:"POST", body:Object.assign({ connection_id:cid }, op) }).then(function(j){
+              if(!j || !j.ok) throw new Error((j && (j.error || j.message)) || "写入失败");
+              return j;
+            });
+          });
+        });
+        return chain;
+      });
+    }
+    function editorHTML(){
+      if(st.creating) return createHTML();
+      if(!st.key) return '<div class="muted" style="font-size:12px">在左侧选择一个键查看 / 修改键值，或点击「新建键」。</div>';
+      if(!st.data) return '<div class="muted" style="font-size:12px">正在读取键 ' + escH(st.key) + ' …</div>';
+      var d = st.data;
+      if(d.error) return '<div class="err-box">读取键失败：' + escH(d.error) + '</div>';
+      var h = '<div class="du-sec-t">键名 <span class="mono" style="color:var(--accent)">' + escH(d.k) + '</span> · type=' + escH(d.ty) + ' · TTL=' + (d.ttl >= 0 ? d.ttl + "s" : "-1") + '</div>';
+      if(d.ty === "string"){
+        h += '<label class="field">值（SET）<textarea class="inp mono" rows="7" id="rdVal" style="width:100%">' + escH(d.v) + '</textarea></label>';
+      } else if(d.ty === "hash" || d.ty === "zset"){
+        h += '<div class="du-sec-t">' + (d.ty === "hash" ? "field / value（HSET）" : "member / score（ZADD）") + '</div><div id="rdRows">' +
+          (d.v || []).map(function(r, i){ return '<div class="rd-row" data-i="' + i + '"><input class="inp k mono" value="' + escH(r[0]) + '"><input class="inp mono" value="' + escH(r[1]) + '"><button class="btn ghost" data-del="' + i + '">删</button></div>'; }).join("") +
+          '</div><button class="btn ghost" id="rdRowAdd" style="margin-top:4px">' + icoR("i-plus") + (d.ty === "hash" ? "添加字段" : "添加成员") + '</button>';
+      } else if(d.ty === "list" || d.ty === "set"){
+        h += '<div class="du-sec-t">' + (d.ty === "list" ? "元素（RPUSH）" : "成员（SADD）") + '</div><div id="rdRows">' +
+          (d.v || []).map(function(v, i){ return '<div class="rd-row" data-i="' + i + '"><span class="muted mono" style="width:22px">' + i + '</span><input class="inp mono" value="' + escH(v) + '"><button class="btn ghost" data-del="' + i + '">删</button></div>'; }).join("") +
+          '</div><button class="btn ghost" id="rdRowAdd" style="margin-top:4px">' + icoR("i-plus") + '添加元素</button>';
+      } else if(d.ty === "stream"){
+        h += '<div class="du-sec-t">Stream 条目（只读）</div><table class="mini"><thead><tr><th>id</th><th>fields</th></tr></thead><tbody>' +
+          (d.v || []).map(function(r){ return '<tr><td class="mono">' + escH(r.id) + '</td><td class="mono">' + escH(r.fields) + '</td></tr>'; }).join("") + '</tbody></table>';
+      } else {
+        h += '<div class="muted">未知类型 ' + escH(d.ty) + '</div>';
+      }
+      h += '<div class="rd-row" style="margin-top:10px"><label class="field" style="flex:0 0 180px">TTL（秒，-1 无过期）<input class="inp mono" id="rdTtl" value="' + (d.ttl >= 0 ? d.ttl : -1) + '"></label></div>';
+      h += '<label class="field" style="margin-top:8px">重命名（RENAME）<div style="display:flex;gap:6px"><input class="inp mono" id="rdNewName" value="' + escH(d.k) + '" style="flex:1"><button class="btn ghost" id="rdRename">重命名</button></div></label>';
+      h += '<div class="bk-actions"><button class="btn run" id="rdSave">' + icoR("i-check") + '保存到数据库</button>' +
+        '<button class="btn ghost" id="rdDel">' + icoR("i-tr") + '删除键 DEL</button></div>';
+      return h;
+    }
+    function createHTML(){
+      return '<div class="du-sec-t">新建键（db' + escH(dbLabel()) + '）</div>' +
+        '<div class="bk-form" style="grid-template-columns:1fr 130px 120px"><label class="field">键名<input class="inp mono" id="rdNewK" placeholder="cache:order:1001"></label>' +
+        '<label class="field">类型<select class="inp" id="rdNewTy">' + ["string","hash","list","set","zset"].map(function(k){ return '<option>' + k + '</option>'; }).join("") + '</select></label>' +
+        '<label class="field">TTL（秒，-1 无过期）<input class="inp mono" id="rdNewTtl" value="-1"></label></div>' +
+        '<label class="field" style="margin-top:8px">值（string 直接输入；hash 每行 field=value；list/set 每行一个；zset 每行 member:score）<textarea class="inp mono" rows="5" id="rdNewV" style="width:100%"></textarea></label>' +
+        '<div class="bk-actions"><button class="btn run" id="rdCreateGo">' + icoR("i-check") + '创建键</button><button class="btn ghost" id="rdCreateCancel">取消</button></div>';
+    }
+    function render(){
+      if(!wrap) return;
+      var shown = st.showAll ? st.keys : st.keys.slice(0, 20);
+      var html = '<div class="card" style="margin-bottom:10px"><div class="card-b" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:9px 12px">' +
+        icoR("i-db") + '<b style="font-size:12.5px">Redis 工作台</b>' +
+        '<span class="muted" style="font-size:11.5px">库 ' + escH(dbLabel()) + '</span>' +
+        '<input class="inp" id="rdQ" placeholder="match 模式，例如 session:*" value="' + escH(st.q) + '" style="flex:1;min-width:160px;height:28px">' +
+        '<select class="inp" id="rdTy" style="height:28px;width:110px"><option value="">全部类型</option>' + ["string","hash","list","set","zset","stream"].map(function(k){ return '<option value="' + k + '"' + (k === st.ty ? " selected" : "") + '>' + k + '</option>'; }).join("") + '</select>' +
+        '<span class="spacer"></span><span class="muted" style="font-size:11.5px">SCAN 首批 20 个 · 共 ' + st.keys.length + ' 个' + (st.done ? "" : "+") + '</span>' +
+        '<button class="btn ghost" id="rdReload" type="button">' + icoR("i-refresh") + '刷新</button>' +
+        '<button class="btn run" id="rdAddKey" type="button">' + icoR("i-plus") + '新建键</button>' +
+        '</div></div>' +
+        '<div class="split3">' +
+          '<div class="card"><div class="card-h">' + icoR("i-db") + '键列表 <span class="muted">' + escH(dbLabel()) + ' · ' + shown.length + ' / ' + st.keys.length + '</span></div><div class="card-b">' +
+            '<div id="rdList">' +
+              (shown.length ? shown.map(function(k){
+                return '<button class="mod-btn' + (!st.creating && k.k === st.key ? " active" : "") + '" data-k="' + escH(k.k) + '" type="button" style="width:100%;margin-bottom:3px;display:flex;gap:6px;align-items:center"><span class="mono" style="flex:1;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escH(k.k) + '</span><span class="muted" style="font-size:10.5px">' + escH(k.ty) + (k.ttl >= 0 ? " · " + k.ttl + "s" : "") + '</span></button>';
+              }).join("") : '<div class="muted" style="font-size:12px;padding:6px 2px">没有匹配的键</div>') +
+            '</div>' +
+            (st.keys.length > 20 ? '<button class="btn ghost" id="rdMore" style="margin-top:6px" type="button">' + (st.showAll ? '收起（只显示前 20 个）' : '显示更多（还有 ' + (st.keys.length - 20) + ' 个）') + '</button>' : "") +
+          '</div></div>' +
+          '<div class="card"><div class="card-h">' + icoR("i-edit") + '<span class="mono" id="rdKeyName">' + escH(st.creating ? "新建键" : (st.key || "未选择键")) + '</span><span class="spacer"></span><span class="muted" id="rdMeta">' + (st.data && !st.data.error ? ("type=" + escH(st.data.ty) + " · TTL=" + (st.data.ttl >= 0 ? st.data.ttl + "s" : "-1")) : "") + '</span></div><div class="card-b" id="rdEdit">' + editorHTML() + '</div></div>' +
+          '<div class="card"><div class="card-h">' + icoR("i-help") + '说明</div><div class="card-b muted" style="font-size:12px;line-height:1.7">键列表直接来自后台 Redis SCAN（默认展示前 20 个，可搜索模式与类型过滤）；点击键后从 `/api/redis/key` 读取真实值；保存 / 重命名 / 删除走 `/api/redis/key/write`。</div></div>' +
+        '</div>';
+      wrap.innerHTML = html;
+      wrap.querySelector("#rdReload").onclick = function(){ loadKeys(); };
+      wrap.querySelector("#rdAddKey").onclick = function(){ st.creating = true; render(); };
+      wrap.querySelector("#rdTy").onchange = function(e){ st.ty = e.target.value; loadKeys(); };
+      var qEl = wrap.querySelector("#rdQ");
+      var qTimer = null;
+      qEl.oninput = function(e){ st.q = e.target.value; clearTimeout(qTimer); qTimer = setTimeout(function(){ var v = qEl.value; loadKeys(); if(wrap.querySelector("#rdQ")){ var nq = wrap.querySelector("#rdQ"); nq.focus(); try{ nq.setSelectionRange(v.length, v.length); }catch(_){ } } }, 350); };
+      var more = wrap.querySelector("#rdMore"); if(more) more.onclick = function(){ st.showAll = !st.showAll; render(); };
+      wrap.querySelectorAll("#rdList [data-k]").forEach(function(el){ el.onclick = function(){ openKey(el.dataset.k); }; });
+
+      if(st.creating){
+        var nt = wrap.querySelector("#rdNewTy"), nv = wrap.querySelector("#rdNewV");
+        nt.onchange = function(){ nv.value = nt.value === "hash" ? "name=uvcat\ntheme=dark" : nt.value === "zset" ? "user:1:99\nuser:2:42" : nt.value === "list" || nt.value === "set" ? "item1\nitem2" : ""; };
+        wrap.querySelector("#rdCreateCancel").onclick = function(){ st.creating = false; render(); };
+        wrap.querySelector("#rdCreateGo").onclick = function(){
+          var k = (wrap.querySelector("#rdNewK").value || "").trim();
+          var ty = nt.value, raw = nv.value || "";
+          var ttl = parseInt(wrap.querySelector("#rdNewTtl").value, 10); if(isNaN(ttl)) ttl = -1;
+          if(!k){ toast("请输入键名", "i-x"); return; }
+          var lines = raw.split(/\n/).map(function(x){ return x.trim(); }).filter(Boolean);
+          var ops = [];
+          if(ty === "string") ops.push({ op:"set", key:k, value:raw, ttl: ttl > 0 ? ttl : 0 });
+          else if(ty === "hash"){
+            var pairs = lines.map(function(l){ var i=l.indexOf("="); return i<0 ? [l, ""] : [l.slice(0,i), l.slice(i+1)]; });
+            pairs.forEach(function(p){ ops.push({ op:"hset", key:k, field:p[0], value:p[1] }); });
+            if(ttl > 0) ops.push({ op:"expire", key:k, ttl:ttl });
+          } else if(ty === "list"){
+            ops.push({ op:"del", key:k });
+            lines.forEach(function(v){ ops.push({ op:"rpush", key:k, value:v }); });
+            if(ttl > 0) ops.push({ op:"expire", key:k, ttl:ttl });
+          } else if(ty === "set"){
+            ops.push({ op:"del", key:k });
+            if(lines.length) ops.push({ op:"sadd", key:k, members:lines });
+            if(ttl > 0) ops.push({ op:"expire", key:k, ttl:ttl });
+          } else if(ty === "zset"){
+            ops.push({ op:"del", key:k });
+            lines.forEach(function(l){ var i=l.lastIndexOf(":"); var m=i>=0?l.slice(0,i):l, sc=i>=0?l.slice(i+1):"0"; ops.push({ op:"zadd", key:k, member:m, score:sc }); });
+            if(ttl > 0) ops.push({ op:"expire", key:k, ttl:ttl });
+          }
+          writeSeq(ops).then(function(){ toast("已创建键 " + k + "（" + ty + "）"); loadKeys(k); }).catch(function(e){ toast("创建失败：" + (e && e.message || e), "i-x"); });
+        };
+        return;
+      }
+
+      var ed = wrap.querySelector("#rdEdit");
+      if(!st.data || st.data.error) return;
+      var d = st.data;
+      function collect(){
+        if(d.ty === "string"){ var v = ed.querySelector("#rdVal"); if(v) d.v = v.value; return; }
+        if(d.ty === "hash" || d.ty === "zset"){
+          d.v = [].map.call(ed.querySelectorAll("#rdRows .rd-row"), function(r){ var ins = r.querySelectorAll("input"); return [ins[0] ? ins[0].value : "", ins[1] ? ins[1].value : ""]; });
+        } else if(d.ty === "list" || d.ty === "set"){
+          d.v = [].map.call(ed.querySelectorAll("#rdRows .rd-row input"), function(inp){ return inp.value; });
+        }
+        var t = ed.querySelector("#rdTtl"); if(t){ var n = parseInt(t.value, 10); d.ttl = isNaN(n) ? -1 : n; }
+      }
+      var ra = ed.querySelector("#rdRowAdd");
+      if(ra) ra.onclick = function(){ collect(); d.v.push(d.ty === "hash" || d.ty === "zset" ? ["", d.ty === "zset" ? "0" : ""] : ""); render(); };
+      ed.querySelectorAll("[data-del]").forEach(function(b){ b.onclick = function(){ collect(); d.v.splice(+b.dataset.del, 1); render(); }; });
+      var saveBtn = ed.querySelector("#rdSave");
+      if(saveBtn) saveBtn.onclick = function(){
+        collect();
+        var ops = [];
+        if(d.ty === "string") ops.push({ op:"set", key:d.k, value:d.v, ttl: d.ttl > 0 ? d.ttl : 0 });
+        else if(d.ty === "hash"){ ops.push({ op:"del", key:d.k }); (d.v||[]).forEach(function(p){ if(p[0] !== "") ops.push({ op:"hset", key:d.k, field:p[0], value:p[1] }); }); if(d.ttl > 0) ops.push({ op:"expire", key:d.k, ttl:d.ttl }); }
+        else if(d.ty === "zset"){ ops.push({ op:"del", key:d.k }); (d.v||[]).forEach(function(p){ if(p[0] !== "") ops.push({ op:"zadd", key:d.k, member:p[0], score:p[1] || "0" }); }); if(d.ttl > 0) ops.push({ op:"expire", key:d.k, ttl:d.ttl }); }
+        else if(d.ty === "list"){ ops.push({ op:"del", key:d.k }); (d.v||[]).forEach(function(v){ ops.push({ op:"rpush", key:d.k, value:v }); }); if(d.ttl > 0) ops.push({ op:"expire", key:d.k, ttl:d.ttl }); }
+        else if(d.ty === "set"){ ops.push({ op:"del", key:d.k }); var mm = (d.v||[]).filter(function(v){ return v !== ""; }); if(mm.length) ops.push({ op:"sadd", key:d.k, members:mm }); if(d.ttl > 0) ops.push({ op:"expire", key:d.k, ttl:d.ttl }); }
+        else { toast("该类型暂不支持保存", "i-x"); return; }
+        if(!ops.length){ toast("没有需要保存的内容", "i-info"); return; }
+        saveBtn.disabled = true;
+        writeSeq(ops).then(function(){ toast("已保存键 " + d.k + " 到 Redis"); loadKeys(d.k); }).catch(function(e){ saveBtn.disabled = false; toast("保存失败：" + (e && e.message || e), "i-x"); });
+      };
+      var delBtn = ed.querySelector("#rdDel");
+      if(delBtn) delBtn.onclick = function(){
+        if(typeof window.uvConfirm === "function"){
+          window.uvConfirm({ action:"删除键 DEL " + d.k, title:"确认删除键？", target:"db"+dbLabel() + " · " + d.k, message:"DEL 会立即删除该键及其值，不可恢复。", okText:"确认删除", danger:true }).then(function(yes){
+            if(!yes) return;
+            writeSeq([{ op:"del", key:d.k }]).then(function(){ st.key = ""; st.data = null; toast("已删除键 " + d.k, "i-x"); loadKeys(); }).catch(function(e){ toast("删除失败：" + (e && e.message || e), "i-x"); });
+          });
+        }
+      };
+      var rn = ed.querySelector("#rdRename");
+      if(rn) rn.onclick = function(){
+        var nv = (ed.querySelector("#rdNewName").value || "").trim();
+        if(!nv || nv === d.k){ return; }
+        writeSeq([{ op:"rename", key:d.k, new_key:nv }]).then(function(){ toast("已重命名 " + d.k + " → " + nv); st.key = nv; loadKeys(nv); }).catch(function(e){ toast("重命名失败：" + (e && e.message || e), "i-x"); });
+      };
+    }
+    render();
+    loadKeys();
+    return host;
+  }
+  var origRedisRender = (typeof MODULE_RENDER !== "undefined") ? MODULE_RENDER["redis"] : null;
+  if(typeof MODULE_RENDER !== "undefined" && typeof origRedisRender === "function"){
+    MODULE_RENDER["redis"] = function(t){
+      var conn = null;
+      try{ conn = (typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN._real) ? CUUR_CONN : null; }catch(e){}
+      if(window.__uvBackend && conn && conn.db === "redis") return renderRealRedis(t, conn);
+      return origRedisRender.call(this, t);
+    };
+  }
+
   var inited = false;
   function init(){
     if(inited) return;
