@@ -33101,5 +33101,1127 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 })();
 </script>
 
+<script>
+/* ===== 表空间与表维护（tablespace）：真实 /api/meta/tablespaces · /api/maintenance · /api/create/tablespace ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["tablespace"];
+  var TS_REAL_LIVE = {};
+  var SQL_KINDS = ["mysql","mariadb","postgres","oracle","sqlserver","sqlite"];
+  var ENG_NAME = { mysql:"MySQL", mariadb:"MariaDB", postgres:"PostgreSQL", oracle:"Oracle", sqlserver:"SQL Server", sqlite:"SQLite" };
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function enc(o){
+    return Object.keys(o).map(function(k){
+      return encodeURIComponent(k) + "=" + encodeURIComponent(o[k]);
+    }).join("&");
+  }
+  function nowMs(){
+    try{ if(window.performance && performance.now) return performance.now(); }catch(e){}
+    return Date.now();
+  }
+  function byteLen(s){
+    try{
+      if(typeof TextEncoder !== "undefined") return new TextEncoder().encode(s).length;
+    }catch(e){}
+    return String(s == null ? "" : s).length;
+  }
+  function fmtBytes(n){
+    n = Number(n);
+    if(!isFinite(n)) return "—";
+    var neg = n < 0;
+    var v = Math.abs(n);
+    var units = ["B","KB","MB","GB"];
+    var i = 0;
+    while(v >= 1024 && i < units.length - 1){ v /= 1024; i++; }
+    var s;
+    if(i === 0){
+      s = String(Math.round(v));
+    } else {
+      s = v.toFixed(1);
+      if(s.indexOf(".") >= 0) s = s.replace(/\.0$/, "");
+    }
+    return (neg ? "-" : "") + s + " " + units[i];
+  }
+  function engName(k){
+    k = String(k || "").toLowerCase();
+    return ENG_NAME[k] || k || "—";
+  }
+  function sqlConns(){
+    try{
+      var list = (typeof TREE !== "undefined" && TREE && TREE.connections) || [];
+      return list.filter(function(c){
+        return c && c._real && SQL_KINDS.indexOf(String(c.db || "").toLowerCase()) >= 0;
+      });
+    }catch(e){ return []; }
+  }
+  function getCid(conn){
+    if(typeof window.__uvRealConnId !== "function") return Promise.reject(new Error("后台连接未就绪"));
+    try{ return Promise.resolve(window.__uvRealConnId(conn)); }
+    catch(e){ return Promise.reject(e); }
+  }
+  function api(path, opts){ return window.__uvApiCall(path, opts); }
+  function fmtErr(e){
+    if(e && e.message) return String(e.message);
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function httpSuffix(msg, status){
+    if(typeof status === "number" && status >= 400 && String(msg).indexOf("（HTTP " + status + "）") < 0){
+      return String(msg) + "（HTTP " + status + "）";
+    }
+    return String(msg);
+  }
+  function rawErr(j, fallback){
+    var msg = fallback || "请求失败";
+    if(j && j.error != null && j.error !== ""){
+      if(typeof j.error === "string") msg = j.error;
+      else if(j.error.message) msg = String(j.error.message);
+      else msg = JSON.stringify(j.error);
+    } else if(j && j.message != null && j.message !== ""){
+      msg = String(j.message);
+    }
+    return httpSuffix(msg, j && typeof j.__status === "number" ? j.__status : 0);
+  }
+  function fmtListErr(j, fallback){
+    var code = (j && j.code != null) ? String(j.code) : "";
+    var msg = fallback || "读取表空间失败";
+    if(j && j.error != null && j.error !== ""){
+      if(typeof j.error === "string") msg = j.error;
+      else if(j.error.message) msg = String(j.error.message);
+      else msg = JSON.stringify(j.error);
+    } else if(j && j.message != null && j.message !== ""){
+      msg = String(j.message);
+    }
+    if(code === "unsupported") msg = "该后端不支持（unsupported）：" + msg;
+    msg = httpSuffix(msg, j && typeof j.__status === "number" ? j.__status : 0);
+    return { code: code, msg: msg };
+  }
+  function fmtMaintErr(j, fallback){
+    var code = (j && j.code != null) ? String(j.code) : "";
+    var msg = fallback || "执行表维护失败";
+    if(j && j.error != null && j.error !== ""){
+      if(typeof j.error === "string") msg = j.error;
+      else if(j.error.message) msg = String(j.error.message);
+      else msg = JSON.stringify(j.error);
+    } else if(j && j.message != null && j.message !== ""){
+      msg = String(j.message);
+    }
+    var prefix = "";
+    if(code === "unsupported") prefix = "该后端不支持（unsupported）：";
+    else if(code) prefix = "[" + code + "] ";
+    msg = prefix + msg;
+    msg = httpSuffix(msg, j && typeof j.__status === "number" ? j.__status : 0);
+    return { code: code, msg: msg };
+  }
+  function fmtCreateErr(j, fallback){
+    var msg = fallback || "创建表空间失败";
+    if(j && j.error != null && j.error !== ""){
+      if(typeof j.error === "string") msg = j.error;
+      else if(j.error.message) msg = String(j.error.message);
+      else msg = JSON.stringify(j.error);
+    } else if(j && j.message != null && j.message !== ""){
+      msg = String(j.message);
+    }
+    return httpSuffix(msg, j && typeof j.__status === "number" ? j.__status : 0);
+  }
+  function cellText(v){
+    if(v === null || v === undefined) return "NULL";
+    if(typeof v === "object") return JSON.stringify(v);
+    return String(v);
+  }
+  function badgeHtml(text, cls){
+    return '<span class="badge ' + (cls || "n") + '">' + escH(text) + '</span>';
+  }
+  function createSqlText(name, path){
+    var nm = txt(name).trim() || "ts_new";
+    var pth = txt(path).trim();
+    return "CREATE TABLESPACE `" + nm + "` ADD DATAFILE '" + pth + "';";
+  }
+
+  function renderRealTablespace(t){
+    var conns = sqlConns();
+    if(!conns.length) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    var chosen = null;
+    try{
+      if(typeof CUUR_CONN !== "undefined" && CUUR_CONN){
+        for(var ci = 0; ci < conns.length; ci++){
+          if(conns[ci].id === CUUR_CONN.id){ chosen = conns[ci]; break; }
+        }
+      }
+    }catch(e){}
+    if(!chosen) chosen = conns[0];
+
+    var S = t._tsReal;
+    var isNew = false;
+    if(!S || S._live !== TS_REAL_LIVE){
+      isNew = true;
+      S = t._tsReal = {
+        _live: TS_REAL_LIVE,
+        tab: "list",
+        connId: chosen.id,
+        listLoaded: false,
+        listLoading: false,
+        listErr: "",
+        listErrCode: "",
+        listRows: [],
+        listSource: "",
+        listElapsedMs: 0,
+        listBytes: 0,
+        listUsedBackendMs: false,
+        listSearch: "",
+        listLimit: 200,
+        listSeq: 0,
+        listSearchTimer: 0,
+        maint: {
+          schemasLoaded: false,
+          schemasLoading: false,
+          schemasErr: "",
+          schemas: [],
+          schema: "",
+          tablesLoading: false,
+          tablesErr: "",
+          tables: [],
+          table: "",
+          action: "analyze",
+          running: false,
+          result: null,
+          formErr: "",
+          schemasSeq: 0,
+          tablesSeq: 0,
+          runSeq: 0
+        },
+        create: {
+          name: "",
+          path: "",
+          busy: false,
+          result: null,
+          err: "",
+          seq: 0
+        },
+        mount: null
+      };
+    } else {
+      var stillThere = false;
+      for(var k = 0; k < conns.length; k++){ if(conns[k].id === S.connId){ stillThere = true; break; } }
+      if(!stillThere){
+        S.connId = chosen.id;
+        S.listLoaded = false; S.listLoading = false; S.listErr = ""; S.listRows = [];
+        S.maint.schemasLoaded = false; S.maint.schemasLoading = false; S.maint.schemas = []; S.maint.schema = "";
+        S.maint.tables = []; S.maint.table = ""; S.maint.tablesLoading = false;
+        S.maint.running = false; S.maint.result = null;
+        S.create.busy = false; S.create.result = null; S.create.err = "";
+      }
+    }
+    if(!S.maint) S.maint = { schemasLoaded:false, schemasLoading:false, schemasErr:"", schemas:[], schema:"", tablesLoading:false, tablesErr:"", tables:[], table:"", action:"analyze", running:false, result:null, formErr:"", schemasSeq:0, tablesSeq:0, runSeq:0 };
+    if(!S.create) S.create = { name:"", path:"", busy:false, result:null, err:"", seq:0 };
+
+    var styleHtml =
+      '<style>' +
+        '.ts-wrap .ts-err{color:var(--danger);font-size:12px;white-space:pre-wrap;word-break:break-word;margin:6px 0;font-family:inherit}' +
+        '.ts-wrap .ts-sql{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font-size:11.5px;background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px;font-family:var(--font-mono);max-height:420px;overflow:auto}' +
+        '.ts-wrap .badge{white-space:nowrap}' +
+        '.ts-wrap .ts-tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}' +
+        '.ts-wrap .ts-tabs .btn.on{background:var(--accent-soft);border-color:var(--accent);color:var(--fg)}' +
+      '</style>';
+
+    var connOptions = conns.map(function(c){
+      return '<option value="' + escH(c.id) + '"' + (c.id === S.connId ? ' selected' : '') + '>' + escH(c.name) + ' · ' + escH(engName(c.db)) + '</option>';
+    }).join("");
+
+    var p = paneWrap(
+      '<div id="tsRealWrap" class="ts-wrap">' + styleHtml +
+        '<div class="card">' +
+          '<div class="card-h" style="flex-wrap:wrap">' +
+            ico("i-db") + '<span class="bk-ttl">表空间与表维护</span>' +
+            '<span class="muted">/api/meta/tablespaces · /api/maintenance</span>' +
+            '<span class="spacer"></span>' +
+            '<label class="field" style="flex-direction:row;align-items:center;gap:6px;margin:0">' +
+              '<span class="muted" style="font-size:11.5px">连接</span>' +
+              '<select id="tsRealConn" class="inp" style="min-width:220px">' + connOptions + '</select>' +
+            '</label>' +
+            '<button type="button" class="btn ghost" id="tsRealRefresh">' + ico("i-refresh") + '<span>刷新</span></button>' +
+          '</div>' +
+          '<div class="card-b">' +
+            '<div class="ts-tabs">' +
+              '<button type="button" class="btn ghost ts-tab' + (S.tab === "list" ? " on" : "") + '" data-ts-tab="list">表空间列表</button>' +
+              '<button type="button" class="btn ghost ts-tab' + (S.tab === "maint" ? " on" : "") + '" data-ts-tab="maint">表维护</button>' +
+              '<button type="button" class="btn ghost ts-tab' + (S.tab === "create" ? " on" : "") + '" data-ts-tab="create">新建表空间</button>' +
+            '</div>' +
+            '<div id="tsRealBody"></div>' +
+          '</div>' +
+        '</div>' +
+      '</div>'
+    );
+    var wrap = p.querySelector("#tsRealWrap");
+    if(!wrap) wrap = p;
+
+    if(S.mount && S.mount.p !== p){
+      S.listSeq++;
+      S.listLoading = false;
+      S.maint.schemasSeq++;
+      S.maint.tablesSeq++;
+      S.maint.runSeq++;
+      S.maint.schemasLoading = false;
+      S.maint.tablesLoading = false;
+      S.maint.running = false;
+      S.create.seq++;
+      S.create.busy = false;
+      clearTimeout(S.listSearchTimer);
+    }
+    S.mount = { p: p };
+    function active(){ return !!(S.mount && S.mount.p === p); }
+    function cleanup(){
+      if(!S.mount || S.mount.p !== p) return;
+      S.mount = null;
+      S.listSeq++;
+      S.listLoading = false;
+      S.maint.schemasSeq++;
+      S.maint.tablesSeq++;
+      S.maint.runSeq++;
+      S.maint.schemasLoading = false;
+      S.maint.tablesLoading = false;
+      S.maint.running = false;
+      S.create.seq++;
+      S.create.busy = false;
+      clearTimeout(S.listSearchTimer);
+    }
+    p.addEventListener("uvcat:dispose", cleanup);
+    var _origRemove = p.remove;
+    p.remove = function(){
+      cleanup();
+      return _origRemove.call(this);
+    };
+
+    function currentConn(){
+      for(var i = 0; i < conns.length; i++){
+        if(conns[i].id === S.connId) return conns[i];
+      }
+      return conns[0] || null;
+    }
+
+    /* ---------------- 表空间列表 ---------------- */
+    function loadList(){
+      if(!active()) return;
+      var conn = currentConn();
+      if(!conn){ return; }
+      var seq = ++S.listSeq;
+      S.listLoading = true;
+      S.listLoaded = false;
+      S.listErr = "";
+      S.listErrCode = "";
+      clearTimeout(S.listSearchTimer);
+      paintBody();
+      var t0 = nowMs();
+      var uiConnId = conn.id;
+      var cidUsed = conn._apiConnId || "";
+      getCid(conn).then(function(cid){
+        if(seq !== S.listSeq || !active()) return;
+        cidUsed = cid;
+        return api("/api/meta/tablespaces?" + enc({ connection_id: cid })).then(function(j){
+          if(seq !== S.listSeq || !active()) return;
+          var elapsed = Math.max(0, Math.round(nowMs() - t0));
+          var serialized = "";
+          try{ serialized = JSON.stringify(j); }catch(e){ serialized = ""; }
+          var bytes = byteLen(serialized);
+          S.listLoading = false;
+          S.listLoaded = true;
+          S.listBytes = bytes;
+          if(j && j.ok === true){
+            var arr = Array.isArray(j.tablespaces) ? j.tablespaces : [];
+            var backendMs = null;
+            if(j.elapsed_ms != null && isFinite(Number(j.elapsed_ms))) backendMs = Math.max(0, Math.round(Number(j.elapsed_ms)));
+            else if(j.elapsedMs != null && isFinite(Number(j.elapsedMs))) backendMs = Math.max(0, Math.round(Number(j.elapsedMs)));
+            S.listUsedBackendMs = backendMs != null;
+            S.listElapsedMs = backendMs != null ? backendMs : elapsed;
+            S.listRows = arr;
+            S.listSource = txt(j.source);
+            S.listErr = "";
+            S.listErrCode = "";
+            S.listSearch = "";
+            S.listLimit = 200;
+            window.__uvLastTablespaceList = {
+              connId: cid, elapsedMs: S.listElapsedMs, bytes: bytes, ok: true,
+              source: S.listSource, count: arr.length, error: ""
+            };
+          } else {
+            var f = fmtListErr(j, "读取表空间失败");
+            S.listElapsedMs = elapsed;
+            S.listUsedBackendMs = false;
+            S.listErr = f.msg;
+            S.listErrCode = f.code;
+            S.listRows = [];
+            S.listSource = "";
+            var errCount = (j && Array.isArray(j.tablespaces)) ? j.tablespaces.length : 0;
+            window.__uvLastTablespaceList = {
+              connId: cid, elapsedMs: elapsed, bytes: bytes, ok: false,
+              source: (j && j.source != null) ? txt(j.source) : "", count: errCount, error: f.msg
+            };
+          }
+          paintBody();
+        });
+      }).catch(function(e){
+        if(seq !== S.listSeq || !active()) return;
+        var elapsed = Math.max(0, Math.round(nowMs() - t0));
+        S.listLoading = false;
+        S.listLoaded = true;
+        S.listElapsedMs = elapsed;
+        S.listUsedBackendMs = false;
+        S.listBytes = 0;
+        S.listErr = fmtErr(e);
+        S.listErrCode = "";
+        S.listRows = [];
+        S.listSource = "";
+        window.__uvLastTablespaceList = {
+          connId: cidUsed || uiConnId, elapsedMs: elapsed, bytes: 0, ok: false,
+          source: "", count: 0, error: S.listErr
+        };
+        paintBody();
+      });
+    }
+
+    function paintListBody(body){
+      if(S.listLoading){
+        body.innerHTML = '<div class="muted" id="tsRealListLoading" style="padding:10px 4px">加载中…</div>';
+        return;
+      }
+      if(S.listErr){
+        body.innerHTML =
+          '<div class="ts-err" id="tsRealListErr">' + escH(S.listErr) + '</div>' +
+          '<div class="muted" style="font-size:11.5px;margin-top:4px">前端耗时 ' + escH(String(S.listElapsedMs || 0)) + ' ms' +
+            (S.listBytes ? ' · 响应 ' + S.listBytes + ' 字节' : '') + '</div>';
+        return;
+      }
+      if(!S.listLoaded){
+        body.innerHTML = '<div class="muted" style="padding:10px 4px">加载中…</div>';
+        return;
+      }
+      var timeLabel = S.listUsedBackendMs ? "后端耗时" : "前端耗时";
+      var summary = "共 " + S.listRows.length + " 个表空间 · 来源 " + (S.listSource || "—") + " · " +
+        timeLabel + " " + S.listElapsedMs + " ms · 响应 " + S.listBytes + " 字节";
+      body.innerHTML =
+        '<div class="muted" id="tsRealListSum" style="font-size:12px;margin-bottom:8px">' + escH(summary) + '</div>' +
+        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">' +
+          '<input class="inp" id="tsRealSearch" placeholder="搜索表空间名称 / 类型" style="max-width:280px" value="' + escH(S.listSearch) + '">' +
+          '<span class="muted" id="tsRealListMeta" style="font-size:11.5px"></span>' +
+        '</div>' +
+        '<div id="tsRealListArea" style="overflow:auto"></div>';
+      var searchEl = body.querySelector("#tsRealSearch");
+      if(searchEl){
+        searchEl.oninput = function(){
+          var val = searchEl.value;
+          clearTimeout(S.listSearchTimer);
+          S.listSearchTimer = setTimeout(function(){
+            if(!active()) return;
+            S.listSearch = val;
+            S.listLimit = 200;
+            paintListRows();
+          }, 220);
+        };
+      }
+      paintListRows();
+    }
+
+    function paintListRows(){
+      var area = wrap.querySelector("#tsRealListArea");
+      if(!area) return;
+      var q = txt(S.listSearch).trim().toLowerCase();
+      var filtered = S.listRows.filter(function(r){
+        if(!q) return true;
+        var nm = txt(r && r.name).toLowerCase();
+        var ty = txt(r && r.type).toLowerCase();
+        return nm.indexOf(q) >= 0 || ty.indexOf(q) >= 0;
+      });
+      var shown = filtered.slice(0, S.listLimit);
+      var meta = wrap.querySelector("#tsRealListMeta");
+      if(meta) meta.textContent = q ? ("筛选后 " + filtered.length + " 个") : "";
+      var html = "";
+      if(filtered.length > shown.length){
+        html += '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">' +
+          '<span class="muted" style="font-size:11.5px">显示前 ' + shown.length + ' / ' + filtered.length + ' 条</span>' +
+          '<button type="button" class="btn ghost" id="tsRealMore">显示更多（+200）</button>' +
+        '</div>';
+      }
+      var rowsHtml;
+      if(!shown.length){
+        rowsHtml = '<tr><td colspan="6" class="dim" style="text-align:center;padding:14px">' + (q ? "没有匹配的表空间" : "暂无表空间") + '</td></tr>';
+      } else {
+        rowsHtml = shown.map(function(r){
+          r = r || {};
+          var name = txt(r.name) || "—";
+          var type = txt(r.type) || "—";
+          var sizeNum = Number(r.size_bytes);
+          var hasSize = r.size_bytes != null && r.size_bytes !== "" && isFinite(sizeNum);
+          var sizeHtml = hasSize ? escH(fmtBytes(sizeNum)) : "—";
+          var hasUsed = r.used_bytes != null && r.used_bytes !== "" && isFinite(Number(r.used_bytes));
+          var usedNum = hasUsed ? Number(r.used_bytes) : NaN;
+          var usedHtml = hasUsed ? escH(fmtBytes(usedNum)) : "—";
+          var pctHtml = "—";
+          if(hasUsed){
+            var pct = (hasSize && sizeNum > 0) ? Math.round(usedNum / sizeNum * 100) : 0;
+            var w = Math.max(0, Math.min(100, pct));
+            pctHtml = '<div style="display:flex;align-items:center;gap:6px"><div class="bar" style="flex:1"><i style="width:' + w + '%"></i></div><span class="dim mono" style="font-size:10.5px">' + pct + '%</span></div>';
+          }
+          var ae = r.autoextend;
+          var aeText = "—";
+          if(ae === true || ae === 1 || ae === "true") aeText = "是";
+          else if(ae === false || ae === 0 || ae === "false") aeText = "否";
+          return '<tr>' +
+            '<td><b class="mono">' + escH(name) + '</b></td>' +
+            '<td>' + escH(type) + '</td>' +
+            '<td class="mono">' + sizeHtml + '</td>' +
+            '<td class="mono">' + usedHtml + '</td>' +
+            '<td>' + pctHtml + '</td>' +
+            '<td>' + escH(aeText) + '</td>' +
+          '</tr>';
+        }).join("");
+      }
+      html += '<table class="mini"><thead><tr><th>名称</th><th>类型</th><th>大小</th><th>已用</th><th style="width:150px">使用率</th><th>自动扩展</th></tr></thead><tbody>' +
+        rowsHtml + '</tbody></table>';
+      area.innerHTML = html;
+      var more = area.querySelector("#tsRealMore");
+      if(more) more.onclick = function(){
+        S.listLimit += 200;
+        paintListRows();
+      };
+    }
+
+    /* ---------------- 表维护 ---------------- */
+    function loadSchemas(opts){
+      opts = opts || {};
+      if(!active()) return;
+      var conn = currentConn();
+      if(!conn) return;
+      var M = S.maint;
+      var prevSchema = M.schema;
+      var prevTable = M.table;
+      var seq = ++M.schemasSeq;
+      M.tablesSeq++;
+      M.schemasLoading = true;
+      M.schemasErr = "";
+      M.tablesLoading = false;
+      M.tablesErr = "";
+      M.tables = [];
+      M.table = "";
+      paintBody();
+      getCid(conn).then(function(cid){
+        if(seq !== M.schemasSeq || !active()) return;
+        return api("/api/meta/schemas?" + enc({ connection_id: cid })).then(function(j){
+          if(seq !== M.schemasSeq || !active()) return;
+          M.schemasLoading = false;
+          M.schemasLoaded = true;
+          if(!j || j.ok !== true){
+            M.schemasErr = rawErr(j, "读取数据库/Schema 列表失败");
+            M.schemas = [];
+            M.schema = "";
+            M.tables = [];
+            M.table = "";
+            M.tablesErr = "";
+            paintBody();
+            return;
+          }
+          var arr = Array.isArray(j.schemas) ? j.schemas : [];
+          var names = [];
+          arr.forEach(function(x){
+            var nm = (typeof x === "string") ? x : (x && (x.name || x.schema || x.database || x.table_schema)) || "";
+            nm = txt(nm);
+            if(nm && names.indexOf(nm) < 0) names.push(nm);
+          });
+          M.schemas = names;
+          M.schemasErr = "";
+          var prefer = "";
+          if(opts.keep && prevSchema && names.indexOf(prevSchema) >= 0) prefer = prevSchema;
+          if(!prefer){
+            var dbn = txt(conn.dbname);
+            if(dbn && names.indexOf(dbn) >= 0) prefer = dbn;
+          }
+          if(!prefer) prefer = names[0] || "";
+          M.schema = prefer;
+          paintBody();
+          if(prefer) loadTables(prefer, { keepTable: opts.keepTable ? prevTable : "" });
+          else { M.tables = []; M.table = ""; paintBody(); }
+        });
+      }).catch(function(e){
+        if(seq !== M.schemasSeq || !active()) return;
+        M.schemasLoading = false;
+        M.schemasLoaded = true;
+        M.schemasErr = fmtErr(e);
+        M.schemas = [];
+        M.schema = "";
+        M.tables = [];
+        M.table = "";
+        M.tablesErr = "";
+        paintBody();
+      });
+    }
+
+    function loadTables(schema, opts){
+      opts = opts || {};
+      if(!active() || !schema) return;
+      var conn = currentConn();
+      if(!conn) return;
+      var M = S.maint;
+      var seq = ++M.tablesSeq;
+      M.tablesLoading = true;
+      M.tablesErr = "";
+      M.tables = [];
+      M.table = "";
+      paintBody();
+      getCid(conn).then(function(cid){
+        if(seq !== M.tablesSeq || !active()) return;
+        return api("/api/meta/tables?" + enc({ connection_id: cid, schema: schema })).then(function(j){
+          if(seq !== M.tablesSeq || !active()) return;
+          M.tablesLoading = false;
+          if(!j || j.ok !== true){
+            M.tablesErr = rawErr(j, "读取表列表失败");
+            M.tables = [];
+            M.table = "";
+            paintBody();
+            return;
+          }
+          var arr = Array.isArray(j.tables) ? j.tables : [];
+          var names = [];
+          arr.forEach(function(x){
+            var nm = (typeof x === "string") ? x : (x && (x.name || x.table || x.table_name)) || "";
+            nm = txt(nm);
+            if(nm && names.indexOf(nm) < 0) names.push(nm);
+          });
+          M.tables = names;
+          M.tablesErr = "";
+          var keep = opts.keepTable && names.indexOf(opts.keepTable) >= 0 ? opts.keepTable : "";
+          M.table = keep || names[0] || "";
+          paintBody();
+        });
+      }).catch(function(e){
+        if(seq !== M.tablesSeq || !active()) return;
+        M.tablesLoading = false;
+        M.tablesErr = fmtErr(e);
+        M.tables = [];
+        M.table = "";
+        paintBody();
+      });
+    }
+
+    function renderRowsTable(columns, rows, total){
+      var cols = Array.isArray(columns) ? columns : [];
+      var shown = Array.isArray(rows) ? rows.slice(0, 200) : [];
+      if(!cols.length && shown.length && Array.isArray(shown[0])){
+        var maxLen = 0;
+        shown.forEach(function(r){ if(Array.isArray(r) && r.length > maxLen) maxLen = r.length; });
+        for(var i = 0; i < maxLen; i++) cols.push("col" + (i + 1));
+      }
+      var colLabels = cols.map(function(c){
+        if(c && typeof c === "object") return txt(c.name || c.field || c.label || c.type || "");
+        return txt(c);
+      });
+      var head = '<tr>' + colLabels.map(function(l){ return '<th>' + escH(l || "—") + '</th>'; }).join("") + '</tr>';
+      var bodyRows = shown.map(function(r){
+        return '<tr>' + colLabels.map(function(l, i){
+          var v;
+          if(Array.isArray(r)) v = r[i];
+          else if(r && typeof r === "object") v = r[l];
+          else v = undefined;
+          return '<td class="mono" style="font-size:11.5px">' + escH(cellText(v)) + '</td>';
+        }).join("") + '</tr>';
+      }).join("");
+      var note = (Number(total) > shown.length) ?
+        '<div class="muted" style="font-size:11px;margin-top:4px">共 ' + escH(String(total)) + ' 行，仅显示前 ' + shown.length + ' 行</div>' : '';
+      return '<div style="overflow:auto;max-height:360px;margin-top:8px"><table class="mini"><thead>' + head + '</thead><tbody>' +
+        bodyRows + '</tbody></table></div>' + note;
+    }
+
+    function renderMaintResult(R){
+      if(!R) return "";
+      if(R.ok){
+        var html = '<div style="margin-top:12px" id="tsMResult">' +
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
+            badgeHtml("执行成功", "g") +
+            '<span class="mono">' + escH(R.schema + "." + R.table) + '</span>' +
+            '<span>动作：<span class="mono">' + escH(R.action) + '</span></span>' +
+            '<span class="muted">前端耗时 ' + escH(String(R.elapsedMs)) + ' ms</span>' +
+          '</div>';
+        if(R.sql) html += '<pre class="ts-sql mono">' + escH(R.sql) + '</pre>';
+        if(R.rows && R.rows.length){
+          html += renderRowsTable(R.columns, R.rows, R.rowCount);
+        } else {
+          html += '<div class="muted" style="font-size:12px;margin-top:8px">语句已执行成功（后端未返回结果行）</div>';
+        }
+        html += '</div>';
+        return html;
+      }
+      var e = '<div style="margin-top:12px">' +
+        '<div class="ts-err" id="tsMRunErr">' + escH(R.error || "") + '</div>';
+      if(R.sql) e += '<pre class="ts-sql mono">' + escH(R.sql) + '</pre>';
+      e += '<div class="muted" style="font-size:11.5px;margin-top:4px">前端耗时 ' + escH(String(R.elapsedMs || 0)) + ' ms</div>';
+      e += '</div>';
+      return e;
+    }
+
+    function paintMaintBody(body){
+      var M = S.maint;
+      var schemaOpts;
+      if(M.schemasLoading){
+        schemaOpts = '<option value="">加载中…</option>';
+      } else if(M.schemas.length){
+        schemaOpts = M.schemas.map(function(n){
+          return '<option value="' + escH(n) + '"' + (n === M.schema ? ' selected' : '') + '>' + escH(n) + '</option>';
+        }).join("");
+      } else {
+        schemaOpts = '<option value="">（无）</option>';
+      }
+      var tableOpts;
+      if(M.tablesLoading){
+        tableOpts = '<option value="">加载中…</option>';
+      } else if(M.tables.length){
+        tableOpts = M.tables.map(function(n){
+          return '<option value="' + escH(n) + '"' + (n === M.table ? ' selected' : '') + '>' + escH(n) + '</option>';
+        }).join("");
+      } else {
+        tableOpts = '<option value="">（无）</option>';
+      }
+      var actions = [
+        ["analyze", "分析统计信息"],
+        ["check", "检查表"],
+        ["optimize", "优化表"],
+        ["repair", "修复表"],
+        ["vacuum", "VACUUM"],
+        ["reindex", "重建索引"]
+      ];
+      var actionOpts = actions.map(function(a){
+        return '<option value="' + a[0] + '"' + (M.action === a[0] ? ' selected' : '') + '>' + a[0] + '（' + a[1] + '）</option>';
+      }).join("");
+      var loadErr = [];
+      if(M.schemasErr) loadErr.push(M.schemasErr);
+      if(M.tablesErr) loadErr.push(M.tablesErr);
+      body.innerHTML =
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;align-items:end">' +
+          '<label class="field">库 / Schema<select id="tsMSchema" class="inp"' + (M.schemasLoading ? ' disabled' : '') + '>' + schemaOpts + '</select></label>' +
+          '<label class="field">表<select id="tsMTable" class="inp"' + (M.tablesLoading ? ' disabled' : '') + '>' + tableOpts + '</select></label>' +
+          '<label class="field">动作<select id="tsMAction" class="inp">' + actionOpts + '</select></label>' +
+          '<button type="button" class="btn run" id="tsMRun"' + (M.running ? ' disabled' : '') + '>' +
+            (M.running ? '<span class="spin"></span>执行中…' : ico("i-play") + '执行维护') +
+          '</button>' +
+        '</div>' +
+        '<div class="muted" style="font-size:11.5px;margin-top:6px">动作支持因引擎而异，由后端按方言校验；不支持的组合会返回后端原文</div>' +
+        (loadErr.length ? '<div class="ts-err" id="tsMTableErr">' + escH(loadErr.join("\n")) + '</div>' : '') +
+        (M.formErr ? '<div class="ts-err" id="tsMFormErr">' + escH(M.formErr) + '</div>' : '') +
+        renderMaintResult(M.result);
+      var sSel = body.querySelector("#tsMSchema");
+      if(sSel){
+        sSel.onchange = function(){
+          if(M.schemasLoading) return;
+          M.schema = sSel.value || "";
+          M.table = "";
+          M.runSeq++;
+          M.running = false;
+          M.result = null;
+          M.formErr = "";
+          loadTables(M.schema, {});
+        };
+      }
+      var tSel = body.querySelector("#tsMTable");
+      if(tSel){
+        tSel.onchange = function(){
+          if(M.tablesLoading) return;
+          M.table = tSel.value || "";
+          M.runSeq++;
+          M.running = false;
+          M.result = null;
+          M.formErr = "";
+          paintBody();
+        };
+      }
+      var aSel = body.querySelector("#tsMAction");
+      if(aSel){
+        aSel.onchange = function(){ M.action = aSel.value || "analyze"; };
+      }
+      var runBtn = body.querySelector("#tsMRun");
+      if(runBtn) runBtn.onclick = runMaintenance;
+    }
+
+    function runMaintenance(){
+      var M = S.maint;
+      if(M.running) return;
+      var sSel = wrap.querySelector("#tsMSchema");
+      var tSel = wrap.querySelector("#tsMTable");
+      var aSel = wrap.querySelector("#tsMAction");
+      if(sSel) M.schema = sSel.value || "";
+      if(tSel) M.table = tSel.value || "";
+      if(aSel) M.action = aSel.value || "analyze";
+      M.formErr = "";
+      var schema = M.schema, table = M.table, action = M.action;
+      if(!schema || !table){
+        M.formErr = "请选择数据库/Schema 和表";
+        M.result = null;
+        paintBody();
+        return;
+      }
+      var conn = currentConn();
+      if(!conn){
+        M.formErr = "未选择连接";
+        M.result = null;
+        paintBody();
+        return;
+      }
+      var seq = ++M.runSeq;
+      M.running = true;
+      M.result = null;
+      M.formErr = "";
+      paintBody();
+      var t0 = nowMs();
+      var cidFallback = conn._apiConnId || "";
+      getCid(conn).then(function(cid){
+        if(seq !== M.runSeq || !active()) return;
+        cidFallback = cid;
+        return api("/api/maintenance", {
+          method: "POST",
+          body: { connection_id: cid, schema: schema, table: table, action: action }
+        }).then(function(j){
+          if(seq !== M.runSeq || !active()) return;
+          var ms = Math.max(0, Math.round(nowMs() - t0));
+          M.running = false;
+          var code = (j && j.code != null) ? String(j.code) : "";
+          if(j && j.ok === true){
+            var rawCols = Array.isArray(j.columns) ? j.columns : [];
+            var rawRows = Array.isArray(j.rows) ? j.rows : [];
+            var rowsShown = rawRows.slice(0, 200);
+            var sql = txt(j.sql);
+            var rSchema = txt(j.schema) || schema;
+            var rTable = txt(j.table) || table;
+            var rAction = txt(j.action) || action;
+            M.result = {
+              ok: true,
+              sql: sql,
+              columns: rawCols,
+              rows: rowsShown,
+              rowCount: rawRows.length,
+              schema: rSchema,
+              table: rTable,
+              action: rAction,
+              elapsedMs: ms,
+              error: "",
+              code: ""
+            };
+            window.__uvLastMaintenance = {
+              connId: cid, schema: rSchema, table: rTable, action: rAction, elapsedMs: ms,
+              ok: true, sql: sql, code: "", error: "",
+              columns: rawCols, rows: rowsShown
+            };
+          } else {
+            var f = fmtMaintErr(j, "执行表维护失败");
+            var failSql = txt(j && j.sql);
+            var fSchema = txt(j && j.schema) || schema;
+            var fTable = txt(j && j.table) || table;
+            var fAction = txt(j && j.action) || action;
+            M.result = {
+              ok: false,
+              sql: failSql,
+              error: f.msg,
+              code: f.code,
+              schema: fSchema,
+              table: fTable,
+              action: fAction,
+              elapsedMs: ms
+            };
+            window.__uvLastMaintenance = {
+              connId: cid, schema: fSchema, table: fTable, action: fAction, elapsedMs: ms,
+              ok: false, sql: failSql, code: f.code, error: f.msg,
+              columns: Array.isArray(j && j.columns) ? j.columns : [],
+              rows: Array.isArray(j && j.rows) ? j.rows.slice(0, 200) : []
+            };
+          }
+          paintBody();
+        });
+      }).catch(function(e){
+        if(seq !== M.runSeq || !active()) return;
+        var ms = Math.max(0, Math.round(nowMs() - t0));
+        M.running = false;
+        var msg = fmtErr(e);
+        M.result = {
+          ok: false, sql: "", error: msg, code: "",
+          schema: schema, table: table, action: action, elapsedMs: ms
+        };
+        window.__uvLastMaintenance = {
+          connId: cidFallback, schema: schema, table: table, action: action, elapsedMs: ms,
+          ok: false, sql: "", code: "", error: msg, columns: [], rows: []
+        };
+        paintBody();
+      });
+    }
+
+    /* ---------------- 新建表空间 ---------------- */
+    function paintCreateBody(body){
+      var C = S.create;
+      body.innerHTML =
+        '<div class="muted" style="font-size:12px;margin-bottom:10px">真实调用 <span class="mono">POST /api/create/tablespace {connection_id, name, path}</span>；该接口后端仅支持 MySQL 方言（其它引擎会返回后端原文「表空间语法是 MySQL 专有形式」）。</div>' +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;align-items:end">' +
+          '<label class="field">表空间名<input class="inp mono" id="tsCName" placeholder="ts_report" value="' + escH(C.name) + '"></label>' +
+          '<label class="field">数据文件路径<input class="inp mono" id="tsCPath" placeholder="/var/lib/mysql-files/ts_report.ibd" value="' + escH(C.path) + '"></label>' +
+          '<button type="button" class="btn run" id="tsCCreate"' + (C.busy ? ' disabled' : '') + '>' +
+            (C.busy ? '<span class="spin"></span>创建中…' : ico("i-check") + '执行创建') +
+          '</button>' +
+        '</div>' +
+        '<div class="muted" style="font-size:11.5px;margin:10px 0 4px">SQL 预览</div>' +
+        '<pre class="ts-sql mono" id="tsCSqlPreview">' + escH(createSqlText(C.name, C.path)) + '</pre>' +
+        (C.err ? '<div class="ts-err" id="tsCCreateErr" style="margin-top:10px">' + escH(C.err) + '</div>' : '') +
+        (C.result && C.result.ok ?
+          '<div style="margin-top:12px" id="tsCCreateResult">' +
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
+              badgeHtml("创建成功", "g") +
+              '<span class="mono">' + escH(C.result.name) + '</span>' +
+              '<span class="muted">前端耗时 ' + escH(String(C.result.elapsedMs)) + ' ms</span>' +
+            '</div>' +
+            '<pre class="ts-sql mono">' + escH(C.result.sql) + '</pre>' +
+          '</div>' :
+          (C.result && !C.result.ok && C.result.sql ? '<pre class="ts-sql mono" style="margin-top:8px">' + escH(C.result.sql) + '</pre>' : ''));
+
+      var nameEl = body.querySelector("#tsCName");
+      var pathEl = body.querySelector("#tsCPath");
+      var previewEl = body.querySelector("#tsCSqlPreview");
+      function updatePreview(){
+        if(previewEl) previewEl.textContent = createSqlText(C.name, C.path);
+      }
+      if(nameEl){
+        nameEl.oninput = function(){ C.name = nameEl.value; updatePreview(); };
+      }
+      if(pathEl){
+        pathEl.oninput = function(){ C.path = pathEl.value; updatePreview(); };
+      }
+      var btn = body.querySelector("#tsCCreate");
+      if(btn) btn.onclick = doCreate;
+    }
+
+    function doCreate(){
+      var C = S.create;
+      if(C.busy) return;
+      var nameEl = wrap.querySelector("#tsCName");
+      var pathEl = wrap.querySelector("#tsCPath");
+      if(nameEl) C.name = nameEl.value;
+      if(pathEl) C.path = pathEl.value;
+      C.err = "";
+      var name = txt(C.name).trim();
+      var path = txt(C.path).trim();
+      if(!name || !path){
+        C.err = "请填写表空间名和数据文件路径";
+        C.result = null;
+        paintBody();
+        return;
+      }
+      var conn = currentConn();
+      if(!conn){
+        C.err = "未选择连接";
+        C.result = null;
+        paintBody();
+        return;
+      }
+      var start = function(){
+        if(!active()) return;
+        var seq = ++C.seq;
+        C.busy = true;
+        C.err = "";
+        C.result = null;
+        paintBody();
+        var t0 = nowMs();
+        var uiConnId = conn.id;
+        var fallbackCid = conn._apiConnId || "";
+        getCid(conn).then(function(cid){
+          if(seq !== C.seq || !active()) return;
+          fallbackCid = cid;
+          return api("/api/create/tablespace", {
+            method: "POST",
+            body: { connection_id: cid, name: name, path: path }
+          }).then(function(j){
+            if(seq !== C.seq || !active()) return;
+            var ms = Math.max(0, Math.round(nowMs() - t0));
+            C.busy = false;
+            var localSql = createSqlText(name, path);
+            if(j && j.ok === true){
+              var sql = txt(j.sql) || localSql;
+              C.result = { ok: true, sql: sql, elapsedMs: ms, error: "", name: name, path: path };
+              C.err = "";
+              window.__uvLastTablespaceCreate = {
+                connId: cid, name: name, path: path, elapsedMs: ms, ok: true, sql: sql, error: ""
+              };
+              S.listLoaded = false;
+              S.listLoading = false;
+              S.listRows = [];
+              S.listErr = "";
+              S.listSource = "";
+              S.listSeq++;
+              clearTimeout(S.listSearchTimer);
+              paintBody();
+              if(typeof toast === "function") toast("已创建表空间：" + name);
+            } else {
+              var errMsg = fmtCreateErr(j, "创建表空间失败");
+              var failSql = txt(j && j.sql);
+              C.err = errMsg;
+              C.result = { ok: false, sql: failSql, elapsedMs: ms, error: errMsg, name: name, path: path };
+              window.__uvLastTablespaceCreate = {
+                connId: cid, name: name, path: path, elapsedMs: ms, ok: false, sql: failSql, error: errMsg
+              };
+              paintBody();
+            }
+          });
+        }).catch(function(e){
+          if(seq !== C.seq || !active()) return;
+          var ms = Math.max(0, Math.round(nowMs() - t0));
+          C.busy = false;
+          var msg = fmtErr(e);
+          C.err = msg;
+          C.result = null;
+          window.__uvLastTablespaceCreate = {
+            connId: fallbackCid || uiConnId, name: name, path: path, elapsedMs: ms, ok: false, sql: "", error: msg
+          };
+          paintBody();
+        });
+      };
+      if(typeof window.uvConfirm === "function"){
+        window.uvConfirm({
+          action: "创建表空间",
+          title: "确认创建表空间？",
+          target: (conn.name || "") + " · " + name,
+          message: "将向后端发送 POST /api/create/tablespace：" + createSqlText(name, path) + "（该接口后端仅支持 MySQL 方言）",
+          okText: "确认创建",
+          danger: false
+        }).then(function(yes){
+          if(yes) start();
+        });
+      } else {
+        start();
+      }
+    }
+
+    /* ---------------- 公共绘制 / 事件 ---------------- */
+    function syncTop(){
+      if(!active()) return;
+      var tabBtns = wrap.querySelectorAll("[data-ts-tab]");
+      for(var i = 0; i < tabBtns.length; i++){
+        var b = tabBtns[i];
+        if(b.getAttribute("data-ts-tab") === S.tab) b.classList.add("on");
+        else b.classList.remove("on");
+      }
+      var rb = wrap.querySelector("#tsRealRefresh");
+      if(rb){
+        var busy = false;
+        if(S.tab === "list") busy = !!S.listLoading;
+        else if(S.tab === "maint") busy = !!(S.maint.schemasLoading || S.maint.tablesLoading);
+        rb.disabled = busy;
+      }
+      var cs = wrap.querySelector("#tsRealConn");
+      if(cs && cs.value !== S.connId){
+        try{ cs.value = S.connId; }catch(e){}
+      }
+    }
+
+    function paintBody(){
+      if(!active()) return;
+      var body = wrap.querySelector("#tsRealBody");
+      if(!body) return;
+      if(S.tab === "list") paintListBody(body);
+      else if(S.tab === "maint") paintMaintBody(body);
+      else paintCreateBody(body);
+      syncTop();
+    }
+
+    function ensureTabLoaded(){
+      if(S.tab === "list"){
+        if(!S.listLoaded && !S.listLoading) loadList();
+      } else if(S.tab === "maint"){
+        if(!S.maint.schemasLoaded && !S.maint.schemasLoading) loadSchemas();
+      }
+    }
+
+    function switchTab(tab){
+      if(tab !== "list" && tab !== "maint" && tab !== "create") return;
+      if(S.tab === tab) return;
+      S.tab = tab;
+      ensureTabLoaded();
+      paintBody();
+    }
+
+    function invalidateConnState(){
+      clearTimeout(S.listSearchTimer);
+      S.listSeq++;
+      S.listLoading = false;
+      S.listLoaded = false;
+      S.listErr = "";
+      S.listErrCode = "";
+      S.listRows = [];
+      S.listSource = "";
+      S.listElapsedMs = 0;
+      S.listBytes = 0;
+      S.listUsedBackendMs = false;
+      S.listSearch = "";
+      S.listLimit = 200;
+      var M = S.maint;
+      M.schemasSeq++;
+      M.tablesSeq++;
+      M.runSeq++;
+      M.schemasLoaded = false;
+      M.schemasLoading = false;
+      M.schemasErr = "";
+      M.schemas = [];
+      M.schema = "";
+      M.tablesLoading = false;
+      M.tablesErr = "";
+      M.tables = [];
+      M.table = "";
+      M.running = false;
+      M.result = null;
+      M.formErr = "";
+      var C = S.create;
+      C.seq++;
+      C.busy = false;
+      C.result = null;
+      C.err = "";
+    }
+
+    function onConnChange(newId){
+      if(!newId || newId === S.connId) return;
+      S.connId = newId;
+      invalidateConnState();
+      if(S.tab === "list") loadList();
+      else if(S.tab === "maint") loadSchemas();
+      else paintBody();
+    }
+
+    function doRefresh(){
+      if(S.tab === "list"){
+        if(!S.listLoading) loadList();
+      } else if(S.tab === "maint"){
+        if(!S.maint.schemasLoading && !S.maint.tablesLoading) loadSchemas({ keep: true, keepTable: true });
+      } else {
+        if(!S.create.busy && !S.listLoading) loadList();
+      }
+    }
+
+    var connSel = wrap.querySelector("#tsRealConn");
+    if(connSel) connSel.onchange = function(){ onConnChange(connSel.value); };
+    var refreshBtn = wrap.querySelector("#tsRealRefresh");
+    if(refreshBtn) refreshBtn.onclick = doRefresh;
+    var tabBtns = wrap.querySelectorAll("[data-ts-tab]");
+    for(var ti = 0; ti < tabBtns.length; ti++){
+      (function(btn){
+        btn.onclick = function(){ switchTab(btn.getAttribute("data-ts-tab")); };
+      })(tabBtns[ti]);
+    }
+
+    ensureTabLoaded();
+    paintBody();
+    return p;
+  }
+
+  MODULE_RENDER["tablespace"] = function(t){
+    if(window.__uvBackend) return renderRealTablespace(t);
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
+  };
+})();
+</script>
+
 </body>
 </html>
