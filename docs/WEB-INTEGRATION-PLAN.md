@@ -3,6 +3,12 @@
 目标：`design-system/uvcat/preview.html` 的功能模块全部接真实后端 `/api/*`，不再保留「模拟 / Toast 提示」作为操作结果。
 执行方式：每个巡检周期完成 **一个** 未勾选项目，真实验证后在本文件勾选并提交。
 
+**硬性要求：全部后台功能也必须真实实现。** 不能只在前端拼页面或调用占位接口：
+- 前端页面调用的每个操作都必须落到 C++ 后端真实逻辑并返回真实数据；后端路由若缺失、仅返回占位/模拟结果，或对应当前支持的后端引擎却返回「不支持」，必须在本轮直接到 `src/` / `include/uvcat/` 补齐实现，重新构建并重启服务。
+- 每项必须至少有一条真实 API 请求结果作为验收证据（状态/行数/字节数/原始 JSON 摘录）；能用现成 `scripts/verify_*.py` 或 `scripts/run-all-tests.sh` 的套件要实际运行对应套件。
+- 后端改动必须 `cmake --build build -j8` 通过并 `bash ~/.hermes/scripts/uvcat-restart.sh` 后验证；新增接口要跑 `python3 tests/tools/check_routes_docs.py`。
+- 后端确实不支持的引擎/能力要如实返回并展示 `unsupported` 错误，不能伪造成功，也不能以「前端能点开」当作已完成。
+
 ## 通用约定
 
 - 前端源文件：`design-system/uvcat/preview.html`，部署到 `build/web/index.html`。构建会覆盖 `build/web/index.html`，构建后必须重新复制。
