@@ -19528,5 +19528,1726 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   };
 })();
 </script>
+<script>
+/* ===== BI 图表：真实 GET/POST /api/bi/charts, /api/bi/dashboards, POST /api/bi/query ===== */
+(function(){
+  var orig = MODULE_RENDER["bi"];
+  var API = window.__uvApiCall;
+  var SQL_KINDS = ["mysql","mariadb","postgres","sqlserver","oracle","sqlite"];
+  var METRIC_FNS = ["COUNT","SUM","AVG","MIN","MAX"];
+  var WHERE_OPS = ["=","!=","<>","<","<=",">",">=","LIKE","NOT LIKE","IS NULL","IS NOT NULL"];
+  var CHART_TYPES = ["bar","line","pie","table"];
+  var PALETTE = ["#4ce3d0","#ffd166","#ff7b8a","#7dd3fc","#a78bfa","#34d399","#f97316","#e879f9","#60a5fa","#facc15","#2dd4bf","#fb7185","#c084fc"];
+  var lastConnId = null;
+  var activeDashModalClose = null;
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function enc(o){
+    return Object.keys(o).map(function(k){
+      return encodeURIComponent(k) + "=" + encodeURIComponent(o[k]);
+    }).join("&");
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function fmtErr(e){
+    if(e && e.message) return e.message;
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function rawErr(j, fallback){
+    var status = (j && j.__status) ? j.__status : 0;
+    if(j && j.error != null && j.error !== ""){
+      var e = String(j.error);
+      if(status >= 400 && e.indexOf("HTTP " + status) < 0) e += "（HTTP " + status + "）";
+      return e;
+    }
+    if(status) return fallback + "（HTTP " + status + "）";
+    return fallback;
+  }
+  function sqlConns(){
+    try{
+      return (TREE.connections || []).filter(function(c){
+        return c && c._real && SQL_KINDS.indexOf(String(c.db || "").toLowerCase()) >= 0;
+      });
+    }catch(e){ return []; }
+  }
+  function findConnById(list, id){
+    list = list || [];
+    for(var i = 0; i < list.length; i++){
+      if(list[i] && list[i].id === id) return list[i];
+    }
+    return null;
+  }
+  function cid(conn){ return Promise.resolve(window.__uvRealConnId(conn)); }
+  function pad2(n){ return (n < 10 ? "0" : "") + n; }
+  function fmtTime(ms){
+    if(ms == null || ms === "") return "—";
+    var n = Number(ms);
+    if(!isFinite(n)) return "—";
+    var d = new Date(n);
+    if(isNaN(d.getTime())) return "—";
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+      pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+  function nameOf(x){
+    if(typeof x === "string") return x;
+    if(!x || typeof x !== "object") return "";
+    return txt(x.name || x.table || x.view || x.object_name || x.column_name);
+  }
+  function getSchemas(conn){
+    return cid(conn).then(function(c){
+      return API("/api/meta/schemas?" + enc({ connection_id:c })).then(function(j){
+        if(Array.isArray(j)) return j;
+        if(!j || j.ok === false) throw new Error(rawErr(j, "读取库列表失败"));
+        var arr = j.schemas || j.items || [];
+        if(!Array.isArray(arr)) arr = [];
+        var out = arr.map(function(x){
+          return typeof x === "string" ? x : (x && (x.name || x.schema || x.database)) || "";
+        }).filter(Boolean);
+        if(!out.length && conn.dbname) out = [conn.dbname];
+        return out;
+      });
+    });
+  }
+  function getTables(conn, schema){
+    return cid(conn).then(function(c){
+      return API("/api/meta/tables?" + enc({ connection_id:c, schema:schema })).then(function(j){
+        if(Array.isArray(j)) return j.map(nameOf).filter(Boolean);
+        if(!j || j.ok === false) throw new Error(rawErr(j, "读取表列表失败"));
+        var arr = j.tables || j.items || [];
+        if(!Array.isArray(arr)) arr = [];
+        return arr.map(nameOf).filter(Boolean);
+      });
+    });
+  }
+  function getColumns(conn, schema, table){
+    return cid(conn).then(function(c){
+      return API("/api/meta/columns?" + enc({ connection_id:c, schema:schema, table:table })).then(function(j){
+        if(Array.isArray(j)) j = { ok:true, columns:j };
+        if(!j || j.ok === false) throw new Error(rawErr(j, "读取字段列表失败"));
+        var arr = Array.isArray(j.columns) ? j.columns : (Array.isArray(j.items) ? j.items : []);
+        return arr.map(function(c){
+          if(typeof c === "string") return { name:c, type:"" };
+          c = c || {};
+          return {
+            name: txt(c.name),
+            type: txt(c.column_type || c.type || c.data_type)
+          };
+        }).filter(function(c){ return !!c.name; });
+      });
+    });
+  }
+  function fillSelect(sel, items, value, placeholder){
+    if(!sel) return;
+    if(!items || !items.length){
+      sel.innerHTML = '<option value="">' + escH(placeholder || "（无）") + '</option>';
+      sel.value = "";
+      return;
+    }
+    sel.innerHTML = items.map(function(x){
+      return '<option value="' + escH(x) + '"' + (x === value ? " selected" : "") + '>' + escH(x) + '</option>';
+    }).join("");
+    if(value && items.indexOf(value) >= 0) sel.value = value;
+    else if(sel.options.length) sel.selectedIndex = 0;
+  }
+  function copySqlText(s){
+    try{
+      if(typeof window.copyText === "function"){
+        window.copyText(s);
+        return;
+      }
+    }catch(e){}
+    try{
+      var ta = document.createElement("textarea");
+      ta.value = s;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+      toast("已复制 SQL");
+    }catch(e2){
+      toast("复制失败", "i-x");
+    }
+  }
+  function errorHtml(msg, sql){
+    var h = '<div class="mono" style="color:var(--bad);font-size:12px;white-space:pre-wrap;line-height:1.6">' + escH(txt(msg)) + '</div>';
+    if(sql != null && sql !== ""){
+      h += '<pre class="mono" style="white-space:pre-wrap;font-size:12px;max-height:120px;overflow:auto;margin:8px 0 0">' + escH(txt(sql)) + '</pre>';
+    }
+    return h;
+  }
+
+  /* ---------- 共用结果渲染函数（图表 + 表格 + SQL） ---------- */
+  function cellDisplay(v){
+    if(v === null || v === undefined) return "—";
+    var s = String(v);
+    if(s === "\\N") return "—";
+    return s;
+  }
+  function colLabel(c){
+    return (c && typeof c === "object") ? txt(c.name) : txt(c);
+  }
+  function rowsHtml(cols, rows, start, end){
+    var out = [];
+    for(var r = start; r < end; r++){
+      var row = rows[r] || [];
+      var cells = [];
+      for(var c = 0; c < cols.length; c++){
+        var v = row[c];
+        var text = cellDisplay(v);
+        cells.push('<td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escH(text) + '">' + escH(text) + '</td>');
+      }
+      out.push('<tr>' + cells.join("") + '</tr>');
+    }
+    return out.join("");
+  }
+  function numericPoints(rows){
+    if(!rows.length) return null;
+    var pts = [];
+    for(var i = 0; i < rows.length; i++){
+      var row = rows[i] || [];
+      var num = Number(String(row[1]).replace(/,/g, ""));
+      if(!isFinite(num)) return null;
+      pts.push({ label: cellDisplay(row[0]), raw: cellDisplay(row[1]), value: num });
+    }
+    return pts;
+  }
+  function barHtml(pts){
+    var shown = pts.slice(0, 40);
+    var maxAbs = 0;
+    shown.forEach(function(p){ maxAbs = Math.max(maxAbs, Math.abs(p.value)); });
+    var html = '<div class="bi-chart" style="display:flex;flex-direction:column;gap:4px;margin:8px 0">';
+    shown.forEach(function(p){
+      var pct = maxAbs > 0 ? Math.max(1, Math.round(Math.abs(p.value) / maxAbs * 100)) : 0;
+      html += '<div style="display:flex;align-items:center;gap:8px">' +
+        '<span class="mono" style="width:110px;flex:0 0 110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px" title="' + escH(p.label) + '">' + escH(p.label) + '</span>' +
+        '<div style="flex:1;height:12px;background:var(--muted);border-radius:3px;overflow:hidden"><div style="height:100%;width:' + pct + '%;background:var(--accent);border-radius:3px"></div></div>' +
+        '<span class="mono" style="width:64px;text-align:right;font-size:11px">' + escH(p.raw) + '</span>' +
+      '</div>';
+    });
+    if(pts.length > 40) html += '<div class="muted" style="font-size:11px">仅绘制前 40 项</div>';
+    html += '</div>';
+    return html;
+  }
+  function lineHtml(pts){
+    var shown = pts.slice(0, 40);
+    var vals = shown.map(function(p){ return p.value; });
+    var min = Math.min.apply(null, vals);
+    var max = Math.max.apply(null, vals);
+    var span = max - min;
+    var W = 320, H = 80, padX = 8, padY = 10;
+    var coords = shown.map(function(p, i){
+      var x = shown.length === 1 ? W / 2 : padX + i * (W - 2 * padX) / (shown.length - 1);
+      var y = span === 0 ? H / 2 : H - padY - ((p.value - min) / span) * (H - 2 * padY);
+      return [Math.round(x * 10) / 10, Math.round(y * 10) / 10];
+    });
+    var points = coords.map(function(c){ return c[0] + "," + c[1]; }).join(" ");
+    var dots = coords.map(function(c){ return '<circle cx="' + c[0] + '" cy="' + c[1] + '" r="2" fill="var(--accent)"/>'; }).join("");
+    return '<div style="margin:8px 0">' +
+      '<svg viewBox="0 0 320 80" style="width:100%;max-width:520px;height:96px;display:block" preserveAspectRatio="none">' +
+        '<polyline fill="none" stroke="var(--accent)" stroke-width="2" points="' + points + '"/>' + dots +
+      '</svg>' +
+      '<div class="muted" style="font-size:11px;display:flex;justify-content:space-between;max-width:520px">' +
+        '<span>最小 ' + escH(String(min)) + '</span><span>最大 ' + escH(String(max)) + '</span>' +
+      '</div>' +
+      (pts.length > 40 ? '<div class="muted" style="font-size:11px">仅绘制前 40 项</div>' : '') +
+    '</div>';
+  }
+  function pieHtml(pts){
+    var items = [];
+    var i;
+    for(i = 0; i < pts.length && i < 12; i++){
+      items.push({ label: pts[i].label, raw: pts[i].raw, value: pts[i].value });
+    }
+    if(pts.length > 12){
+      var rest = 0;
+      for(i = 12; i < pts.length; i++) rest += pts[i].value;
+      if(rest !== 0) items.push({ label: "其他", raw: String(rest), value: rest });
+    }
+    var total = 0;
+    var bad = false;
+    items.forEach(function(it){
+      if(!isFinite(it.value) || it.value < 0) bad = true;
+      total += it.value;
+    });
+    if(bad || total <= 0) return "";
+    var cx = 60, cy = 60, r = 48;
+    var start = -Math.PI / 2;
+    var paths = "";
+    items.forEach(function(it, idx){
+      var color = PALETTE[idx % PALETTE.length];
+      var frac = it.value / total;
+      var end = start + frac * Math.PI * 2;
+      if(frac >= 0.999999){
+        paths += '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="' + color + '"/>';
+      } else if(frac > 0){
+        var x1 = cx + r * Math.cos(start);
+        var y1 = cy + r * Math.sin(start);
+        var x2 = cx + r * Math.cos(end);
+        var y2 = cy + r * Math.sin(end);
+        var large = (end - start) > Math.PI ? 1 : 0;
+        paths += '<path d="M ' + cx + ' ' + cy + ' L ' + x1.toFixed(2) + ' ' + y1.toFixed(2) +
+          ' A ' + r + ' ' + r + ' 0 ' + large + ' 1 ' + x2.toFixed(2) + ' ' + y2.toFixed(2) + ' Z" fill="' + color + '"/>';
+      }
+      start = end;
+    });
+    var legend = items.slice(0, 12).map(function(it, idx){
+      var color = PALETTE[idx % PALETTE.length];
+      return '<div class="mono" style="font-size:11px;display:flex;align-items:center;gap:5px">' +
+        '<span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:' + color + '"></span>' +
+        '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px" title="' + escH(it.label) + '">' + escH(it.label) + '</span>' +
+        ' × ' + escH(it.raw) +
+      '</div>';
+    }).join("");
+    return '<div style="display:flex;align-items:center;gap:12px;margin:8px 0;flex-wrap:wrap">' +
+      '<svg viewBox="0 0 120 120" style="width:110px;height:110px;flex:0 0 110px;display:block">' + paths +
+        '<circle cx="' + cx + '" cy="' + cy + '" r="26" fill="var(--card)"/>' +
+      '</svg>' +
+      '<div style="display:flex;flex-direction:column;gap:2px;min-width:0">' + legend + '</div>' +
+    '</div>';
+  }
+  function resultHtml(res, opts){
+    res = res || {};
+    opts = opts || {};
+    var cols = Array.isArray(res.columns) ? res.columns : [];
+    var rows = Array.isArray(res.rows) ? res.rows : [];
+    var compact = !!opts.compact;
+    var count = (res.count != null && isFinite(Number(res.count))) ? Number(res.count) : rows.length;
+    var elapsed = (res.elapsed_ms == null) ? "—" : String(res.elapsed_ms);
+    var frontMs = (opts.frontMs == null) ? 0 : opts.frontMs;
+    var maxRows = compact ? 50 : 200;
+    var shown = Math.min(rows.length, maxRows);
+    var html = "";
+    if(!opts.hideStats){
+      html += '<div class="muted bi-res-stats" style="font-size:12px;margin-bottom:6px">' +
+        escH(String(count)) + ' 行 · 后端 ' + escH(elapsed) + 'ms · 前端 ' + escH(String(frontMs)) + 'ms</div>';
+    }
+    var chartType = txt(opts.chartType || "table").toLowerCase();
+    if((chartType === "bar" || chartType === "line" || chartType === "pie") && cols.length >= 2 && rows.length > 0){
+      var pts = numericPoints(rows);
+      if(pts){
+        var chartHtml = chartType === "bar" ? barHtml(pts) : (chartType === "line" ? lineHtml(pts) : pieHtml(pts));
+        if(chartHtml) html += chartHtml;
+      }
+    }
+    if(cols.length){
+      html += '<div class="bi-res-table-wrap" style="overflow-x:auto"><table class="mini">' +
+        '<thead><tr>' + cols.map(function(c){ return '<th>' + escH(colLabel(c)) + '</th>'; }).join("") + '</tr></thead>' +
+        '<tbody class="bi-res-tbody">' + rowsHtml(cols, rows, 0, shown) + '</tbody></table></div>';
+      if(compact){
+        if(rows.length > 50) html += '<div class="muted" style="font-size:11px;margin-top:4px">仅显示前 50 行</div>';
+      } else {
+        html += '<div class="bi-res-more-wrap" style="margin-top:6px">' +
+          (rows.length > shown ? '<button type="button" class="btn ghost bi-res-more">显示更多（剩余 ' + (rows.length - shown) + ' 行）</button>' : '') +
+        '</div>';
+      }
+    } else {
+      html += '<div class="muted" style="font-size:12px">无列信息</div>';
+    }
+    if(!compact && res.sql != null && res.sql !== ""){
+      html += '<div class="bi-res-sql" style="margin-top:10px">' +
+        '<div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">' +
+          '<span class="muted" style="font-size:12px">SQL</span><span class="spacer"></span>' +
+          '<button type="button" class="btn ghost" data-bi-copy-sql>' + ico("i-copy") + '复制 SQL</button>' +
+        '</div>' +
+        '<pre class="mono" style="white-space:pre-wrap;font-size:12px;max-height:120px;overflow:auto;margin:0">' + escH(txt(res.sql)) + '</pre>' +
+      '</div>';
+    }
+    return html;
+  }
+  function bindResult(root, res, opts){
+    if(!root) return;
+    res = res || {};
+    opts = opts || {};
+    var compact = !!opts.compact;
+    var cols = Array.isArray(res.columns) ? res.columns : [];
+    var rows = Array.isArray(res.rows) ? res.rows : [];
+    if(cols.length && !compact){
+      var shown = Math.min(rows.length, 200);
+      var moreBtn = root.querySelector(".bi-res-more");
+      if(moreBtn){
+        moreBtn.onclick = function(){
+          var tbody = root.querySelector(".bi-res-tbody");
+          if(!tbody) return;
+          var next = Math.min(rows.length, shown + 200);
+          var tmp = document.createElement("tbody");
+          tmp.innerHTML = rowsHtml(cols, rows, shown, next);
+          while(tmp.firstChild) tbody.appendChild(tmp.firstChild);
+          shown = next;
+          var wrap = root.querySelector(".bi-res-more-wrap");
+          if(shown >= rows.length){
+            if(wrap) wrap.innerHTML = "";
+          } else {
+            moreBtn.textContent = "显示更多（剩余 " + (rows.length - shown) + " 行）";
+          }
+        };
+      }
+    }
+    var copyBtn = root.querySelector("[data-bi-copy-sql]");
+    if(copyBtn && res.sql != null){
+      copyBtn.onclick = function(){ copySqlText(txt(res.sql)); };
+    }
+  }
+  function specOf(item){
+    return (item && item.spec && typeof item.spec === "object" && !Array.isArray(item.spec)) ? item.spec : {};
+  }
+  function chartSummary(spec){
+    if(spec.sql != null && String(spec.sql) !== ""){
+      return "SQL 图表 · " + String(spec.sql).slice(0, 80);
+    }
+    var schema = txt(spec.schema);
+    var table = txt(spec.table);
+    var gb = Array.isArray(spec.group_by) ? spec.group_by.map(txt).join(", ") : "";
+    var mets = Array.isArray(spec.metrics) ? spec.metrics.map(function(m){
+      m = m || {};
+      return txt(m.function) + "(" + (txt(m.column) || "*") + ")" + (m.alias ? " AS " + txt(m.alias) : "");
+    }).join(", ") : "";
+    return "库 " + schema + " · 表 " + table + " · 分组 " + gb + " · 指标 " + mets;
+  }
+  function widgetChartName(w){
+    if(typeof w === "string") return w;
+    if(!w || typeof w !== "object") return "";
+    return txt(w.chart || w.chart_name || w.name);
+  }
+
+  function renderRealBi(t){
+    var conns = sqlConns();
+    if(!conns.length) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    var chosen = lastConnId ? findConnById(conns, lastConnId) : null;
+    if(!chosen){
+      try{
+        if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN._real){
+          chosen = findConnById(conns, CUUR_CONN.id);
+        }
+      }catch(e){}
+    }
+    if(!chosen) chosen = conns[0];
+    lastConnId = chosen.id;
+
+    function connOptionsHtml(){
+      return conns.map(function(c){
+        return '<option value="' + escH(c.id) + '"' + (c.id === lastConnId ? " selected" : "") + '>' +
+          escH(c.name) + ' · ' + escH(c.db) + '</option>';
+      }).join("");
+    }
+    var connOptions = connOptionsHtml();
+    var SQL_DEFAULT = "SELECT status, COUNT(*) AS n FROM users GROUP BY status";
+
+    var chartsSectionHtml =
+      '<div class="card">' +
+        '<div class="card-h">' + ico("i-tb") + '图表 <span class="muted">GET /api/bi/charts</span><span class="spacer"></span>' +
+          '<button type="button" class="btn ghost" id="biRealRefresh">' + ico("i-refresh") + '刷新</button>' +
+          '<button type="button" class="btn ghost" id="biRealNew">' + ico("i-plus") + '新建图表</button>' +
+        '</div>' +
+        '<div class="card-b">' +
+          '<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">' +
+            '<label class="field" style="flex-direction:row;align-items:center;gap:6px">连接' +
+              '<select id="biRealConn" class="inp" style="min-width:220px">' + connOptions + '</select>' +
+            '</label>' +
+          '</div>' +
+          '<div id="biRealStat" class="muted" style="font-size:12px;margin-bottom:8px"></div>' +
+          '<div id="biRealErr" class="mono" style="display:none;color:var(--bad);font-size:12px;white-space:pre-wrap;margin-bottom:8px"></div>' +
+          '<div id="biRealList"></div>' +
+          '<div id="biRealOut" style="margin-top:12px"></div>' +
+        '</div>' +
+      '</div>';
+
+    var buildSectionHtml =
+      '<div class="split2">' +
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-db") + '数据源与指标<span class="spacer"></span><span class="muted">GET /api/meta/* · POST /api/bi/query</span></div>' +
+          '<div class="card-b" style="display:flex;flex-direction:column;gap:8px">' +
+            '<label class="field">连接<select id="biBuildConn" class="inp">' + connOptions + '</select></label>' +
+            '<label class="field">数据库 / 模式<select id="biBuildSchema" class="inp"><option value="">加载中…</option></select></label>' +
+            '<label class="field">表<select id="biBuildTable" class="inp"><option value="">请先选择数据库/模式</option></select></label>' +
+            '<label class="field">模式<select id="biBuildMode" class="inp"><option value="struct" selected>结构化</option><option value="sql">SQL</option></select></label>' +
+            '<div id="biBuildStruct" style="display:flex;flex-direction:column;gap:10px">' +
+              '<div>' +
+                '<div class="muted" style="font-size:12px;margin-bottom:4px">分组字段（多选）</div>' +
+                '<div id="biBuildGroups" style="max-height:110px;overflow:auto;border:1px solid var(--border);border-radius:6px;padding:4px 8px">' +
+                  '<div class="muted" style="font-size:12px">请先选择表</div>' +
+                '</div>' +
+              '</div>' +
+              '<div>' +
+                '<div class="muted" style="font-size:12px;margin-bottom:4px">指标</div>' +
+                '<div id="biBuildMetrics"></div>' +
+                '<button type="button" class="btn ghost" id="biBuildAddMetric" style="padding:0 8px;height:24px">+ 添加指标</button>' +
+              '</div>' +
+              '<div>' +
+                '<div class="muted" style="font-size:12px;margin-bottom:4px">过滤（可选）</div>' +
+                '<div id="biBuildWheres"></div>' +
+                '<button type="button" class="btn ghost" id="biBuildAddWhere" style="padding:0 8px;height:24px">+ 添加过滤</button>' +
+              '</div>' +
+              '<div>' +
+                '<div class="muted" style="font-size:12px;margin-bottom:4px">排序（可选）</div>' +
+                '<div style="display:flex;gap:6px;align-items:center">' +
+                  '<input class="inp" id="biBuildOrderCol" placeholder="列名或指标别名，如 total" style="flex:1;min-width:0">' +
+                  '<select class="inp" id="biBuildOrderDir" style="width:110px">' +
+                    '<option value="">不排序</option><option value="DESC">DESC</option><option value="ASC">ASC</option>' +
+                  '</select>' +
+                '</div>' +
+              '</div>' +
+              '<label class="field">limit（1..5000）<input class="inp" id="biBuildLimit" type="number" min="1" max="5000" value="100"></label>' +
+            '</div>' +
+            '<div id="biBuildSqlWrap" style="display:none">' +
+              '<textarea id="biBuildSql" class="inp mono" rows="8" spellcheck="false" style="width:100%;height:auto;padding:8px;white-space:pre">' + SQL_DEFAULT + '</textarea>' +
+              '<div class="muted" style="font-size:11px;margin-top:4px">SQL 原样执行（不会被自动加 LIMIT），连接/库由上方选择决定</div>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-tb") + '图表与保存<span class="spacer"></span><span class="muted">POST /api/bi/charts</span></div>' +
+          '<div class="card-b" style="display:flex;flex-direction:column;gap:8px">' +
+            '<label class="field">保存名称<input class="inp" id="biBuildName" value="图表 1"></label>' +
+            '<label class="field">图表标题<input class="inp" id="biBuildTitle" placeholder="可选"></label>' +
+            '<label class="field">图表类型<select class="inp" id="biBuildType">' +
+              '<option value="bar">bar</option><option value="line">line</option><option value="pie">pie</option><option value="table">table</option>' +
+            '</select></label>' +
+            '<div class="preview-actions" style="padding:0;border:0;justify-content:flex-start">' +
+              '<button type="button" class="btn run" id="biBuildRun">' + ico("i-play") + '查询并预览</button>' +
+              '<button type="button" class="btn ghost" id="biBuildSave">' + ico("i-check") + '保存图表</button>' +
+            '</div>' +
+            '<div id="biBuildErr" class="mono" style="display:none;color:var(--bad);font-size:12px;white-space:pre-wrap"></div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-tb") + '结果预览</div>' +
+        '<div class="card-b"><div id="biBuildOut"><div class="muted" style="font-size:12px">设置好数据源与指标后点击「查询并预览」</div></div></div>' +
+      '</div>';
+
+    var dashSectionHtml =
+      '<div class="card">' +
+        '<div class="card-h">' + ico("i-tb") + '仪表板 <span class="muted">GET/POST /api/bi/dashboards</span><span class="spacer"></span>' +
+          '<button type="button" class="btn ghost" id="biDashRefresh">' + ico("i-refresh") + '刷新</button>' +
+          '<button type="button" class="btn ghost" id="biDashNew">' + ico("i-plus") + '新建仪表板</button>' +
+        '</div>' +
+        '<div class="card-b">' +
+          '<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">' +
+            '<label class="field" style="flex-direction:row;align-items:center;gap:6px">连接' +
+              '<select id="biDashConn" class="inp" style="min-width:220px">' + connOptions + '</select>' +
+            '</label>' +
+          '</div>' +
+          '<div id="biDashStat" class="muted" style="font-size:12px;margin-bottom:8px"></div>' +
+          '<div id="biDashErr" class="mono" style="display:none;color:var(--bad);font-size:12px;white-space:pre-wrap;margin-bottom:8px"></div>' +
+          '<div id="biDashList"></div>' +
+          '<div id="biDashOut" style="margin-top:12px"></div>' +
+        '</div>' +
+      '</div>';
+
+    var p = paneWrap(
+      '<div class="card">' +
+        '<div class="card-h">' + ico("i-tb") + 'BI 图表 <span class="muted">GET/POST /api/bi/charts · /api/bi/dashboards · POST /api/bi/query</span><span class="spacer"></span>' +
+          '<button type="button" class="tb-btn on" data-bi-tab="charts">图表</button>' +
+          '<button type="button" class="tb-btn" data-bi-tab="build">新建图表</button>' +
+          '<button type="button" class="tb-btn" data-bi-tab="dash">仪表板</button>' +
+        '</div>' +
+        '<div class="card-b" style="padding-top:8px;padding-bottom:8px">' +
+          '<div class="muted" style="font-size:12px">真实 GET/POST /api/bi/charts|dashboards · POST /api/bi/query · 仅 SQL 连接（Redis / MongoDB 不支持）</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="bi-real-sec" id="biSecCharts" style="margin-top:12px">' + chartsSectionHtml + '</div>' +
+      '<div class="bi-real-sec" id="biSecBuild" style="margin-top:12px;display:none">' + buildSectionHtml + '</div>' +
+      '<div class="bi-real-sec" id="biSecDash" style="margin-top:12px;display:none">' + dashSectionHtml + '</div>'
+    );
+
+    /* ---------- 元素引用 ---------- */
+    var tabButtons = p.querySelectorAll("[data-bi-tab]");
+    var sections = {
+      charts: p.querySelector("#biSecCharts"),
+      build: p.querySelector("#biSecBuild"),
+      dash: p.querySelector("#biSecDash")
+    };
+
+    var realConnSel = p.querySelector("#biRealConn");
+    var buildConnSel = p.querySelector("#biBuildConn");
+    var dashConnSel = p.querySelector("#biDashConn");
+
+    var realStatEl = p.querySelector("#biRealStat");
+    var realErrEl = p.querySelector("#biRealErr");
+    var realListEl = p.querySelector("#biRealList");
+    var realOutEl = p.querySelector("#biRealOut");
+
+    var schemaSel = p.querySelector("#biBuildSchema");
+    var tableSel = p.querySelector("#biBuildTable");
+    var modeSel = p.querySelector("#biBuildMode");
+    var structWrap = p.querySelector("#biBuildStruct");
+    var sqlWrap = p.querySelector("#biBuildSqlWrap");
+    var groupsEl = p.querySelector("#biBuildGroups");
+    var metricsEl = p.querySelector("#biBuildMetrics");
+    var wheresEl = p.querySelector("#biBuildWheres");
+    var orderColEl = p.querySelector("#biBuildOrderCol");
+    var orderDirEl = p.querySelector("#biBuildOrderDir");
+    var limitEl = p.querySelector("#biBuildLimit");
+    var sqlEl = p.querySelector("#biBuildSql");
+    var buildNameEl = p.querySelector("#biBuildName");
+    var buildTitleEl = p.querySelector("#biBuildTitle");
+    var buildTypeEl = p.querySelector("#biBuildType");
+    var buildRunBtn = p.querySelector("#biBuildRun");
+    var buildSaveBtn = p.querySelector("#biBuildSave");
+    var buildErrEl = p.querySelector("#biBuildErr");
+    var buildOutEl = p.querySelector("#biBuildOut");
+
+    var dashStatEl = p.querySelector("#biDashStat");
+    var dashErrEl = p.querySelector("#biDashErr");
+    var dashListEl = p.querySelector("#biDashList");
+    var dashOutEl = p.querySelector("#biDashOut");
+
+    /* ---------- 通用 UI 状态 ---------- */
+    var charts = [];
+    var dashboards = [];
+    var listSeq = 0;
+    var dashListSeq = 0;
+    var chartRunSeq = 0;
+    var dashRunSeq = 0;
+
+    function setChartStat(msg){ realStatEl.textContent = msg; }
+    function setChartErr(msg){
+      realErrEl.textContent = msg || "";
+      realErrEl.style.display = msg ? "block" : "none";
+    }
+    function setDashStat(msg){ dashStatEl.textContent = msg; }
+    function setDashErr(msg){
+      dashErrEl.textContent = msg || "";
+      dashErrEl.style.display = msg ? "block" : "none";
+    }
+    function setBuildErr(msg){
+      buildErrEl.textContent = msg || "";
+      buildErrEl.style.display = msg ? "block" : "none";
+    }
+    function syncConnSelects(){
+      [realConnSel, buildConnSel, dashConnSel].forEach(function(sel){
+        if(sel && lastConnId && sel.value !== lastConnId) sel.value = lastConnId;
+      });
+    }
+    function getSelectedConn(sel){
+      var list = sqlConns();
+      return findConnById(list, sel && sel.value) || findConnById(conns, sel && sel.value);
+    }
+    function askConfirm(ev, opts, fn){
+      if(typeof window.uvConfirm === "function" && !(ev && ev.detail === 0)){
+        window.uvConfirm(opts).then(function(yes){ if(yes) fn(); });
+      } else {
+        fn();
+      }
+    }
+
+    /* ---------- 子页签切换 ---------- */
+    var activeTab = "charts";
+    function switchTab(name){
+      activeTab = name;
+      tabButtons.forEach(function(b){
+        b.classList.toggle("on", b.getAttribute("data-bi-tab") === name);
+      });
+      Object.keys(sections).forEach(function(k){
+        if(sections[k]) sections[k].style.display = (k === name) ? "" : "none";
+      });
+      syncConnSelects();
+      if(buildConnSel && buildMetaConnId !== null && buildConnSel.value !== buildMetaConnId){
+        editSeq++;
+        setBuildErr("");
+        loadBuildMetaChain();
+      }
+    }
+    tabButtons.forEach(function(b){
+      b.onclick = function(){ switchTab(b.getAttribute("data-bi-tab")); };
+    });
+
+    /* ---------- 图表列表 ---------- */
+    function findChartItem(name){
+      for(var i = 0; i < charts.length; i++){
+        if(txt(charts[i] && charts[i].name) === name) return charts[i];
+      }
+      return null;
+    }
+    function chartCardHtml(c){
+      var name = txt(c && c.name);
+      var spec = specOf(c);
+      var type = txt(spec.chart_type) || "table";
+      var title = txt(spec.title);
+      var nameAttr = escH(name);
+      return '<div class="card" style="margin-bottom:8px">' +
+        '<div class="card-h" style="flex-wrap:wrap;gap:6px">' +
+          '<b>' + escH(name) + '</b> ' + bdg(type, "y") +
+          (title ? ' <span class="muted">' + escH(title) + '</span>' : '') +
+          '<span class="spacer"></span><span class="muted">' + escH(fmtTime(c && c.updated_at_ms)) + '</span>' +
+        '</div>' +
+        '<div class="card-b">' +
+          '<div class="muted" style="font-size:12px;margin-bottom:8px">' + escH(chartSummary(spec)) + '</div>' +
+          '<div class="preview-actions" style="padding:0;border:0">' +
+            '<button type="button" class="btn run" data-bi-act="run" data-bi-name="' + nameAttr + '">' + ico("i-play") + '运行</button>' +
+            '<button type="button" class="btn ghost" data-bi-act="edit" data-bi-name="' + nameAttr + '">' + ico("i-edit") + '编辑</button>' +
+            '<button type="button" class="btn ghost" data-bi-act="del" data-bi-name="' + nameAttr + '">' + ico("i-tr") + '删除</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+    function renderChartList(){
+      if(!charts.length){
+        realListEl.innerHTML = '<div class="empty">还没有保存的图表，点「新建图表」创建第一个</div>';
+        return;
+      }
+      var end = Math.min(charts.length, 200);
+      var html = [];
+      for(var i = 0; i < end; i++) html.push(chartCardHtml(charts[i]));
+      if(charts.length > 200) html.push('<div class="muted" style="font-size:12px;margin-top:4px">仅显示前 200 个</div>');
+      realListEl.innerHTML = html.join("");
+      realListEl.querySelectorAll("[data-bi-act]").forEach(function(btn){
+        btn.onclick = function(ev){
+          var act = btn.getAttribute("data-bi-act");
+          var name = btn.getAttribute("data-bi-name") || "";
+          if(act === "run") runSavedChart(name, btn);
+          else if(act === "edit") startEditChart(name);
+          else if(act === "del") deleteSavedChart(name, btn, ev);
+        };
+      });
+    }
+    function loadCharts(){
+      var my = ++listSeq;
+      setChartErr("");
+      setChartStat("加载中…");
+      var t0 = Date.now();
+      return API("/api/bi/charts").then(function(j){
+        if(my !== listSeq) return;
+        j = j || {};
+        if(j.ok !== true){
+          charts = [];
+          renderChartList();
+          setChartStat("加载失败");
+          setChartErr(rawErr(j, "加载图表失败"));
+          return;
+        }
+        charts = Array.isArray(j.items) ? j.items : [];
+        var elapsed = Date.now() - t0;
+        setChartStat("共 " + charts.length + " 个图表 · 耗时 " + elapsed + "ms");
+        renderChartList();
+        if(!buildNameEdited){
+          buildNameEl.value = "图表 " + (charts.length + 1);
+        }
+      }).catch(function(e){
+        if(my !== listSeq) return;
+        charts = [];
+        renderChartList();
+        setChartStat("加载失败");
+        setChartErr(fmtErr(e));
+      });
+    }
+    function runSavedChart(name, btn){
+      var conn = getSelectedConn(realConnSel);
+      if(!conn){ setChartErr("未选择有效连接"); return; }
+      if(!API){ setChartErr("后台接口不可用"); return; }
+      var my = ++chartRunSeq;
+      var t0 = Date.now();
+      var oldHtml = btn.innerHTML;
+      btn.disabled = true;
+      btn.textContent = "运行中…";
+      setChartErr("");
+      realOutEl.innerHTML = '<div class="muted" style="font-size:12px">运行中…</div>';
+      var spec = specOf(findChartItem(name));
+      var chartType = txt(spec.chart_type) || "table";
+      cid(conn).then(function(c){
+        return API("/api/bi/query", { method:"POST", body:{ connection_id:c, chart_name:name } });
+      }).then(function(j){
+        if(btn.isConnected){ btn.disabled = false; btn.innerHTML = oldHtml; }
+        if(my !== chartRunSeq) return;
+        j = j || {};
+        var frontMs = Date.now() - t0;
+        if(j.ok !== true){
+          var msg = rawErr(j, "查询失败");
+          realOutEl.innerHTML = '<div class="card"><div class="card-h">' + ico("i-tb") + '图表 ' + escH(name) + '</div>' +
+            '<div class="card-b">' + errorHtml(msg, j.sql) + '</div></div>';
+          return;
+        }
+        var rows = Array.isArray(j.rows) ? j.rows : [];
+        var count = (j.count != null && isFinite(Number(j.count))) ? Number(j.count) : rows.length;
+        var elapsed = (j.elapsed_ms == null) ? "—" : String(j.elapsed_ms);
+        var stats = count + " 行 · 后端 " + elapsed + "ms · 前端 " + frontMs + "ms";
+        var opts = { compact:false, chartType:chartType, frontMs:frontMs, hideStats:true };
+        realOutEl.innerHTML = '<div class="card">' +
+          '<div class="card-h">' + ico("i-tb") + '图表 ' + escH(name) + ' · ' + escH(stats) + '</div>' +
+          '<div class="card-b">' + resultHtml(j, opts) + '</div>' +
+          '</div>';
+        bindResult(realOutEl, j, opts);
+      }).catch(function(e){
+        if(btn.isConnected){ btn.disabled = false; btn.innerHTML = oldHtml; }
+        if(my !== chartRunSeq) return;
+        realOutEl.innerHTML = '<div class="card"><div class="card-h">' + ico("i-tb") + '图表 ' + escH(name) + '</div>' +
+          '<div class="card-b">' + errorHtml(fmtErr(e)) + '</div></div>';
+      });
+    }
+    function deleteSavedChart(name, btn, ev){
+      function doDelete(){
+        if(btn) btn.disabled = true;
+        setChartErr("");
+        API("/api/bi/charts/delete", { method:"POST", body:{ name:name } }).then(function(j){
+          j = j || {};
+          if(j.ok !== true){
+            if(btn && btn.isConnected) btn.disabled = false;
+            setChartErr(rawErr(j, "删除图表失败"));
+            return;
+          }
+          toast("已删除图表：" + name);
+          loadCharts();
+        }).catch(function(e){
+          if(btn && btn.isConnected) btn.disabled = false;
+          setChartErr(fmtErr(e));
+        });
+      }
+      askConfirm(ev, {
+        action: "删除图表",
+        title: "确认删除图表？",
+        target: name,
+        message: "将从服务端删除该图表，删除后不可恢复。",
+        okText: "确认删除",
+        danger: true
+      }, doDelete);
+    }
+    function startEditChart(name){
+      var item = findChartItem(name);
+      if(item && item.spec && typeof item.spec === "object"){
+        applyEditToBuilder(name, item.spec);
+        return;
+      }
+      API("/api/bi/charts?name=" + encodeURIComponent(name)).then(function(j){
+        j = j || {};
+        if(j.ok !== true || !j.item){
+          setChartErr(rawErr(j, "读取图表失败"));
+          return;
+        }
+        applyEditToBuilder(name, specOf(j.item));
+      }).catch(function(e){ setChartErr(fmtErr(e)); });
+    }
+
+    /* ---------- 新建图表（Builder） ---------- */
+    var buildSchemas = [];
+    var buildTables = [];
+    var buildCols = [];
+    var buildSchemaName = "";
+    var buildTableName = "";
+    var buildMetaConnId = null;
+    var bSchemaSeq = 0;
+    var bTableSeq = 0;
+    var bColSeq = 0;
+    var buildRunSeq = 0;
+    var editSeq = 0;
+    var buildNameEdited = false;
+
+    function syncMode(){
+      var isSql = modeSel.value === "sql";
+      structWrap.style.display = isSql ? "none" : "";
+      sqlWrap.style.display = isSql ? "" : "none";
+    }
+    function syncColSelect(sel, includeStar, value){
+      if(!sel) return;
+      var cur = value != null ? String(value) : txt(sel.value);
+      var names = buildCols.map(function(c){ return c.name; });
+      var html = "";
+      if(includeStar) html += '<option value="*">*</option>';
+      names.forEach(function(n){
+        html += '<option value="' + escH(n) + '"' + (n === cur ? " selected" : "") + '>' + escH(n) + '</option>';
+      });
+      if(cur && cur !== "*" && names.indexOf(cur) < 0){
+        html += '<option value="' + escH(cur) + '" selected>' + escH(cur) + '</option>';
+      }
+      if(!html) html = '<option value="">（请选择列）</option>';
+      sel.innerHTML = html;
+      if(cur === "*"){
+        if(includeStar) sel.value = "*";
+        else if(sel.options.length) sel.selectedIndex = 0;
+      } else if(cur){
+        sel.value = cur;
+        if(sel.value !== cur){
+          var o = document.createElement("option");
+          o.value = cur;
+          o.textContent = cur;
+          sel.appendChild(o);
+          sel.value = cur;
+        }
+      } else if(sel.options.length) {
+        sel.selectedIndex = 0;
+      }
+    }
+    function addMetricRow(preset){
+      preset = preset || {};
+      var fn = txt(preset.fn != null ? preset.fn : preset.function) || "COUNT";
+      var fns = METRIC_FNS.slice();
+      if(fns.indexOf(fn) < 0) fns.push(fn);
+      var col = (preset.column != null && preset.column !== "")
+        ? String(preset.column)
+        : (fn === "COUNT" ? "*" : (buildCols[0] ? buildCols[0].name : ""));
+      var alias = preset.alias != null ? String(preset.alias) : "";
+      var row = document.createElement("div");
+      row.className = "bi-metric-row";
+      row.style.cssText = "display:flex;gap:6px;align-items:center;margin-bottom:6px";
+      row.innerHTML =
+        '<select class="inp bi-m-fn" style="width:86px">' +
+          fns.map(function(f){ return '<option value="' + escH(f) + '"' + (f === fn ? " selected" : "") + '>' + escH(f) + '</option>'; }).join("") +
+        '</select>' +
+        '<select class="inp bi-m-col" style="flex:1;min-width:0"></select>' +
+        '<input class="inp bi-m-alias" style="width:90px" placeholder="别名" value="' + escH(alias) + '">' +
+        '<button type="button" class="btn ghost bi-m-del" data-confirmed="1">删除</button>';
+      metricsEl.appendChild(row);
+      var colSel = row.querySelector(".bi-m-col");
+      syncColSelect(colSel, true, col);
+      var fnSel = row.querySelector(".bi-m-fn");
+      fnSel.onchange = function(){
+        if(fnSel.value !== "COUNT"){
+          var cv = colSel.value;
+          if(!cv || cv === "*"){
+            syncColSelect(colSel, true, buildCols[0] ? buildCols[0].name : "");
+          }
+        }
+      };
+      var delBtn = row.querySelector(".bi-m-del");
+      delBtn.onclick = function(){ row.remove(); };
+      return row;
+    }
+    function addWhereRow(preset){
+      preset = preset || {};
+      var op = (preset.op != null && preset.op !== "") ? String(preset.op) : "=";
+      var ops = WHERE_OPS.slice();
+      if(ops.indexOf(op) < 0) ops.push(op);
+      var col = (preset.column != null && preset.column !== "")
+        ? String(preset.column)
+        : (buildCols[0] ? buildCols[0].name : "");
+      var val = preset.value != null ? String(preset.value) : "";
+      var row = document.createElement("div");
+      row.className = "bi-where-row";
+      row.style.cssText = "display:flex;gap:6px;align-items:center;margin-bottom:6px";
+      row.innerHTML =
+        '<select class="inp bi-w-col" style="flex:1;min-width:0"></select>' +
+        '<select class="inp bi-w-op" style="width:112px">' +
+          ops.map(function(o){ return '<option value="' + escH(o) + '"' + (o === op ? " selected" : "") + '>' + escH(o) + '</option>'; }).join("") +
+        '</select>' +
+        '<input class="inp bi-w-val" style="flex:1;min-width:0" placeholder="值" value="' + escH(val) + '">' +
+        '<button type="button" class="btn ghost bi-w-del" data-confirmed="1">删除</button>';
+      wheresEl.appendChild(row);
+      syncColSelect(row.querySelector(".bi-w-col"), false, col);
+      var opSel = row.querySelector(".bi-w-op");
+      var valInp = row.querySelector(".bi-w-val");
+      function syncWhereVal(){
+        var isNullOp = opSel.value === "IS NULL" || opSel.value === "IS NOT NULL";
+        valInp.style.display = isNullOp ? "none" : "";
+        valInp.disabled = isNullOp;
+      }
+      opSel.onchange = syncWhereVal;
+      syncWhereVal();
+      var delBtn = row.querySelector(".bi-w-del");
+      delBtn.onclick = function(){ row.remove(); };
+      return row;
+    }
+    function collectGroups(){
+      var out = [];
+      groupsEl.querySelectorAll(".bi-grp-cb").forEach(function(cb){
+        if(cb.checked) out.push(cb.value);
+      });
+      return out;
+    }
+    function renderGroups(presetNames){
+      var checked = presetNames ? presetNames.map(txt) : collectGroups();
+      if(!buildCols.length){
+        groupsEl.innerHTML = '<div class="muted" style="font-size:12px">' + (buildTableName ? "暂无字段" : "请先选择表") + '</div>';
+        return;
+      }
+      var list = buildCols.slice(0, 200);
+      var html = list.map(function(c){
+        var on = checked.indexOf(c.name) >= 0;
+        return '<label class="bi-grp" style="display:flex;align-items:center;gap:6px;padding:2px 0;cursor:pointer">' +
+          '<input type="checkbox" class="bi-grp-cb" value="' + escH(c.name) + '"' + (on ? " checked" : "") + '>' +
+          '<span class="mono" style="font-size:12px">' + escH(c.name) + '</span>' +
+          (c.type ? ' <span class="muted" style="font-size:11px">' + escH(c.type) + '</span>' : '') +
+        '</label>';
+      }).join("");
+      if(buildCols.length > 200){
+        html += '<div class="muted" style="font-size:11px;margin-top:4px">仅显示前 200 列</div>';
+      }
+      groupsEl.innerHTML = html;
+    }
+    function syncAllColSelects(){
+      metricsEl.querySelectorAll(".bi-m-col").forEach(function(sel){
+        syncColSelect(sel, true, sel.value);
+      });
+      wheresEl.querySelectorAll(".bi-w-col").forEach(function(sel){
+        syncColSelect(sel, false, sel.value);
+      });
+    }
+    function loadBuildSchemas(pickSchema){
+      var conn = getSelectedConn(buildConnSel);
+      var seq = ++bSchemaSeq;
+      bTableSeq++;
+      bColSeq++;
+      buildSchemas = [];
+      buildTables = [];
+      buildCols = [];
+      buildMetaConnId = buildConnSel.value;
+      buildSchemaName = "";
+      buildTableName = "";
+      schemaSel.innerHTML = '<option value="">加载中…</option>';
+      tableSel.innerHTML = '<option value="">请先选择数据库/模式</option>';
+      renderGroups([]);
+      if(!conn){
+        schemaSel.innerHTML = '<option value="">（无连接）</option>';
+        return Promise.resolve(null);
+      }
+      return getSchemas(conn).then(function(arr){
+        if(seq !== bSchemaSeq) return null;
+        buildSchemas = Array.isArray(arr) ? arr.slice() : [];
+        if(pickSchema != null && pickSchema !== "" && buildSchemas.indexOf(pickSchema) < 0){
+          buildSchemas.push(pickSchema);
+        }
+        var def = "";
+        if(pickSchema != null && pickSchema !== "" && buildSchemas.indexOf(pickSchema) >= 0) def = pickSchema;
+        else if(conn.dbname && buildSchemas.indexOf(conn.dbname) >= 0) def = conn.dbname;
+        else if(buildSchemas.length) def = buildSchemas[0];
+        buildSchemaName = def;
+        fillSelect(schemaSel, buildSchemas, def, "（无库/模式）");
+        return def;
+      }).catch(function(e){
+        if(seq !== bSchemaSeq) return null;
+        buildSchemas = [];
+        buildSchemaName = "";
+        schemaSel.innerHTML = '<option value="">（加载失败）</option>';
+        var msg = fmtErr(e);
+        setBuildErr(msg);
+        toast("读取库列表失败：" + msg, "i-x");
+        return null;
+      });
+    }
+    function loadBuildTables(pickTable){
+      var conn = getSelectedConn(buildConnSel);
+      var schema = buildSchemaName || schemaSel.value;
+      var seq = ++bTableSeq;
+      bColSeq++;
+      buildTables = [];
+      buildCols = [];
+      buildTableName = "";
+      tableSel.innerHTML = '<option value="">加载中…</option>';
+      renderGroups([]);
+      if(!conn || !schema){
+        tableSel.innerHTML = '<option value="">请先选择数据库/模式</option>';
+        return Promise.resolve(null);
+      }
+      return getTables(conn, schema).then(function(names){
+        if(seq !== bTableSeq) return null;
+        buildTables = Array.isArray(names) ? names.slice() : [];
+        if(pickTable != null && pickTable !== "" && buildTables.indexOf(pickTable) < 0){
+          buildTables.push(pickTable);
+        }
+        var def = "";
+        if(pickTable != null && pickTable !== "" && buildTables.indexOf(pickTable) >= 0) def = pickTable;
+        else if(buildTables.length) def = buildTables[0];
+        buildTableName = def;
+        fillSelect(tableSel, buildTables, def, "（无表）");
+        return def;
+      }).catch(function(e){
+        if(seq !== bTableSeq) return null;
+        buildTables = [];
+        buildTableName = "";
+        tableSel.innerHTML = '<option value="">（加载失败）</option>';
+        var msg = fmtErr(e);
+        setBuildErr(msg);
+        toast("读取表列表失败：" + msg, "i-x");
+        return null;
+      });
+    }
+    function loadBuildColumns(presetGroups){
+      var conn = getSelectedConn(buildConnSel);
+      var schema = buildSchemaName || schemaSel.value;
+      var table = buildTableName || tableSel.value;
+      var seq = ++bColSeq;
+      buildCols = [];
+      if(!conn || !schema || !table){
+        renderGroups(presetGroups || []);
+        return Promise.resolve(null);
+      }
+      return getColumns(conn, schema, table).then(function(cols){
+        if(seq !== bColSeq) return null;
+        buildCols = cols;
+        renderGroups(presetGroups);
+        syncAllColSelects();
+        return cols;
+      }).catch(function(e){
+        if(seq !== bColSeq) return null;
+        buildCols = [];
+        renderGroups(presetGroups || []);
+        syncAllColSelects();
+        var msg = fmtErr(e);
+        setBuildErr(msg);
+        toast("读取字段列表失败：" + msg, "i-x");
+        return null;
+      });
+    }
+    function loadBuildMetaChain(pickSchema, pickTable){
+      return loadBuildSchemas(pickSchema).then(function(sch){
+        if(sch == null) return null;
+        return loadBuildTables(pickTable).then(function(tb){
+          if(tb == null) return null;
+          return loadBuildColumns([]);
+        });
+      });
+    }
+    function applyStructSpecToForm(spec){
+      var groupsArr = Array.isArray(spec.group_by) ? spec.group_by.map(txt).filter(Boolean) : [];
+      renderGroups(groupsArr);
+      metricsEl.innerHTML = "";
+      var mets = Array.isArray(spec.metrics) ? spec.metrics : [];
+      mets.forEach(function(m){
+        m = m || {};
+        addMetricRow({ fn: m.function, column: m.column, alias: m.alias });
+      });
+      wheresEl.innerHTML = "";
+      var ws = Array.isArray(spec.where) ? spec.where : [];
+      ws.forEach(function(w){
+        w = w || {};
+        addWhereRow({ column: w.column, op: w.op, value: w.value });
+      });
+      var ords = Array.isArray(spec.order_by) ? spec.order_by : [];
+      if(ords.length && ords[0]){
+        orderColEl.value = txt(ords[0].column);
+        var dir = txt(ords[0].dir).toUpperCase();
+        orderDirEl.value = (dir === "ASC" || dir === "DESC") ? dir : "DESC";
+      } else {
+        orderColEl.value = "";
+        orderDirEl.value = "";
+      }
+      limitEl.value = (spec.limit != null && isFinite(Number(spec.limit))) ? String(spec.limit) : "100";
+    }
+    function applyEditToBuilder(name, spec){
+      spec = spec || {};
+      switchTab("build");
+      buildNameEdited = true;
+      buildNameEl.value = name;
+      buildTitleEl.value = txt(spec.title);
+      var ct = txt(spec.chart_type) || "bar";
+      if(CHART_TYPES.indexOf(ct) < 0){
+        var opt = document.createElement("option");
+        opt.value = ct;
+        opt.textContent = ct;
+        buildTypeEl.appendChild(opt);
+      }
+      buildTypeEl.value = ct;
+      setBuildErr("");
+      var my = ++editSeq;
+      if(spec.sql != null && String(spec.sql) !== ""){
+        modeSel.value = "sql";
+        syncMode();
+        sqlEl.value = String(spec.sql);
+        return;
+      }
+      modeSel.value = "struct";
+      syncMode();
+      var targetSchema = spec.schema != null ? String(spec.schema) : "";
+      var targetTable = spec.table != null ? String(spec.table) : "";
+      var conn = getSelectedConn(buildConnSel);
+      if(!conn){ setBuildErr("未选择有效连接"); return; }
+      loadBuildSchemas(targetSchema).then(function(sch){
+        if(my !== editSeq) return;
+        if(sch == null) return;
+        return loadBuildTables(targetTable).then(function(tb){
+          if(my !== editSeq) return;
+          if(tb == null) return;
+          return loadBuildColumns().then(function(cols){
+            if(my !== editSeq) return;
+            if(cols == null) return;
+            applyStructSpecToForm(spec);
+          });
+        });
+      });
+    }
+    function collectBuildSpec(){
+      var chartType = buildTypeEl.value || "bar";
+      var title = buildTitleEl.value.trim();
+      if(modeSel.value === "sql"){
+        var sql = sqlEl.value;
+        if(!sql || !sql.trim()) return { error:"请填写 SQL" };
+        return { spec:{ title:title, chart_type:chartType, sql:sql } };
+      }
+      var schema = schemaSel.value || "";
+      var table = tableSel.value || "";
+      if(!table.trim()) return { error:"请选择数据表" };
+      var groups = collectGroups();
+      var metrics = [];
+      var mRows = metricsEl.querySelectorAll(".bi-metric-row");
+      for(var i = 0; i < mRows.length; i++){
+        var row = mRows[i];
+        var fn = row.querySelector(".bi-m-fn").value;
+        var col = row.querySelector(".bi-m-col").value;
+        var alias = row.querySelector(".bi-m-alias").value.trim();
+        if(fn !== "COUNT" && (!col || col === "*")){
+          return { error:"指标 " + fn + " 必须选择列" };
+        }
+        var m = { function:fn };
+        if(fn === "COUNT" && (!col || col === "*")){
+          /* COUNT 可省略 column */
+        } else {
+          if(!col || col === "*") return { error:"指标 " + fn + " 必须选择列" };
+          m.column = col;
+        }
+        if(alias) m.alias = alias;
+        metrics.push(m);
+      }
+      if(!groups.length && !metrics.length){
+        return { error:"请至少选择一个分组字段或指标" };
+      }
+      var wheres = [];
+      var wRows = wheresEl.querySelectorAll(".bi-where-row");
+      for(var j = 0; j < wRows.length; j++){
+        var wr = wRows[j];
+        var wcol = wr.querySelector(".bi-w-col").value;
+        var wop = wr.querySelector(".bi-w-op").value;
+        if(!wcol) return { error:"请选择过滤字段" };
+        var w = { column:wcol, op:wop };
+        if(wop !== "IS NULL" && wop !== "IS NOT NULL"){
+          w.value = wr.querySelector(".bi-w-val").value;
+        }
+        wheres.push(w);
+      }
+      var orderCol = orderColEl.value.trim();
+      var orderDir = orderDirEl.value;
+      var spec = {
+        title: title,
+        chart_type: chartType,
+        schema: schema,
+        table: table,
+        group_by: groups,
+        metrics: metrics,
+        where: wheres
+      };
+      if(orderCol && orderDir){
+        spec.order_by = [{ column: orderCol, dir: orderDir }];
+      }
+      var limitRaw = txt(limitEl.value).trim();
+      if(!/^\d+$/.test(limitRaw)) return { error:"limit 必须是 1..5000 的整数" };
+      var limit = parseInt(limitRaw, 10);
+      if(!(limit >= 1 && limit <= 5000)) return { error:"limit 必须是 1..5000 的整数" };
+      spec.limit = limit;
+      return { spec: spec };
+    }
+    function runBuildQuery(){
+      if(buildRunBtn.disabled) return;
+      setBuildErr("");
+      var collected = collectBuildSpec();
+      if(collected.error){
+        setBuildErr(collected.error);
+        return;
+      }
+      var conn = getSelectedConn(buildConnSel);
+      if(!conn){
+        setBuildErr("未选择有效连接");
+        return;
+      }
+      var my = ++buildRunSeq;
+      var t0 = Date.now();
+      var oldHtml = buildRunBtn.innerHTML;
+      buildRunBtn.disabled = true;
+      buildRunBtn.textContent = "查询中…";
+      buildOutEl.innerHTML = '<div class="muted" style="font-size:12px">查询中…</div>';
+      cid(conn).then(function(c){
+        return API("/api/bi/query", { method:"POST", body:{ connection_id:c, chart:collected.spec } });
+      }).then(function(j){
+        if(my !== buildRunSeq) return;
+        buildRunBtn.disabled = false;
+        buildRunBtn.innerHTML = oldHtml;
+        j = j || {};
+        var frontMs = Date.now() - t0;
+        if(j.ok !== true){
+          var msg = rawErr(j, "查询失败");
+          setBuildErr(msg);
+          buildOutEl.innerHTML = errorHtml(msg, j.sql);
+          return;
+        }
+        var opts = { compact:false, chartType:collected.spec.chart_type || "table", frontMs:frontMs };
+        buildOutEl.innerHTML = resultHtml(j, opts);
+        bindResult(buildOutEl, j, opts);
+      }).catch(function(e){
+        if(my !== buildRunSeq) return;
+        buildRunBtn.disabled = false;
+        buildRunBtn.innerHTML = oldHtml;
+        var msg = fmtErr(e);
+        setBuildErr(msg);
+        buildOutEl.innerHTML = errorHtml(msg);
+      });
+    }
+    function saveBuildChart(){
+      if(buildSaveBtn.disabled) return;
+      setBuildErr("");
+      var name = buildNameEl.value.trim();
+      if(!name){
+        setBuildErr("请填写图表名称");
+        return;
+      }
+      var collected = collectBuildSpec();
+      if(collected.error){
+        setBuildErr(collected.error);
+        return;
+      }
+      var oldHtml = buildSaveBtn.innerHTML;
+      buildSaveBtn.disabled = true;
+      buildSaveBtn.textContent = "保存中…";
+      API("/api/bi/charts", { method:"POST", body:{ name:name, spec:collected.spec } }).then(function(j){
+        j = j || {};
+        buildSaveBtn.disabled = false;
+        buildSaveBtn.innerHTML = oldHtml;
+        if(j.ok !== true){
+          setBuildErr(rawErr(j, "保存图表失败"));
+          return;
+        }
+        setBuildErr("");
+        toast("已保存图表：" + (j.name || name));
+        loadCharts();
+      }).catch(function(e){
+        buildSaveBtn.disabled = false;
+        buildSaveBtn.innerHTML = oldHtml;
+        setBuildErr(fmtErr(e));
+      });
+    }
+
+    /* ---------- 仪表板列表 ---------- */
+    function findDashItem(name){
+      for(var i = 0; i < dashboards.length; i++){
+        if(txt(dashboards[i] && dashboards[i].name) === name) return dashboards[i];
+      }
+      return null;
+    }
+    function dashCardHtml(d){
+      var name = txt(d && d.name);
+      var spec = specOf(d);
+      var title = txt(spec.title);
+      var widgets = Array.isArray(spec.widgets) ? spec.widgets : [];
+      var nameAttr = escH(name);
+      return '<div class="card" style="margin-bottom:8px">' +
+        '<div class="card-h" style="flex-wrap:wrap;gap:6px">' +
+          '<b>' + escH(name) + '</b>' +
+          (title ? ' <span class="muted">' + escH(title) + '</span>' : '') +
+          ' ' + bdg(widgets.length + " 个图表", "n") +
+          '<span class="spacer"></span><span class="muted">' + escH(fmtTime(d && d.updated_at_ms)) + '</span>' +
+        '</div>' +
+        '<div class="card-b">' +
+          '<div class="preview-actions" style="padding:0;border:0">' +
+            '<button type="button" class="btn run" data-bi-act="dash-run" data-bi-name="' + nameAttr + '">' + ico("i-play") + '加载图表</button>' +
+            '<button type="button" class="btn ghost" data-bi-act="dash-del" data-bi-name="' + nameAttr + '">' + ico("i-tr") + '删除</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+    function renderDashList(){
+      if(!dashboards.length){
+        dashListEl.innerHTML = '<div class="empty">还没有仪表板</div>';
+        return;
+      }
+      var end = Math.min(dashboards.length, 200);
+      var html = [];
+      for(var i = 0; i < end; i++) html.push(dashCardHtml(dashboards[i]));
+      if(dashboards.length > 200) html.push('<div class="muted" style="font-size:12px;margin-top:4px">仅显示前 200 个</div>');
+      dashListEl.innerHTML = html.join("");
+      dashListEl.querySelectorAll("[data-bi-act]").forEach(function(btn){
+        btn.onclick = function(ev){
+          var act = btn.getAttribute("data-bi-act");
+          var name = btn.getAttribute("data-bi-name") || "";
+          if(act === "dash-run") runDashboard(name, btn);
+          else if(act === "dash-del") deleteDashboard(name, btn, ev);
+        };
+      });
+    }
+    function loadDashboards(){
+      var my = ++dashListSeq;
+      setDashErr("");
+      setDashStat("加载中…");
+      var t0 = Date.now();
+      return API("/api/bi/dashboards").then(function(j){
+        if(my !== dashListSeq) return;
+        j = j || {};
+        if(j.ok !== true){
+          dashboards = [];
+          renderDashList();
+          setDashStat("加载失败");
+          setDashErr(rawErr(j, "加载仪表板失败"));
+          return;
+        }
+        dashboards = Array.isArray(j.items) ? j.items : [];
+        var elapsed = Date.now() - t0;
+        setDashStat("共 " + dashboards.length + " 个仪表板 · 耗时 " + elapsed + "ms");
+        renderDashList();
+      }).catch(function(e){
+        if(my !== dashListSeq) return;
+        dashboards = [];
+        renderDashList();
+        setDashStat("加载失败");
+        setDashErr(fmtErr(e));
+      });
+    }
+    function runDashboard(name, btn){
+      var item = findDashItem(name);
+      var spec = specOf(item);
+      var rawWidgets = Array.isArray(spec.widgets) ? spec.widgets : [];
+      var widgets = rawWidgets.slice(0, 8);
+      var truncated = rawWidgets.length > 8;
+      var conn = getSelectedConn(dashConnSel);
+      if(!item){ setDashErr("仪表板不存在"); return; }
+      if(!conn){ setDashErr("未选择有效连接"); return; }
+      var my = ++dashRunSeq;
+      var t0 = Date.now();
+      var oldHtml = btn.innerHTML;
+      var allRunBtns = p.querySelectorAll('[data-bi-act="dash-run"]');
+      allRunBtns.forEach(function(b){ b.disabled = true; });
+      btn.textContent = "加载中…";
+      setDashErr("");
+      var total = widgets.length;
+      dashOutEl.innerHTML = '<div class="card">' +
+        '<div class="card-h">' + ico("i-tb") + '<span id="biDashRunTitle">仪表板 ' + escH(name) + ' · ' + total + ' 个图表 · 加载中…</span></div>' +
+        '<div class="card-b">' +
+          (truncated ? '<div class="muted" style="font-size:12px;margin-bottom:8px">仅加载前 8 个图表</div>' : '') +
+          '<div id="biDashGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px"></div>' +
+        '</div>' +
+      '</div>';
+      var grid = dashOutEl.querySelector("#biDashGrid");
+      var titleEl = dashOutEl.querySelector("#biDashRunTitle");
+      var cards = [];
+      widgets.forEach(function(w, i){
+        var chartName = widgetChartName(w);
+        var card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = '<div class="card-h"><b>' + escH(chartName || ("图表 " + (i + 1))) + '</b></div>' +
+          '<div class="card-b"><div class="muted" style="font-size:12px">加载中…</div></div>';
+        grid.appendChild(card);
+        cards.push({ el:card, body:card.querySelector(".card-b"), chart:chartName });
+      });
+      if(!total){
+        var empty = document.createElement("div");
+        empty.className = "muted";
+        empty.style.fontSize = "12px";
+        empty.textContent = "该仪表板没有图表";
+        grid.appendChild(empty);
+      }
+      var idx = 0, done = 0, running = 0;
+      function finishAll(){
+        if(my !== dashRunSeq) return;
+        var frontMs = Date.now() - t0;
+        if(titleEl) titleEl.textContent = "仪表板 " + name + " · " + total + " 个图表 · 前端 " + frontMs + "ms";
+        allRunBtns.forEach(function(b){ if(b.isConnected) b.disabled = false; });
+        if(btn.isConnected) btn.innerHTML = oldHtml;
+      }
+      function complete(){
+        done++;
+        running--;
+        if(my !== dashRunSeq) return;
+        if(done >= total) finishAll();
+        else nextTask();
+      }
+      function loadWidgetTask(i){
+        var rec = cards[i];
+        var chartName = rec.chart;
+        var wT0 = Date.now();
+        function failWidget(msg){
+          rec.body.innerHTML = errorHtml(msg);
+        }
+        if(!chartName){
+          failWidget("图表不存在");
+          complete();
+          return;
+        }
+        API("/api/bi/charts?name=" + encodeURIComponent(chartName)).then(function(j){
+          j = j || {};
+          if(j.ok !== true || !j.item){
+            var err = new Error(rawErr(j, "读取图表失败"));
+            if(j.__status === 404 || j.code === "bi_not_found") err.__notFound = true;
+            throw err;
+          }
+          var wspec = specOf(j.item);
+          return cid(conn).then(function(c){
+            return API("/api/bi/query", { method:"POST", body:{ connection_id:c, chart_name:chartName } }).then(function(r){
+              return { spec:wspec, res:r || {} };
+            });
+          });
+        }).then(function(o){
+          if(my !== dashRunSeq){ complete(); return; }
+          var res = o.res;
+          if(res.ok !== true){
+            rec.body.innerHTML = errorHtml(rawErr(res, "查询失败"));
+          } else {
+            var opts = { compact:true, chartType:txt(o.spec.chart_type) || "table", frontMs:Date.now() - wT0 };
+            rec.body.innerHTML = resultHtml(res, opts);
+            bindResult(rec.body, res, opts);
+          }
+          complete();
+        }).catch(function(e){
+          if(my !== dashRunSeq){ complete(); return; }
+          rec.body.innerHTML = errorHtml(e && e.__notFound ? "图表不存在" : fmtErr(e));
+          complete();
+        });
+      }
+      function nextTask(){
+        if(my !== dashRunSeq) return;
+        while(running < 3 && idx < total){
+          var i = idx++;
+          running++;
+          loadWidgetTask(i);
+        }
+        if(!total) finishAll();
+      }
+      nextTask();
+    }
+    function deleteDashboard(name, btn, ev){
+      function doDelete(){
+        if(btn) btn.disabled = true;
+        setDashErr("");
+        API("/api/bi/dashboards/delete", { method:"POST", body:{ name:name } }).then(function(j){
+          j = j || {};
+          if(j.ok !== true){
+            if(btn && btn.isConnected) btn.disabled = false;
+            setDashErr(rawErr(j, "删除仪表板失败"));
+            return;
+          }
+          toast("已删除仪表板：" + name);
+          loadDashboards();
+        }).catch(function(e){
+          if(btn && btn.isConnected) btn.disabled = false;
+          setDashErr(fmtErr(e));
+        });
+      }
+      askConfirm(ev, {
+        action: "删除仪表板",
+        title: "确认删除仪表板？",
+        target: name,
+        message: "将从服务端删除该仪表板，删除后不可恢复。",
+        okText: "确认删除",
+        danger: true
+      }, doDelete);
+    }
+
+    /* ---------- 新建仪表板弹窗 ---------- */
+    function openDashModal(){
+      if(activeDashModalClose){
+        try{ activeDashModalClose(); }catch(e){}
+      }
+      var defaultName = "仪表板 " + (dashboards.length + 1);
+      var back = document.createElement("div");
+      back.className = "modal-backdrop";
+      back.style.zIndex = "420";
+      back.tabIndex = -1;
+      back.innerHTML = '<div class="modal" style="width:480px" role="dialog" aria-modal="true" aria-label="新建仪表板">' +
+        '<div class="modal-h"><span>' + ico("i-plus") + '新建仪表板</span><span class="spacer"></span>' +
+          '<button type="button" class="icon-btn" id="biDashMX" title="关闭">' + ico("i-x") + '</button></div>' +
+        '<div class="modal-b">' +
+          '<label class="field">名称<input class="inp" id="biDashMName" value="' + escH(defaultName) + '" maxlength="120"></label>' +
+          '<label class="field">标题<input class="inp" id="biDashMTitle" placeholder="可选"></label>' +
+          '<div class="field">图表（可多选）' +
+            '<div id="biDashMCharts" style="max-height:200px;overflow:auto;border:1px solid var(--border);border-radius:6px;padding:6px">' +
+              '<div class="muted" style="font-size:12px">加载中…</div>' +
+            '</div>' +
+          '</div>' +
+          '<div id="biDashMErr" class="mono" style="display:none;color:var(--bad);font-size:12px;white-space:pre-wrap"></div>' +
+        '</div>' +
+        '<div class="modal-f">' +
+          '<button type="button" class="btn ghost" id="biDashMCancel">取消</button>' +
+          '<span class="spacer"></span>' +
+          '<button type="button" class="btn run" id="biDashMCreate">' + ico("i-check") + '<span>创建仪表板</span></button>' +
+        '</div>' +
+      '</div>';
+      document.body.appendChild(back);
+
+      var nameIn = back.querySelector("#biDashMName");
+      var titleIn = back.querySelector("#biDashMTitle");
+      var chartsBox = back.querySelector("#biDashMCharts");
+      var errEl = back.querySelector("#biDashMErr");
+      var createBtn = back.querySelector("#biDashMCreate");
+      var closed = false;
+      var selectedOrder = [];
+
+      createBtn.disabled = true;
+      function setModalErr(msg){
+        errEl.textContent = msg || "";
+        errEl.style.display = msg ? "block" : "none";
+      }
+      function close(){
+        if(closed) return;
+        closed = true;
+        if(back.parentNode) back.parentNode.removeChild(back);
+        if(activeDashModalClose === close) activeDashModalClose = null;
+      }
+      activeDashModalClose = close;
+      back.querySelector("#biDashMX").onclick = close;
+      back.querySelector("#biDashMCancel").onclick = close;
+      back.addEventListener("click", function(e){ if(e.target === back) close(); });
+      back.addEventListener("keydown", function(e){
+        if(e.key === "Escape"){ e.preventDefault(); close(); }
+      });
+
+      API("/api/bi/charts").then(function(j){
+        if(closed) return;
+        j = j || {};
+        if(j.ok !== true){
+          chartsBox.innerHTML = '<div class="muted" style="font-size:12px">加载图表失败</div>';
+          setModalErr(rawErr(j, "加载图表失败"));
+          createBtn.disabled = true;
+          return;
+        }
+        var items = Array.isArray(j.items) ? j.items : [];
+        if(!items.length){
+          chartsBox.innerHTML = '<div class="muted" style="font-size:12px">请先在「新建图表」保存图表</div>';
+          createBtn.disabled = true;
+          return;
+        }
+        createBtn.disabled = false;
+        chartsBox.innerHTML = items.map(function(c){
+          var nm = txt(c && c.name);
+          var spec = specOf(c);
+          var type = txt(spec.chart_type) || "table";
+          var title = txt(spec.title);
+          return '<label class="bi-dash-mchart" style="display:flex;align-items:center;gap:6px;padding:3px 0;cursor:pointer">' +
+            '<input type="checkbox" class="bi-dash-mcb" value="' + escH(nm) + '">' +
+            '<span class="mono" style="font-size:12px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escH(nm) + '</span>' +
+            (title ? '<span class="muted" style="font-size:11px">' + escH(title) + '</span>' : '') +
+            bdg(type, "y") +
+          '</label>';
+        }).join("");
+        chartsBox.querySelectorAll(".bi-dash-mcb").forEach(function(cb){
+          cb.onchange = function(){
+            var v = cb.value;
+            if(cb.checked){
+              if(selectedOrder.indexOf(v) < 0) selectedOrder.push(v);
+            } else {
+              selectedOrder = selectedOrder.filter(function(x){ return x !== v; });
+            }
+            setModalErr("");
+          };
+        });
+      }).catch(function(e){
+        if(closed) return;
+        chartsBox.innerHTML = '<div class="muted" style="font-size:12px">加载图表失败</div>';
+        setModalErr(fmtErr(e));
+        createBtn.disabled = true;
+      });
+
+      createBtn.onclick = function(){
+        if(closed || createBtn.disabled) return;
+        var nm = nameIn.value.trim();
+        if(!nm){
+          setModalErr("请填写仪表板名称");
+          try{ nameIn.focus(); }catch(e){}
+          return;
+        }
+        if(!selectedOrder.length){
+          setModalErr("请至少选择一个图表");
+          return;
+        }
+        var title = titleIn.value.trim();
+        var widgets = selectedOrder.map(function(chart, i){
+          return { chart:chart, x:0, y:i * 4, w:6, h:4 };
+        });
+        var payload = { name:nm, spec:{ title:title, widgets:widgets } };
+        setModalErr("");
+        var oldHtml = createBtn.innerHTML;
+        createBtn.disabled = true;
+        createBtn.textContent = "保存中…";
+        API("/api/bi/dashboards", { method:"POST", body:payload }).then(function(j){
+          if(closed) return;
+          j = j || {};
+          if(j.ok !== true){
+            createBtn.disabled = false;
+            createBtn.innerHTML = oldHtml;
+            setModalErr(rawErr(j, "创建仪表板失败"));
+            return;
+          }
+          var savedName = j.name || nm;
+          close();
+          toast("已创建仪表板：" + savedName);
+          loadDashboards();
+        }).catch(function(e){
+          if(closed) return;
+          createBtn.disabled = false;
+          createBtn.innerHTML = oldHtml;
+          setModalErr(fmtErr(e));
+        });
+      };
+      try{ nameIn.focus(); }catch(e){}
+    }
+
+    /* ---------- 初始布局与事件绑定 ---------- */
+    addMetricRow({ fn:"COUNT", column:"*", alias:"n" });
+    syncMode();
+
+    realConnSel.onchange = function(){
+      lastConnId = realConnSel.value;
+      syncConnSelects();
+      if(buildConnSel.value !== buildMetaConnId){
+        editSeq++;
+        setBuildErr("");
+        loadBuildMetaChain();
+      }
+    };
+    buildConnSel.onchange = function(){
+      lastConnId = buildConnSel.value;
+      syncConnSelects();
+      editSeq++;
+      setBuildErr("");
+      loadBuildMetaChain();
+    };
+    dashConnSel.onchange = function(){
+      lastConnId = dashConnSel.value;
+      syncConnSelects();
+      if(buildConnSel.value !== buildMetaConnId){
+        editSeq++;
+        setBuildErr("");
+        loadBuildMetaChain();
+      }
+    };
+
+    p.querySelector("#biRealRefresh").onclick = function(){ loadCharts(); };
+    p.querySelector("#biRealNew").onclick = function(){ switchTab("build"); };
+    p.querySelector("#biDashRefresh").onclick = function(){ loadDashboards(); };
+    p.querySelector("#biDashNew").onclick = function(){ openDashModal(); };
+
+    schemaSel.onchange = function(){
+      buildSchemaName = schemaSel.value;
+      editSeq++;
+      setBuildErr("");
+      loadBuildTables().then(function(tb){
+        if(tb != null) return loadBuildColumns([]);
+      });
+    };
+    tableSel.onchange = function(){
+      buildTableName = tableSel.value;
+      editSeq++;
+      setBuildErr("");
+      loadBuildColumns([]);
+    };
+    modeSel.onchange = function(){ syncMode(); };
+    p.querySelector("#biBuildAddMetric").onclick = function(){
+      addMetricRow({
+        fn:"SUM",
+        column: buildCols[0] ? buildCols[0].name : "",
+        alias:"s"
+      });
+    };
+    p.querySelector("#biBuildAddWhere").onclick = function(){
+      addWhereRow({
+        column: buildCols[0] ? buildCols[0].name : "",
+        op:"="
+      });
+    };
+    buildRunBtn.onclick = function(){ runBuildQuery(); };
+    buildSaveBtn.onclick = function(){ saveBuildChart(); };
+    buildNameEl.oninput = function(){ buildNameEdited = true; };
+
+    switchTab("charts");
+    loadCharts();
+    loadDashboards();
+    loadBuildMetaChain();
+    return p;
+  }
+
+  MODULE_RENDER["bi"] = function(t){
+    if(window.__uvBackend) return renderRealBi(t);
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">后端未连接</div>');
+  };
+})();
+</script>
 </body>
 </html>
