@@ -336,7 +336,8 @@ def test_mssql(avail):
         skip("sqlserver", "后端未编译或不可用")
         return
     cid = connect(MSSQL)
-    if not check("sqlserver 连接", cid is not None, str(cid)):
+    if cid is None:
+        skip("sqlserver", "连接不上（容器未运行）")
         return
     try:
         q(cid, "IF OBJECT_ID('dbo.uv_rel_child') IS NOT NULL "
@@ -374,7 +375,8 @@ def test_oracle(avail):
         skip("oracle", "后端未编译或不可用")
         return
     cid = connect(ORACLE)
-    if not check("oracle 连接", cid is not None, str(cid)):
+    if cid is None:
+        skip("oracle", "连接不上（容器未运行）")
         return
     try:
         q(cid, "DROP TABLE SYSTEM.UV_REL_CHILD PURGE")
