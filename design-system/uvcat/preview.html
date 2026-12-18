@@ -17290,5 +17290,728 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 })();
 
 </script>
+<script>
+/* ===== 查询构建器：真实 POST /api/query/build ===== */
+(function(){
+  var orig = MODULE_RENDER["query-builder"];
+  var API = window.__uvApiCall;
+  var SQL_KINDS = ["mysql","mariadb","postgres","sqlserver","oracle","sqlite"];
+
+  function esc(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function enc(o){
+    return Object.keys(o).map(function(k){
+      return encodeURIComponent(k) + "=" + encodeURIComponent(o[k]);
+    }).join("&");
+  }
+  function sqlConns(){
+    try{
+      return (TREE.connections || []).filter(function(c){
+        return c && c._real && SQL_KINDS.indexOf(String(c.db || "").toLowerCase()) >= 0;
+      });
+    }catch(e){ return []; }
+  }
+  function cid(conn){ return window.__uvRealConnId(conn); }
+  function fmtErr(e){ return (e && e.message) ? e.message : String(e || "操作失败"); }
+  function getSchemas(conn){
+    return cid(conn).then(function(c){
+      return API("/api/meta/schemas?" + enc({ connection_id:c })).then(function(j){
+        if(!j || j.ok === false) throw new Error((j && j.error) || "读取库列表失败");
+        var arr = Array.isArray(j) ? j : (j.schemas || j.items || []);
+        if(!Array.isArray(arr)) arr = [];
+        var out = arr.map(function(x){
+          return typeof x === "string" ? x : (x && (x.name || x.schema || x.database)) || "";
+        }).filter(Boolean);
+        if(!out.length && conn.dbname) out = [conn.dbname];
+        return out;
+      });
+    });
+  }
+  function loadColumns(conn, schema, table){
+    return cid(conn).then(function(c){
+      return API("/api/meta/columns?" + enc({ connection_id:c, schema:schema, table:table })).then(function(j){
+        if(!j || j.ok === false) throw new Error((j && j.error) || "读取字段列表失败");
+        var arr = Array.isArray(j.columns) ? j.columns : (Array.isArray(j.items) ? j.items : []);
+        return arr.map(function(c){
+          if(typeof c === "string") return { name:c, type:"", nullable:"", key:"", comment:"" };
+          c = c || {};
+          return {
+            name: c.name || "",
+            type: c.column_type || c.type || c.data_type || "",
+            nullable: c.nullable,
+            key: c.key || "",
+            comment: c.comment || ""
+          };
+        }).filter(function(c){ return !!c.name; });
+      });
+    });
+  }
+  function parseScalar(raw){
+    var s = String(raw == null ? "" : raw).trim();
+    if(/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
+    if(s === "true") return true;
+    if(s === "false") return false;
+    if(s === "null") return null;
+    return s;
+  }
+  function splitValues(raw){
+    return String(raw == null ? "" : raw).split(",").map(function(x){ return x.trim(); }).filter(function(x){ return x !== ""; });
+  }
+  var WHERE_OPS = ["=","!=",">",">=","<","<=","LIKE","NOT LIKE","IN","NOT IN","IS NULL","IS NOT NULL","BETWEEN"];
+  function placeholderForOp(op){
+    if(op === "IS NULL" || op === "IS NOT NULL") return "无需输入";
+    if(op === "IN" || op === "NOT IN") return "多个值用英文逗号分隔";
+    if(op === "BETWEEN") return "两个值用英文逗号分隔，如 1,10";
+    return "值";
+  }
+  function fillSelect(sel, items, value, placeholder){
+    if(!sel) return;
+    if(!items || !items.length){
+      sel.innerHTML = '<option value="">' + esc(placeholder || "（无）") + '</option>';
+      sel.value = "";
+      return;
+    }
+    sel.innerHTML = items.map(function(x){
+      return '<option value="' + esc(x) + '"' + (x === value ? ' selected' : '') + '>' + esc(x) + '</option>';
+    }).join("");
+    if(value && items.indexOf(value) >= 0) sel.value = value;
+  }
+
+  function renderRealQueryBuilder(t){
+    var conns = sqlConns();
+    if(!conns.length) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    var chosen = null;
+    try{
+      if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN._real){
+        for(var i=0;i<conns.length;i++){ if(conns[i].id === CUUR_CONN.id){ chosen = conns[i]; break; } }
+      }
+    }catch(e){}
+    if(!chosen) chosen = conns[0];
+
+    var S = {
+      connId: chosen.id,
+      schemas: [],
+      schema: "",
+      tables: [],
+      table: "",
+      cols: [],
+      colState: {},
+      where: [{ col:"", op:"=", value:"" }],
+      group: "",
+      orderCol: "",
+      orderDir: "ASC",
+      joinType: "",
+      joinTable: "",
+      joinCols: [],
+      joinColsKey: "",
+      joinLeft: "",
+      joinOp: "=",
+      joinRight: "",
+      distinct: false,
+      limit: "100",
+      lastSql: "",
+      schemaSeq: 0,
+      tableSeq: 0,
+      colSeq: 0,
+      joinSeq: 0
+    };
+
+    var p = paneWrap(
+      '<div class="muted" style="font-size:12px;margin-bottom:8px">真实 POST /api/query/build · 仅 SQL 连接（Redis / MongoDB 不支持结构化查询构建）</div>' +
+      '<div class="split2">' +
+        '<div class="card"><div class="card-h">' + ico("i-plan") + '连接与表<span class="spacer"></span><span class="muted">POST /api/query/build</span></div>' +
+          '<div class="card-b" style="display:flex;flex-direction:column;gap:8px">' +
+            '<label class="field">连接<select id="qbConn" class="inp">' + conns.map(function(c){
+              return '<option value="' + esc(c.id) + '"' + (c.id === S.connId ? ' selected' : '') + '>' + esc(c.name) + ' · ' + esc(c.db) + '</option>';
+            }).join("") + '</select></label>' +
+            '<label class="field">数据库 / 模式<select id="qbSchema" class="inp"><option value="">加载中…</option></select></label>' +
+            '<label class="field">表<select id="qbTable" class="inp"><option value="">请先选择数据库/模式</option></select></label>' +
+            '<div id="qbMetaErr" class="mono" style="color:var(--bad);font-size:12px;white-space:pre-wrap"></div>' +
+            '<div id="qbCols"><div class="muted" style="font-size:12px">请选择表</div></div>' +
+            '<label class="sw"><input type="checkbox" id="qbDistinct">DISTINCT</label>' +
+          '</div></div>' +
+        '<div class="card"><div class="card-h">' + ico("i-filt") + 'JOIN / 条件 / 分组 / 排序</div>' +
+          '<div class="card-b" style="display:flex;flex-direction:column;gap:8px">' +
+            '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">' +
+              '<label class="field">JOIN 类型<select id="qbJoinType" class="inp"><option value="">（无）</option><option value="INNER">INNER</option><option value="LEFT">LEFT</option><option value="RIGHT">RIGHT</option></select></label>' +
+              '<label class="field">JOIN 表<select id="qbJoinTable" class="inp"><option value="">（无表）</option></select></label>' +
+            '</div>' +
+            '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">' +
+              '<label class="field">ON 左列（主表 t）<select id="qbJoinLeft" class="inp"><option value="">（无字段）</option></select></label>' +
+              '<label class="field">ON 操作符<select id="qbJoinOp" class="inp"><option value="=">=</option><option value="!=">!=</option><option value="<">&lt;</option><option value="<=">&lt;=</option><option value=">">&gt;</option><option value=">=">&gt;=</option></select></label>' +
+              '<label class="field">ON 右列（JOIN 表 j）<select id="qbJoinRight" class="inp"><option value="">（无字段）</option></select></label>' +
+            '</div>' +
+            '<div id="qbJoinErr" class="mono" style="color:var(--bad);font-size:12px;white-space:pre-wrap"></div>' +
+            '<div class="muted" style="font-size:11.5px">WHERE 条件</div>' +
+            '<div id="qbWhereList"></div>' +
+            '<div><button type="button" class="btn ghost" id="qbAddWhere" style="padding:0 8px;height:26px">' + ico("i-plus") + '添加条件</button></div>' +
+            '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">' +
+              '<label class="field">GROUP BY<select id="qbGroup" class="inp"><option value="">（无）</option></select></label>' +
+              '<label class="field">LIMIT<input class="inp" id="qbLimit" type="number" min="0" value="100"></label>' +
+            '</div>' +
+            '<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">' +
+              '<label class="field">ORDER BY<select id="qbOrder" class="inp"><option value="">（无）</option></select></label>' +
+              '<label class="field">排序方向<select id="qbOrderDir" class="inp"><option value="ASC">ASC</option><option value="DESC">DESC</option></select></label>' +
+            '</div>' +
+            '<div class="preview-actions"><button class="btn ghost" id="qbCopy">' + ico("i-copy") + '复制 SQL</button><button class="btn ghost" id="qbBuild">' + ico("i-plan") + '生成 SQL</button><button class="btn run" id="qbRun">' + ico("i-play") + '执行</button></div>' +
+          '</div></div>' +
+      '</div>' +
+      '<div class="card" style="margin-top:12px"><div class="card-h">' + ico("i-tb") + '生成的 SQL<span class="spacer"></span><span class="muted">POST /api/query/build</span></div>' +
+      '<div class="card-b"><pre class="mono" id="qbSql" style="margin:0;white-space:pre-wrap;font-size:12px;color:var(--fg)"></pre><div id="qbSqlErr" class="mono" style="color:var(--bad);font-size:12px;white-space:pre-wrap;margin-top:6px"></div></div></div>' +
+      '<div id="qbResult" style="margin-top:12px"></div>');
+
+    var connSel = p.querySelector("#qbConn");
+    var schemaSel = p.querySelector("#qbSchema");
+    var tableSel = p.querySelector("#qbTable");
+    var metaErr = p.querySelector("#qbMetaErr");
+    var colsEl = p.querySelector("#qbCols");
+    var distinctEl = p.querySelector("#qbDistinct");
+    var joinTypeSel = p.querySelector("#qbJoinType");
+    var joinTableSel = p.querySelector("#qbJoinTable");
+    var joinLeftSel = p.querySelector("#qbJoinLeft");
+    var joinOpSel = p.querySelector("#qbJoinOp");
+    var joinRightSel = p.querySelector("#qbJoinRight");
+    var joinErr = p.querySelector("#qbJoinErr");
+    var whereListEl = p.querySelector("#qbWhereList");
+    var addWhereBtn = p.querySelector("#qbAddWhere");
+    var groupSel = p.querySelector("#qbGroup");
+    var orderSel = p.querySelector("#qbOrder");
+    var orderDirSel = p.querySelector("#qbOrderDir");
+    var limitEl = p.querySelector("#qbLimit");
+    var sqlEl = p.querySelector("#qbSql");
+    var sqlErr = p.querySelector("#qbSqlErr");
+    var resultEl = p.querySelector("#qbResult");
+
+    function hasCol(name){
+      for(var i=0;i<S.cols.length;i++) if(S.cols[i].name === name) return true;
+      return false;
+    }
+    function findConn(id){
+      var list = sqlConns();
+      for(var i=0;i<list.length;i++) if(list[i].id === id) return list[i];
+      return null;
+    }
+    function setMetaErr(msg){ metaErr.textContent = msg || ""; }
+    function setJoinErr(msg){ joinErr.textContent = msg || ""; }
+    function toastErr(prefix, msg){ toast((prefix ? prefix + "：" : "") + msg, "i-x"); }
+    function resetOutput(){
+      sqlEl.textContent = "";
+      sqlErr.textContent = "";
+      resultEl.innerHTML = "";
+      S.lastSql = "";
+    }
+
+    function renderColumns(){
+      if(!S.cols.length){
+        colsEl.innerHTML = '<div class="muted" style="font-size:12px">' + (S.table ? "暂无字段" : "请选择表") + '</div>';
+        return;
+      }
+      colsEl.innerHTML = S.cols.map(function(c){
+        var st = S.colState[c.name] || { on:false, agg:"" };
+        var meta = [];
+        if(c.type) meta.push(c.type);
+        if(c.key) meta.push(c.key);
+        if(c.comment) meta.push(c.comment);
+        return '<div class="qb-col" data-col="' + esc(c.name) + '" style="display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border-soft)">' +
+          '<input type="checkbox"' + (st.on ? ' checked' : '') + '>' +
+          '<span class="mono" style="flex:1;min-width:0">' + esc(c.name) +
+            (meta.length ? ' <span class="muted" style="font-size:11px">' + esc(meta.join(" · ")) + '</span>' : '') +
+          '</span>' +
+          '<select class="inp" style="width:104px;height:24px">' +
+            ["","COUNT","SUM","AVG","MIN","MAX"].map(function(a){
+              return '<option value="' + a + '"' + ((st.agg || "") === a ? ' selected' : '') + '>' + (a || "（无）") + '</option>';
+            }).join("") +
+          '</select></div>';
+      }).join("");
+    }
+
+    function renderWhere(){
+      if(!S.where.length){
+        whereListEl.innerHTML = '<div class="muted" style="font-size:12px">暂无条件</div>';
+        return;
+      }
+      whereListEl.innerHTML = S.where.map(function(w, i){
+        var op = w.op || "=";
+        var noVal = (op === "IS NULL" || op === "IS NOT NULL");
+        return '<div class="qb-where-row" data-wi="' + i + '" style="display:flex;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap">' +
+          '<select class="inp qb-wcol" style="flex:1;min-width:110px"><option value="">（选择列）</option>' +
+            S.cols.map(function(c){ return '<option value="' + esc(c.name) + '"' + (c.name === w.col ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join("") +
+          '</select>' +
+          '<select class="inp qb-wop" style="width:118px">' +
+            WHERE_OPS.map(function(o){ return '<option value="' + o + '"' + (o === op ? ' selected' : '') + '>' + o + '</option>'; }).join("") +
+          '</select>' +
+          '<input class="inp qb-wval" style="flex:1;min-width:120px" value="' + esc(w.value == null ? "" : w.value) + '" placeholder="' + esc(placeholderForOp(op)) + '"' + (noVal ? ' disabled' : '') + '>' +
+          '<button type="button" class="btn ghost qb-wdel" title="删除条件" style="padding:0 7px;height:24px">' + ico("i-x") + '</button>' +
+        '</div>';
+      }).join("");
+    }
+    function syncWhereDom(){
+      var rows = whereListEl.querySelectorAll(".qb-where-row");
+      for(var i=0;i<rows.length;i++){
+        var row = rows[i];
+        var idx = parseInt(row.getAttribute("data-wi"), 10);
+        if(isNaN(idx) || !S.where[idx]) continue;
+        var c = row.querySelector(".qb-wcol");
+        var op = row.querySelector(".qb-wop");
+        var v = row.querySelector(".qb-wval");
+        if(c) S.where[idx].col = c.value;
+        if(op) S.where[idx].op = op.value;
+        if(v) S.where[idx].value = v.value;
+      }
+    }
+    function renderGroupOrder(){
+      var opts = function(sel){
+        return '<option value="">（无）</option>' + S.cols.map(function(c){
+          return '<option value="' + esc(c.name) + '"' + (c.name === sel ? ' selected' : '') + '>' + esc(c.name) + '</option>';
+        }).join("");
+      };
+      groupSel.innerHTML = opts(S.group);
+      orderSel.innerHTML = opts(S.orderCol);
+      orderDirSel.value = S.orderDir === "DESC" ? "DESC" : "ASC";
+    }
+    function renderJoinTable(){
+      fillSelect(joinTableSel, S.tables, S.joinTable, S.tables.length ? "（无表）" : "（无表）");
+      if(S.tables.length){
+        if(S.tables.indexOf(S.joinTable) < 0) S.joinTable = S.tables[0];
+        joinTableSel.value = S.joinTable;
+      } else {
+        S.joinTable = "";
+      }
+    }
+    function renderJoinLeft(){
+      if(!S.cols.length){
+        joinLeftSel.innerHTML = '<option value="">（无字段）</option>';
+        joinLeftSel.value = "";
+        return;
+      }
+      if(!S.joinLeft || !hasCol(S.joinLeft)) S.joinLeft = S.cols[0].name;
+      joinLeftSel.innerHTML = S.cols.map(function(c){
+        return '<option value="' + esc(c.name) + '"' + (c.name === S.joinLeft ? ' selected' : '') + '>t.' + esc(c.name) + '</option>';
+      }).join("");
+    }
+    function renderJoinRight(){
+      if(!S.joinCols.length){
+        joinRightSel.innerHTML = '<option value="">（无字段）</option>';
+        joinRightSel.value = "";
+        return;
+      }
+      var ok = false;
+      for(var i=0;i<S.joinCols.length;i++) if(S.joinCols[i].name === S.joinRight) ok = true;
+      if(!ok) S.joinRight = S.joinCols[0].name;
+      joinRightSel.innerHTML = S.joinCols.map(function(c){
+        return '<option value="' + esc(c.name) + '"' + (c.name === S.joinRight ? ' selected' : '') + '>j.' + esc(c.name) + '</option>';
+      }).join("");
+    }
+
+    function loadJoinColumns(){
+      var conn = findConn(S.connId);
+      if(!conn || !S.schema || !S.joinTable){
+        S.joinCols = []; S.joinColsKey = ""; S.joinRight = "";
+        renderJoinRight();
+        return;
+      }
+      var seq = ++S.joinSeq;
+      var key = S.connId + "|" + S.schema + "|" + S.joinTable;
+      S.joinCols = []; S.joinColsKey = ""; S.joinRight = "";
+      joinRightSel.innerHTML = '<option value="">加载中…</option>';
+      setJoinErr("");
+      loadColumns(conn, S.schema, S.joinTable).then(function(cols){
+        if(seq !== S.joinSeq) return;
+        S.joinCols = cols;
+        S.joinColsKey = key;
+        S.joinRight = cols.length ? cols[0].name : "";
+        renderJoinRight();
+      }).catch(function(e){
+        if(seq !== S.joinSeq) return;
+        S.joinCols = []; S.joinColsKey = ""; S.joinRight = "";
+        renderJoinRight();
+        var msg = fmtErr(e);
+        setJoinErr(msg);
+        toastErr("读取 JOIN 表字段失败", msg);
+      });
+    }
+
+    function loadMainColumns(){
+      var conn = findConn(S.connId);
+      if(!conn || !S.schema || !S.table){
+        S.cols = []; S.colState = {};
+        renderColumns(); renderWhere(); renderGroupOrder(); renderJoinLeft();
+        return;
+      }
+      var seq = ++S.colSeq;
+      S.cols = []; S.colState = {};
+      colsEl.innerHTML = '<div class="muted" style="font-size:12px">加载字段中…</div>';
+      renderJoinLeft();
+      setMetaErr("");
+      loadColumns(conn, S.schema, S.table).then(function(cols){
+        if(seq !== S.colSeq) return;
+        S.cols = cols;
+        S.colState = {};
+        cols.forEach(function(c){ S.colState[c.name] = { on:false, agg:"" }; });
+        renderColumns();
+        S.where.forEach(function(w){ if(w.col && !hasCol(w.col)) w.col = ""; });
+        if(S.group && !hasCol(S.group)) S.group = "";
+        if(S.orderCol && !hasCol(S.orderCol)) S.orderCol = "";
+        if(!S.joinLeft || !hasCol(S.joinLeft)) S.joinLeft = cols.length ? cols[0].name : "";
+        renderWhere();
+        renderGroupOrder();
+        renderJoinLeft();
+      }).catch(function(e){
+        if(seq !== S.colSeq) return;
+        S.cols = []; S.colState = {};
+        colsEl.innerHTML = '<div class="muted" style="font-size:12px">字段加载失败</div>';
+        S.where.forEach(function(w){ w.col = ""; });
+        S.group = ""; S.orderCol = ""; S.joinLeft = "";
+        renderWhere(); renderGroupOrder(); renderJoinLeft();
+        var msg = fmtErr(e);
+        setMetaErr(msg);
+        toastErr("读取字段列表失败", msg);
+      });
+    }
+
+    function loadTables(){
+      var conn = findConn(S.connId);
+      var seq = ++S.tableSeq;
+      S.colSeq++; S.joinSeq++;
+      S.tables = []; S.table = ""; S.joinTable = "";
+      S.cols = []; S.colState = {};
+      S.joinCols = []; S.joinColsKey = ""; S.joinRight = ""; S.joinLeft = "";
+      S.where = [{ col:"", op:"=", value:"" }];
+      S.group = ""; S.orderCol = ""; S.orderDir = "ASC";
+      tableSel.innerHTML = '<option value="">加载中…</option>';
+      joinTableSel.innerHTML = '<option value="">（无表）</option>';
+      renderColumns(); renderWhere(); renderGroupOrder(); renderJoinLeft(); renderJoinRight();
+      resetOutput();
+      setMetaErr(""); setJoinErr("");
+      if(!conn || !S.schema){
+        tableSel.innerHTML = '<option value="">请先选择数据库/模式</option>';
+        return;
+      }
+      window.__uvRealListTables(conn, S.schema).then(function(names){
+        if(seq !== S.tableSeq) return;
+        names = Array.isArray(names) ? names.filter(Boolean) : [];
+        S.tables = names;
+        S.table = names[0] || "";
+        fillSelect(tableSel, names, S.table, "（无表）");
+        var jt = "";
+        if(names.length){
+          for(var i=0;i<names.length;i++){ if(names[i] !== S.table){ jt = names[i]; break; } }
+          if(!jt) jt = names[0];
+        }
+        S.joinTable = jt;
+        renderJoinTable();
+        if(S.table) loadMainColumns(); else { renderColumns(); renderWhere(); renderGroupOrder(); renderJoinLeft(); }
+        if(S.joinTable) loadJoinColumns(); else { S.joinCols = []; renderJoinRight(); }
+      }).catch(function(e){
+        if(seq !== S.tableSeq) return;
+        S.tables = []; S.table = ""; S.joinTable = "";
+        tableSel.innerHTML = '<option value="">（加载失败）</option>';
+        renderJoinTable(); renderColumns(); renderWhere(); renderGroupOrder(); renderJoinLeft(); renderJoinRight();
+        var msg = fmtErr(e);
+        setMetaErr(msg);
+        toastErr("读取表列表失败", msg);
+      });
+    }
+
+    function loadSchemas(){
+      var conn = findConn(S.connId);
+      var seq = ++S.schemaSeq;
+      S.tableSeq++; S.colSeq++; S.joinSeq++;
+      S.schemas = []; S.schema = "";
+      S.tables = []; S.table = ""; S.joinTable = "";
+      S.cols = []; S.colState = {};
+      S.joinCols = []; S.joinColsKey = ""; S.joinRight = ""; S.joinLeft = "";
+      S.where = [{ col:"", op:"=", value:"" }];
+      S.group = ""; S.orderCol = ""; S.orderDir = "ASC";
+      schemaSel.innerHTML = '<option value="">加载中…</option>';
+      tableSel.innerHTML = '<option value="">请先选择数据库/模式</option>';
+      joinTableSel.innerHTML = '<option value="">（无表）</option>';
+      renderColumns(); renderWhere(); renderGroupOrder(); renderJoinLeft(); renderJoinRight();
+      resetOutput();
+      setMetaErr(""); setJoinErr("");
+      if(!conn){
+        schemaSel.innerHTML = '<option value="">（无连接）</option>';
+        return;
+      }
+      getSchemas(conn).then(function(arr){
+        if(seq !== S.schemaSeq) return;
+        S.schemas = Array.isArray(arr) ? arr : [];
+        var def = "";
+        if(conn.dbname && S.schemas.indexOf(conn.dbname) >= 0) def = conn.dbname;
+        else if(S.schemas.length) def = S.schemas[0];
+        S.schema = def;
+        fillSelect(schemaSel, S.schemas, S.schema, "（无库/模式）");
+        if(S.schema) loadTables();
+        else { tableSel.innerHTML = '<option value="">（无表）</option>'; }
+      }).catch(function(e){
+        if(seq !== S.schemaSeq) return;
+        S.schemas = []; S.schema = "";
+        schemaSel.innerHTML = '<option value="">（加载失败）</option>';
+        var msg = fmtErr(e);
+        setMetaErr(msg);
+        toastErr("读取库列表失败", msg);
+      });
+    }
+
+    connSel.addEventListener("change", function(){
+      S.connId = connSel.value;
+      S.joinType = "";
+      joinTypeSel.value = "";
+      S.joinOp = "=";
+      joinOpSel.value = "=";
+      loadSchemas();
+    });
+    schemaSel.addEventListener("change", function(){
+      S.schema = schemaSel.value;
+      loadTables();
+    });
+    tableSel.addEventListener("change", function(){
+      S.table = tableSel.value;
+      S.cols = []; S.colState = {};
+      S.where = [{ col:"", op:"=", value:"" }];
+      S.group = ""; S.orderCol = ""; S.orderDir = "ASC";
+      S.joinLeft = "";
+      renderColumns(); renderWhere(); renderGroupOrder(); renderJoinLeft();
+      resetOutput();
+      setMetaErr("");
+      loadMainColumns();
+    });
+    colsEl.addEventListener("change", function(e){
+      var row = e.target && e.target.closest ? e.target.closest(".qb-col") : null;
+      if(!row || S.cols.length === 0) return;
+      var name = row.getAttribute("data-col");
+      var st = S.colState[name] || (S.colState[name] = { on:false, agg:"" });
+      if(e.target.type === "checkbox") st.on = !!e.target.checked;
+      else if(e.target.tagName === "SELECT") st.agg = e.target.value;
+    });
+    distinctEl.addEventListener("change", function(){ S.distinct = !!distinctEl.checked; });
+    joinTypeSel.addEventListener("change", function(){
+      S.joinType = joinTypeSel.value;
+      if(S.joinType && S.joinTable){
+        var key = S.connId + "|" + S.schema + "|" + S.joinTable;
+        if(S.joinColsKey !== key) loadJoinColumns();
+      }
+    });
+    joinTableSel.addEventListener("change", function(){
+      S.joinTable = joinTableSel.value;
+      loadJoinColumns();
+    });
+    joinLeftSel.addEventListener("change", function(){ S.joinLeft = joinLeftSel.value; });
+    joinOpSel.addEventListener("change", function(){ S.joinOp = joinOpSel.value; });
+    joinRightSel.addEventListener("change", function(){ S.joinRight = joinRightSel.value; });
+
+    whereListEl.addEventListener("change", function(e){
+      var row = e.target && e.target.closest ? e.target.closest(".qb-where-row") : null;
+      if(!row) return;
+      var idx = parseInt(row.getAttribute("data-wi"), 10);
+      if(isNaN(idx) || !S.where[idx]) return;
+      if(e.target.classList.contains("qb-wcol")){
+        S.where[idx].col = e.target.value;
+      } else if(e.target.classList.contains("qb-wop")){
+        S.where[idx].op = e.target.value;
+        var inp = row.querySelector(".qb-wval");
+        if(inp){
+          var noVal = (e.target.value === "IS NULL" || e.target.value === "IS NOT NULL");
+          inp.disabled = noVal;
+          inp.placeholder = placeholderForOp(e.target.value);
+        }
+      } else if(e.target.classList.contains("qb-wval")){
+        S.where[idx].value = e.target.value;
+      }
+    });
+    whereListEl.addEventListener("input", function(e){
+      if(!e.target || !e.target.classList.contains("qb-wval")) return;
+      var row = e.target.closest ? e.target.closest(".qb-where-row") : null;
+      if(!row) return;
+      var idx = parseInt(row.getAttribute("data-wi"), 10);
+      if(!isNaN(idx) && S.where[idx]) S.where[idx].value = e.target.value;
+    });
+    whereListEl.addEventListener("click", function(e){
+      var btn = e.target && e.target.closest ? e.target.closest(".qb-wdel") : null;
+      if(!btn) return;
+      var row = btn.closest(".qb-where-row");
+      if(!row) return;
+      syncWhereDom();
+      var idx = parseInt(row.getAttribute("data-wi"), 10);
+      if(isNaN(idx) || !S.where[idx]) return;
+      S.where.splice(idx, 1);
+      renderWhere();
+    });
+    addWhereBtn.addEventListener("click", function(){
+      syncWhereDom();
+      S.where.push({ col:"", op:"=", value:"" });
+      renderWhere();
+    });
+    groupSel.addEventListener("change", function(){ S.group = groupSel.value; });
+    orderSel.addEventListener("change", function(){ S.orderCol = orderSel.value; });
+    orderDirSel.addEventListener("change", function(){ S.orderDir = orderDirSel.value; });
+    limitEl.addEventListener("input", function(){ S.limit = limitEl.value; });
+    limitEl.addEventListener("change", function(){ S.limit = limitEl.value; });
+
+    function makePayload(connectionId, execute){
+      syncWhereDom();
+      var cols = [];
+      S.cols.forEach(function(c){
+        var st = S.colState[c.name] || {};
+        var agg = st.agg || "";
+        if(!st.on && !agg) return;
+        var item = { table:"t", column:c.name };
+        if(agg){
+          item.function = agg;
+          item.alias = agg.toLowerCase() + "_" + c.name;
+        }
+        cols.push(item);
+      });
+      var joins = [];
+      if(S.joinType){
+        var on = [];
+        if(S.joinLeft && S.joinRight){
+          on.push({ left:"t." + S.joinLeft, op:S.joinOp || "=", right:"j." + S.joinRight });
+        }
+        joins.push({ type:S.joinType, table:{ table:S.joinTable || "", alias:"j" }, on:on });
+      }
+      var where = [];
+      S.where.forEach(function(w){
+        if(!w.col) return;
+        var op = w.op || "=";
+        var cond = { column:"t." + w.col, op:op };
+        if(op === "IS NULL" || op === "IS NOT NULL"){
+          /* 无值 */
+        } else if(op === "IN" || op === "NOT IN" || op === "BETWEEN"){
+          cond.values = splitValues(w.value).map(parseScalar);
+        } else {
+          cond.value = parseScalar(w.value);
+        }
+        where.push(cond);
+      });
+      var group = S.group ? ["t." + S.group] : [];
+      var order = S.orderCol ? [{ column:"t." + S.orderCol, dir:S.orderDir === "DESC" ? "DESC" : "ASC" }] : [];
+      var limRaw = String(S.limit == null ? "" : S.limit).trim();
+      var lim = limRaw === "" ? 0 : parseInt(limRaw, 10);
+      if(isNaN(lim) || lim < 0) lim = 0;
+      return {
+        connection_id: connectionId,
+        schema: S.schema,
+        tables: [{ table: S.table, alias:"t" }],
+        columns: cols,
+        joins: joins,
+        where: where,
+        group_by: group,
+        order_by: order,
+        distinct: !!S.distinct,
+        limit: lim,
+        offset: 0,
+        execute: !!execute
+      };
+    }
+
+    function setSqlResult(j){
+      if(j && typeof j.sql === "string" && j.sql !== ""){
+        sqlEl.textContent = j.sql;
+        S.lastSql = j.sql;
+      }
+    }
+    function errText(j, fallback){
+      if(j && j.error != null && j.error !== "") return String(j.error);
+      if(j && j.__status) return fallback + "（HTTP " + j.__status + "）";
+      return fallback;
+    }
+    function cellHtml(v){
+      if(v === null || v === undefined) return '<span style="font-style:italic">NULL</span>';
+      if(typeof v === "object") return esc(JSON.stringify(v));
+      return esc(String(v));
+    }
+    function renderResultTable(j){
+      var cols = Array.isArray(j.columns) ? j.columns : [];
+      var names = cols.map(function(c){ return typeof c === "string" ? c : ((c && c.name) || ""); });
+      var rows = Array.isArray(j.rows) ? j.rows : [];
+      var elapsed = (j.elapsed_ms == null) ? "" : String(j.elapsed_ms) + " ms";
+      var html = '<div class="card"><div class="card-h">' + ico("i-tb") + '执行结果<span class="muted">' + rows.length + ' 行' + (elapsed ? ' · ' + esc(elapsed) : '') + '</span><span class="spacer"></span></div><div class="card-b" style="overflow:auto">';
+      if(!names.length){
+        html += '<div class="muted">查询成功，未返回列</div>';
+      } else {
+        html += '<table class="mini"><thead><tr>' + names.map(function(n){ return '<th>' + esc(n) + '</th>'; }).join("") + '</tr></thead><tbody>' +
+          rows.map(function(r){
+            return '<tr>' + names.map(function(_, i){ return '<td class="mono">' + cellHtml(r ? r[i] : null) + '</td>'; }).join("") + '</tr>';
+          }).join("") +
+          '</tbody></table>';
+        if(!rows.length) html += '<div class="muted" style="font-size:12px;margin-top:6px">无数据</div>';
+      }
+      html += '</div></div>';
+      resultEl.innerHTML = html;
+    }
+    function renderResultError(msg){
+      resultEl.innerHTML = '<div class="card"><div class="card-h">' + ico("i-tb") + '执行结果</div><div class="card-b"><div class="mono" style="color:var(--bad);font-size:12px;white-space:pre-wrap">' + esc(msg) + '</div></div></div>';
+    }
+    function submitQuery(execute){
+      var conn = findConn(S.connId);
+      if(!conn){ toastErr("请求失败", "未选择有效连接"); return; }
+      if(!S.table){ toastErr("请求失败", "请先选择表"); return; }
+      if(!API){ toastErr("请求失败", "后台接口不可用"); return; }
+      resetOutput();
+      if(!execute) sqlEl.textContent = "生成中…";
+      else resultEl.innerHTML = '<div class="muted" style="font-size:12px">执行中…</div>';
+      cid(conn).then(function(connectionId){
+        return API("/api/query/build", { method:"POST", body: makePayload(connectionId, execute) });
+      }).then(function(j){
+        j = j || {};
+        setSqlResult(j);
+        if(execute){
+          if(!j.ok){
+            var emsg = errText(j, "执行失败");
+            sqlErr.textContent = "";
+            renderResultError(emsg);
+            toast(emsg, "i-x");
+            return;
+          }
+          sqlErr.textContent = "";
+          renderResultTable(j);
+        } else {
+          if(!j.ok){
+            var bmsg = errText(j, "生成 SQL 失败");
+            if(!S.lastSql) sqlEl.textContent = "";
+            sqlErr.textContent = bmsg;
+            toast(bmsg, "i-x");
+            return;
+          }
+          sqlErr.textContent = "";
+        }
+      }).catch(function(e){
+        var msg = fmtErr(e);
+        if(execute) renderResultError(msg);
+        else sqlErr.textContent = msg;
+        if(!S.lastSql) sqlEl.textContent = "";
+        toast(msg, "i-x");
+      });
+    }
+
+    p.querySelector("#qbCopy").onclick = function(){
+      var sql = S.lastSql || sqlEl.textContent || "";
+      if(!sql || sql === "生成中…"){ toast("还没有可复制的 SQL，请先生成", "i-x"); return; }
+      if(typeof window.copyText === "function") window.copyText(sql);
+      else toast("已复制：" + sql.slice(0, 80));
+    };
+    p.querySelector("#qbBuild").onclick = function(){ submitQuery(false); };
+    p.querySelector("#qbRun").onclick = function(){ submitQuery(true); };
+
+    joinOpSel.value = S.joinOp;
+    renderJoinLeft();
+    renderJoinRight();
+    renderWhere();
+    renderGroupOrder();
+    loadSchemas();
+    return p;
+  }
+
+  MODULE_RENDER["query-builder"] = function(t){
+    if(window.__uvBackend && sqlConns().length) return renderRealQueryBuilder(t);
+    if(window.__uvBackend) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+  };
+})();
+</script>
 </body>
 </html>

@@ -24,7 +24,7 @@
 
 ## 待对接模块（每轮完成一项）
 
-- [ ] **query-builder 查询构建器**：接 `POST /api/query/build` + `POST /api/query`。选择连接/库/表后构建查询并真实执行，展示 SQL 与结果；错误原样展示。
+- [x] **query-builder 查询构建器**（2026-12-18）：接 `POST /api/query/build`（生成 SQL + execute 执行）。真机验证：页面选 `local-sqlite`/`main`/`users`/列 id,name → 生成 `SELECT "t"."id", "t"."name" FROM "main"."users" "t" LIMIT 100`，执行返回 3 行（1 张伟 / 2 李娜 / 3 王强）；`limit=2000000` 时后端 400 原文「limit 必须在 0..1000000 之间」直接显示在错误区。连接/库/表/字段均来自 `/api/meta/schemas|tables|columns`，Redis/MongoDB 不在下拉内。
 - [ ] **profile 数据剖析**：接 `POST /api/profile/table`。选择连接/库/表/列，真实返回非空/空值/去重/TOP 值，显示表格。
 - [ ] **dictionary 数据字典**：接 `GET /api/dictionary`。选择连接/库后真实列出表/字段/类型/注释，支持导出 CSV。
 - [ ] **snippets 代码片段**：接 `GET/POST /api/snippets`、`POST /api/snippets/delete`。真实列出/新建/删除片段，点击可插入或复制。
