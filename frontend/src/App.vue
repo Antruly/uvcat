@@ -6,7 +6,7 @@ import {
   activateCtx, closeConnCtx, openModuleTab, setPanelZone, resetLayout, togglePanel, applyLayout, saveSizes,
   zoneLabel, panelLabel, openDockMenuFor, wsSwitch, wsSave, loadHistory, loadConnections, toast, closeConnSessions,
   toggleConnTree, toggleDbNode, MOD_TITLE, DB_TYPES, TYPE_NAME,
-  refreshTx, toggleTxReal, txBegin, txCommit, txRollback
+  refreshTx, toggleTxReal, txBegin, txCommit, txRollback, resolveConfirm
 } from './store'
 import { api } from './api'
 import TopBar from './components/TopBar.vue'
@@ -19,6 +19,12 @@ import DbIcon from './components/DbIcon.vue'
 import QueryPane from './components/QueryPane.vue'
 import TablePane from './components/TablePane.vue'
 import EngineFeatureHost from './components/EngineFeatureHost.vue'
+import DesignPane from './components/DesignPane.vue'
+import ErPane from './components/ErPane.vue'
+import SqlExportModal from './components/SqlExportModal.vue'
+import DdlModal from './components/DdlModal.vue'
+import CreateObjectModal from './components/CreateObjectModal.vue'
+import ObjectDefModal from './components/ObjectDefModal.vue'
 
 const clock = ref('--:--:--')
 let clockTimer = null
@@ -125,7 +131,10 @@ function closeMenusOnDoc(e) {
   if (ctMenu.open && !e.target.closest('.dock-menu')) ctMenu.open = false
 }
 function onKey(e) {
-  if (e.key === 'Escape') { S.dockMenu = null; tabMenu.open = false; ctMenu.open = false; S.mobOpen = null; S.mobSheet = ''; S.globalOpen = false }
+  if (e.key === 'Escape') {
+    if (S.confirmModal.open) { resolveConfirm(false); return }
+    S.dockMenu = null; tabMenu.open = false; ctMenu.open = false; S.mobOpen = null; S.mobSheet = ''; S.globalOpen = false
+  }
 }
 
 /* ---------- resize ---------- */
@@ -352,6 +361,12 @@ onBeforeUnmount(() => {
             <!-- table data tab -->
             <TablePane v-else-if="active.type === 'table'" :key="active.id" :tab="active" />
 
+            <!-- design table tab -->
+            <DesignPane v-else-if="active.type === 'design'" :key="active.id" :tab="active" @close="closeTab(active.id)" />
+
+            <!-- ER diagram tab -->
+            <ErPane v-else-if="active.type === 'er'" :key="active.id" :tab="active" @close="closeTab(active.id)" />
+
             <!-- module tab: engine-specific registry + generic placeholder -->
             <EngineFeatureHost v-else :key="active.id" :tab="active" />
           </template>
@@ -509,4 +524,36 @@ onBeforeUnmount(() => {
   </nav>
 
   <ConnModal v-if="S.connModal.open" :conn="S.connModal.conn" @close="closeConnModal" />
+
+  <SqlExportModal v-if="S.sqlExport.open" :opts="S.sqlExport.opts || {}" @close="S.sqlExport.open = false" />
+  <DdlModal v-if="S.ddlModal.open" />
+  <CreateObjectModal v-if="S.createModal.open" />
+  <ObjectDefModal v-if="S.objDesign.open" />
+
+  <div v-if="S.confirmModal.open" class="modal-backdrop" id="uvConfirmModal" style="z-index:260" @click.self="resolveConfirm(false)">
+    <div class="modal" style="width:450px" role="alertdialog" aria-modal="true" :aria-label="S.confirmModal.title">
+      <div class="modal-h">
+        <span class="cf-ico" :class="S.confirmModal.danger ? 'danger' : 'warn'"><svg class="ic"><use :href="S.confirmModal.danger ? '#i-tr' : '#i-plan'"/></svg></span>
+        <span>{{ S.confirmModal.title }}</span>
+        <span class="spacer"></span>
+        <button class="icon-btn" id="cfX" title="关闭" @click="resolveConfirm(false)"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="modal-b">
+        <div v-if="S.confirmModal.target" class="cf-target">{{ S.confirmModal.target }}</div>
+        <div class="cf-msg">{{ S.confirmModal.msg }}</div>
+        <div v-if="S.confirmModal.detail" class="cf-detail mono">{{ S.confirmModal.detail }}</div>
+        <label class="cf-ack">
+          <input type="checkbox" id="cfAck" v-model="S.confirmModal.ack">
+          <span>我已确认要对以上对象执行「{{ S.confirmModal.action || S.confirmModal.okText }}」，并了解其影响</span>
+        </label>
+      </div>
+      <div class="modal-f">
+        <button class="btn ghost" id="cfCancel" @click="resolveConfirm(false)">取消</button>
+        <span class="spacer"></span>
+        <button class="btn danger" id="cfOk" :disabled="!S.confirmModal.ack" @click="resolveConfirm(true)">
+          <svg class="ic"><use href="#i-check"/></svg><span>{{ S.confirmModal.okText }}</span>
+        </button>
+      </div>
+    </div>
+  </div>
 </template>

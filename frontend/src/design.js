@@ -1,0 +1,503 @@
+/**
+ * 设计表方言工具：标识符引用、索引 DDL、字段变更 DDL、默认值、字段类型目录、
+ * ALTER 计划构建。与效果参考页设计表逻辑对齐，并严格按后端 /api/alter/table
+ * 的真实 plan 契约生成变更。
+ */
+import { reactive } from 'vue'
+import { api } from './api'
+
+export const DESIGN_ENGINE_NAMES = { mysql: 'MySQL', mariadb: 'MariaDB', postgres: 'PostgreSQL', oracle: 'Oracle', sqlserver: 'SQL Server', sqlite: 'SQLite', mongo: 'MongoDB' }
+
+export const DESIGN_INDEX_METHODS = {
+  mysql: ['BTREE', 'HASH', 'FULLTEXT'],
+  mariadb: ['BTREE', 'HASH', 'FULLTEXT'],
+  postgres: ['BTREE', 'HASH', 'GIN', 'GiST'],
+  oracle: ['BTREE', 'BITMAP'],
+  sqlserver: ['NONCLUSTERED', 'CLUSTERED', 'COLUMNSTORE'],
+  sqlite: ['BTREE'],
+  mongo: ['ASC', 'DESC', 'HASHED', 'TEXT', '2DSPHERE']
+}
+
+export const DESIGN_INDEX_HINTS = {
+  mysql: 'ALTER TABLE … ADD [UNIQUE] INDEX / DROP INDEX',
+  mariadb: 'ALTER TABLE … ADD [UNIQUE] INDEX / DROP INDEX',
+  postgres: 'CREATE [UNIQUE] INDEX … USING btree/hash/gin/gist；DROP INDEX',
+  oracle: 'CREATE [UNIQUE|BITMAP] INDEX；DROP INDEX',
+  sqlserver: 'CREATE [UNIQUE|CLUSTERED|NONCLUSTERED] INDEX；DROP INDEX … ON 表',
+  sqlite: 'CREATE [UNIQUE] INDEX；DROP INDEX（不支持聚簇/类型）',
+  mongo: 'createIndex({ 字段: 1|-1 }, { name, unique })；dropIndex(name)'
+}
+
+export const TYPE_BUILTIN = {
+  mysql: { column_types: ['INT', 'BIGINT', 'SMALLINT', 'TINYINT', 'MEDIUMINT', 'DECIMAL(12,2)', 'DECIMAL(10,2)', 'FLOAT', 'DOUBLE', 'CHAR(12)', 'VARCHAR(32)', 'VARCHAR(64)', 'VARCHAR(128)', 'VARCHAR(255)', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT', 'DATE', 'DATETIME', 'TIMESTAMP', 'TIME', 'YEAR', 'BOOLEAN', 'JSON', "ENUM('a','b')", 'BINARY(16)', 'VARBINARY(255)', 'BLOB', 'BIT(1)'], index_types: ['BTREE', 'HASH', 'FULLTEXT'] },
+  mariadb: { column_types: ['INT', 'BIGINT', 'SMALLINT', 'TINYINT', 'MEDIUMINT', 'DECIMAL(12,2)', 'DECIMAL(10,2)', 'FLOAT', 'DOUBLE', 'CHAR(12)', 'VARCHAR(32)', 'VARCHAR(64)', 'VARCHAR(128)', 'VARCHAR(255)', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT', 'DATE', 'DATETIME', 'TIMESTAMP', 'TIME', 'YEAR', 'BOOLEAN', 'JSON', "ENUM('a','b')", 'BINARY(16)', 'VARBINARY(255)', 'BLOB', 'BIT(1)'], index_types: ['BTREE', 'HASH', 'FULLTEXT'] },
+  postgres: { column_types: ['SMALLINT', 'INTEGER', 'BIGINT', 'SERIAL', 'BIGSERIAL', 'NUMERIC(12,2)', 'REAL', 'DOUBLE PRECISION', 'CHAR(12)', 'VARCHAR(32)', 'VARCHAR(64)', 'VARCHAR(128)', 'VARCHAR(255)', 'TEXT', 'BOOLEAN', 'DATE', 'TIME', 'TIMESTAMP', 'TIMESTAMPTZ', 'UUID', 'JSON', 'JSONB', 'BYTEA', 'INET', 'CIDR'], index_types: ['BTREE', 'HASH', 'GIN', 'GiST', 'BRIN', 'SP-GiST'] },
+  oracle: { column_types: ['NUMBER(10)', 'NUMBER(12,2)', 'FLOAT', 'BINARY_FLOAT', 'BINARY_DOUBLE', 'CHAR(12)', 'VARCHAR2(32)', 'VARCHAR2(64)', 'VARCHAR2(128)', 'VARCHAR2(255)', 'VARCHAR2(4000)', 'CLOB', 'NCLOB', 'BLOB', 'RAW(16)', 'DATE', 'TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'INTERVAL DAY TO SECOND', 'ROWID'], index_types: ['BTREE', 'BITMAP'] },
+  sqlserver: { column_types: ['BIT', 'TINYINT', 'SMALLINT', 'INT', 'BIGINT', 'DECIMAL(12,2)', 'NUMERIC(12,2)', 'MONEY', 'FLOAT', 'REAL', 'CHAR(12)', 'VARCHAR(32)', 'VARCHAR(64)', 'VARCHAR(128)', 'VARCHAR(255)', 'NVARCHAR(64)', 'NVARCHAR(128)', 'NVARCHAR(255)', 'NVARCHAR(MAX)', 'TEXT', 'NTEXT', 'DATE', 'TIME', 'DATETIME', 'DATETIME2', 'DATETIMEOFFSET', 'UNIQUEIDENTIFIER', 'VARBINARY(MAX)', 'XML'], index_types: ['NONCLUSTERED', 'CLUSTERED', 'COLUMNSTORE'] },
+  sqlite: { column_types: ['INTEGER', 'BIGINT', 'SMALLINT', 'REAL', 'DOUBLE', 'NUMERIC', 'DECIMAL(12,2)', 'TEXT', 'VARCHAR(32)', 'VARCHAR(64)', 'VARCHAR(128)', 'VARCHAR(255)', 'CHAR(12)', 'BLOB', 'BOOLEAN', 'DATE', 'DATETIME', 'TIMESTAMP', 'JSON'], index_types: ['BTREE'] },
+  mongo: { column_types: ['String', 'Int32', 'Int64', 'Double', 'Decimal128', 'Boolean', 'Date', 'ObjectId', 'Array', 'Object', 'Binary', 'Regex', 'Timestamp', 'Null'], index_types: ['ASC', 'DESC', 'HASHED', 'TEXT', '2DSPHERE'] }
+}
+
+export const typeCatalogCache = reactive({})
+
+/** 后台类型目录：GET /api/meta/datatypes?engine=，失败回退内置表并标记 source */
+export function typeCatalog(eng) {
+  const e = normDesignEngine(eng)
+  const builtin = TYPE_BUILTIN[e] || TYPE_BUILTIN.mysql
+  if (!typeCatalogCache[e]) {
+    typeCatalogCache[e] = {
+      engine: e,
+      column_types: builtin.column_types.slice(),
+      index_types: builtin.index_types.slice(),
+      source: 'builtin', status: 'loading',
+      endpoint: '/api/meta/datatypes?engine=' + encodeURIComponent(e)
+    }
+    const entry = typeCatalogCache[e]
+    api(entry.endpoint).then(j => {
+      const cols = j && (j.column_types || j.data_types || j.types)
+      if (j && j.ok !== false && Array.isArray(cols) && cols.length) {
+        entry.column_types = cols.map(String)
+        if (Array.isArray(j.index_types) && j.index_types.length) entry.index_types = j.index_types.map(String)
+        entry.source = 'api'
+      } else {
+        entry.source = 'builtin'
+      }
+      entry.status = 'ready'
+    }).catch(() => { entry.source = 'builtin'; entry.status = 'ready' })
+  }
+  return typeCatalogCache[e]
+}
+
+export function normDesignEngine(e) {
+  let s = String(e || 'mysql').toLowerCase()
+  if (s === 'mongodb') s = 'mongo'
+  if (s === 'mssql') s = 'sqlserver'
+  if (s === 'postgresql') s = 'postgres'
+  if (!TYPE_BUILTIN[s]) s = 'mysql'
+  return s
+}
+
+export function deepCopy(o) { return JSON.parse(JSON.stringify(o)) }
+
+export function designQIdent(eng, name) {
+  const n = String(name == null ? '' : name)
+  if (eng === 'mysql' || eng === 'mariadb') return '`' + n.replace(/`/g, '``') + '`'
+  if (eng === 'sqlserver') return '[' + n.replace(/]/g, ']]') + ']'
+  if (eng === 'oracle') return '"' + n.replace(/"/g, '""').toUpperCase() + '"'
+  return '"' + n.replace(/"/g, '""') + '"'
+}
+
+export function designQTable(eng, schema, table) {
+  if (eng === 'sqlite') return designQIdent(eng, table)
+  if (eng === 'mongo') {
+    const base = schema ? 'db.getSiblingDB(' + JSON.stringify(schema) + ')' : 'db'
+    return base + '.getCollection(' + JSON.stringify(table) + ')'
+  }
+  return designQIdent(eng, schema) + '.' + designQIdent(eng, table)
+}
+
+export function indexCreateSQL(eng, schema, table, idx) {
+  const cols = idx.cols || []
+  const m = String(idx.method || '').toUpperCase()
+  const u = idx.unique ? 'UNIQUE ' : ''
+  const colList = cols.map(c => designQIdent(eng, c)).join(', ')
+  if (eng === 'mongo') {
+    const dir = m === 'DESC' ? '-1' : m === 'HASHED' ? "'hashed'" : m === 'TEXT' ? "'text'" : m === '2DSPHERE' ? "'2dsphere'" : '1'
+    const keyObj = cols.map(c => JSON.stringify(c) + ': ' + dir).join(', ')
+    return designQTable(eng, schema, table) + '.createIndex({ ' + keyObj + ' }, { name: ' + JSON.stringify(idx.name) + (idx.unique ? ', unique: true' : '') + ' });'
+  }
+  if (eng === 'mysql' || eng === 'mariadb') {
+    const kind = m === 'FULLTEXT' ? 'FULLTEXT ' : ''
+    const using = (m && m !== 'FULLTEXT') ? (' USING ' + m) : ''
+    return 'ALTER TABLE ' + designQTable(eng, schema, table) + ' ADD ' + u + kind + 'INDEX ' + designQIdent(eng, idx.name) + ' (' + colList + ')' + using + ';'
+  }
+  if (eng === 'postgres') {
+    const us = m ? (' USING ' + m.toLowerCase()) : ' USING btree'
+    return 'CREATE ' + u + 'INDEX ' + designQIdent(eng, idx.name) + ' ON ' + designQTable(eng, schema, table) + us + ' (' + colList + ');'
+  }
+  if (eng === 'oracle') {
+    const pre = m === 'BITMAP' ? 'BITMAP ' : ''
+    return 'CREATE ' + u + pre + 'INDEX ' + designQIdent(eng, schema) + '.' + designQIdent(eng, idx.name) + ' ON ' + designQTable(eng, schema, table) + ' (' + colList + ');'
+  }
+  if (eng === 'sqlserver') {
+    const mm = m ? (m + ' ') : 'NONCLUSTERED '
+    return 'CREATE ' + u + mm + 'INDEX ' + designQIdent(eng, idx.name) + ' ON ' + designQTable(eng, schema, table) + ' (' + colList + ');'
+  }
+  return 'CREATE ' + u + 'INDEX ' + designQIdent(eng, idx.name) + ' ON ' + designQTable(eng, schema, table) + ' (' + colList + ');'
+}
+
+export function indexDropSQL(eng, schema, table, idx) {
+  if (eng === 'mongo') return designQTable(eng, schema, table) + '.dropIndex(' + JSON.stringify(idx.name) + ');'
+  if (eng === 'mysql' || eng === 'mariadb') return 'ALTER TABLE ' + designQTable(eng, schema, table) + ' DROP INDEX ' + designQIdent(eng, idx.name) + ';'
+  if (eng === 'postgres' || eng === 'oracle') return 'DROP INDEX ' + designQIdent(eng, schema) + '.' + designQIdent(eng, idx.name) + ';'
+  if (eng === 'sqlserver') return 'DROP INDEX ' + designQIdent(eng, idx.name) + ' ON ' + designQTable(eng, schema, table) + ';'
+  return 'DROP INDEX ' + designQIdent(eng, idx.name) + ';'
+}
+
+export function designSqlStr(v) { return "'" + String(v == null ? '' : v).replace(/'/g, "''") + "'" }
+
+/** 拆分字段类型为 { base, len }：VARCHAR(255) -> VARCHAR / 255；ENUM('a','b') -> ENUM / 'a','b' */
+export function splitColType(t) {
+  const s = String(t == null ? '' : t).trim()
+  const m = /^([^()]+?)\s*\((.*)\)\s*$/.exec(s)
+  if (m) return { base: m[1].trim(), len: m[2].trim() }
+  return { base: s, len: '' }
+}
+export function joinColType(base, len) {
+  const b = String(base == null ? '' : base).trim()
+  const l = String(len == null ? '' : len).trim()
+  if (!b) return b
+  if (!l) return b
+  return b + '(' + l + ')'
+}
+
+export function colTypeFor(eng, t) {
+  let s = String(t == null ? '' : t).trim()
+  if (eng === 'oracle') s = s.replace(/^VARCHAR\b/i, 'VARCHAR2')
+  if (eng === 'sqlserver') s = s.replace(/^VARCHAR\b/i, 'NVARCHAR')
+  return s
+}
+
+export function colNorm(eng, c) {
+  const c0 = c || {}
+  let def = String(c0.def == null ? '' : c0.def).trim()
+  let autoInc = !!c0.autoInc
+  if (!autoInc && /^AUTO_INCREMENT$/i.test(def)) { autoInc = true; def = '' }
+  if (/AUTO_INCREMENT/i.test(def) && eng !== 'mysql' && eng !== 'mariadb') autoInc = true
+  return {
+    name: String(c0.name || '').trim(),
+    type: colTypeFor(eng, c0.type),
+    notNull: !!c0.notNull,
+    def,
+    comment: String(c0.comment || '').trim(),
+    pk: !!c0.pk,
+    autoInc,
+    charset: String(c0.charset || '').trim(),
+    collation: String(c0.collation || '').trim()
+  }
+}
+
+export function colDefParts(eng, c) {
+  const parts = []
+  if (c.notNull && !c.autoInc) parts.push('NOT NULL')
+  if (c.def && !c.autoInc) parts.push('DEFAULT ' + c.def)
+  if (eng === 'mysql' || eng === 'mariadb') {
+    if (c.autoInc) parts.push('AUTO_INCREMENT')
+    if (c.comment) parts.push('COMMENT ' + designSqlStr(c.comment))
+  }
+  return parts.join(' ')
+}
+
+/** 字段类型 + MySQL 字符集/排序规则（仅 mysql/mariadb 输出子句） */
+export function colEffectiveType(eng, c) {
+  const n = colNorm(eng, c)
+  let t = n.type
+  if ((eng === 'mysql' || eng === 'mariadb') && (n.charset || n.collation)) {
+    if (n.charset) t += ' CHARACTER SET ' + n.charset
+    if (n.collation) t += ' COLLATE ' + n.collation
+  }
+  return t
+}
+
+/** 字段变更方言预览 SQL（与参考页 columnDiffSQL 对齐，用于本地提示；实际应用走真实后端） */
+export function columnDiffSQL(eng, schema, table, oldCols, newCols) {
+  const oldN = oldCols.map(c => colNorm(eng, c))
+  const newN = newCols.map(c => colNorm(eng, c))
+  const oldMap = {}, newMap = {}
+  oldN.forEach(c => { oldMap[c.name] = c })
+  newN.forEach(c => { newMap[c.name] = c })
+  const T = designQTable(eng, schema, table)
+  if (eng === 'mongo') {
+    const lines = []
+    oldN.forEach(o => { if (!newMap[o.name]) lines.push(designQTable(eng, schema, table) + '.updateMany({}, { $unset: { ' + JSON.stringify(o.name) + ': "" } });') })
+    newN.forEach(n => {
+      if (!oldMap[n.name]) lines.push(designQTable(eng, schema, table) + '.updateMany({}, { $set: { ' + JSON.stringify(n.name) + ': null } }); // 新增字段')
+    })
+    return lines.join('\n')
+  }
+  if (eng === 'mysql' || eng === 'mariadb') {
+    const clauses = []
+    oldN.forEach(o => { if (!newMap[o.name]) clauses.push('DROP COLUMN ' + designQIdent(eng, o.name)) })
+    newN.forEach(n => {
+      const o = oldMap[n.name]
+      const defstr = colDefParts(eng, n)
+      if (o) {
+        if (JSON.stringify(o) !== JSON.stringify(n)) clauses.push('MODIFY COLUMN ' + designQIdent(eng, n.name) + ' ' + colEffectiveType(eng, n) + (defstr ? ' ' + defstr : ''))
+      } else {
+        clauses.push('ADD COLUMN ' + designQIdent(eng, n.name) + ' ' + colEffectiveType(eng, n) + (defstr ? ' ' + defstr : ''))
+      }
+    })
+    if (!clauses.length) return ''
+    return 'ALTER TABLE ' + T + '\n  ' + clauses.join(',\n  ') + ';'
+  }
+  if (eng === 'postgres') {
+    const out = []
+    oldN.forEach(o => { if (!newMap[o.name]) out.push('ALTER TABLE ' + T + ' DROP COLUMN ' + designQIdent(eng, o.name) + ';') })
+    newN.forEach(n => {
+      const o = oldMap[n.name]
+      if (o) {
+        if (o.type !== n.type) out.push('ALTER TABLE ' + T + ' ALTER COLUMN ' + designQIdent(eng, n.name) + ' TYPE ' + n.type + ';')
+        if (o.notNull !== n.notNull) out.push('ALTER TABLE ' + T + ' ALTER COLUMN ' + designQIdent(eng, n.name) + (n.notNull ? ' SET NOT NULL;' : ' DROP NOT NULL;'))
+        if (o.def !== n.def) out.push('ALTER TABLE ' + T + ' ALTER COLUMN ' + designQIdent(eng, n.name) + (n.def ? ' SET DEFAULT ' + n.def + ';' : ' DROP DEFAULT;'))
+        if (o.comment !== n.comment) out.push('COMMENT ON COLUMN ' + T + '.' + designQIdent(eng, n.name) + ' IS ' + designSqlStr(n.comment) + ';')
+      } else {
+        const parts = [n.type]
+        if (n.notNull) parts.push('NOT NULL')
+        if (n.def) parts.push('DEFAULT ' + n.def)
+        out.push('ALTER TABLE ' + T + ' ADD COLUMN ' + designQIdent(eng, n.name) + ' ' + parts.join(' ') + ';')
+        if (n.comment) out.push('COMMENT ON COLUMN ' + T + '.' + designQIdent(eng, n.name) + ' IS ' + designSqlStr(n.comment) + ';')
+      }
+    })
+    return out.join('\n')
+  }
+  if (eng === 'oracle') {
+    const out2 = []
+    oldN.forEach(o => { if (!newMap[o.name]) out2.push('ALTER TABLE ' + T + ' DROP COLUMN ' + designQIdent(eng, o.name) + ';') })
+    newN.forEach(n => {
+      const o = oldMap[n.name]
+      const defstr = colDefParts(eng, n)
+      if (o) {
+        if (JSON.stringify(o) !== JSON.stringify(n)) out2.push('ALTER TABLE ' + T + ' MODIFY (' + designQIdent(eng, n.name) + ' ' + n.type + (defstr ? ' ' + defstr : '') + ' ' + (n.notNull ? 'NOT NULL' : 'NULL') + ');')
+        if (o.comment !== n.comment) out2.push('COMMENT ON COLUMN ' + T + '.' + designQIdent(eng, n.name) + ' IS ' + designSqlStr(n.comment) + ';')
+      } else {
+        out2.push('ALTER TABLE ' + T + ' ADD (' + designQIdent(eng, n.name) + ' ' + n.type + (defstr ? ' ' + defstr : '') + ' ' + (n.notNull ? 'NOT NULL' : 'NULL') + ');')
+        if (n.comment) out2.push('COMMENT ON COLUMN ' + T + '.' + designQIdent(eng, n.name) + ' IS ' + designSqlStr(n.comment) + ';')
+      }
+    })
+    return out2.join('\n')
+  }
+  if (eng === 'sqlserver') {
+    const out3 = []
+    oldN.forEach(o => { if (!newMap[o.name]) out3.push('ALTER TABLE ' + T + ' DROP COLUMN ' + designQIdent(eng, o.name) + ';') })
+    newN.forEach(n => {
+      const o = oldMap[n.name]
+      if (o) {
+        if (o.type !== n.type || o.notNull !== n.notNull) out3.push('ALTER TABLE ' + T + ' ALTER COLUMN ' + designQIdent(eng, n.name) + ' ' + n.type + ' ' + (n.notNull ? 'NOT NULL' : 'NULL') + ';')
+        if (o.def !== n.def) out3.push('-- 默认值变更：' + designQIdent(eng, n.name) + (n.def ? ' DEFAULT ' + n.def : ' DROP DEFAULT'))
+      } else {
+        const parts3 = [n.type]
+        if (n.notNull) parts3.push('NOT NULL')
+        if (n.def) parts3.push('DEFAULT ' + n.def)
+        out3.push('ALTER TABLE ' + T + ' ADD ' + designQIdent(eng, n.name) + ' ' + parts3.join(' ') + ';')
+      }
+    })
+    return out3.join('\n')
+  }
+  const out4 = []
+  oldN.forEach(o => { if (!newMap[o.name]) out4.push('ALTER TABLE ' + T + ' DROP COLUMN ' + designQIdent(eng, o.name) + ';') })
+  newN.forEach(n => {
+    const o = oldMap[n.name]
+    if (o) {
+      if (o.name === n.name && JSON.stringify(o) !== JSON.stringify(n)) out4.push('-- SQLite 修改字段 ' + n.name + ' 需要重建表（后端 plan 置 rebuild=true 自动处理）')
+    } else {
+      const parts4 = [n.type]
+      if (n.notNull) parts4.push('NOT NULL')
+      if (n.def) parts4.push('DEFAULT ' + n.def)
+      out4.push('ALTER TABLE ' + T + ' ADD COLUMN ' + designQIdent(eng, n.name) + ' ' + parts4.join(' ') + ';')
+    }
+  })
+  return out4.join('\n')
+}
+
+export function idxEqual(a, b) {
+  return !!(a && b) && a.name === b.name && !!a.unique === !!b.unique &&
+    String(a.method || '').toLowerCase() === String(b.method || '').toLowerCase() &&
+    (a.cols || []).join('\u0001') === (b.cols || []).join('\u0001')
+}
+
+export function fkEqual(a, b) {
+  if (!a || !b) return false
+  const norm = x => ({
+    name: String(x.name || '').trim(),
+    columns: (x.columns || []).map(String),
+    ref_schema: String(x.ref_schema || '').trim(),
+    ref_table: String(x.ref_table || '').trim(),
+    ref_columns: (x.ref_columns || []).map(String),
+    on_update: String(x.on_update || '').toUpperCase().trim(),
+    on_delete: String(x.on_delete || '').toUpperCase().trim()
+  })
+  return JSON.stringify(norm(a)) === JSON.stringify(norm(b))
+}
+
+export function designStateKey(eng, schema, table) { return eng + '|' + schema + '|' + table }
+
+/** 列设计状态：{ initial, current }，按 eng|schema|table 缓存 */
+export const colsStore = reactive({})
+/** 索引设计状态：{ initial, current } */
+export const idxStore = reactive({})
+/** 外键设计状态：{ initial, current } */
+export const fkStore = reactive({})
+/** 每个表的附加设计元数据：主键约束名、初始 DDL 等 */
+export const designMeta = reactive({})
+
+export function ensureColsState(key, initCols) {
+  if (!colsStore[key]) colsStore[key] = { initial: deepCopy(initCols), current: deepCopy(initCols) }
+  return colsStore[key]
+}
+export function ensureIdxState(key, initIdx) {
+  if (!idxStore[key]) idxStore[key] = { initial: deepCopy(initIdx), current: deepCopy(initIdx) }
+  return idxStore[key]
+}
+export function ensureFkState(key, initFks) {
+  if (!fkStore[key]) fkStore[key] = { initial: deepCopy(initFks), current: deepCopy(initFks) }
+  return fkStore[key]
+}
+export function resetDesignStates(key, cols, idxs, fks) {
+  colsStore[key] = { initial: deepCopy(cols), current: deepCopy(cols) }
+  idxStore[key] = { initial: deepCopy(idxs), current: deepCopy(idxs) }
+  fkStore[key] = { initial: deepCopy(fks || []), current: deepCopy(fks || []) }
+}
+
+/** 按真实 /api/alter/table 的 plan 契约构建变更计划。
+ *  renames: { 旧列名: 新列名 } 由组件记录，先通过 RENAME COLUMN 执行，
+ *  计划里的初始结构按改名后的名字对齐，从而不把改名当成删列+加列。
+ */
+export function buildAlterPlan(eng, schema, table, initCols, curCols, initIdx, curIdx, initFks, curFks, opts) {
+  opts = opts || {}
+  const renames = opts.renames || {}
+  const primaryName = opts.primaryName || ''
+  const mapName = n => (Object.prototype.hasOwnProperty.call(renames, n) ? renames[n] : n)
+  const normCols = list => (list || []).map(c => colNorm(eng, c))
+  let oldCols = normCols(initCols)
+  const newCols = normCols(curCols)
+  // 初始列改名映射
+  oldCols.forEach(c => { if (Object.prototype.hasOwnProperty.call(renames, c.name)) c.name = renames[c.name] })
+  const oldColMap = {}, newColMap = {}
+  oldCols.forEach(c => { oldColMap[c.name] = c })
+  newCols.forEach(c => { newColMap[c.name] = c })
+
+  const plan = {
+    add_columns: [], drop_columns: [], modify_columns: [],
+    add_indexes: [], drop_indexes: [],
+    add_foreign_keys: [], drop_foreign_keys: [],
+    add_constraints: [], drop_constraints: [], column_comments: []
+  }
+  const newComments = []
+  const errors = []
+
+  // 字段删除 / 修改 / 新增
+  oldCols.forEach(o => { if (!newColMap[o.name]) plan.drop_columns.push(o.name) })
+  newCols.forEach(n => {
+    const o = oldColMap[n.name]
+    if (!o) {
+      const item = { name: n.name, type: colEffectiveType(eng, n), nullable: !n.notNull }
+      if (n.autoInc) item.auto_increment = true
+      else if (n.def) item.default = n.def
+      plan.add_columns.push(item)
+      if (n.comment) newComments.push({ name: n.name, comment: n.comment })
+      return
+    }
+    const typeChanged = o.type !== n.type || o.charset !== n.charset || o.collation !== n.collation
+    const nullChanged = o.notNull !== n.notNull
+    const defChanged = o.def !== n.def
+    if (n.autoInc !== o.autoInc) {
+      // 后端 /api/alter/table 的 modify_columns 不支持切换 AUTO_INCREMENT；只在用户改动时报错提示
+      errors.push('字段 ' + n.name + ' 的自增属性无法通过 ALTER 接口修改（仅支持新增字段时设置自增）')
+    }
+    if (typeChanged || nullChanged || defChanged) {
+      const item = { name: n.name, type: colEffectiveType(eng, n), nullable: !n.notNull }
+      if (defChanged) item.default = n.def || ''
+      plan.modify_columns.push(item)
+    }
+    if (o.comment !== n.comment) newComments.push({ name: n.name, comment: n.comment })
+  })
+
+  // 主键变更：初始列 pk 集合 vs 当前列 pk 集合（按当前列顺序）
+  const oldPk = oldCols.filter(c => c.pk).map(c => c.name)
+  const newPk = newCols.filter(c => c.pk).map(c => c.name)
+  const pkChanged = oldPk.join('\u0001') !== newPk.join('\u0001')
+  if (pkChanged) {
+    if (oldPk.length) {
+      const dropName = primaryName || (eng === 'postgres' ? (table + '_pkey') : 'PRIMARY')
+      plan.drop_constraints.push(dropName)
+    }
+    if (newPk.length) {
+      // 后端 add_constraints 校验会把当前索引/外键名都视为已占用（即使同一 plan 里先 drop），
+      // 因此替换主键时给新主键约束使用一个不冲突的内部名称；MySQL 忽略该名称，其它方言会保留它。
+      let addName
+      if (eng === 'mysql' || eng === 'mariadb') {
+        addName = oldPk.length ? 'PRIMARY__uvcat_new' : 'PRIMARY'
+      } else {
+        const base = primaryName || (table + '_pkey')
+        addName = oldPk.length ? (base + '_uvcat_new') : base
+      }
+      plan.add_constraints.push({ kind: 'primary_key', name: addName, columns: newPk })
+    }
+  }
+
+  // 索引变更（不含主键）
+  const convIdx = (list, map) => (list || []).filter(x => !x.primary).map(x => ({
+    name: x.name, cols: (x.cols || []).map(c => map ? mapName(c) : c),
+    unique: !!x.unique, method: x.method || ''
+  }))
+  const oldIdx = convIdx(initIdx, true), newIdx = convIdx(curIdx, false)
+  const oldIdxMap = {}, newIdxMap = {}
+  oldIdx.forEach(x => { oldIdxMap[x.name] = x })
+  newIdx.forEach(x => { newIdxMap[x.name] = x })
+  oldIdx.forEach(o => {
+    const now = newIdxMap[o.name]
+    if (!now) plan.drop_indexes.push(o.name)
+    else if (!idxEqual(o, now)) {
+      plan.drop_indexes.push(o.name)
+      plan.add_indexes.push({ name: now.name, columns: now.cols, unique: !!now.unique })
+    }
+  })
+  newIdx.forEach(n => { if (!oldIdxMap[n.name]) plan.add_indexes.push({ name: n.name, columns: n.cols, unique: !!n.unique }) })
+
+  // 外键变更
+  const normFks = list => (list || []).map(f => ({
+    name: String(f.name || ''), columns: (f.columns || []).map(c => mapName(c)),
+    ref_schema: f.ref_schema || '', ref_table: f.ref_table || '', ref_columns: f.ref_columns || [],
+    on_update: String(f.on_update || '').toUpperCase().trim(), on_delete: String(f.on_delete || '').toUpperCase().trim()
+  }))
+  const oldFks = normFks(initFks), newFks = (curFks || []).map(f => ({
+    name: String(f.name || ''), columns: (f.columns || []).slice(),
+    ref_schema: f.ref_schema || '', ref_table: f.ref_table || '', ref_columns: (f.ref_columns || []).slice(),
+    on_update: String(f.on_update || '').toUpperCase().trim(), on_delete: String(f.on_delete || '').toUpperCase().trim()
+  }))
+  const oldFkMap = {}, newFkMap = {}
+  oldFks.forEach(f => { oldFkMap[f.name] = f })
+  newFks.forEach(f => { newFkMap[f.name] = f })
+  oldFks.forEach(o => {
+    const now = newFkMap[o.name]
+    if (!now) plan.drop_foreign_keys.push(o.name)
+    else if (!fkEqual(o, now)) {
+      plan.drop_foreign_keys.push(o.name)
+      plan.add_foreign_keys.push({
+        name: now.name, columns: now.columns, ref_schema: now.ref_schema,
+        ref_table: now.ref_table, ref_columns: now.ref_columns,
+        on_update: now.on_update, on_delete: now.on_delete
+      })
+    }
+  })
+  newFks.forEach(n => {
+    if (!oldFkMap[n.name]) plan.add_foreign_keys.push({
+      name: n.name, columns: n.columns, ref_schema: n.ref_schema,
+      ref_table: n.ref_table, ref_columns: n.ref_columns,
+      on_update: n.on_update, on_delete: n.on_delete
+    })
+  })
+
+  // 清理空数组键，保持请求体简洁
+  const out = {}
+  Object.keys(plan).forEach(k => { if (plan[k].length) out[k] = plan[k] })
+
+  // 重命名 SQL（后端 ALTER plan 不支持列重命名，通过 /api/query 先执行）
+  const renameSql = []
+  Object.keys(renames).forEach(oldName => {
+    const nn = renames[oldName]
+    if (!nn || nn === oldName) return
+    const T = designQTable(eng, schema, table)
+    if (eng === 'sqlserver') renameSql.push("EXEC sp_rename '" + table + '.' + oldName.replace(/'/g, "''") + "', '" + nn.replace(/'/g, "''") + "', 'COLUMN';")
+    else if (eng === 'mysql' || eng === 'mariadb' || eng === 'postgres' || eng === 'oracle')
+      renameSql.push('ALTER TABLE ' + T + ' RENAME COLUMN ' + designQIdent(eng, oldName) + ' TO ' + designQIdent(eng, nn) + ';')
+    else if (eng === 'sqlite') renameSql.push('ALTER TABLE ' + T + ' RENAME COLUMN ' + designQIdent(eng, oldName) + ' TO ' + designQIdent(eng, nn) + ';')
+  })
+
+  const planCount = Object.keys(out).reduce((n, k) => n + out[k].length, 0)
+  return { plan: out, renameSql, newComments, errors, count: planCount + renameSql.length + newComments.length }
+}
+
+export function isAutoValue(v) {
+  return /^(CURRENT_TIMESTAMP(\(\d*\))?|CURRENT_DATE|CURRENT_TIME|NULL)$/i.test(String(v || '').trim())
+}
