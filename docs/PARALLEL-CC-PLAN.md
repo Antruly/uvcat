@@ -64,6 +64,9 @@
 - [x] **P6 API Keys + MCP / Skills 共享模块（PR #49）**：CC 提交 `3cb0ed6`，Hermes 审核通过并合并 `aadfc9a`，部署到 8730（Vue 构建 `index-OYgQVJVe.js`）。实测：API Keys 页真实显示 0 Key/统计与新建表单（权限/允许连接/Schema 多选）；MCP / Skills 页真实读取 `/api/skills` 显示 2 个官方技能（`uvcat-db-query`、`uvcat-schema-explore`）与 Skills/MCP 工具/接入与记录三页签；`npm build` 成功。部署后独立无头浏览器复核（`.cc/probe_p6_ui.py`）：`PASS 22 FAIL 0` —— API Keys 页 5 个 KPI/2 页签/新建表单 8 权限 + 7 连接多选、UI 新建 `cc_ui_p6_review` 弹出一次性明文密钥（`uvk_` 前缀，68 字符）并落盘、用该 Key 真实调 `POST /mcp initialize` 返回 `{"name":"uvcat","version":"0.1.0"}`、使用记录页签（Key 选择 + limit）可用、二次确认删除后列表与后端均为空；MCP / Skills 页真实显示 2 技能 + `tools/list` 握手得到 9 个工具（18 个 DOM 节点为行+按钮各带 data-ms-tool）、接入与记录页含 mcpServers 配置与审计；375px 无横向溢出、JS 错误 0、longtask 最大 51ms；截图 `.cc/fidelity/p6-*.png`。
 - [x] **P7 数据字典 + BI 图表共享模块（PR #50）**：CC 提交 `76e2e8a`，Hermes 审核通过并合并 `140b387`，部署到 8730（Vue 构建 `index-C9Pkm6nn.js`）。实测：数据字典页真实读取 `/api/dictionary` 返回 devdb 表 14/列 34/索引 8、文档 12,552 字节、耗时 15 ms，含视图/例程/触发器/索引/外键选项、CSV 导出；BI 图表页真实读 `/api/bi/charts` 0 图表、耗时 4 ms，新建图表表单含连接/Schema/表/指标真实元数据；`npm build` 成功。
 - [x] **P8 数据脱敏 + 数据剖析共享模块（PR #52）**：CC 提交 `f379e2d`，Hermes 审核通过并合并 `d8156e2`，部署到 8730（Vue 构建 `index-Bwu6NmBV.js`）。实测：数据脱敏页真实元数据（连接/库/表/列、表脱敏/脱敏模板(0)/隐私模式/库脱敏/脱敏传输页签、六种策略选择与 dry_run 说明）；数据剖析页真实连接/库/表/列多选与参数（sample_limit/top_n/where）、已保存 Profile、`POST /api/profile/table` 入口；`npm build` 成功，live 页面渲染正常。
+- [x] **P9 结构对比共享模块（PR #53）**：CC 提交 `f5b9527`，Hermes 审核通过并合并 `be0bbcc`，部署到 8730（Vue 构建 `index-CKeCpq1o.js`）。实测：结构对比页真实读取源/目标连接与库列表，含交换按钮、对象范围/包含 DROP 选项、开始比对/同步 SQL 预览与二次确认执行控件；`npm build` 成功。
+- [ ] **M7 数据同步传输共享模块（PR，CC 会话 A）**：进行中（`shared/sync-data.vue`）。
+- [ ] **P10 导出 SQL 文件 + 数据生成共享模块（PR，CC 会话 B）**：进行中（`shared/sqldump.vue`、`shared/generate.vue`）。
 - [ ] 后续引擎：SQL Server、Oracle、SQLite、MongoDB、Redis 按同样双会话/PR 流程推进。
 - [ ] 全局 Vue3 模块清单继续按 `docs/WEB-VUE3-PLAN.md` 完成 100% 还原。
 
