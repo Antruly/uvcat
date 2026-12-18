@@ -19082,5 +19082,451 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   };
 })();
 </script>
+<script>
+/* ===== 代码片段：真实 GET/POST /api/snippets ===== */
+(function(){
+  var orig = MODULE_RENDER["snippets"];
+  var API = window.__uvApiCall;
+  var KIND_LABELS = {
+    all:"通用", mysql:"MySQL", mariadb:"MariaDB", postgres:"PostgreSQL", sqlite:"SQLite",
+    sqlserver:"SQL Server", oracle:"Oracle", redis:"Redis", mongodb:"MongoDB", snowflake:"Snowflake"
+  };
+  var KIND_OPTIONS = [
+    ["all","通用"], ["mysql","MySQL"], ["mariadb","MariaDB"], ["postgres","PostgreSQL"],
+    ["sqlite","SQLite"], ["sqlserver","SQL Server"], ["oracle","Oracle"],
+    ["redis","Redis"], ["mongodb","MongoDB"], ["snowflake","Snowflake"]
+  ];
+  var currentCtx = { snippets:[], refresh:function(){} };
+  var activeModalClose = null;
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function fmtErr(e){
+    if(e && e.message) return e.message;
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function rawErr(j, fallback){
+    var status = (j && j.__status) ? j.__status : 0;
+    if(j && j.error != null && j.error !== ""){
+      var e = String(j.error);
+      if(status >= 400 && e.indexOf("HTTP " + status) < 0) e += "（HTTP " + status + "）";
+      return e;
+    }
+    if(status) return fallback + "（HTTP " + status + "）";
+    return fallback;
+  }
+  function kindLabel(k){
+    k = txt(k).toLowerCase();
+    return KIND_LABELS[k] || (k ? txt(k) : "通用");
+  }
+  function byteLen(s){
+    try{
+      if(typeof TextEncoder !== "undefined") return new TextEncoder().encode(s).length;
+    }catch(e){}
+    return s.length;
+  }
+  function parsePlaceholders(v){
+    return txt(v).split(/[,，]/).map(function(x){ return x.trim(); }).filter(Boolean);
+  }
+  function copySnip(fullCode){
+    if(typeof copyText === "function"){
+      try{ copyText(fullCode); return true; }catch(e){}
+    }
+    try{
+      var ta = document.createElement("textarea");
+      ta.value = fullCode;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }catch(e){}
+  }
+  function mirrorSnippets(list){
+    try{
+      var data = list.map(function(s){
+        return { id:s.id, name:s.name, cat:kindLabel(s.kind), sql:txt(s.code) };
+      });
+      localStorage.setItem("uvcat.snippets", JSON.stringify(data));
+    }catch(e){}
+  }
+  function refreshMirror(cb){
+    API("/api/snippets").then(function(j){
+      if(j && j.ok === true && Array.isArray(j.snippets)) mirrorSnippets(j.snippets);
+      if(cb) cb();
+    }).catch(function(){ if(cb) cb(); });
+  }
+  function sheetIsOpen(){
+    var s = document.getElementById("mobSheet");
+    return !!(s && s.classList.contains("on"));
+  }
+  function openSheetReal(){
+    try{
+      if(window.__uvSnippets && typeof window.__uvSnippets.openSheet === "function") window.__uvSnippets.openSheet();
+    }catch(e){}
+  }
+
+  function openEditor(sn){
+    if(activeModalClose){ try{ activeModalClose(); }catch(e){} }
+    var isEdit = !!sn;
+    var qa = document.querySelector("#panes .pane.active #sqlInput");
+    var prefillSql = (qa && qa.value && qa.value.trim()) ? qa.value : "-- 在此输入 SQL\nSELECT * FROM users LIMIT 100;";
+    var code = isEdit ? txt(sn.code) : prefillSql;
+    var nm = isEdit ? txt(sn.name) : ("片段 " + (currentCtx.snippets.length + 1));
+    var kind = isEdit ? txt(sn.kind || "all") : "all";
+    var label = isEdit ? txt(sn.label) : "";
+    var remarks = isEdit ? txt(sn.remarks) : "";
+    var phs = isEdit ? sn.placeholders : [];
+    var ph = Array.isArray(phs) ? phs.map(txt).filter(Boolean).join(", ") : txt(phs);
+
+    var back = document.createElement("div");
+    back.className = "modal-backdrop";
+    back.style.zIndex = "420";
+    back.innerHTML = '<div class="modal" style="width:560px" role="dialog" aria-modal="true" aria-label="' + (isEdit ? "编辑代码片段" : "新建代码片段") + '">' +
+      '<div class="modal-h"><span>' + ico("i-copy") + (isEdit ? "编辑代码片段" : "新建代码片段") + '</span><span class="spacer"></span><button class="icon-btn" id="snRealEdX" title="关闭">' + ico("i-x") + '</button></div>' +
+      '<div class="modal-b">' +
+        '<label class="field">片段名称<input class="inp" id="snRealEdName" value="' + escH(nm) + '" maxlength="120" required placeholder="例如：活跃用户查询"></label>' +
+        '<label class="field">kind / 数据库<select class="inp" id="snRealEdKind">' +
+          KIND_OPTIONS.map(function(o){
+            return '<option value="' + escH(o[0]) + '"' + (o[0] === kind ? ' selected' : '') + '>' + escH(o[1]) + '</option>';
+          }).join("") +
+        '</select></label>' +
+        '<label class="field">label<input class="inp" id="snRealEdLabel" value="' + escH(label) + '" placeholder="例如：DBA / table"></label>' +
+        '<label class="field">remarks<input class="inp" id="snRealEdRemarks" value="' + escH(remarks) + '" placeholder="备注"></label>' +
+        '<label class="field">placeholders（逗号分隔）<input class="inp" id="snRealEdPh" value="' + escH(ph) + '" placeholder="table, limit"></label>' +
+        '<label class="field">SQL 内容<textarea class="inp mono" id="snRealEdCode" rows="9" spellcheck="false" style="height:auto;padding:8px;white-space:pre;font:12.5px/1.55 var(--font-mono)">' + escH(code) + '</textarea></label>' +
+        '<div class="mono" id="snRealEdErr" style="display:none;color:#ff7b8a;font-size:12px;white-space:pre-wrap;margin-top:6px"></div>' +
+      '</div>' +
+      '<div class="modal-f"><button class="btn ghost" id="snRealEdCancel">取消</button><span class="spacer"></span><button class="btn run" id="snRealEdSave">' + ico("i-check") + '<span>保存片段</span></button></div>' +
+    '</div>';
+    document.body.appendChild(back);
+
+    var nameI = back.querySelector("#snRealEdName");
+    var kindI = back.querySelector("#snRealEdKind");
+    var labelI = back.querySelector("#snRealEdLabel");
+    var remarksI = back.querySelector("#snRealEdRemarks");
+    var phI = back.querySelector("#snRealEdPh");
+    var codeI = back.querySelector("#snRealEdCode");
+    var errEl = back.querySelector("#snRealEdErr");
+    var saveBtn = back.querySelector("#snRealEdSave");
+    var closed = false;
+
+    function close(){
+      if(closed) return;
+      closed = true;
+      if(back.parentNode) back.parentNode.removeChild(back);
+      if(activeModalClose === close) activeModalClose = null;
+    }
+    activeModalClose = close;
+
+    function setModalErr(msg){
+      errEl.textContent = msg || "";
+      errEl.style.display = msg ? "block" : "none";
+    }
+    back.querySelector("#snRealEdX").onclick = close;
+    back.querySelector("#snRealEdCancel").onclick = close;
+    back.addEventListener("click", function(e){ if(e.target === back) close(); });
+    back.addEventListener("keydown", function(e){
+      if(e.key === "Escape"){ e.preventDefault(); close(); }
+    });
+
+    saveBtn.onclick = function(){
+      if(saveBtn.disabled) return;
+      var n = nameI.value.trim();
+      if(!n){ setModalErr("请填写片段名称"); try{ nameI.focus(); }catch(e){} return; }
+      var payload = {
+        name: n,
+        kind: kindI.value,
+        label: labelI.value.trim(),
+        remarks: remarksI.value.trim(),
+        code: codeI.value,
+        placeholders: parsePlaceholders(phI.value)
+      };
+      if(isEdit) payload.id = sn.id;
+      setModalErr("");
+      saveBtn.disabled = true;
+      saveBtn.textContent = "保存中…";
+      function fail(msg){
+        if(closed) return;
+        saveBtn.disabled = false;
+        saveBtn.innerHTML = ico("i-check") + '<span>保存片段</span>';
+        setModalErr(msg);
+      }
+      API("/api/snippets", { method:"POST", body: payload }).then(function(j){
+        if(closed) return;
+        j = j || {};
+        if(j.ok !== true){ fail(rawErr(j, "保存片段失败")); return; }
+        var savedName = (j.snippet && j.snippet.name) ? j.snippet.name : n;
+        close();
+        toast("已保存片段：" + savedName);
+        try{ currentCtx.refresh(); }catch(e){}
+        refreshMirror(function(){ if(sheetIsOpen()) openSheetReal(); });
+      }).catch(function(e){
+        fail(fmtErr(e));
+      });
+    };
+    try{ nameI.focus(); nameI.select(); }catch(e){}
+  }
+
+  function renderRealSnippets(t){
+    var p = paneWrap(
+      '<div class="card"><div class="card-h">' + ico("i-copy") + '代码片段库 <span class="muted">GET/POST /api/snippets</span><span class="spacer"></span>' +
+        '<button class="btn ghost" id="snRealNew">' + ico("i-plus") + '新建片段</button>' +
+        '<button class="btn ghost" id="snRealRefresh">' + ico("i-refresh") + '刷新</button></div>' +
+      '<div class="card-b">' +
+        '<div class="muted" style="font-size:12px;margin-bottom:8px">真实 GET/POST /api/snippets · POST /api/snippets/delete</div>' +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">' +
+          '<select class="inp" id="snRealKind" style="width:150px">' +
+            '<option value="">全部</option>' +
+            KIND_OPTIONS.map(function(o){ return '<option value="' + escH(o[0]) + '">' + escH(o[1]) + '</option>'; }).join("") +
+          '</select>' +
+          '<select class="inp" id="snRealSrc" style="width:130px">' +
+            '<option value="">全部</option>' +
+            '<option value="true">内置</option>' +
+            '<option value="false">自定义</option>' +
+          '</select>' +
+          '<input class="inp" id="snRealQ" placeholder="搜索名称 / 标签 / 内容" style="flex:1;min-width:180px">' +
+        '</div>' +
+        '<div id="snRealStat" class="muted" style="font-size:12px;margin-bottom:8px"></div>' +
+        '<div id="snRealErr" class="mono" style="display:none;color:#ff7b8a;font-size:12px;white-space:pre-wrap;margin-bottom:8px"></div>' +
+        '<div id="snRealList"></div>' +
+      '</div></div>'
+    );
+    var kindSel = p.querySelector("#snRealKind");
+    var srcSel = p.querySelector("#snRealSrc");
+    var qInput = p.querySelector("#snRealQ");
+    var statEl = p.querySelector("#snRealStat");
+    var errEl = p.querySelector("#snRealErr");
+    var listEl = p.querySelector("#snRealList");
+    var snippets = [];
+    var shown = 100;
+    var seq = 0;
+    var qTimer = null;
+    var ctx = { snippets: [], refresh: function(){} };
+
+    function isBuiltinSnip(s){
+      return !!(s && (s.builtin === true || /^p-/.test(txt(s.id))));
+    }
+    function setErr(msg){
+      errEl.textContent = msg || "";
+      errEl.style.display = msg ? "block" : "none";
+    }
+    function setStat(msg){ statEl.textContent = msg; }
+    function findSnip(id){
+      for(var i = 0; i < snippets.length; i++){
+        if(txt(snippets[i].id) === txt(id)) return snippets[i];
+      }
+      return null;
+    }
+    function cardHtml(s){
+      var full = txt(s.code);
+      var display = full;
+      if(full.length > 1200){
+        display = full.slice(0, 1200) + "\n…（已截断，完整 " + byteLen(full) + " 字节；插入/复制使用完整内容）";
+      }
+      var builtin = isBuiltinSnip(s);
+      var ph = Array.isArray(s.placeholders) ? s.placeholders.map(txt).filter(Boolean) : [];
+      var idAttr = escH(txt(s.id));
+      return '<div class="card" style="display:flex;flex-direction:column;margin-bottom:8px">' +
+        '<div class="card-h" style="flex-wrap:wrap;gap:6px">' +
+          bdg(kindLabel(s.kind), "n") +
+          (s.label ? ' ' + bdg(txt(s.label), "y") : '') +
+          ' <b>' + escH(txt(s.name)) + '</b>' +
+          ' <span class="muted mono">' + escH(txt(s.id)) + '</span>' +
+          ' ' + (builtin ? bdg("内置", "g") : bdg("自定义", "b")) +
+        '</div>' +
+        '<div class="card-b">' +
+          (s.remarks ? '<div class="muted" style="font-size:11px;margin-bottom:6px">' + escH(txt(s.remarks)) + '</div>' : '') +
+          '<pre class="mono" style="margin:0 0 8px;white-space:pre-wrap;font-size:12px;max-height:180px;overflow:auto">' + escH(display) + '</pre>' +
+          (ph.length ? '<div class="muted" style="font-size:11px;margin-bottom:6px">占位符：' + escH(ph.join(", ")) + '</div>' : '') +
+          '<div class="preview-actions" style="padding:0;border:0">' +
+            '<button class="btn ghost" data-sn-act="insert" data-id="' + idAttr + '">' + ico("i-play") + '插入到查询</button>' +
+            '<button class="btn ghost" data-sn-act="copy" data-id="' + idAttr + '">' + ico("i-copy") + '复制</button>' +
+            (!builtin ?
+              '<button class="btn ghost" data-sn-act="edit" data-id="' + idAttr + '">' + ico("i-edit") + '编辑</button>' +
+              '<button class="btn ghost" data-sn-act="del" data-id="' + idAttr + '">' + ico("i-tr") + '删除</button>'
+              : '') +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }
+    function paintList(){
+      if(!snippets.length){
+        listEl.innerHTML = '<div class="empty">没有匹配的片段</div>';
+        return;
+      }
+      var end = Math.min(shown, snippets.length);
+      var html = [];
+      for(var i = 0; i < end; i++) html.push(cardHtml(snippets[i]));
+      if(snippets.length > end){
+        html.push('<button class="btn ghost" id="snRealMore" style="margin-top:4px">显示更多（剩余 ' + (snippets.length - end) + ' 条）</button>');
+      }
+      listEl.innerHTML = html.join("");
+      listEl.querySelectorAll("[data-sn-act]").forEach(function(b){
+        b.onclick = function(){
+          var s = findSnip(b.getAttribute("data-id"));
+          if(!s) return;
+          var act = b.getAttribute("data-sn-act");
+          if(act === "insert"){
+            newQueryTab(txt(s.code));
+            toast("已插入片段到新查询：" + s.name);
+          } else if(act === "copy"){
+            if(!copySnip(txt(s.code))) toast("已复制片段 SQL");
+          } else if(act === "edit"){
+            openEditor(s);
+          } else if(act === "del"){
+            doDelete(s, b);
+          }
+        };
+      });
+      var more = listEl.querySelector("#snRealMore");
+      if(more) more.onclick = function(){ shown += 100; paintList(); };
+    }
+    function doDelete(s, btn){
+      setErr("");
+      if(btn) btn.disabled = true;
+      API("/api/snippets/delete", { method:"POST", body:{ id:s.id } }).then(function(j){
+        j = j || {};
+        if(j.ok !== true){
+          if(btn && btn.isConnected) btn.disabled = false;
+          setErr(rawErr(j, "删除片段失败"));
+          return;
+        }
+        toast("已删除片段：" + s.name);
+        load();
+      }).catch(function(e){
+        if(btn && btn.isConnected) btn.disabled = false;
+        setErr(fmtErr(e));
+      });
+    }
+    function buildQuery(){
+      var params = [];
+      var qv = qInput.value.trim();
+      if(qv) params.push("q=" + encodeURIComponent(qv));
+      if(kindSel.value) params.push("kind=" + encodeURIComponent(kindSel.value));
+      if(srcSel.value !== "") params.push("builtin=" + encodeURIComponent(srcSel.value));
+      return params.length ? "?" + params.join("&") : "";
+    }
+    function load(){
+      var my = ++seq;
+      setErr("");
+      setStat("加载中…");
+      var t0 = Date.now();
+      API("/api/snippets" + buildQuery()).then(function(j){
+        if(my !== seq) return;
+        j = j || {};
+        if(j.ok !== true){
+          snippets = []; ctx.snippets = []; shown = 100;
+          listEl.innerHTML = "";
+          setStat("加载失败");
+          setErr(rawErr(j, "加载代码片段失败"));
+          return;
+        }
+        var list = Array.isArray(j.snippets) ? j.snippets : [];
+        snippets = list; ctx.snippets = list; shown = 100;
+        var elapsed = Date.now() - t0;
+        var builtin = 0, custom = 0;
+        list.forEach(function(s){ if(isBuiltinSnip(s)) builtin++; else custom++; });
+        setStat("共 " + list.length + " 条（内置 " + builtin + " · 自定义 " + custom + "）· 耗时 " + elapsed + "ms");
+        mirrorSnippets(list);
+        paintList();
+      }).catch(function(e){
+        if(my !== seq) return;
+        snippets = []; ctx.snippets = []; shown = 100;
+        listEl.innerHTML = "";
+        setStat("加载失败");
+        setErr(fmtErr(e));
+      });
+    }
+    function cancelDebounce(){
+      if(qTimer != null){ clearTimeout(qTimer); qTimer = null; }
+    }
+
+    p.querySelector("#snRealNew").onclick = function(){ openEditor(null); };
+    p.querySelector("#snRealRefresh").onclick = function(){ load(); };
+    kindSel.onchange = function(){ cancelDebounce(); load(); };
+    srcSel.onchange = function(){ cancelDebounce(); load(); };
+    qInput.oninput = function(){
+      cancelDebounce();
+      qTimer = setTimeout(function(){
+        qTimer = null;
+        load();
+      }, 220);
+    };
+    ctx.refresh = function(){ if(p.isConnected === false) return; load(); };
+    currentCtx = ctx;
+    load();
+    return p;
+  }
+
+  window.addEventListener("click", function(e){
+    var t = e.target;
+    if(!t || !t.closest) return;
+    if(t.closest("#btnSaveSnip")){
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      openEditor(null);
+      return;
+    }
+    if(t.closest("#btnSnippets, #mobNav button[data-mob=\"snippets\"], #mobSheet [data-act=\"snippets\"]")){
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      refreshMirror(function(){ openSheetReal(); });
+      return;
+    }
+    if(t.closest("#mobSnNew")){
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      openEditor(null);
+      return;
+    }
+    var mobEdit = t.closest("#mobSheet [data-sn-edit]");
+    if(mobEdit){
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      var eid = mobEdit.getAttribute("data-sn-edit") || "";
+      if(!eid) return;
+      API("/api/snippets?id=" + encodeURIComponent(eid)).then(function(j){
+        j = j || {};
+        if(j.ok !== true || !j.snippet){ toast(rawErr(j, "读取片段失败"), "i-x"); return; }
+        openEditor(j.snippet);
+      }).catch(function(err){ toast(fmtErr(err), "i-x"); });
+      return;
+    }
+    var mobDel = t.closest("#mobSheet [data-sn-del]");
+    if(mobDel){
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      var did = mobDel.getAttribute("data-sn-del") || "";
+      if(!did) return;
+      var item = mobDel.closest(".mob-sn-item");
+      var nmEl = item && item.querySelector(".mob-sn-hd b");
+      var nm = nmEl ? nmEl.textContent.trim() : did;
+      var ask = (typeof window.uvConfirm === "function") ? window.uvConfirm({
+        action: "删除片段", title: "确认删除片段？", target: nm,
+        message: "将从服务端片段库删除该自定义片段，删除后不可恢复（内置片段只读）。",
+        okText: "确认删除", danger: true
+      }) : Promise.resolve(true);
+      ask.then(function(yes){
+        if(!yes) return;
+        API("/api/snippets/delete", { method:"POST", body:{ id: did } }).then(function(j){
+          j = j || {};
+          if(j.ok !== true){ toast(rawErr(j, "删除片段失败"), "i-x"); return; }
+          toast("已删除片段：" + nm);
+          refreshMirror(function(){ if(sheetIsOpen()) openSheetReal(); });
+        }).catch(function(err){ toast(fmtErr(err), "i-x"); });
+      });
+      return;
+    }
+  }, true);
+
+  MODULE_RENDER["snippets"] = function(t){
+    if(window.__uvBackend) return renderRealSnippets(t);
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">后端未连接</div>');
+  };
+})();
+</script>
 </body>
 </html>
