@@ -15572,7 +15572,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       var colsReq = apiCall("/api/meta/columns?" + enc({ connection_id:cid, schema:schema, table:tableName })).then(function(j){
         if(!j || !j.ok) return [];
         return (j.columns || []).map(function(c){
-          var notNull = (c.nullable === "NO" || c.is_nullable === "NO" || c.nullable === false) || c.key === "PRI" || c.key === "PK" || c.key === "PRIMARY" || !!c.pk;
+          var notNull = (c.nullable === "NO" || c.nullable === "N" || c.nullable === false || c.is_nullable === "NO" || c.is_nullable === "N") || c.key === "PRI" || c.key === "PK" || c.key === "PRIMARY" || !!c.pk;
           return { name:c.name, type:c.column_type || c.data_type || c.type || "", pk:(c.key === "PRI" || c.key === "PK" || c.key === "PRIMARY" || !!c.pk), comment:c.comment || "", nullable:!notNull, notNull:notNull, def:(c.default != null ? String(c.default) : ""), extra:c.extra || "", _raw:c };
         });
       }).catch(function(){ return []; });
@@ -15998,7 +15998,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           apiCall("/api/meta/indexes?" + q).then(function(j){ return (j && j.indexes) || []; })
         ]).then(function(arr){
           var cols = arr[0].map(function(c){
-            var notNull = (c.nullable === "NO" || c.nullable === false) || c.key === "PRI" || c.key === "PK" || c.key === "PRIMARY" || !!c.pk;
+            var notNull = (c.nullable === "NO" || c.nullable === "N" || c.nullable === false || c.is_nullable === "NO" || c.is_nullable === "N") || c.key === "PRI" || c.key === "PK" || c.key === "PRIMARY" || !!c.pk;
             return { name:c.name, type:c.column_type || c.data_type || c.type || "", pk:(c.key === "PRI" || c.key === "PK" || c.key === "PRIMARY" || !!c.pk), comment:c.comment || "", nullable:!notNull, notNull:notNull, def:(c.default != null ? String(c.default) : ""), extra:c.extra || "", _raw:c };
           });
           var ds = (typeof TABLES !== "undefined" && TABLES[name]) || null;
