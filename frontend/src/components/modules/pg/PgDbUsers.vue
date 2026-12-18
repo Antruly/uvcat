@@ -253,17 +253,25 @@ function safeName(s) {
   const v = String(s || '')
   return /^[A-Za-z_][A-Za-z0-9_$#.-]*$/.test(v) ? v : qident(v)
 }
+function maskSqlSecrets(sql) {
+  return String(sql || '').replace(
+    /(IDENTIFIED\s+(?:WITH\s+\S+\s+)?BY\s+|PASSWORD\s+)'(?:[^'\\]|\\.|'')*'/gi,
+    "$1'***'"
+  )
+}
 const previewSql = computed(() => {
   const lines = []
   const role = selected.value || 'app_ro'
   const schema = schemaSel.value || 'public'
   const db = currentDb.value || (connObj.value && connObj.value.dbname) || 'database'
-  const formName = createForm.name.trim() || 'app_ro'
-  const ca = createForm.attr || 'LOGIN'
-  const cdb = ca.indexOf('CREATEDB') >= 0
-  const cro = ca.indexOf('CREATEROLE') >= 0
-  lines.push("CREATE ROLE " + safeName(formName) + " LOGIN PASSWORD '***' NOSUPERUSER " +
-    (cdb ? 'CREATEDB' : 'NOCREATEDB') + ' ' + (cro ? 'CREATEROLE' : 'NOCREATEROLE') + ';')
+  const formName = createForm.name.trim()
+  if (formName) {
+    const ca = createForm.attr || 'LOGIN'
+    const cdb = ca.indexOf('CREATEDB') >= 0
+    const cro = ca.indexOf('CREATEROLE') >= 0
+    lines.push("CREATE ROLE " + safeName(formName) + " LOGIN PASSWORD '***' NOSUPERUSER " +
+      (cdb ? 'CREATEDB' : 'NOCREATEDB') + ' ' + (cro ? 'CREATEROLE' : 'NOCREATEROLE') + ';')
+  }
   lines.push('ALTER ROLE ' + safeName(role) + ' ' + attrsToSql(roleAttrs.value) + ';')
   const changes = pendingChanges.value
   if (changes.length) {
@@ -501,12 +509,12 @@ async function doCreateRole() {
     const j = await createPgUser(cid, name, pwd)
     if (!j || j.ok === false) throw new Error(apiErr(j, '创建用户失败'))
     const applied = []
-    if (j.sql) applied.push(j.sql)
+    if (j.sql) applied.push(maskSqlSecrets(j.sql))
     if (extra) {
       try {
         const j2 = await alterPgUser(cid, name, { attributes: extra })
         if (!j2 || j2.ok === false) throw new Error(apiErr(j2, '设置角色属性失败'))
-        if (j2.sql) applied.push(j2.sql)
+        if (j2.sql) applied.push(maskSqlSecrets(j2.sql))
       } catch (e2) {
         attrErr = errText(e2)
       }
