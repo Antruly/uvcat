@@ -16286,6 +16286,109 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     };
   }
 
+  /* ---------- MongoDB 工作台：真实 /api/mongo/* 对接 ---------- */
+  function renderRealMongo(t, conn){
+    var host = paneWrap('<div id="mgWrap"></div>');
+    var wrap = host.querySelector("#mgWrap");
+    var st = t._mgReal || (t._mgReal = { coll:"", filter:"{}", limit:50, docs:[], count:0, truncated:false, colls:[] });
+    var dbName = conn.dbname || "test";
+    function colsOf(docs){
+      var keys = []; (docs||[]).forEach(function(d){ Object.keys(d||{}).forEach(function(k){ if(keys.indexOf(k) < 0) keys.push(k); }); });
+      if(keys.indexOf("_id") >= 0){ keys = ["_id"].concat(keys.filter(function(k){ return k !== "_id"; })); }
+      return keys;
+    }
+    function showVal(v){
+      if(v === null || v === undefined) return '<span class="dim">NULL</span>';
+      if(typeof v === "object") return escH(JSON.stringify(v));
+      return escH(String(v));
+    }
+    function paintResult(){
+      var out = wrap.querySelector("#mgOut"); if(!out) return;
+      var docs = st.docs || [];
+      if(!docs.length){ out.innerHTML = '<div class="muted" style="font-size:12px;padding:6px 0">没有匹配的文档</div>'; return; }
+      var keys = colsOf(docs);
+      var h = '<div class="muted" style="font-size:11.5px;margin-bottom:6px">返回 ' + docs.length + ' 条' + (st.truncated ? '（已截断）' : '') + ' · 数据库 ' + escH(dbName) + ' · 集合 ' + escH(st.coll) + '</div><div class="grid-scroll" style="overflow:auto;max-height:360px"><table class="grid"><thead><tr>' + keys.map(function(k){ return '<th class="mono">' + escH(k) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+        docs.map(function(d){ return '<tr>' + keys.map(function(k){ return '<td class="mono">' + showVal(d[k]) + '</td>'; }).join('') + '</tr>'; }).join('') + '</tbody></table></div>';
+      out.innerHTML = h;
+    }
+    function runFind(){
+      var col = st.coll; if(!col){ var out = wrap.querySelector('#mgOut'); if(out) out.innerHTML = '<div class="muted" style="font-size:12px">请选择集合</div>'; return; }
+      var flt = {}; try{ flt = JSON.parse((wrap.querySelector('#mgFilter').value || "{}").trim() || "{}"); }catch(e){ toast("filter 不是合法 JSON：" + e.message, "i-x"); return; }
+      var lim = parseInt(wrap.querySelector('#mgLimit').value, 10); if(isNaN(lim) || lim < 1) lim = 50; if(lim > 1000) lim = 1000;
+      st.filter = wrap.querySelector('#mgFilter').value; st.limit = lim;
+      var out = wrap.querySelector('#mgOut'); if(out) out.innerHTML = '<div class="muted" style="font-size:12px">正在查询 MongoDB…</div>';
+      ensureSession(conn).then(function(cid){
+        return apiCall("/api/mongo/find", { method:"POST", body:{ connection_id:cid, database:dbName, collection:col, filter:flt, limit:lim } });
+      }).then(function(j){
+        if(!j || !j.ok){ var out2 = wrap.querySelector('#mgOut'); if(out2) out2.innerHTML = '<div class="err-box">' + escH((j && j.error) || "查询失败") + '</div>'; toast("Mongo 查询失败：" + ((j && j.error) || "未知错误"), "i-x"); return; }
+        st.docs = j.docs || []; st.count = (j.count != null ? j.count : st.docs.length); st.truncated = !!j.truncated;
+        paintResult();
+      }).catch(function(e){ var out3 = wrap.querySelector('#mgOut'); if(out3) out3.innerHTML = '<div class="err-box">' + escH(String(e && e.message || e)) + '</div>'; });
+    }
+    function fillColls(){
+      var sel = wrap.querySelector('#mgColl'); if(!sel) return;
+      if(!st.colls.length){ sel.innerHTML = '<option value="">没有集合</option>'; return; }
+      sel.innerHTML = st.colls.map(function(c){ return '<option value="' + escH(c) + '"' + (c === st.coll ? ' selected' : '') + '>' + escH(c) + '</option>'; }).join('');
+      if(!st.coll){ st.coll = st.colls[0]; sel.value = st.coll; runFind(); }
+    }
+    wrap.innerHTML = '<div class="card" style="margin-bottom:10px"><div class="card-b" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:9px 12px">' +
+      icoR("i-db") + '<b style="font-size:12.5px">MongoDB 工作台</b><span class="muted" style="font-size:11.5px">数据库 ' + escH(dbName) + '</span>' +
+      '<label class="field" style="flex-direction:row;align-items:center;gap:6px;margin:0">集合<select class="inp" id="mgColl" style="height:28px;min-width:150px"></select></label>' +
+      '<label class="field" style="flex-direction:row;align-items:center;gap:6px;margin:0">limit<input class="inp mono" id="mgLimit" value="' + st.limit + '" style="height:28px;width:80px"></label>' +
+      '<span class="spacer"></span><button class="btn ghost" id="mgReload" type="button">' + icoR("i-refresh") + '刷新集合</button>' +
+      '<button class="btn run" id="mgRun" type="button">' + icoR("i-play") + 'find</button></div></div>' +
+      '<div class="card" style="margin-bottom:10px"><div class="card-h">' + icoR("i-search") + '查询条件 <span class="muted">POST /api/mongo/find · filter / limit</span></div><div class="card-b">' +
+      '<label class="field">filter（JSON 对象）<textarea class="inp mono" id="mgFilter" rows="2" style="width:100%">' + escH(st.filter) + '</textarea></label>' +
+      '<div class="preview-actions"><button class="btn run" id="mgRun2" type="button">' + icoR("i-play") + '执行 find</button></div>' +
+      '<div id="mgOut" style="margin-top:10px"><div class="muted" style="font-size:12px">正在读取集合…</div></div></div></div>' +
+      '<div class="card"><div class="card-h">' + icoR("i-plus") + '插入文档 <span class="muted">POST /api/mongo/insert</span></div><div class="card-b">' +
+      '<label class="field">document 或 documents JSON<textarea class="inp mono" id="mgIns" rows="3" style="width:100%">{"name":"新用户","email":"new@example.com","status":"active"}</textarea></label>' +
+      '<div class="preview-actions"><button class="btn run" id="mgInsert" type="button">' + icoR("i-plus") + '插入</button></div></div></div>';
+    wrap.querySelector('#mgRun').onclick = runFind;
+    wrap.querySelector('#mgRun2').onclick = runFind;
+    wrap.querySelector('#mgColl').onchange = function(e){
+      st.coll = e.target.value; st.docs = []; st.coll = st.coll; runFind();
+    };
+    wrap.querySelector('#mgReload').onclick = function(){ st.colls = []; loadColls(); };
+    wrap.querySelector('#mgInsert').onclick = function(){
+      var raw = (wrap.querySelector('#mgIns').value || "").trim();
+      var obj; try{ obj = JSON.parse(raw); }catch(e){ toast("JSON 格式错误：" + e.message, "i-x"); return; }
+      if(!st.coll){ toast("请选择集合", "i-x"); return; }
+      ensureSession(conn).then(function(cid){
+        var body = { connection_id:cid, database:dbName, collection:st.coll };
+        if(Array.isArray(obj)) body.documents = obj; else body.document = obj;
+        return apiCall("/api/mongo/insert", { method:"POST", body:body });
+      }).then(function(j){
+        if(!j || !j.ok){ toast("插入失败：" + ((j && j.error) || "未知错误"), "i-x"); return; }
+        toast("已插入文档（inserted " + ((j.inserted_ids || []).length || j.inserted || 1) + "）");
+        runFind();
+      }).catch(function(e){ toast("插入失败：" + (e && e.message || e), "i-x"); });
+    };
+    function loadColls(){
+      var out = wrap.querySelector('#mgOut'); if(out) out.innerHTML = '<div class="muted" style="font-size:12px">正在读取集合…</div>';
+      ensureSession(conn).then(function(cid){
+        return apiCall("/api/mongo/collections?" + enc({ connection_id:cid, database:dbName }));
+      }).then(function(j){
+        if(!j || !j.ok){ var out2 = wrap.querySelector('#mgOut'); if(out2) out2.innerHTML = '<div class="err-box">' + escH((j && j.error) || "读取集合失败") + '</div>'; return; }
+        st.colls = (j.collections || []).map(nameOf).filter(Boolean);
+        if(st.coll && st.colls.indexOf(st.coll) < 0) st.coll = "";
+        fillColls();
+        if(!st.coll && !st.colls.length){ var out3 = wrap.querySelector('#mgOut'); if(out3) out3.innerHTML = '<div class="muted" style="font-size:12px">数据库 ' + escH(dbName) + ' 中没有集合</div>'; }
+      }).catch(function(e){ var out = wrap.querySelector('#mgOut'); if(out) out.innerHTML = '<div class="err-box">' + escH(String(e && e.message || e)) + '</div>'; });
+    }
+    loadColls();
+    return host;
+  }
+  var origMongoRender = (typeof MODULE_RENDER !== "undefined") ? MODULE_RENDER["mongo"] : null;
+  if(typeof MODULE_RENDER !== "undefined" && typeof origMongoRender === "function"){
+    MODULE_RENDER["mongo"] = function(t){
+      var conn = null;
+      try{ conn = (typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN._real) ? CUUR_CONN : null; }catch(e){}
+      if(window.__uvBackend && conn && conn.db === "mongo") return renderRealMongo(t, conn);
+      return origMongoRender.call(this, t);
+    };
+  }
+
   var inited = false;
   function init(){
     if(inited) return;
