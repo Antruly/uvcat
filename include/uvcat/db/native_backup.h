@@ -50,6 +50,8 @@ struct NativeBackupOptions {
   bool with_routines = true;
   /// mysqldump 额外选项
   std::string extra_opts;
+  /// 自定义备份工具完整路径（空 = 默认工具目录里的同名工具）
+  std::string dump_tool;
   /// Oracle 的 DIRECTORY 对象名
   std::string oracle_directory;
   /// 超时（秒）
@@ -73,9 +75,10 @@ class NativeBackupService {
   /// 备份为官方格式
   NativeResult backup(const std::string& schema, const NativeBackupOptions& opt);
 
-  /// 从官方格式还原
+  /// 从官方格式还原（tool_path 为空 = 默认工具目录里的同名工具）
   NativeResult restore(const std::string& schema, const std::string& input,
-                       NativeFormat format);
+                       NativeFormat format,
+                       const std::string& tool_path = std::string());
 
   /// 工具路径（默认 ~/.local/opt/db-tools/bin）
   static void set_tool_dir(const std::string& dir);

@@ -4069,6 +4069,8 @@ class UvcatServer::Impl {
       bool with_data = json_get_bool(body, "data", true);
       auto tables = json_get_array(body, "tables");
       const std::string extra_opts = json_get(body, "extra_opts");
+      const std::string dump_tool = json_get(body, "dump_tool");
+      const std::string restore_tool = json_get(body, "restore_tool");
       if (json_get_bool(body, "masked", false) ||
           !json_get(body, "mask_template").empty()) {
         resp.status(400).json_str(
@@ -4090,11 +4092,12 @@ class UvcatServer::Impl {
       else if (fmt == "sqlite_file") nf = NativeFormat::SqliteFile;
 
       run_async(resp, next, [sess, kind, spec, schema, output, nf, restore_from,
-                             with_schema, with_data, tables, extra_opts](std::string* out) {
+                             with_schema, with_data, tables, extra_opts,
+                             dump_tool, restore_tool](std::string* out) {
         NativeBackupService svc(*sess, spec);
         NativeResult r;
         if (!restore_from.empty()) {
-          r = svc.restore(schema, restore_from, nf);
+          r = svc.restore(schema, restore_from, nf, restore_tool);
         } else {
           NativeBackupOptions opt;
           opt.format = nf;
@@ -4103,6 +4106,7 @@ class UvcatServer::Impl {
           opt.with_data = with_data;
           opt.tables = tables;
           opt.extra_opts = extra_opts;
+          opt.dump_tool = dump_tool;
           r = svc.backup(schema, opt);
         }
         std::ostringstream o;
@@ -15732,7 +15736,6 @@ class UvcatServer::Impl {
     app_.get("/api/backup/tools", [](uvcpp_web_request& req,
                                      uvcpp_web_response& resp,
                                      uvcpp_web_next) {
-      (void)req;
       nlohmann::json j;
       j["ok"] = true;
       j["tool_dir"] = NativeBackupService::tool_dir();
@@ -15743,6 +15746,22 @@ class UvcatServer::Impl {
       for (const char* n : names)
         tools[n] = NativeBackupService::tool_available(n);
       j["tools"] = tools;
+      // ?check=/abs/path1,/abs/path2 —— 校验自定义工具路径是否可执行（供前端「已找到/未找到」）
+      const std::string* chk = req.query("check");
+      if (chk && !chk->empty()) {
+        nlohmann::json checks = nlohmann::json::object();
+        std::string cur;
+        for (size_t i = 0; i <= chk->size(); ++i) {
+          if (i == chk->size() || (*chk)[i] == ',') {
+            if (!cur.empty())
+              checks[cur] = (access(cur.c_str(), X_OK) == 0);
+            cur.clear();
+          } else {
+            cur.push_back((*chk)[i]);
+          }
+        }
+        j["checks"] = checks;
+      }
       resp.json_str(j.dump());
       resp.end();
     });

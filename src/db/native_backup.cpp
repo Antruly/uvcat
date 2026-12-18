@@ -53,6 +53,28 @@ bool file_size(const std::string& p, uint64_t* out) {
   return false;
 }
 
+/// 额外参数按空白切成 argv 片段（支持单/双引号包裹），不进 shell
+std::vector<std::string> split_extra_opts(const std::string& s) {
+  std::vector<std::string> out;
+  std::string cur;
+  char quote = 0;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    const char c = s[i];
+    if (quote) {
+      if (c == quote) quote = 0;
+      else cur.push_back(c);
+    } else if (c == '\'' || c == '"') {
+      quote = c;
+    } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      if (!cur.empty()) { out.push_back(cur); cur.clear(); }
+    } else {
+      cur.push_back(c);
+    }
+  }
+  if (!cur.empty()) out.push_back(cur);
+  return out;
+}
+
 }  // namespace
 
 void NativeBackupService::set_tool_dir(const std::string& dir) { g_tool_dir = dir; }
@@ -316,17 +338,24 @@ NativeResult NativeBackupService::backup(const std::string& schema,
                                          const NativeBackupOptions& opt) {
   const std::string backend = sess_.backend();
   const std::string tdir = tool_dir();
-
+  // 每个连接可自定义备份工具路径（完整可执行文件）；为空则用服务器工具目录里的同名工具
+  auto tool_path = [&](const std::string& name) -> std::string {
+    return opt.dump_tool.empty() ? (tdir + "/" + name) : opt.dump_tool;
+  };
+  auto have = [&](const std::string& name) -> bool {
+    return access(tool_path(name).c_str(), X_OK) == 0;
+  };
   auto missing = [&](const char* tool) {
     NativeResult r;
-    r.error = std::string("缺少工具 ") + tool + "（应位于 " + tdir + "/）";
+    r.error = std::string("缺少工具 ") + tool + "（" + tool_path(tool) +
+              " 不可执行；默认目录 " + tdir + "）";
     return r;
   };
 
   // ---------- MySQL / MariaDB ----------
   if (backend == "mysql" || backend == "mariadb") {
-    if (!tool_available("mysqldump")) return missing("mysqldump");
-    std::vector<std::string> argv = {tdir + "/mysqldump",
+    if (!have("mysqldump")) return missing("mysqldump");
+    std::vector<std::string> argv = {tool_path("mysqldump"),
       "--host=" + spec_.host, "--port=" + std::to_string(spec_.effective_port()),
       "--user=" + spec_.user,
       "--single-transaction", "--routines", "--triggers", "--events",
@@ -336,18 +365,18 @@ NativeResult NativeBackupService::backup(const std::string& schema,
     if (!opt.with_schema) argv.push_back("--no-create-info");
     if (!opt.with_routines) argv.push_back("--skip-routines");
     for (const auto& t : opt.tables) { argv.push_back("--tables"); argv.push_back(t); }
-    if (!opt.extra_opts.empty()) argv.push_back(opt.extra_opts);
+    for (const auto& tok : split_extra_opts(opt.extra_opts)) argv.push_back(tok);
     return run_tool(argv, {{"MYSQL_PWD", spec_.password}}, opt.output, opt.timeout_sec);
   }
 
   // ---------- PostgreSQL ----------
   if (backend == "postgres") {
-    if (!tool_available("pg_dump")) return missing("pg_dump");
+    if (!have("pg_dump")) return missing("pg_dump");
     const bool custom = (opt.format == NativeFormat::PgCustom);
     // pg_dump 的 --dbname 是**数据库名**，不是 schema 名
     const std::string dbname = spec_.database.empty() ? schema : spec_.database;
     const bool schema_is_namespace = (!spec_.database.empty() && spec_.database != schema);
-    std::vector<std::string> argv = {tdir + "/pg_dump",
+    std::vector<std::string> argv = {tool_path("pg_dump"),
       "--host=" + spec_.host, "--port=" + std::to_string(spec_.effective_port()),
       "--username=" + spec_.user, "--dbname=" + dbname,
       "--no-password"};
@@ -362,6 +391,7 @@ NativeResult NativeBackupService::backup(const std::string& schema,
     if (!opt.with_data) argv.push_back("--schema-only");
     if (!opt.with_schema) argv.push_back("--data-only");
     for (const auto& t : opt.tables) { argv.push_back("--table=" + t); }
+    for (const auto& tok : split_extra_opts(opt.extra_opts)) argv.push_back(tok);
     // 自定义格式自己写文件，stdout 为空 → 用 /dev/null 承载
     const std::string out = custom ? "/dev/null" : opt.output;
     auto r = run_tool(argv, {{"PGPASSWORD", spec_.password}}, out, opt.timeout_sec);
@@ -390,11 +420,11 @@ NativeResult NativeBackupService::backup(const std::string& schema,
     const std::string sql =
         "BACKUP DATABASE [" + schema + "] TO DISK = N'" + opt.output +
         "' WITH FORMAT, INIT, COMPRESSION";
-    if (tool_available("tsql")) {
+    if (have("tsql")) {
       // tsql 从 stdin 读 T-SQL（FreeTDS 原生客户端，支持 BACKUP/RESTORE；
       // 微软的 sqlcmd 在我们的环境里 SQLAllocHandle 失败）
       const std::string in = sql + "\nGO\n";
-      std::vector<std::string> argv = {tdir + "/tsql",
+      std::vector<std::string> argv = {tool_path("tsql"),
         "-H", spec_.host, "-p", std::to_string(spec_.effective_port()),
         "-U", spec_.user, "-P", spec_.password};
       auto r = run_tool_with_stdin(argv, {},
@@ -417,9 +447,9 @@ NativeResult NativeBackupService::backup(const std::string& schema,
 
   // ---------- MongoDB ----------
   if (backend == "mongodb") {
-    if (!tool_available("mongodump")) return missing("mongodump");
+    if (!have("mongodump")) return missing("mongodump");
     const bool archive = (opt.format == NativeFormat::MongoArchive);
-    std::vector<std::string> argv = {tdir + "/mongodump",
+    std::vector<std::string> argv = {tool_path("mongodump"),
       "--host=" + spec_.host + ":" + std::to_string(spec_.effective_port()),
       "--db=" + schema};
     if (!spec_.user.empty()) {
@@ -432,6 +462,7 @@ NativeResult NativeBackupService::backup(const std::string& schema,
       argv.push_back("--out=" + opt.output);
     }
     for (const auto& c : opt.tables) { argv.push_back("--collection=" + c); }
+    for (const auto& tok : split_extra_opts(opt.extra_opts)) argv.push_back(tok);
     const std::string out = archive ? opt.output : "/dev/null";
     auto r = run_tool(argv, {{"MONGO_PASSWORD", spec_.password}}, out, opt.timeout_sec);
     if (r.ok) r.output = opt.output;
@@ -440,7 +471,7 @@ NativeResult NativeBackupService::backup(const std::string& schema,
 
   // ---------- Oracle（expdp） ----------
   if (backend == "oracle") {
-    if (!tool_available("expdp")) return missing("expdp");
+    if (!have("expdp")) return missing("expdp");
     NativeResult r;
     r.error = "Oracle Data Pump 需要服务器侧 DIRECTORY 对象与 expdp 客户端；"
               "当前实现保留入口但未启用（需 EXPDP 二进制与目录授权）";
@@ -464,21 +495,29 @@ NativeResult NativeBackupService::backup(const std::string& schema,
 
 NativeResult NativeBackupService::restore(const std::string& schema,
                                           const std::string& input,
-                                          NativeFormat format) {
+                                          NativeFormat format,
+                                          const std::string& restore_tool_override) {
   const std::string backend = sess_.backend();
   const std::string tdir = tool_dir();
+  // 每个连接可自定义还原工具路径（完整可执行文件）；为空则用服务器工具目录里的同名工具
+  auto tool_path = [&](const std::string& name) -> std::string {
+    return restore_tool_override.empty() ? (tdir + "/" + name) : restore_tool_override;
+  };
+  auto have = [&](const std::string& name) -> bool {
+    return access(tool_path(name).c_str(), X_OK) == 0;
+  };
 
   // MySQL：mysql < dump.sql
   if (backend == "mysql" || backend == "mariadb") {
     NativeResult r;
-    if (!tool_available("mysql")) {
+    if (!have("mysql")) {
       r.error = "缺少 mysql 客户端（用于还原 .sql）";
       return r;
     }
     pid_t pid;
     int in_fd = open(input.c_str(), O_RDONLY);
     if (in_fd < 0) { r.error = "打不开 " + input; return r; }
-    std::vector<std::string> argv = {tdir + "/mysql",
+    std::vector<std::string> argv = {tool_path("mysql"),
       "--host=" + spec_.host, "--port=" + std::to_string(spec_.effective_port()),
       "--user=" + spec_.user, schema};
     std::vector<char*> argvp;
@@ -511,9 +550,9 @@ NativeResult NativeBackupService::restore(const std::string& schema,
   if (backend == "postgres") {
     NativeResult r;
     if (format == NativeFormat::PgCustom) {
-      if (!tool_available("pg_restore")) { r.error = "缺少 pg_restore"; return r; }
+      if (!have("pg_restore")) { r.error = "缺少 pg_restore"; return r; }
       const std::string dbname = spec_.database.empty() ? schema : spec_.database;
-      std::vector<std::string> argv = {tdir + "/pg_restore",
+      std::vector<std::string> argv = {tool_path("pg_restore"),
         "--host=" + spec_.host, "--port=" + std::to_string(spec_.effective_port()),
         "--username=" + spec_.user, "--dbname=" + dbname,
         "--clean", "--if-exists", "--no-password", input};
@@ -542,10 +581,10 @@ NativeResult NativeBackupService::restore(const std::string& schema,
     // 先查逻辑名，再拼 MOVE 子句。
     // FILELISTONLY 也走 tsql（ODBC/FreeTDS 对 RESTORE 系列同样静默失败）
     std::string logical_data = schema, logical_log = schema + "_log";
-    if (tool_available("tsql")) {
+    if (have("tsql")) {
       const std::string fl_sql =
           "SET NOCOUNT ON\nRESTORE FILELISTONLY FROM DISK = N'" + input + "'\nGO\n";
-      std::vector<std::string> fl_argv = {tdir + "/tsql",
+      std::vector<std::string> fl_argv = {tool_path("tsql"),
         "-H", spec_.host, "-p", std::to_string(spec_.effective_port()),
         "-U", spec_.user, "-P", spec_.password};
       auto fl_r = run_tool_with_stdin(fl_argv, {}, "/tmp/uvdb-fl.txt",
@@ -590,9 +629,9 @@ NativeResult NativeBackupService::restore(const std::string& schema,
         "MOVE N'" + logical_data + "' TO N'/var/opt/mssql/data/" + schema + ".mdf', "
         "MOVE N'" + logical_log + "' TO N'/var/opt/mssql/data/" + schema + "_log.ldf'\nGO\n"
         "ALTER DATABASE [" + schema + "] SET MULTI_USER";
-    if (tool_available("tsql")) {
+    if (have("tsql")) {
       const std::string in = sql + "\nGO\n";
-      std::vector<std::string> argv = {tdir + "/tsql",
+      std::vector<std::string> argv = {tool_path("tsql"),
         "-H", spec_.host, "-p", std::to_string(spec_.effective_port()),
         "-U", spec_.user, "-P", spec_.password};
       auto r = run_tool_with_stdin(argv, {}, "/dev/null", in, 3600);
@@ -608,10 +647,10 @@ NativeResult NativeBackupService::restore(const std::string& schema,
 
   // MongoDB：mongorestore
   if (backend == "mongodb") {
-    if (!tool_available("mongorestore")) {
+    if (!have("mongorestore")) {
       NativeResult r; r.error = "缺少 mongorestore"; return r;
     }
-    std::vector<std::string> argv = {tdir + "/mongorestore",
+    std::vector<std::string> argv = {tool_path("mongorestore"),
       "--host=" + spec_.host + ":" + std::to_string(spec_.effective_port()),
       "--nsInclude=" + schema + ".*", "--drop"};
     if (format == NativeFormat::MongoArchive) argv.push_back("--archive=" + input);

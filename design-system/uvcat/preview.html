@@ -36180,6 +36180,23 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     };
     return M[k] || M.mysql;
   }
+  /* 基准原型里的工具默认参数与增量说明（按引擎） */
+  var DEF_ARGS = {
+    mysql: "--single-transaction --routines --triggers",
+    mariadb: "--single-transaction --routines --triggers",
+    postgres: "-Fc --no-owner"
+  };
+  var INC_INFO = {
+    mysql:    { inc:true,  note:"binlog（--flush-logs + 定期归档 binlog）" },
+    mariadb:  { inc:true,  note:"binlog（--flush-logs + 归档 binlog）" },
+    postgres: { inc:true,  note:"WAL 归档 / pg_basebackup 增量备份" },
+    oracle:   { inc:true,  note:"RMAN LEVEL 1 增量备份" },
+    sqlserver:{ inc:true,  note:"BACKUP DATABASE … WITH DIFFERENTIAL / LOG（差异 / 事务日志）" },
+    mongo:    { inc:true,  note:"--oplog / 变更流（change stream）" },
+    redis:    { inc:false, note:"仅快照备份（RDB / AOF 由服务端配置决定，不支持增量）" },
+    sqlite:   { inc:false, note:"文件型数据库：仅全量文件快照，不支持增量" }
+  };
+  function defArgsOf(eng){ return DEF_ARGS[String(eng || "").toLowerCase()] || ""; }
   function loadToolCfg(){ try{ return JSON.parse(localStorage.getItem("uvcat.toolPaths") || "{}") || {}; }catch(e){ return {}; } }
   function saveToolCfg(v){ try{ localStorage.setItem("uvcat.toolPaths", JSON.stringify(v)); }catch(e){} }
   function nativeRestoreFmt(name){
@@ -36241,32 +36258,31 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
               '<option value="tables"' + (st.scope === "tables" ? " selected" : "") + '>选定表…</option>' +
               '<option value="structure"' + (st.scope === "structure" ? " selected" : "") + '>仅结构（无数据）</option>' +
             '</select></label>' +
-            '<label class="field">备份类型<select class="inp" id="bkType"><option value="full"' + (st.type === "full" ? " selected" : "") + '>全量</option><option value="inc" disabled>增量（暂不支持）</option></select></label>' +
+            '<label class="field">备份类型<select class="inp" id="bkType"><option value="full"' + (st.type === "full" ? " selected" : "") + '>全量</option><option value="inc" disabled title="后端暂不支持增量备份">增量（暂不支持）</option></select></label>' +
             '<label class="field">库 / 模式<input class="inp" id="bkSchema" value="' + esc(st.schema) + '"></label>' +
           '</div>' +
           '<div id="bkTableBox" style="display:none;margin-top:8px">' +
             '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="muted">选定表（可多选）</span><input class="inp" id="bkTableFilter" placeholder="过滤表名…" style="width:200px;height:28px"><span class="muted" id="bkTableCount"></span></div>' +
             '<div id="bkTableList" class="bk-table-pick" style="max-height:160px;overflow:auto;margin-top:6px;border:1px solid var(--border);border-radius:8px;padding:6px"></div>' +
           '</div>' +
-          '<div class="bk-note warn" id="bkTypeNote"><b>服务端存储</b><span>备份文件默认保存在服务器 <span class="mono" id="bkDirLabel">backups/</span>，完成后可在右下列表中可选下载，不强制下载到本机。</span></div>' +
-          '<div class="du-sub">请求 / 命令预览</div>' +
+          '<div class="bk-note warn" id="bkTypeNote"><b>仅支持全量</b><span id="bkIncNote"></span></div>' +
+          '<div class="du-sub">将执行的命令预览</div>' +
           '<pre class="bk-cmd mono" id="bkCmd">—</pre>' +
-          '<div class="muted bk-hint">UVB 为自有格式（可读取/校验/还原）；原生备份调用服务器上的 mysqldump / pg_dump / mongodump 等工具；两者都做时分别落盘两份。</div>' +
-          '<div class="bk-actions"><button class="btn run" id="bkGo">' + ico("i-play") + '开始备份</button><button class="btn ghost" id="bkRefresh">' + ico("i-refresh") + '刷新备份列表</button></div>' +
+          '<div class="muted bk-hint">UVB 为自有格式（跨版本、跨平台可读，可还原到任意同类库）；原生备份用于对接服务器现有的运维工具链；两者都做时分别落盘两份。文件默认保存在服务器 <span class="mono" id="bkDirLabel">backups/</span>，完成后可在右下列表中可选下载，不强制下载到本机。</div>' +
+          '<div class="bk-actions"><button class="btn run" id="bkGo">' + ico("i-play") + '开始备份</button><button class="btn ghost" id="bkCopy">' + ico("i-copy") + '复制命令</button></div>' +
           '<div id="bkResult" style="margin-top:10px"></div>' +
         '</div></div>' +
-        '<div class="card"><div class="card-h">' + ico("i-edit") + '<span class="bk-ttl">原生备份工具</span><span class="muted" id="bkToolDir">服务器工具</span></div><div class="card-b">' +
+        '<div class="card"><div class="card-h">' + ico("i-edit") + '<span class="bk-ttl">原生备份工具路径</span><span class="muted" id="bkToolDir">服务器上的工具</span></div><div class="card-b">' +
           '<div class="bk-tools" id="bkToolBadges"></div>' +
           '<div class="bk-form bk-1col">' +
-            '<label class="field">备份工具路径（<span class="bkDumpLabel">mysqldump</span>）<div class="bk-pathrow"><input class="inp" id="bkPath" readonly><span id="bkPathBadge"></span></div></label>' +
-            '<label class="field">还原工具路径（<span class="bkRPathLabel">mysql</span>）<div class="bk-pathrow"><input class="inp" id="bkRPath" readonly><span id="bkRPathBadge"></span></div></label>' +
+            '<label class="field">备份工具路径（<span class="bkDumpLabel">mysqldump</span>）<div class="bk-pathrow"><input class="inp" id="bkPath"><span id="bkPathBadge"></span></div></label>' +
+            '<label class="field">还原工具路径（<span class="bkRPathLabel">mysql</span>）<div class="bk-pathrow"><input class="inp" id="bkRPath"><span id="bkRPathBadge"></span></div></label>' +
             '<label class="field">额外参数<input class="inp" id="bkArgs" placeholder="例如 --skip-lock-tables"></label>' +
           '</div>' +
-          '<div class="muted" style="font-size:12px;margin-bottom:8px">工具路径由服务端配置（<span class="mono">/api/backup/tools</span>）；这里保存的额外参数会真实传给原生备份命令。</div>' +
-          '<div class="bk-actions"><button class="btn run" id="bkSave">' + ico("i-check") + '保存额外参数</button><button class="btn ghost" id="bkReset">' + ico("i-refresh") + '恢复默认参数</button></div>' +
+          '<div class="bk-actions"><button class="btn run" id="bkSave">' + ico("i-check") + '保存工具路径</button><button class="btn ghost" id="bkReset">' + ico("i-refresh") + '恢复默认路径</button></div>' +
         '</div></div>' +
       '</div>' +
-      '<div class="card bk-recent"><div class="card-h">' + ico("i-hist") + '<span class="bk-ttl">最近备份</span><span class="muted">服务器备份目录 · 仅显示当前连接的备份 · 可选下载</span><span class="spacer"></span><span class="muted mono" id="bkListDir"></span></div><div class="card-b" style="overflow-x:auto" id="bkRecent"><div class="muted">加载中…</div></div></div>';
+      '<div class="card bk-recent"><div class="card-h">' + ico("i-hist") + '<span class="bk-ttl">最近备份</span><span class="muted" id="bkRecentSub"></span><span class="spacer"></span><span class="muted mono" id="bkListDir" style="display:none"></span></div><div class="card-b" style="overflow-x:auto" id="bkRecent"><div class="muted">加载中…</div></div></div>';
 
     var elConn = wrap.querySelector("#bkConn"), elFmt = wrap.querySelector("#bkFmt"), elScope = wrap.querySelector("#bkScope"),
         elType = wrap.querySelector("#bkType"), elSchema = wrap.querySelector("#bkSchema"), elDirLabel = wrap.querySelector("#bkDirLabel"),
@@ -36278,36 +36294,69 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     function curConn(){ return getConn(elConn.value); }
     function curMeta(){ return connMeta(curConn() && curConn().db); }
     function savedCfg(){ var all = loadToolCfg(); return all[st.connId] || {}; }
+    function defaultToolPath(m, name){
+      var tdir = (st.tools || {}).tool_dir || "";
+      return tdir ? (tdir.replace(/\/$/, "") + "/" + name) : name;
+    }
 
     function updateCmd(){
       var c = curConn(), m = curMeta(), dir = st.backupDir || "服务端 backups/", schema = (elSchema.value || "").trim();
       var ext = m.ext, ts = stamp();
       var uvbPath = dir.replace(/\/$/, "") + "/" + safe(c.name) + "__" + safe(schema) + "__uvb__" + ts + ".uvb";
       var natPath = dir.replace(/\/$/, "") + "/" + safe(c.name) + "__" + safe(schema) + "__native__" + ts + "." + ext;
-      var tools = st.tools || {}, tdir = tools.tool_dir || "";
-      var dumpPath = tdir ? (tdir.replace(/\/$/, "") + "/" + m.dump) : m.dump;
+      var dumpPath = (wrap.querySelector("#bkPath").value || defaultToolPath(m, m.dump)).trim();
       var args = (wrap.querySelector("#bkArgs").value || "").trim();
       var nat = dumpPath + (args ? " " + args : "") + " → " + natPath;
-      var uvb = "POST /api/backup/uvb/write → " + uvbPath;
+      var uvb = "uvcat backup write --format uvb --connection " + c.name + " --out " + uvbPath;
       elCmd.textContent = (st.fmt === "uvb" ? uvb : (st.fmt === "native" ? nat : uvb + "\n" + nat));
     }
+    function updateToolBadges(){
+      var m = curMeta();
+      var dumpPath = (wrap.querySelector("#bkPath").value || "").trim();
+      var restPath = (wrap.querySelector("#bkRPath").value || "").trim();
+      var avail = (st.tools || {}).tools || {};
+      var tdir = (st.tools || {}).tool_dir || "";
+      function isDefault(p){ return !tdir || p === defaultToolPath(m, p.split("/").pop()); }
+      var dumpOk = avail[m.dump], restOk = avail[m.restore];
+      function setBadge(dOk, rOk){
+        wrap.querySelector("#bkPathBadge").innerHTML = bdg(dOk ? "已找到" : "未找到", dOk ? "g" : "r");
+        wrap.querySelector("#bkRPathBadge").innerHTML = bdg(rOk ? "已找到" : "未找到", rOk ? "g" : "r");
+      }
+      if(!dumpPath && !restPath){
+        setBadge(!!dumpOk, !!restOk);
+        return;
+      }
+      // 自定义路径：向服务端校验可执行性（真实探测，不凭前端猜测）
+      var list = [dumpPath, restPath].filter(function(x, i, a){ return x && a.indexOf(x) === i; });
+      jget("/api/backup/tools?check=" + encodeURIComponent(list.join(","))).then(function(j){
+        var chk = (j && j.checks) || {};
+        var dOk = typeof chk[dumpPath] === "boolean" ? chk[dumpPath] : (isDefault(dumpPath) ? !!dumpOk : false);
+        var rOk = typeof chk[restPath] === "boolean" ? chk[restPath] : (isDefault(restPath) ? !!restOk : false);
+        setBadge(dOk, rOk);
+      }).catch(function(){
+        setBadge(!!dumpOk, !!restOk);
+      });
+    }
     function updateEngineUI(){
-      var c = curConn(), m = curMeta(), tools = st.tools || {}, avail = tools.tools || {}, tdir = tools.tool_dir || "";
+      var c = curConn(), m = curMeta(), tools = st.tools || {}, tdir = tools.tool_dir || "";
+      var eng = String(c && c.db || "").toLowerCase();
+      var info = INC_INFO[eng] || INC_INFO.mysql;
       wrap.querySelector("#bkDumpName").textContent = m.dump;
       wrap.querySelector(".bkDumpLabel").textContent = m.dump;
       wrap.querySelector(".bkRPathLabel").textContent = m.restore;
       elScope.querySelector("#bkScopeDb").textContent = elSchema.value || defaultSchema(c);
-      wrap.querySelector("#bkToolDir").textContent = tdir ? ("服务器工具目录 " + tdir) : "服务器工具";
+      wrap.querySelector("#bkToolDir").textContent = "服务器上的 " + m.label + " 工具";
+      wrap.querySelector("#bkToolDir").title = tdir ? ("服务器工具目录 " + tdir) : "服务器工具";
+      var incNote = wrap.querySelector("#bkIncNote");
+      if(incNote) incNote.textContent = "后端当前未实现增量备份（" + info.note + "）；备份类型仅全量可用";
       var cfg = savedCfg();
-      wrap.querySelector("#bkArgs").value = cfg.args != null ? cfg.args : "";
-      var dumpPath = tdir ? (tdir.replace(/\/$/, "") + "/" + m.dump) : m.dump;
-      var restPath = tdir ? (tdir.replace(/\/$/, "") + "/" + m.restore) : m.restore;
-      wrap.querySelector("#bkPath").value = dumpPath;
-      wrap.querySelector("#bkRPath").value = restPath;
-      var dumpOk = !!avail[m.dump], restOk = !!avail[m.restore];
-      wrap.querySelector("#bkPathBadge").innerHTML = bdg(dumpOk ? "已找到" : "未找到", dumpOk ? "g" : "r");
-      wrap.querySelector("#bkRPathBadge").innerHTML = bdg(restOk ? "已找到" : "未找到", restOk ? "g" : "r");
-      wrap.querySelector("#bkToolBadges").innerHTML = '<span class="badge n">' + esc(m.dump) + '</span><span class="badge n">' + esc(m.restore) + '</span><span class="muted">服务端探测 · /api/backup/tools</span>';
+      wrap.querySelector("#bkArgs").value = cfg.args != null ? cfg.args : defArgsOf(eng);
+      wrap.querySelector("#bkPath").value = cfg.path != null ? cfg.path : defaultToolPath(m, m.dump);
+      wrap.querySelector("#bkRPath").value = cfg.rpath != null ? cfg.rpath : defaultToolPath(m, m.restore);
+      wrap.querySelector("#bkToolBadges").innerHTML = '<span class="badge n">' + esc(m.dump) + '</span><span class="badge n">' + esc(m.restore) + '</span><span class="muted">按连接保存 · /api/backup/native</span>';
+      var rsub = wrap.querySelector("#bkRecentSub");
+      if(rsub) rsub.textContent = c.name + " · 模板按 " + m.label + " 引擎共享，实例归当前连接";
+      updateToolBadges();
       updateCmd();
     }
     function showResult(html, kind){
@@ -36345,6 +36394,9 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         .catch(function(e){ elTableList.innerHTML = '<span style="color:var(--bad)">读取表失败：' + esc(e && e.message || e) + '</span>'; });
     }
     function renderRecent(){
+      var rc = curConn(), rm = curMeta();
+      var sub = wrap.querySelector("#bkRecentSub");
+      if(sub) sub.textContent = rc.name + " · 模板按 " + rm.label + " 引擎共享，实例归当前连接";
       var items = (st.items || []).filter(function(it){ return String(it.name || "").indexOf(safe(curConn().name) + "__") === 0; }).slice(0, 80);
       if(!items.length){ elRecent.innerHTML = '<span class="muted">当前连接还没有服务器端备份；点击「开始备份」后文件会保存在服务器上。</span>'; return; }
       elRecent.innerHTML = '<table class="mini"><thead><tr><th>文件</th><th>格式</th><th>类型</th><th>大小</th><th>时间</th><th>状态</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
@@ -36374,12 +36426,13 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     }
     function onConnChange(){
       var c = curConn();
+      var eng = String(c && c.db || "").toLowerCase();
       st.connId = elConn.value;
       st.schema = defaultSchema(c);
       elSchema.value = st.schema;
       st.selected = {};
       tablesLoaded = false;
-      wrap.querySelector("#bkArgs").value = (savedCfg().args != null ? savedCfg().args : "");
+      wrap.querySelector("#bkArgs").value = (savedCfg().args != null ? savedCfg().args : defArgsOf(eng));
       updateEngineUI(); loadTools(); loadList();
       if(st.scope === "tables") loadTables();
     }
@@ -36398,6 +36451,8 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       var natPath = dir + "/" + connSafe + "__" + schemaSafe + "__native__" + ts + "." + m.ext;
       var nbody = { connection_id:cidv, schema:schema, output:natPath, format:m.fmt, schema_part:true, data:(scope !== "structure"), tables:(scope === "tables" ? selected : []) };
       if(args) nbody.extra_opts = args;
+      var dumpTool = (wrap.querySelector("#bkPath").value || "").trim();
+      if(dumpTool) nbody.dump_tool = dumpTool;
       return API("/api/backup/native", { method:"POST", body:nbody }).then(function(j){
         if(!j || !j.ok) throw new Error((j && (j.error || j.stderr)) || "原生工具备份失败");
         return { kind:"native", file:(j.output || natPath).split("/").pop(), path:j.output || natPath, bytes:j.bytes || 0, command:j.command || "" };
@@ -36488,7 +36543,10 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           } else if(it.format === "sql"){
             p = API("/api/import/sql", { method:"POST", body:{ connection_id:cidv, file:it.abs || it.path, dry_run:dry } });
           } else {
-            p = API("/api/backup/native", { method:"POST", body:{ connection_id:cidv, schema:schema, restore_from:it.abs || it.path, format:nativeRestoreFmt(it.name) } });
+            var nbody = { connection_id:cidv, schema:schema, restore_from:it.abs || it.path, format:nativeRestoreFmt(it.name) };
+            var tcfg = loadToolCfg()[target.id] || {};
+            if(tcfg.rpath) nbody.restore_tool = tcfg.rpath;
+            p = API("/api/backup/native", { method:"POST", body:nbody });
           }
           return p;
         }).then(function(j){
@@ -36537,8 +36595,13 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     elFmt.onchange = function(){ st.fmt = elFmt.value; updateCmd(); };
     elScope.onchange = function(){ st.scope = elScope.value; if(st.scope === "tables") loadTables(); else elTableBox.style.display = "none"; updateCmd(); };
     elSchema.oninput = function(){ st.schema = elSchema.value; updateCmd(); };
-    wrap.querySelector("#bkRefresh").onclick = function(){ loadList(); loadTools(); };
+    wrap.querySelector("#bkCopy").onclick = function(){ copyText(elCmd.textContent); };
     wrap.querySelector("#bkRestoreUp").onclick = function(){ if(window.__uvRestoreFile) window.__uvRestoreFile(curConn()); };
+    var bt = null;
+    function onToolInput(){ updateCmd(); clearTimeout(bt); bt = setTimeout(updateToolBadges, 260); }
+    wrap.querySelector("#bkPath").oninput = onToolInput;
+    wrap.querySelector("#bkRPath").oninput = onToolInput;
+    wrap.querySelector("#bkArgs").oninput = function(){ updateCmd(); };
     elTableFilter.oninput = (function(){ var tm = null; return function(){ clearTimeout(tm); tm = setTimeout(paintTables, 180); }; })();
     elTableList.addEventListener("change", function(e){
       var cb = e.target.closest && e.target.closest(".bkTblCk"); if(!cb) return;
@@ -36547,13 +36610,18 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       paintTables();
     });
     wrap.querySelector("#bkSave").onclick = function(){
-      var all = loadToolCfg(); all[st.connId] = { args: wrap.querySelector("#bkArgs").value };
-      saveToolCfg(all); toast("已保存 " + curConn().name + " 的额外参数"); updateCmd();
+      var all = loadToolCfg();
+      all[st.connId] = {
+        path: wrap.querySelector("#bkPath").value.trim(),
+        rpath: wrap.querySelector("#bkRPath").value.trim(),
+        args: wrap.querySelector("#bkArgs").value
+      };
+      saveToolCfg(all); toast("已保存 " + curConn().name + " 的工具路径配置");
+      updateToolBadges(); updateCmd();
     };
     wrap.querySelector("#bkReset").onclick = function(){
       var all = loadToolCfg(); delete all[st.connId]; saveToolCfg(all);
-      wrap.querySelector("#bkArgs").value = "";
-      toast("已恢复默认参数"); updateCmd();
+      updateEngineUI(); toast("已恢复默认工具路径");
     };
 
     function refreshTools(){
@@ -36562,6 +36630,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         updateEngineUI();
       }).catch(function(){ updateEngineUI(); });
     }
+    updateEngineUI();
     refreshTools(); loadList();
     return p;
   };
