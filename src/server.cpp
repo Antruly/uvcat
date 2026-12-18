@@ -5610,6 +5610,7 @@ class UvcatServer::Impl {
     register_alter_object_routes();
     register_complete_routes();
     register_backup_routes();
+    register_table_export_sql_route();
     register_schedule_routes();
     register_import_routes();
     register_tx_routes();
@@ -15066,6 +15067,173 @@ class UvcatServer::Impl {
       }
       resp.json_str("{\"ok\":true,\"cleared\":true,\"total\":0}");
       resp.end();
+    });
+  }
+
+  /// 单表/多表导出 SQL（结构 / 数据 / 结构+数据），按引擎方言生成，返回文件内容。
+  /// POST /api/table/export_sql
+  ///   { connection_id, schema, table?, tables?, mode: structure|data|both,
+  ///     drop: true|false, preview: true|false, max_preview_rows?: 12 }
+  void register_table_export_sql_route() {
+    app_.post("/api/table/export_sql", [this](uvcpp_web_request& req,
+                                              uvcpp_web_response& resp,
+                                              uvcpp_web_next next) {
+      std::string body(req.body_data(), req.body_size());
+      std::string id = json_get(body, "connection_id");
+      std::string schema = json_get(body, "schema");
+      std::string mode = json_get(body, "mode");
+      if (mode.empty()) mode = "both";
+      const bool drop = json_get_bool(body, "drop", true);
+      const bool preview = json_get_bool(body, "preview", false);
+      if (id.empty() || schema.empty()) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"缺少 connection_id 或 schema\"}");
+        resp.end(); return;
+      }
+      if (mode != "structure" && mode != "data" && mode != "both") {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"mode 只能是 structure / data / both\"}");
+        resp.end(); return;
+      }
+      auto* sess = sessions_.get(id);
+      if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
+      const DbKind kind = sessions_.kind_of(id);
+      std::vector<std::string> wanted;
+      try {
+        nlohmann::json j = nlohmann::json::parse(body);
+        if (j.contains("tables") && j["tables"].is_array()) {
+          for (const auto& x : j["tables"]) if (x.is_string()) wanted.push_back(x.get<std::string>());
+        }
+        if (j.contains("table") && j["table"].is_string() && j["table"].get<std::string>().size())
+          wanted.push_back(j["table"].get<std::string>());
+      } catch (...) {}
+      const size_t max_preview_rows = preview ? 12u : 0u;
+      run_async(resp, next, [sess, kind, schema, mode, drop, preview, wanted, max_preview_rows](std::string* out) {
+        auto meta = make_metadata_provider(kind, *sess);
+        if (!meta) { *out = kNoMetaJson; return true; }
+        const std::string backend = to_string(kind);
+        if (backend == "mongodb" || backend == "redis") {
+          nlohmann::json e; e["ok"] = false; e["code"] = "UNSUPPORTED";
+          e["error"] = backend + " 不支持 SQL 导出（集合/键请使用脚本导出）";
+          *out = e.dump(); return true;
+        }
+        const std::string ts = QueryHistory::now_iso8601_ms();
+        const bool want_struct = (mode == "structure" || mode == "both");
+        const bool want_data = (mode == "data" || mode == "both");
+        std::string err;
+        std::vector<TableInfo> all;
+        if (!meta->list_tables(schema, &all, &err)) {
+          nlohmann::json e; e["ok"] = false; e["error"] = "读取表列表失败：" + err;
+          *out = e.dump(); return true;
+        }
+        std::vector<TableInfo> chosen;
+        if (wanted.empty()) {
+          for (const auto& t : all) if (t.type == "BASE TABLE") chosen.push_back(t);
+        } else {
+          for (const auto& w : wanted) {
+            bool found = false;
+            for (const auto& t : all) {
+              bool eq = t.name == w;
+              if (!eq) {
+                std::string lw = w, ln = t.name;
+                std::transform(lw.begin(), lw.end(), lw.begin(), ::tolower);
+                std::transform(ln.begin(), ln.end(), ln.begin(), ::tolower);
+                eq = (lw == ln);
+              }
+              if (eq) { chosen.push_back(t); found = true; break; }
+            }
+            if (!found) {
+              nlohmann::json e; e["ok"] = false; e["error"] = "表不存在：" + w;
+              *out = e.dump(); return true;
+            }
+          }
+        }
+        std::string content;
+        content.reserve(8192);
+        content += "-- uvcat SQL export\n";
+        content += "-- engine: " + backend + "\n";
+        content += "-- schema: " + schema + "\n";
+        content += "-- mode: " + mode + "\n";
+        content += "-- generated_at: " + ts + "\n";
+        if (preview) content += "-- preview: 每表最多 " + std::to_string(max_preview_rows) + " 行数据\n";
+        content += "\n";
+        if (backend == "mysql" || backend == "mariadb") {
+          content += "SET NAMES utf8mb4;\n";
+          content += "SET FOREIGN_KEY_CHECKS = 0;\n\n";
+        } else if (backend == "sqlserver") {
+          content += "SET NOCOUNT ON;\nGO\n\n";
+        }
+        uint64_t total_rows = 0;
+        uint64_t exported_tables = 0;
+        std::string failed;
+        auto qualified = [&](const TableInfo& t) {
+          return meta->quote_ident(schema) + "." + meta->quote_ident(t.name);
+        };
+        for (const auto& t : chosen) {
+          if (t.type != "BASE TABLE") continue;
+          ++exported_tables;
+          const std::string qname = qualified(t);
+          if (want_struct) {
+            if (drop) {
+              if (backend == "oracle") content += "DROP TABLE " + qname + ";\n";
+              else content += "DROP TABLE IF EXISTS " + qname + ";\n";
+            }
+            std::string ddl;
+            if (!meta->show_create_table(schema, t.name, &ddl, &err)) {
+              failed = t.name + ": " + err; break;
+            }
+            content += ddl;
+            if (ddl.empty() || (ddl.back() != ';' && ddl.back() != '\n')) content += ";\n";
+            content += "\n";
+          }
+          if (want_data) {
+            std::vector<ColumnInfo> cols;
+            if (!meta->list_columns(schema, t.name, &cols, &err)) { failed = t.name + ": " + err; break; }
+            std::string sql;
+            if (preview && max_preview_rows > 0) {
+              if (backend == "sqlserver") sql = "SELECT TOP " + std::to_string(max_preview_rows) + " * FROM " + qname;
+              else if (backend == "oracle") sql = "SELECT * FROM " + qname + " WHERE ROWNUM <= " + std::to_string(max_preview_rows);
+              else sql = "SELECT * FROM " + qname + " LIMIT " + std::to_string(max_preview_rows);
+            } else {
+              sql = "SELECT * FROM " + qname;
+            }
+            ResultSet rs = sess->query(sql);
+            if (!rs.ok) { failed = t.name + ": " + rs.error; break; }
+            std::string col_list;
+            for (size_t i = 0; i < cols.size(); ++i) {
+              if (i) col_list += ", ";
+              col_list += meta->quote_ident(cols[i].name);
+            }
+            for (const auto& row : rs.rows) {
+              content += "INSERT INTO " + qname + " (" + col_list + ") VALUES (";
+              const size_t n = std::min(row.size(), cols.size());
+              for (size_t i = 0; i < n; ++i) {
+                if (i) content += ", ";
+                if (row[i] == "\\N") content += "NULL";
+                else content += meta->quote_literal(row[i]);
+              }
+              content += ");\n";
+              ++total_rows;
+            }
+            if (!rs.rows.empty()) content += "\n";
+          }
+        }
+        if (backend == "mysql" || backend == "mariadb") content += "SET FOREIGN_KEY_CHECKS = 1;\n";
+        if (backend == "sqlserver") content += "GO\n";
+        nlohmann::json r;
+        r["ok"] = failed.empty();
+        if (!failed.empty()) r["error"] = failed;
+        r["engine"] = backend;
+        r["schema"] = schema;
+        r["mode"] = mode;
+        r["preview"] = preview;
+        r["generated_at"] = ts;
+        r["content"] = content;
+        r["bytes"] = content.size();
+        r["tables"] = exported_tables;
+        r["rows"] = total_rows;
+        if (preview) r["preview_rows_per_table"] = max_preview_rows;
+        *out = r.dump();
+        return true;
+      });
     });
   }
 

@@ -2883,7 +2883,7 @@ function evalTree(node, cols, row){
 
 function renderTablePane(t){
   const ds = TABLES[t.name] || {columns:TABLES.users.columns, data:TABLES.users.data, rows:TABLES.users.data.length};
-  if(!t.filter) t.filter = defaultFilter();
+  if(!t.filter) t.filter = ds._real ? { items: [] } : defaultFilter();
   if(t.filterOpen === undefined) t.filterOpen = false;
   if(t.limit === undefined || t.limit === null) t.limit = 1000;
   if(t.mode === undefined) t.mode = null;
@@ -3895,7 +3895,26 @@ function designIdxState(t, ds, eng, schema){
   if(!window.__uvDesignIdx[key]){
     var methods = DESIGN_INDEX_METHODS[eng] || ["BTREE"];
     var list = [];
-    if(DESIGN_INDEX_DEFAULTS[t.name]){
+    if(ds._indexes !== undefined && ds._indexes !== null){
+      var byName = {}, order = [];
+      ds._indexes.forEach(function(ix){
+        var nm = ix.name || "idx";
+        if(!byName[nm]){ byName[nm] = { name:nm, cols:[], unique:!!ix.unique, method: ix.index_type || ix.type || "" }; order.push(nm); }
+        if(ix.column && byName[nm].cols.indexOf(ix.column) < 0) byName[nm].cols.push(ix.column);
+      });
+      var pkCols = (ds.columns || []).filter(function(c){ return c.pk; }).map(function(c){ return c.name; });
+      list = order.map(function(nm){
+        var ix = byName[nm];
+        var isPk = false;
+        if(eng === "mongo" && ix.cols.indexOf("_id") >= 0) isPk = true;
+        else if(ix.cols.length && pkCols.length && ix.cols.join("\u0001") === pkCols.join("\u0001") && ix.unique) isPk = true;
+        else if(nm === "PRIMARY") isPk = true;
+        return { name:nm, cols:ix.cols, unique: !!ix.unique || isPk, primary:isPk, method: isPk ? "" : (ix.method || "") };
+      });
+      if(!list.some(function(x){ return x.primary; }) && pkCols.length){
+        list.unshift({ name:(eng === "mongo" ? "_id_" : "PRIMARY"), cols:pkCols.slice(), unique:true, primary:true, method:"" });
+      }
+    } else if(DESIGN_INDEX_DEFAULTS[t.name]){
       list = DESIGN_INDEX_DEFAULTS[t.name].map(function(x){
         var ix = { name:x.name, cols:(x.cols || []).slice(), unique:!!x.unique, primary:!!x.primary, method: x.primary ? "" : (eng === "oracle" && false ? "" : (x.unique ? (methods[0] || "") : "")) };
         return ix;
@@ -3930,7 +3949,10 @@ function renderDesignPane(t){
   if(!window.__uvDesignCols) window.__uvDesignCols = {};
   if(!window.__uvDesignCols[stateKey]){
     var initCols = (ds.columns || []).map(function(c, idx){
-      return { name:c.name, type:c.type, pk:!!c.pk, notNull: !!c.pk || idx < 2, def: designDefaultFor(eng, c, idx), comment: c.comment || "" };
+      return { name:c.name, type:c.type, pk:!!c.pk,
+        notNull: (c.notNull !== undefined) ? !!c.notNull : (!!c.pk || idx < 2),
+        def: (c.def !== undefined) ? (c.def || "") : designDefaultFor(eng, c, idx),
+        comment: c.comment || "" };
     });
     window.__uvDesignCols[stateKey] = { initial: designDeepCopy(initCols), current: designDeepCopy(initCols) };
   }
@@ -4335,6 +4357,37 @@ function renderDesignPane(t){
   pane.querySelector("#dsgApply").addEventListener("click", function(){
     var ops = currentDiff(), nCol = colDiffCount();
     if(!ops.length && !nCol){ toast("没有需要应用的变更", "i-info"); return; }
+    var conn = null; try{ conn = (TREE.connections || []).find(function(c){ return c.id === (t.connId || (CUUR_CONN && CUUR_CONN.id)); }); }catch(e){}
+    if(window.__uvBackend && ds && ds._real && conn && conn._real && window.__uvRealAlterPlan){
+      var pinfo = window.__uvRealAlterPlan(cst.initial, cst.current, st.initial, st.current, eng);
+      if(pinfo && pinfo.error){ toast(pinfo.error, "i-x"); return; }
+      if(!pinfo || !pinfo.plan || !Object.keys(pinfo.plan).some(function(k){ return (pinfo.plan[k] || []).length; })){ toast("没有需要应用到数据库的变更", "i-info"); return; }
+      var btn = pane.querySelector("#dsgApply"); var oldHtml = btn.innerHTML;
+      btn.disabled = true; btn.innerHTML = '<span class="spin"></span>正在应用…';
+      (window.__uvRealConnId ? window.__uvRealConnId(conn) : Promise.reject(new Error("后台连接未就绪")))
+        .then(function(cid){ return window.__uvApiCall("/api/alter/table", { method:"POST", body:{ connection_id:cid, schema:schema, table:t.name, plan:pinfo.plan } }); })
+        .then(function(j){
+          btn.disabled = false; btn.innerHTML = oldHtml;
+          if(!j || !j.ok){
+            toast("应用失败：" + ((j && (j.error || j.message)) || "未知错误").slice(0, 180), "i-x");
+            return;
+          }
+          st.initial = designDeepCopy(st.current);
+          cst.initial = designDeepCopy(cst.current);
+          try{
+            var flat = [];
+            st.current.forEach(function(ix){ (ix.cols || []).forEach(function(cn){ flat.push({ name:ix.name, unique:!!ix.unique, column:cn, index_type:ix.method || "" }); }); });
+            ds._indexes = flat;
+            if(window.__uvRealCache) delete window.__uvRealCache[conn.id + "|" + schema + "|" + t.name];
+          }catch(e){}
+          paint();
+          toast("已应用并写入数据库：" + ((j.sql && j.sql.length) || 0) + " 条语句（" + engName + "）", "i-check");
+        }).catch(function(e){
+          btn.disabled = false; btn.innerHTML = oldHtml;
+          toast("应用失败：" + (e && e.message || e), "i-x");
+        });
+      return;
+    }
     st.initial = designDeepCopy(st.current);
     cst.initial = designDeepCopy(cst.current);
     paint();
@@ -12878,6 +12931,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   }
 
   function commitAll(t, pane, ds){
+    if(ds && ds._real && window.__uvRealCommit && !window.__uvCommitBypass){ window.__uvRealCommit(t, pane, ds); return; }
     var em = editsMap(t), dm = delSet(t), pend = (t.pending || []).slice();
     var cols = ds.columns, ai = autoIncIdx(ds);
     var maxId = 0, seen = {};
@@ -13216,6 +13270,21 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   window.__uvTableState = function(){
     var t = activeTab(); if(!isTableTab(t)) return null;
     return { editUnlocked: !!t._editUnlocked, pending:(t.pending || []).length, edits: editsMap(t).size, deleted: delSet(t).size, rows: ((t._rows || dsOf(t).data).length) };
+  };
+  window.__uvRealHook = function(t){
+    if(!t) return null;
+    var ds = dsOf(t); var em = editsMap(t), dm = delSet(t);
+    return { ds: ds,
+      edits: Array.from(em.entries()).map(function(e){ return { orig:e[1].slice(), cur:e[0].slice() }; }),
+      deleted: Array.from(dm).map(function(r){ return r.slice(); }),
+      pending: (t.pending || []).map(function(p){ return (p.values || []).slice(); }) };
+  };
+  window.__uvRealCommitDone = function(t, pane, ds, res){
+    t._edits = new Map(); t._delSet = new Set(); t._selSet = new Set(); t.pending = []; clearCells(t);
+    if(res && res.columns) ds.columns = res.columns;
+    if(res && res.data) ds.data = res.data;
+    ds.rows = (ds.data || []).length; t._rows = (ds.data || []).slice();
+    renderEnhanced(t, pane, ds);
   };
 
   /* ---------- 列排序：点击表头角标，全表排序（等价改 SQL ORDER BY 重新查询） ---------- */
@@ -14999,25 +15068,69 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     function currentText(preview, time){
       return buildExport({ engine:eng, schema:schema, tables:[opts.table], mode:currentMode(), drop:modal.querySelector("#sqlExpDrop").checked, conn:conn, dbName:schema, preview:!!preview, exportTime:time });
     }
+    var expSeq = 0;
+    function realExportFor(preview, cb){
+      if(!(conn && conn._real && window.__uvRealExportFetch && eng !== "mongo" && eng !== "redis")) return false;
+      window.__uvRealExportFetch({ connId:conn.id, schema:schema, tables:[opts.table], mode:currentMode(), drop:modal.querySelector("#sqlExpDrop").checked, preview:!!preview }).then(function(j){ cb(null, j); }, function(e){ cb(e); });
+      return true;
+    }
     function refresh(){
       var now = fmtDateTime(new Date());
-      var txt = currentText(true, now);
-      var bytes = new Blob([txt]).size;
-      var lines = txt.split("\n").length;
-      modal.querySelector("#sqlExpMeta").textContent = "导出时间：" + now + " · 文件：" + fileNameFor(schema, [opts.table], currentMode()) + " · 预览 " + lines + " 行 / " + bytes.toLocaleString() + " 字节（下载为完整文件）";
-      var prev = modal.querySelector("#sqlExpPreview");
-      prev.textContent = txt;
+      var my = ++expSeq;
+      var fn = fileNameFor(schema, [opts.table], currentMode());
       modal.querySelectorAll(".sql-exp-opt").forEach(function(l){ l.classList.toggle("on", l.getAttribute("data-mode") === currentMode()); });
+      if(conn && conn._real && window.__uvRealExportFetch && eng !== "mongo" && eng !== "redis"){
+        var prev = modal.querySelector("#sqlExpPreview");
+        modal.querySelector("#sqlExpMeta").textContent = "正在从后台生成预览…";
+        prev.textContent = "正在读取后台导出内容…";
+        realExportFor(true, function(err, j){
+          if(my !== expSeq) return;
+          if(!err && j){
+            var c = j.content || "";
+            var bytes = j.bytes || new Blob([c]).size;
+            var lines = c.split("\n").length;
+            modal.querySelector("#sqlExpMeta").textContent = "导出时间：" + (j.generated_at || now) + " · 文件：" + fn + " · 预览 " + lines + " 行 / " + bytes.toLocaleString() + " 字节（下载为完整文件）";
+            prev.textContent = c;
+            return;
+          }
+          var txt = currentText(true, now);
+          modal.querySelector("#sqlExpMeta").textContent = "导出时间：" + now + " · 文件：" + fn + " · 本地回退预览（后台导出失败：" + (err && err.message || err || "未知") + "）";
+          prev.textContent = txt;
+        });
+        return;
+      }
+      var txt = currentText(true, now);
+      var bytes2 = new Blob([txt]).size;
+      var lines2 = txt.split("\n").length;
+      modal.querySelector("#sqlExpMeta").textContent = "导出时间：" + now + " · 文件：" + fn + " · 预览 " + lines2 + " 行 / " + bytes2.toLocaleString() + " 字节（下载为完整文件）";
+      modal.querySelector("#sqlExpPreview").textContent = txt;
     }
     modal.addEventListener("click", function(e){
       if(e.target === modal){ modal.remove(); return; }
       if(e.target.closest && (e.target.closest("#sqlExpClose") || e.target.closest("#sqlExpCancel"))){ modal.remove(); return; }
       if(e.target.closest && e.target.closest("#sqlExpDownload")){
         var now = fmtDateTime(new Date());
-        var txt = currentText(false, now);
         var fn = fileNameFor(schema, [opts.table], currentMode());
-        downloadText(fn, txt);
-        toast("已导出 SQL 文件：" + fn + "（" + now + "）", "i-down");
+        var doLocal = function(){
+          var txt = currentText(false, now);
+          downloadText(fn, txt);
+          toast("已导出 SQL 文件：" + fn + "（" + now + "）", "i-down");
+        };
+        if(conn && conn._real && window.__uvRealExportFetch && eng !== "mongo" && eng !== "redis"){
+          var db = modal.querySelector("#sqlExpDownload"); var old = db.innerHTML;
+          db.disabled = true; db.innerHTML = '<span class="spin"></span>后台导出中…';
+          realExportFor(false, function(err, j){
+            db.disabled = false; db.innerHTML = old;
+            if(err || !j){ toast("后台导出失败：" + (err && err.message || err || "未知") + "，已回退本地数据", "i-x"); doLocal(); return; }
+            var txt = j.content || "";
+            var stamp2 = String(j.generated_at || now).replace(/[^0-9]/g, "").slice(0, 14) || "export";
+            var fn2 = fn.replace(/\d{8}_\d{6}\.sql$/, stamp2 + ".sql");
+            downloadText(fn2, txt);
+            toast("已从后台导出 SQL 文件：" + fn2 + "（" + (j.tables || 1) + " 表 · " + (j.rows || 0) + " 行 · " + (j.bytes || txt.length).toLocaleString() + " 字节）", "i-down");
+          });
+          return;
+        }
+        doLocal();
       }
     });
     modal.addEventListener("change", function(){ refresh(); });
@@ -15028,7 +15141,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   /* ---------- 功能视图：导出 SQL 文件（数据库级） ---------- */
   function renderSqlDump(){
     var conns = [];
-    try{ conns = (TREE.connections || []).filter(hasAnyTable); }catch(e){}
+    try{ conns = (TREE.connections || []).filter(function(c){ return c._real || hasAnyTable(c); }); }catch(e){}
     var initConn = null;
     try{ if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && conns.indexOf(CUUR_CONN) >= 0) initConn = CUUR_CONN; }catch(e){}
     if(!initConn && window.__treeCurDb){ initConn = conns.find(function(c){ return c.id === window.__treeCurDb.connId; }) || null; }
@@ -15065,28 +15178,59 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     function currentDb(){ return $("sqldDb").value; }
     function fillDbs(){
       var conn = currentConn(); if(!conn) return;
-      var dbs = dbNamesOf(conn);
-      $("sqldDb").innerHTML = dbs.map(function(d){ return '<option value="' + escS(d) + '">' + escS(d) + '</option>'; }).join("");
-      var prefer = (window.__treeCurDb && window.__treeCurDb.connId === conn.id && dbs.indexOf(window.__treeCurDb.name) >= 0) ? window.__treeCurDb.name : null;
-      if(prefer){ $("sqldDb").value = prefer; }
-      else {
-        // 默认选第一个有表的库
-        var firstWith = dbs.find(function(d){ return tableNamesOfDb(conn, d).length > 0; });
-        if(firstWith){ $("sqldDb").value = firstWith; }
+      var applyDbs = function(dbs){
+        $("sqldDb").innerHTML = dbs.map(function(d){ return '<option value="' + escS(d) + '">' + escS(d) + '</option>'; }).join("");
+        var prefer = (window.__treeCurDb && window.__treeCurDb.connId === conn.id && dbs.indexOf(window.__treeCurDb.name) >= 0) ? window.__treeCurDb.name : null;
+        if(prefer){ $("sqldDb").value = prefer; }
+        else if(conn._real && conn.dbname && dbs.indexOf(conn.dbname) >= 0){ $("sqldDb").value = conn.dbname; }
+        else {
+          // 默认选第一个有表的库
+          var firstWith = dbs.find(function(d){ return tableNamesOfDb(conn, d).length > 0; });
+          if(firstWith){ $("sqldDb").value = firstWith; }
+          else if(dbs.length){ $("sqldDb").value = dbs[0]; }
+        }
+        $("sqldEngineTag").textContent = ENG_NAME[conn.db] || conn.db;
+      };
+      if(conn._real && window.__uvRealListDbs && !dbNamesOf(conn).length){
+        window.__uvRealListDbs(conn).then(function(names){
+          if(currentConn() && currentConn().id === conn.id){ applyDbs(names || []); fillTables(); refresh(); }
+        }).catch(function(e){
+          $("sqldTables").innerHTML = '<div class="sqld-empty">读取数据库列表失败：' + escS(e && e.message || e) + '</div>';
+        });
+        return;
       }
-      $("sqldEngineTag").textContent = ENG_NAME[conn.db] || conn.db;
+      applyDbs(dbNamesOf(conn));
     }
-    function fillTables(){
-      var conn = currentConn(), db = currentDb();
-      var names = conn ? tableNamesOfDb(conn, db) : [];
+    function renderTblBox(names){
       selTables = {};
       names.forEach(function(n){ selTables[n] = true; });
       $("sqldTables").innerHTML = names.length ? names.map(function(n){
         var ds = (typeof TABLES !== "undefined" && TABLES[n]) || null;
         var cnt = ds && ds.data ? ds.data.length : 0;
         var cols = ds && ds.columns ? ds.columns.length : 0;
-        return '<label class="sqld-tbl on"><input type="checkbox" class="sqld-tbl-chk" value="' + escS(n) + '" checked><span class="nm mono">' + escS(n) + '</span><span class="sqld-tbl-meta">' + cols + ' 列 · ' + cnt + ' 行</span></label>';
+        return '<label class="sqld-tbl on"><input type="checkbox" class="sqld-tbl-chk" value="' + escS(n) + '" checked><span class="nm mono">' + escS(n) + '</span><span class="sqld-tbl-meta">' + (cols ? (cols + ' 列 · ' + cnt + ' 行') : '后台读取') + '</span></label>';
       }).join("") : '<div class="sqld-empty">当前数据库没有可导出的表或集合</div>';
+    }
+    var tblSeq = 0;
+    function fillTables(){
+      var conn = currentConn(), db = currentDb();
+      var my = ++tblSeq;
+      if(conn && conn._real && window.__uvRealListTables){
+        $("sqldTables").innerHTML = '<div class="sqld-empty">正在从后台读取表列表…</div>';
+        selTables = {};
+        window.__uvRealListTables(conn, db).then(function(names){
+          if(my !== tblSeq) return;
+          if(!currentConn() || currentConn().id !== conn.id || currentDb() !== db) return;
+          renderTblBox(names);
+          refresh();
+        }).catch(function(e){
+          if(my !== tblSeq) return;
+          $("sqldTables").innerHTML = '<div class="sqld-empty">读取表列表失败：' + escS(e && e.message || e) + '</div>';
+        });
+        return;
+      }
+      var names = conn ? tableNamesOfDb(conn, db) : [];
+      renderTblBox(names);
     }
     function exportOpts(){
       var conn = currentConn();
@@ -15095,18 +15239,42 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       var eng = conn ? engineOfConn(conn) : "mysql";
       return { engine:eng, schema:currentDb(), tables:tables, mode:mode, drop:$("sqldDrop").checked, conn:conn, dbName:currentDb() };
     }
+    var expSeq2 = 0;
     function refresh(){
       var o = exportOpts();
       var now = fmtDateTime(new Date());
+      var fn = fileNameFor(o.schema, o.tables, o.mode);
+      pane.querySelectorAll(".sql-exp-opt").forEach(function(l){ l.classList.toggle("on", l.getAttribute("data-mode") === o.mode); });
+      $("sqldDownload").disabled = !(o.tables.length);
+      var my = ++expSeq2;
+      if(o.conn && o.conn._real && window.__uvRealExportFetch && o.tables.length && o.engine !== "mongo" && o.engine !== "redis"){
+        $("sqldMeta").textContent = "正在从后台生成预览…";
+        $("sqldPreview").textContent = "正在读取后台导出内容…";
+        window.__uvRealExportFetch({ connId:o.conn.id, schema:o.schema, tables:o.tables, mode:o.mode, drop:o.drop, preview:true }).then(function(j){
+          if(my !== expSeq2) return;
+          var full = j.content || "";
+          var shown = full;
+          var linesAll = full.split("\n").length;
+          var truncated = false;
+          if(linesAll > PREVIEW_MAX_LINES){ shown = shown.split("\n").slice(0, PREVIEW_MAX_LINES).join("\n"); truncated = true; }
+          if(shown.length > PREVIEW_MAX_CHARS){ shown = shown.slice(0, PREVIEW_MAX_CHARS); var cut = shown.lastIndexOf("\n"); if(cut > 2000) shown = shown.slice(0, cut); truncated = true; }
+          if(truncated) shown += "\n-- … 预览已截断（仅展示前 " + PREVIEW_MAX_LINES + " 行 / 约 " + Math.round(PREVIEW_MAX_CHARS / 1000) + " KB），完整内容请下载 .sql 文件";
+          $("sqldPreview").textContent = shown;
+          $("sqldMeta").textContent = "导出时间：" + (j.generated_at || now) + " · " + (j.tables || o.tables.length) + " 张表 · 预览 " + Math.min(linesAll, PREVIEW_MAX_LINES) + " 行 / 预览显示 " + shown.length.toLocaleString() + " 字节（完整 " + (j.bytes || full.length).toLocaleString() + " 字节） · " + fn;
+        }).catch(function(e){
+          if(my !== expSeq2) return;
+          var txt = buildExport(Object.assign({}, o, { preview:true, exportTime:now }));
+          $("sqldPreview").textContent = txt;
+          var bytes = new Blob([txt]).size; var lines = txt.split("\n").length;
+          $("sqldMeta").textContent = "导出时间：" + now + " · 本地回退预览（后台导出失败：" + (e && e.message || e) + "） · " + o.tables.length + " 张表 · " + lines + " 行 / " + bytes.toLocaleString() + " 字节 · " + fn;
+        });
+        return;
+      }
       var txt = buildExport(Object.assign({}, o, { preview:true, exportTime:now }));
       var bytes = new Blob([txt]).size;
       var lines = txt.split("\n").length;
-      var fn = fileNameFor(o.schema, o.tables, o.mode);
       $("sqldMeta").textContent = "导出时间：" + now + " · " + o.tables.length + " 张表 · 预览 " + lines + " 行 / " + bytes.toLocaleString() + " 字节 · " + fn;
-      var prev = $("sqldPreview");
-      prev.textContent = txt;
-      pane.querySelectorAll(".sql-exp-opt").forEach(function(l){ l.classList.toggle("on", l.getAttribute("data-mode") === o.mode); });
-      $("sqldDownload").disabled = !(o.tables.length);
+      $("sqldPreview").textContent = txt;
     }
     if(!conns.length){
       $("sqldTables").innerHTML = '<div class="sqld-empty">没有可导出的连接</div>';
@@ -15138,10 +15306,30 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       var o = exportOpts();
       if(!o.tables.length){ toast("请至少选择一张表", "i-x"); return; }
       var now = fmtDateTime(new Date());
-      var txt = buildExport(Object.assign({}, o, { exportTime:now }));
       var fn = fileNameFor(o.schema, o.tables, o.mode);
-      downloadText(fn, txt);
-      toast("已导出 SQL 文件：" + o.tables.length + " 张表 → " + fn + "（" + now + "）", "i-down");
+      var doLocal = function(){
+        var txt = buildExport(Object.assign({}, o, { exportTime:now }));
+        downloadText(fn, txt);
+        toast("已导出 SQL 文件：" + o.tables.length + " 张表 → " + fn + "（" + now + "）", "i-down");
+      };
+      if(o.conn && o.conn._real && window.__uvRealExportFetch && o.engine !== "mongo" && o.engine !== "redis"){
+        var db = $("sqldDownload"); var old = db.innerHTML;
+        db.disabled = true; db.innerHTML = '<span class="spin"></span>后台导出中…';
+        window.__uvRealExportFetch({ connId:o.conn.id, schema:o.schema, tables:o.tables, mode:o.mode, drop:o.drop, preview:false }).then(function(j){
+          db.disabled = false; db.innerHTML = old;
+          var txt = j.content || "";
+          var stamp3 = String(j.generated_at || now).replace(/[^0-9]/g, "").slice(0, 14) || "export";
+          var fn2 = fn.replace(/\d{8}_\d{6}\.sql$/, stamp3 + ".sql");
+          downloadText(fn2, txt);
+          toast("已从后台导出 SQL 文件：" + (j.tables || o.tables.length) + " 张表 → " + fn2 + "（" + (j.rows || 0) + " 行 · " + (j.bytes || txt.length).toLocaleString() + " 字节）", "i-down");
+        }).catch(function(e){
+          db.disabled = false; db.innerHTML = old;
+          toast("后台导出失败：" + (e && e.message || e) + "，已回退本地数据", "i-x");
+          doLocal();
+        });
+        return;
+      }
+      doLocal();
     });
     return pane;
   }
@@ -15153,6 +15341,731 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     if(typeof MOD_ICON !== "undefined") MOD_ICON["sqldump"] = "i-down";
     if(typeof MOD_TITLE !== "undefined") MOD_TITLE["sqldump"] = "导出 SQL 文件";
   }catch(e){}
+})();
+
+</script>
+<script>
+/* ===== 真实后台对接层：连接管理 / 对象树元数据 / 打开表 / 查询执行 ===== */
+(function(){
+  if(!window.__uvBackend) { /* 启动后再探测，支持异步进入 */ }
+  function icoR(id){ return '<svg class="ic" aria-hidden="true"><use href="#' + id + '"/></svg>'; }
+  function token(){ try{ return localStorage.getItem("uvcat.token") || sessionStorage.getItem("uvcat.token") || ""; }catch(e){ return ""; } }
+  function apiCall(path, opts){
+    opts = opts || {};
+    var headers = Object.assign({ "Accept":"application/json" }, opts.headers || {});
+    var tk = token(); if(tk) headers["Authorization"] = "Bearer " + tk;
+    var init = { method: opts.method || "GET", headers: headers, credentials:"same-origin", signal: opts.signal };
+    if(opts.body !== undefined){
+      headers["Content-Type"] = "application/json";
+      init.body = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
+    }
+    return fetch(path, init).then(function(r){
+      return r.text().then(function(t){
+        var j = null; try{ j = t ? JSON.parse(t) : {}; }catch(e){ j = { ok:false, error:"服务端返回非 JSON（HTTP " + r.status + "）" }; }
+        if(!r.ok && j && j.ok === undefined) j.ok = false;
+        j.__status = r.status;
+        return j;
+      });
+    });
+  }
+  window.__uvApiCall = apiCall;
+  function normalizeKind(k){
+    k = String(k || "mysql").toLowerCase();
+    if(k === "mongodb") return "mongo";
+    if(k === "mssql") return "sqlserver";
+    if(k === "postgresql") return "postgres";
+    return k;
+  }
+  function apiKind(k){ k = normalizeKind(k); return k === "mongo" ? "mongodb" : k; }
+  function kindLabel(k){ k = normalizeKind(k); var it = (typeof DB_TYPES !== "undefined") ? DB_TYPES.find(function(x){ return x.key === k; }) : null; return it ? it.label : k; }
+  function kindDefaultPort(k){
+    k = normalizeKind(k);
+    var it = (typeof DB_TYPES !== "undefined") ? DB_TYPES.find(function(x){ return x.key === k; }) : null;
+    return it && it.port ? it.port : 0;
+  }
+  function enc(o){ return Object.keys(o).map(function(k){ return encodeURIComponent(k) + "=" + encodeURIComponent(o[k]); }).join("&"); }
+  function escH(v){ return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){ return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]; }); }
+  function qid(engine, name){
+    engine = normalizeKind(engine);
+    name = String(name == null ? "" : name);
+    if(engine === "mysql" || engine === "mariadb") return "`" + name.replace(/`/g, "``") + "`";
+    if(engine === "sqlserver") return "[" + name.replace(/]/g, "]]") + "]";
+    if(engine === "oracle") return '"' + name.replace(/"/g, '""').toUpperCase() + '"';
+    return '"' + name.replace(/"/g, '""') + '"';
+  }
+  function qtable(engine, schema, table){
+    engine = normalizeKind(engine);
+    if(engine === "sqlite") return qid(engine, table);
+    return qid(engine, schema) + "." + qid(engine, table);
+  }
+  function nameOf(x){
+    if(typeof x === "string") return x;
+    if(!x || typeof x !== "object") return "";
+    return x.name || x.table || x.view || x.routine || x.trigger || x.event || x.table_name || x.object_name || x.collection || "";
+  }
+  var REAL_CONN = {}, OPENING = {}, TABLE_CACHE = {}, TABLE_LOADING = {};
+  function isRealConn(conn){ return !!(conn && conn._real); }
+  function findDbNode(conn, name){ return (conn.children || []).filter(function(x){ return x.type === "db" && x.name === name; })[0] || null; }
+  function treeFilter(){ var f = document.getElementById("treeFilter"); return f ? f.value : ""; }
+
+  function ensureSession(conn){
+    if(!conn) return Promise.reject(new Error("未选择连接"));
+    if(conn._apiConnId) return Promise.resolve(conn._apiConnId);
+    if(OPENING[conn.id]) return OPENING[conn.id];
+    var p = apiCall("/api/connections/open", { method:"POST", body:{ name:conn._apiName || conn.name, password: conn._draftPass || "" } })
+      .then(function(j){
+        delete OPENING[conn.id];
+        if(!j || !j.ok) throw new Error((j && j.error) || "打开连接失败");
+        conn._apiConnId = j.connection_id;
+        conn.status = "ok";
+        return j.connection_id;
+      }, function(e){ delete OPENING[conn.id]; throw e; });
+    OPENING[conn.id] = p;
+    return p;
+  }
+  function mapSavedConn(s){
+    var uiKind = normalizeKind(s.kind);
+    var conn = {
+      id: "api-" + s.name, name: s.name, db: uiKind, apiKind: s.kind || apiKind(uiKind),
+      kind: kindLabel(uiKind) + (uiKind === "sqlite" ? (s.database ? " · " + s.database : "") : (" · " + (s.host || "127.0.0.1") + ":" + (s.port || ""))),
+      host: s.host || "", port: s.port || "", user: s.user || "", dbname: s.database || "",
+      pass: "", remember: !!s.has_password, status: "warn", open: false, children: [],
+      _real: true, _apiName: s.name, _saved: s
+    };
+    return conn;
+  }
+  function loadSchemas(conn, cb){
+    if(!isRealConn(conn) || conn._loadingSchemas || conn.db === "redis") return;
+    conn._loadingSchemas = true;
+    ensureSession(conn).then(function(cid){
+      if(conn.db === "mongo"){
+        var dbName = conn.dbname || "admin";
+        return apiCall("/api/mongo/collections?" + enc({ connection_id: cid, database: dbName })).then(function(j){
+          if(!j || !j.ok) throw new Error((j && j.error) || "读取集合失败");
+          var colls = (j.collections || []).map(nameOf).filter(Boolean);
+          var dbnode = { type:"db", name:dbName, open:false, badge:"数据库", _loaded:true, _mongo:true,
+            children: colls.length ? [{ type:"group", name:"集合", count:colls.length, open:true, children:colls.map(function(n){ return { type:"table", name:n }; }) }] : [] };
+          conn.children = [dbnode];
+        });
+      }
+      return apiCall("/api/meta/schemas?" + enc({ connection_id: cid })).then(function(j){
+        if(!j || !j.ok) throw new Error((j && j.error) || "读取数据库列表失败");
+        var arr = (j.schemas || j.items || []).map(nameOf).filter(Boolean);
+        var seen = {};
+        arr = arr.filter(function(n){ if(seen[n]) return false; seen[n] = true; return true; });
+        conn.children = arr.map(function(n){ return { type:"db", name:n, open:false, children:[], _loaded:false }; });
+      });
+    }).then(function(){
+      conn._loadingSchemas = false; conn._schemasLoaded = true; conn.status = "ok";
+      renderTree(treeFilter());
+      if(cb) cb();
+    }).catch(function(e){
+      conn._loadingSchemas = false; conn.status = "warn";
+      renderTree(treeFilter());
+      toast("连接 " + conn.name + " 读取库列表失败：" + (e && e.message || e), "i-x");
+    });
+  }
+  function loadDb(conn, dbNode){
+    if(!isRealConn(conn) || !dbNode || dbNode._loading) return;
+    if(dbNode._loaded){ return; }
+    dbNode._loading = true;
+    ensureSession(conn).then(function(cid){
+      var base = { connection_id: cid, schema: dbNode.name };
+      function getList(path, schemaKey, listKey){
+        return apiCall(path + "?" + enc(base)).then(function(j){
+          if(!j || j.ok === false) return [];
+          var arr = j[listKey] || j.items || j.data || [];
+          return arr.map(nameOf).filter(Boolean);
+        }).catch(function(){ return []; });
+      }
+      return Promise.all([
+        getList("/api/meta/tables", "schema", "tables"),
+        getList("/api/meta/views", "schema", "views"),
+        getList("/api/meta/routines", "schema", "routines"),
+        getList("/api/meta/triggers", "schema", "triggers"),
+        getList("/api/meta/events", "schema", "events")
+      ]).then(function(res){
+        var groups = [];
+        function addGroup(label, type, items){
+          if(!items || !items.length) return;
+          var seen = {}, uniq = items.filter(function(n){ if(seen[n]) return false; seen[n] = true; return true; });
+          groups.push({ type:"group", name:label, count:uniq.length, open:false, children:uniq.map(function(n){ return { type:type, name:n }; }) });
+        }
+        addGroup("表", "table", res[0]);
+        addGroup("视图", "view", res[1]);
+        addGroup("存储过程", "fn", res[2]);
+        addGroup("触发器", "tr", res[3]);
+        addGroup("事件", "ev", res[4]);
+        dbNode.children = groups;
+        dbNode._loaded = true; dbNode.open = true; dbNode._loading = false;
+        renderTree(treeFilter());
+      });
+    }).catch(function(e){
+      dbNode._loading = false;
+      toast("读取 " + dbNode.name + " 元数据失败：" + (e && e.message || e), "i-x");
+    });
+  }
+
+  /* ---------- 对象树懒加载 ---------- */
+  document.addEventListener("click", function(e){
+    if(!window.__uvBackend) return;
+    var row = e.target.closest && e.target.closest("#tree .tree-row");
+    if(!row) return;
+    var typ = row.dataset.type, nm = row.dataset.name;
+    setTimeout(function(){
+      var conn = (typeof CUUR_CONN !== "undefined") ? CUUR_CONN : null;
+      if(!conn || !conn._real) return;
+      if(typ === "connection"){
+        if(conn.db === "redis") return;
+        if(!conn.children.length && !conn._loadingSchemas){
+          loadSchemas(conn, function(){ conn.open = true; renderTree(treeFilter()); });
+        }
+      } else if(typ === "db"){
+        var dbn = findDbNode(conn, nm);
+        if(dbn && !dbn._loaded && !dbn._loading) loadDb(conn, dbn);
+      }
+    }, 0);
+  }, true);
+
+  /* ---------- 打开表 / 视图：真实元数据 + 数据 ---------- */
+  function queryForTable(conn, schema, table){
+    var eng = conn.db;
+    if(eng === "mongo") return null;
+    var qt = qtable(eng, schema, table);
+    if(eng === "oracle") return "SELECT * FROM " + qt + " WHERE ROWNUM <= 1000";
+    if(eng === "sqlserver") return "SELECT TOP 1000 * FROM " + qt;
+    return "SELECT * FROM " + qt + " LIMIT 1000";
+  }
+  function normVal(v, col){
+    if(v === null || v === undefined) return null;
+    if(typeof v !== "string") return v;
+    if(v === "\\N") return null;
+    var ty = String(col && col.type || "").toUpperCase();
+    if(/^(INT|BIGINT|SMALLINT|TINYINT|MEDIUMINT|DECIMAL|NUMERIC|NUMBER|FLOAT|DOUBLE|REAL|MONEY|BIT)/.test(ty) && /^-?\d+(\.\d+)?$/.test(v)){
+      var n = Number(v);
+      if(isFinite(n)) return n;
+    }
+    return v;
+  }
+  function loadRealTable(conn, schema, tableName, isView){
+    var key = conn.id + "|" + schema + "|" + tableName;
+    if(TABLE_CACHE[key]){ TABLES[tableName] = TABLE_CACHE[key]; return Promise.resolve(TABLE_CACHE[key]); }
+    if(TABLE_LOADING[key]) return TABLE_LOADING[key];
+    var p = ensureSession(conn).then(function(cid){
+      if(conn.db === "mongo"){
+        return apiCall("/api/mongo/find", { method:"POST", body:{ connection_id:cid, database:schema, collection:tableName, filter:{}, limit:1000 } }).then(function(j){
+          if(!j || !j.ok) throw new Error((j && j.error) || "读取集合失败");
+          var docs = j.docs || [];
+          var keys = [];
+          docs.forEach(function(d){ Object.keys(d).forEach(function(k){ if(keys.indexOf(k) < 0) keys.push(k); }); });
+          if(keys.indexOf("_id") >= 0){ keys = ["_id"].concat(keys.filter(function(k){ return k !== "_id"; })); }
+          var cols = keys.map(function(k){
+            var v = null;
+            for(var i = 0; i < docs.length; i++){ if(docs[i][k] !== undefined && docs[i][k] !== null){ v = docs[i][k]; break; } }
+            var ty = (typeof v === "number") ? (Number.isInteger(v) ? "Int32" : "Double") : (typeof v === "boolean" ? "Boolean" : (v && typeof v === "object" ? "Object" : "String"));
+            return { name:k, type:ty, pk:k === "_id", comment:"" };
+          });
+          var rows = docs.map(function(d){ return keys.map(function(k){ var v = d[k]; if(v === undefined) return null; if(v && typeof v === "object") return JSON.stringify(v); return v; }); });
+          return { columns: cols, data: rows };
+        });
+      }
+      var colsReq = apiCall("/api/meta/columns?" + enc({ connection_id:cid, schema:schema, table:tableName })).then(function(j){
+        if(!j || !j.ok) return [];
+        return (j.columns || []).map(function(c){
+          var notNull = (c.nullable === "NO" || c.is_nullable === "NO" || c.nullable === false) || c.key === "PRI" || c.key === "PK" || c.key === "PRIMARY" || !!c.pk;
+          return { name:c.name, type:c.column_type || c.data_type || c.type || "", pk:(c.key === "PRI" || c.key === "PK" || c.key === "PRIMARY" || !!c.pk), comment:c.comment || "", nullable:!notNull, notNull:notNull, def:(c.default != null ? String(c.default) : ""), extra:c.extra || "", _raw:c };
+        });
+      }).catch(function(){ return []; });
+      var dataReq = apiCall("/api/query", { method:"POST", body:{ connection_id:cid, sql:queryForTable(conn, schema, tableName) } }).then(function(j){
+        if(!j || !j.ok) throw new Error((j && j.error) || "查询数据失败");
+        return j;
+      });
+      return Promise.all([colsReq, dataReq]).then(function(arr){
+        var cols = arr[0], q = arr[1];
+        if(!cols.length){
+          cols = (q.columns || []).map(function(c, i){ return { name:c.name, type:c.type_name || c.type || "", pk:i === 0, comment:"" }; });
+        }
+        var rows = (q.rows || []).map(function(r){ return r.map(function(v, i){ return normVal(v, cols[i]); }); });
+        return { columns: cols, data: rows };
+      });
+    }).then(function(res){
+      var ds = { kind:isView ? "view" : "table", schema:schema, rows:res.data.length, columns:res.columns, data:res.data, _real:true, _connId:conn.id };
+      TABLE_CACHE[key] = ds; TABLES[tableName] = ds;
+      delete TABLE_LOADING[key];
+      return ds;
+    }).catch(function(e){ delete TABLE_LOADING[key]; throw e; });
+    TABLE_LOADING[key] = p;
+    return p;
+  }
+  var origOpenTableTab = window.openTableTab;
+  if(typeof origOpenTableTab === "function"){
+    window.openTableTab = function(name, opts){
+      opts = opts || {};
+      var conn = (TREE.connections || []).filter(function(c){ return c.id === opts.connId; })[0];
+      if(!window.__uvBackend || !conn || !conn._real) return origOpenTableTab.apply(this, arguments);
+      var schema = opts.dbName || conn.dbname || "";
+      var nodeType = "";
+      (function walk(arr){ (arr || []).forEach(function(x){ if(!nodeType && x && x.name === name && (x.type === "table" || x.type === "view")) nodeType = x.type; if(x && x.children) walk(x.children); }); })(conn.children);
+      toast("正在读取 " + conn.name + "." + name + " …", "i-refresh");
+      loadRealTable(conn, schema, name, nodeType === "view").then(function(){
+        origOpenTableTab.call(window, name, opts);
+      }).catch(function(e){ toast("打开表失败：" + (e && e.message || e), "i-x"); });
+      return true;
+    };
+  }
+
+  /* ---------- 查询编辑器：真实 /api/query ---------- */
+  var realRun = null;
+  function fmtMs(ms){ ms = Math.max(0, Math.round(ms || 0)); return ms < 1000 ? (ms + " ms") : (ms / 1000).toFixed(2) + " s"; }
+  function hhmmss(d){ var p=function(n){return String(n).padStart(2,"0");}; d=d||new Date(); return p(d.getHours())+":"+p(d.getMinutes())+":"+p(d.getSeconds()); }
+  function setRunStat(pane, html){ var el = pane.querySelector("#execStat"); if(el) el.innerHTML = html; }
+  function showRealResult(pane, t, sql, data, ms, canceled){
+    var resHost = pane.querySelector("#results"); if(!resHost) return;
+    if(canceled){
+      resHost.innerHTML = '<div class="res-bar"><span class="fail">' + icoR("i-x") + ' 已停止</span><span>用时 ' + fmtMs(ms) + '</span><span class="last-run">最后执行 ' + hhmmss(new Date()) + '</span></div>' +
+        '<div class="empty">' + icoR("i-x") + '<b>查询已停止</b><span>SQL 保留在编辑器中，可修改后重新运行（Ctrl+Enter）</span></div>';
+      return;
+    }
+    if(!data || !data.ok){
+      var msg = (data && (data.error || data.message)) || "执行失败";
+      resHost.innerHTML = '<div class="res-bar"><span class="fail">' + icoR("i-x") + ' 执行失败</span><span>用时 ' + fmtMs(ms) + '</span><span class="last-run">最后执行 ' + hhmmss(new Date()) + '</span></div>' +
+        '<div class="err-box">' + escH(msg) + '</div>';
+      return;
+    }
+    var cols = (data.columns || []).map(function(c){ return { name:c.name, type:c.type_name || c.type || "", pk:false }; });
+    var rows = (data.rows || []).map(function(r){ return r.map(function(v){ return v === "\\N" ? null : v; }); });
+    var html = '<div class="res-bar"><span class="ok">' + icoR("i-check") + ' 执行成功</span><span>' + rows.length + ' 行</span><span>' + fmtMs(ms) + '</span><span class="last-run">最后执行 ' + hhmmss(new Date()) + '</span><span class="pill">' + (data.truncated ? "已截断" : "未截断") + '</span>' +
+      (data.affected_rows ? '<span class="pill">影响 ' + data.affected_rows + ' 行</span>' : '') + '</div>';
+    if(cols.length) html += '<div class="grid-scroll">' + gridHTML(cols, rows, "res") + '</div>';
+    else html += '<div class="empty">' + icoR("i-check") + '<b>执行成功</b><span>影响 ' + (data.affected_rows || 0) + ' 行 · 用时 ' + fmtMs(ms) + '</span></div>';
+    resHost.innerHTML = html;
+    if(typeof window.__uvFitGrids === "function") setTimeout(window.__uvFitGrids, 0);
+  }
+  function ensurePaneSession(conn){
+    if(conn._apiConnId) return Promise.resolve(conn._apiConnId);
+    return ensureSession(conn);
+  }
+  function runRealQuery(pane){
+    if(realRun) { toast("正在执行中，请先停止当前查询", "i-x"); return; }
+    var ta = pane.querySelector("#sqlInput"); if(!ta) return;
+    var full = ta.value || "";
+    var sel = full.substring(ta.selectionStart || 0, ta.selectionEnd || 0).trim();
+    var sql = sel || full.trim();
+    if(!sql){ toast("请输入 SQL 语句", "i-x"); return; }
+    var conn = (typeof CUUR_CONN !== "undefined") ? CUUR_CONN : null;
+    if(!conn || !conn._real){ toast("当前连接未接入后台，无法执行", "i-x"); return; }
+    var btnRun = pane.querySelector("#btnRun"), btnStop = pane.querySelector("#btnStop"), resHost = pane.querySelector("#results");
+    var t = null; try{ t = state.tabs.filter(function(x){ return x.id === state.activeTab; })[0]; }catch(e){}
+    var started = Date.now();
+    var ctl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    realRun = { pane:pane, ctl:ctl, conn:conn, started:started, timer:null };
+    var tick = function(){ var ms = Date.now() - started; setRunStat(pane, '执行中 ' + fmtMs(ms)); };
+    realRun.timer = setInterval(tick, 100); tick();
+    if(btnRun){ btnRun.disabled = true; btnRun.classList.add("is-running"); }
+    if(btnStop){ btnStop.disabled = false; }
+    if(resHost) resHost.innerHTML = '<div class="empty">' + icoR("i-play") + '<b>执行中…</b><span>正在向后台执行 SQL，可点击「停止」取消</span></div>';
+    ensurePaneSession(conn).then(function(cid){
+      return apiCall("/api/query", { method:"POST", body:{ connection_id:cid, sql:sql }, signal: ctl ? ctl.signal : undefined });
+    }).then(function(j){
+      if(!realRun) return;
+      clearInterval(realRun.timer);
+      var ms = (j && j.elapsed_ms != null) ? j.elapsed_ms : (Date.now() - started);
+      realRun = null;
+      if(btnRun){ btnRun.disabled = false; btnRun.classList.remove("is-running"); }
+      if(btnStop){ btnStop.disabled = true; }
+      var ok = !!(j && j.ok);
+      setRunStat(pane, (ok ? '执行成功' : '执行失败') + ' · 用时 ' + fmtMs(ms) + ' · 最后执行 ' + hhmmss(new Date()));
+      if(t){ t.ran = true; t.result = { at:Date.now(), ms:ms, sql:sql }; t.lastRun = { at:Date.now(), ms:ms, ok:ok, canceled:false }; if(!ok) t.result = null; }
+      showRealResult(pane, t, sql, j, ms, false);
+      if(ok) toast("查询完成 · " + ((j && j.rows) ? j.rows.length : 0) + " 行 · " + fmtMs(ms));
+      else toast("执行失败：" + ((j && (j.error || j.message)) || "未知错误").slice(0, 100), "i-x");
+    }).catch(function(e){
+      if(!realRun) return;
+      clearInterval(realRun.timer);
+      var ms = Date.now() - started;
+      realRun = null;
+      if(btnRun){ btnRun.disabled = false; btnRun.classList.remove("is-running"); }
+      if(btnStop){ btnStop.disabled = true; }
+      var canceled = e && (e.name === "AbortError" || String(e.message || "").indexOf("abort") >= 0);
+      setRunStat(pane, (canceled ? '已停止' : '执行失败') + ' · 用时 ' + fmtMs(ms) + ' · 最后执行 ' + hhmmss(new Date()));
+      showRealResult(pane, t, sql, { ok:false, error: e && e.message || String(e) }, ms, canceled);
+      if(!canceled) toast("执行失败：" + (e && e.message || e), "i-x");
+    });
+  }
+  function stopRealQuery(){
+    if(!realRun) return;
+    var r = realRun;
+    try{ if(r.ctl) r.ctl.abort(); }catch(e){}
+    var cid = r.conn._apiConnId;
+    if(cid){ apiCall("/api/cancel", { method:"POST", body:{ connection_id:cid } }).catch(function(){}); }
+    clearInterval(r.timer);
+    realRun = null;
+    var pane = r.pane;
+    var btnRun = pane.querySelector("#btnRun"), btnStop = pane.querySelector("#btnStop");
+    if(btnRun){ btnRun.disabled = false; btnRun.classList.remove("is-running"); }
+    if(btnStop) btnStop.disabled = true;
+    var ms = Date.now() - r.started;
+    var t = null; try{ t = state.tabs.filter(function(x){ return x.id === state.activeTab; })[0]; }catch(e){}
+    if(t){ t.lastRun = { at:Date.now(), ms:ms, ok:false, canceled:true }; t.canceled = true; }
+    setRunStat(pane, '已停止 · 用时 ' + fmtMs(ms));
+    showRealResult(pane, t, "", null, ms, true);
+  }
+  document.addEventListener("click", function(e){
+    if(!window.__uvBackend) return;
+    var b = e.target.closest && e.target.closest("#btnRun, #btnStop");
+    if(!b) return;
+    var pane = b.closest(".pane"); if(!pane) return;
+    var conn = (typeof CUUR_CONN !== "undefined") ? CUUR_CONN : null;
+    if(!conn || !conn._real) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    if(b.id === "btnRun") runRealQuery(pane); else stopRealQuery();
+  }, true);
+  document.addEventListener("keydown", function(e){
+    if(!window.__uvBackend) return;
+    if(!(e.ctrlKey || e.metaKey) || e.key !== "Enter") return;
+    var ta = e.target;
+    if(!ta || ta.id !== "sqlInput") return;
+    var pane = ta.closest(".pane"); if(!pane) return;
+    var conn = (typeof CUUR_CONN !== "undefined") ? CUUR_CONN : null;
+    if(!conn || !conn._real) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    runRealQuery(pane);
+  }, true);
+
+  /* ---------- 新建连接弹窗：测试 / 保存走真实后台 ---------- */
+  function collectModalForm(){
+    var m = document.getElementById("connModal"); if(!m) return null;
+    var kindUi = normalizeKind((typeof CM_STATE !== "undefined" ? CM_STATE.type : "mysql") || "mysql");
+    function v(sel){ var el = m.querySelector(sel); return el ? String(el.value || "").trim() : ""; }
+    var remember = m.querySelector("#cmRemember") ? m.querySelector("#cmRemember").checked : false;
+    var payload = {
+      name: v("#cmName"), kind: apiKind(kindUi), host: v("#cmHost") || (kindUi === "sqlite" ? "" : "127.0.0.1"),
+      port: v("#cmPort") ? Number(v("#cmPort")) : kindDefaultPort(kindUi), user: v("#cmUser"), password: m.querySelector("#cmPass") ? m.querySelector("#cmPass").value : "",
+      database: v("#cmDb"), save_password: !!remember && kindUi !== "sqlite"
+    };
+    var cs = v("#cmCharset"); if(cs && kindUi !== "sqlite" && kindUi !== "postgres" && kindUi !== "oracle" && kindUi !== "sqlserver" && kindUi !== "mongo" && kindUi !== "redis") payload.charset = cs;
+    if(kindUi === "sqlite"){ payload.port = 0; payload.user = ""; payload.password = ""; }
+    return { m: m, kindUi: kindUi, payload: payload, name: payload.name, pass: payload.password, remember: remember };
+  }
+  function setModalMsg(m, cls, text){ var out = m.querySelector("#cmTest"); if(out){ out.className = "cm-test " + cls; out.textContent = text; } }
+  function realTestConn(){
+    var f = collectModalForm(); if(!f) return;
+    var m = f.m, btn = m.querySelector("#cmTestBtn");
+    if(!f.name){ setModalMsg(m, "err", "✗ 连接名不能为空"); return; }
+    if(f.kindUi !== "sqlite" && !f.payload.host){ setModalMsg(m, "err", "✗ 请填写主机地址"); return; }
+    btn.disabled = true; setModalMsg(m, "", "测试连接中…");
+    apiCall("/api/connect", { method:"POST", body:f.payload }).then(function(j){
+      btn.disabled = false;
+      if(!j || !j.ok){ setModalMsg(m, "err", "✗ " + ((j && (j.error || j.message)) || "连接失败")); return; }
+      setModalMsg(m, "ok", "✓ 连接成功 · " + kindLabel(f.kindUi) + " · 会话 " + j.connection_id);
+      try{ apiCall("/api/disconnect", { method:"POST", body:{ connection_id:j.connection_id } }).catch(function(){}); }catch(e){}
+    }).catch(function(e){ btn.disabled = false; setModalMsg(m, "err", "✗ " + (e && e.message || e)); });
+  }
+  function realSaveConn(){
+    var f = collectModalForm(); if(!f) return;
+    var m = f.m, btn = m.querySelector("#cmSave");
+    if(!f.name){ setModalMsg(m, "err", "✗ 连接名不能为空"); return; }
+    if(f.kindUi !== "sqlite" && !f.payload.host){ setModalMsg(m, "err", "✗ 请填写主机地址"); return; }
+    var editing = (typeof CM_STATE !== "undefined" && CM_STATE.editing) ? CM_STATE.editing : null;
+    btn.disabled = true; setModalMsg(m, "", "保存并打开连接中…");
+    var saveReq = apiCall("/api/connections", { method:"POST", body:f.payload });
+    saveReq.then(function(j){
+      if(!j || !j.ok){ btn.disabled = false; setModalMsg(m, "err", "✗ " + ((j && (j.error || j.message)) || "保存失败")); return; }
+      // 编辑时如改了名字，删除旧配置
+      var oldName = editing && editing._apiName ? editing._apiName : (typeof CM_STATE !== "undefined" && CM_STATE.editing ? CM_STATE.editing.name : "");
+      var delOld = (editing && oldName && oldName !== f.name) ? apiCall("/api/connections/delete", { method:"POST", body:{ name:oldName } }).catch(function(){}) : Promise.resolve();
+      return delOld.then(function(){
+        return apiCall("/api/connections/open", { method:"POST", body:{ name:f.name, password:f.pass || "" } });
+      }).then(function(oj){
+        if(!oj || !oj.ok){ btn.disabled = false; setModalMsg(m, "err", "✗ 已保存，但打开失败：" + ((oj && oj.error) || "未知错误")); return; }
+        var uiKind = normalizeKind(f.kindUi);
+        var conn = {
+          id: editing && editing._apiName === f.name && editing.id ? editing.id : ("api-" + f.name),
+          name:f.name, db:uiKind, apiKind:apiKind(uiKind),
+          kind: kindLabel(uiKind) + (uiKind === "sqlite" ? (f.payload.database ? " · " + f.payload.database : "") : (" · " + f.payload.host + ":" + f.payload.port)),
+          host:f.payload.host, port:f.payload.port, user:f.payload.user, dbname:f.payload.database,
+          pass:"", remember:!!f.remember, status:"ok", open:false, children:[],
+          _real:true, _apiName:f.name, _apiConnId:oj.connection_id, _draftPass:f.pass || ""
+        };
+        var idx = (TREE.connections || []).findIndex(function(c){ return c._real && c._apiName === f.name; });
+        if(idx >= 0) TREE.connections[idx] = conn; else TREE.connections.push(conn);
+        if(editing && oldName && oldName !== f.name){ delete REAL_CONN[oldName]; }
+        if(typeof closeConnModal === "function") closeConnModal();
+        if(typeof switchConnection === "function") switchConnection(conn);
+        renderTree(treeFilter());
+        loadSchemas(conn, function(){ conn.open = true; renderTree(treeFilter()); });
+        toast("已保存连接并打开：" + f.name + "（" + kindLabel(uiKind) + "）");
+      });
+    }).catch(function(e){ btn.disabled = false; setModalMsg(m, "err", "✗ " + (e && e.message || e)); });
+  }
+  document.addEventListener("click", function(e){
+    if(!window.__uvBackend) return;
+    var b = e.target.closest && e.target.closest("#connModal #cmTestBtn, #connModal #cmSave");
+    if(!b) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    if(b.id === "cmTestBtn") realTestConn(); else realSaveConn();
+  }, true);
+
+  function loadSavedConnections(){
+    return apiCall("/api/connections").then(function(j){
+      if(!j || !j.ok || !Array.isArray(j.connections)) return;
+      var list = j.connections.map(mapSavedConn);
+      TREE.connections = list;
+      if(list.length){
+        CUUR_CONN = list[0];
+        if(typeof switchConnection === "function") switchConnection(CUUR_CONN);
+        loadSchemas(list[0]);
+      } else {
+        CUUR_CONN = null;
+      }
+      renderTree(treeFilter());
+      if(!list.length){
+        // 没有保存连接时仍保留一个提示：请点左侧 + 新建连接
+        var host = document.getElementById("tree");
+        if(host){
+          var hint = el('<div class="empty" style="padding:14px 10px;font-size:12px">' + icoR("i-db") + '<b>还没有保存的连接</b><span>点击左侧「+」新建连接，连接会保存到后台并显示对象树</span></div>');
+          host.appendChild(hint);
+        }
+      }
+    }).catch(function(){});
+  }
+
+
+  window.__uvRealConnId = ensureSession;
+  window.__uvRealTable = loadRealTable;
+  window.__uvRealCache = TABLE_CACHE;
+  window.__uvRealListTables = function(conn, schema){
+    if(!conn || !conn._real) return Promise.resolve([]);
+    if(conn.db === "mongo"){
+      return ensureSession(conn).then(function(cid){
+        return apiCall("/api/mongo/collections?" + enc({ connection_id:cid, database:schema }));
+      }).then(function(j){ return ((j && j.collections) || []).map(nameOf).filter(Boolean); });
+    }
+    return ensureSession(conn).then(function(cid){
+      return apiCall("/api/meta/tables?" + enc({ connection_id:cid, schema:schema }));
+    }).then(function(j){
+      if(!j || j.ok === false) throw new Error((j && j.error) || "读取表列表失败");
+      return (j.tables || j.items || j.data || []).map(nameOf).filter(Boolean);
+    });
+  };
+  window.__uvRealListDbs = function(conn){
+    if(!conn || !conn._real) return Promise.resolve([]);
+    return ensureSession(conn).then(function(cid){
+      if(conn.db === "mongo") return [conn.dbname || "admin"];
+      return apiCall("/api/meta/schemas?" + enc({ connection_id:cid }));
+    }).then(function(j){
+      if(Array.isArray(j)) return j;
+      return ((j && (j.schemas || j.items || [])) || []).map(nameOf).filter(Boolean);
+    });
+  };
+  function batchErr(j){
+    if(!j) return "无响应";
+    if(j.error) return j.error;
+    var steps = j.steps || [];
+    for(var i=0;i<steps.length;i++){ if(steps[i] && steps[i].ok === false && steps[i].error) return steps[i].error; }
+    return "未知错误";
+  }
+  function findRealConn(t, ds){
+    var cid = (t && t.connId) || (ds && ds._connId) || (typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN.id);
+    try{ return (TREE.connections || []).filter(function(c){ return c.id === cid; })[0] || null; }catch(e){ return null; }
+  }
+  window.__uvRealCommit = function(t, pane, ds){
+    var conn = findRealConn(t, ds);
+    if(!conn || !conn._real){ toast("当前表未接入后台连接，无法提交", "i-x"); return; }
+    if(conn.db === "mongo"){ toast("MongoDB 集合编辑提交暂未接入后台", "i-x"); return; }
+    var hook = window.__uvRealHook && window.__uvRealHook(t);
+    if(!hook){ toast("无法读取当前表的编辑状态", "i-x"); return; }
+    var cols = ds.columns || [];
+    var pkIdx = []; cols.forEach(function(c, i){ if(c.pk || c.name === "_id") pkIdx.push(i); });
+    if(!pkIdx.length){ for(var i=0;i<cols.length;i++) pkIdx.push(i); }
+    var keyCols = pkIdx.map(function(i){ return cols[i].name; });
+    function keyValsOf(row){ return pkIdx.map(function(i){ var v = row[i]; return (v === null || v === undefined) ? "" : String(v); }); }
+    var schema = ds.schema || (conn.dbname || "");
+    var name = t.name;
+    var actions = [];
+    hook.edits.forEach(function(e){
+      for(var j=0;j<cols.length;j++){
+        var a = e.orig[j], b = e.cur[j];
+        if(String(a === null || a === undefined ? "\\u0000NULL" : a) === String(b === null || b === undefined ? "\\u0000NULL" : b)) continue;
+        var act = { op:"update_cell", schema:schema, table:name, column:cols[j].name,
+          key_columns:keyCols, key_values:keyValsOf(e.orig) };
+        if(b === null || b === undefined){ act.is_null = true; }
+        else { act.value = String(b); }
+        actions.push(act);
+      }
+    });
+    hook.deleted.forEach(function(r){
+      actions.push({ op:"delete_row", schema:schema, table:name, key_columns:keyCols, key_values:keyValsOf(r) });
+    });
+    var nAdd = 0;
+    hook.pending.forEach(function(vals){
+      var cnames = [], cvals = [];
+      cols.forEach(function(c, j){
+        var v = vals[j];
+        if(v === undefined) v = "";
+        if((c.extra || "").toLowerCase().indexOf("auto_increment") >= 0 && String(v).trim() === "") return;
+        cnames.push(c.name);
+        cvals.push(v === "" ? "" : v);
+      });
+      if(cnames.length){ actions.push({ op:"insert_row", schema:schema, table:name, columns:cnames, values:cvals }); nAdd++; }
+    });
+    if(!actions.length){ toast("没有需要提交的更改", "i-info"); return; }
+    var btn = pane.querySelector("#tbCommit"); if(btn) btn.disabled = true;
+    toast("正在提交到数据库…", "i-refresh");
+    ensureSession(conn).then(function(cid){
+      return apiCall("/api/edit/batch", { method:"POST", body:{ connection_id:cid, actions:actions, use_transaction:true } });
+    }).then(function(j){
+      if(btn) btn.disabled = false;
+      if(!j || !j.ok){ toast("提交失败：" + batchErr(j).slice(0, 160), "i-x"); return; }
+      var key = conn.id + "|" + schema + "|" + name;
+      delete TABLE_CACHE[key]; delete TABLE_LOADING[key];
+      return loadRealTable(conn, schema, name, t.kind === "view").then(function(newds){
+        window.__uvRealCommitDone(t, pane, ds, { columns:newds.columns, data:newds.data });
+        toast("提交成功：新增 " + nAdd + " 行 · 修改 " + hook.edits.length + " 行 · 删除 " + hook.deleted.length + " 行（已写入数据库）");
+      }).catch(function(e){ toast("已提交，但刷新数据失败：" + (e && e.message || e), "i-x"); });
+    }).catch(function(e){ if(btn) btn.disabled = false; toast("提交失败：" + (e && e.message || e), "i-x"); });
+  };
+  window.__uvRealAlterPlan = function(initialCols, currentCols, initialIdxs, currentIdxs, eng){
+    initialCols = initialCols || []; currentCols = currentCols || [];
+    var initNames = {}, curNames = {};
+    initialCols.forEach(function(c){ initNames[c.name] = 1; });
+    currentCols.forEach(function(c){ curNames[c.name] = 1; });
+    // 同位置字段改名检测（后台 alter 不支持 rename，避免误当删列+加列丢数据）
+    for(var i=0;i<initialCols.length && i<currentCols.length;i++){
+      var a = initialCols[i], b = currentCols[i];
+      if(a.name !== b.name && !curNames[a.name] && !initNames[b.name]){
+        return { error:"后台暂不支持直接重命名字段（会丢失数据）：请保留原字段名，或先新增字段并自行迁移数据" };
+      }
+    }
+    var plan = { add_columns:[], drop_columns:[], modify_columns:[], add_indexes:[], drop_indexes:[], column_comments:[] };
+    var initMap = {}; initialCols.forEach(function(c){ initMap[c.name] = c; });
+    var curMap = {}; currentCols.forEach(function(c){ curMap[c.name] = c; });
+    currentCols.forEach(function(c){
+      if(!initMap[c.name]){
+        var add = { name:c.name, type:c.type || "VARCHAR(64)", nullable:!c.notNull };
+        if(c.def) add.default = c.def;
+        plan.add_columns.push(add);
+      }
+    });
+    initialCols.forEach(function(c){ if(!curMap[c.name]) plan.drop_columns.push(c.name); });
+    currentCols.forEach(function(c){
+      var old = initMap[c.name]; if(!old) return;
+      var mod = {}, changed = false;
+      if((old.type || "") !== (c.type || "")){ mod.type = c.type; changed = true; }
+      if(!!old.notNull !== !!c.notNull){ mod.nullable = !c.notNull; changed = true; }
+      if((old.def || "") !== (c.def || "") && String(c.def || "").length){ mod.default = c.def; changed = true; }
+      if(changed){ mod.name = c.name; plan.modify_columns.push(mod); }
+      if((old.comment || "") !== (c.comment || "")) plan.column_comments.push({ name:c.name, comment:c.comment || "" });
+    });
+    function idxKey(x){ return (x.cols || []).join("\u0001") + "|" + (x.unique ? 1 : 0); }
+    var initIdx = {}; (initialIdxs || []).forEach(function(x){ if(!x.primary) initIdx[x.name] = x; });
+    var curIdx = {}; (currentIdxs || []).forEach(function(x){ if(!x.primary) curIdx[x.name] = x; });
+    Object.keys(initIdx).forEach(function(nm){
+      var old = initIdx[nm], cur = curIdx[nm];
+      if(!cur || idxKey(old) !== idxKey(cur)) plan.drop_indexes.push(nm);
+    });
+    Object.keys(curIdx).forEach(function(nm){
+      var old = initIdx[nm], cur = curIdx[nm];
+      if(!old || idxKey(old) !== idxKey(cur)){
+        plan.add_indexes.push({ name:cur.name, columns:(cur.cols || []).slice(), unique:!!cur.unique });
+      }
+    });
+    return { plan:plan };
+  };
+  window.__uvRealExportFetch = function(opts){
+    opts = opts || {};
+    var conn = null; try{ conn = (TREE.connections || []).filter(function(c){ return c.id === opts.connId; })[0] || null; }catch(e){}
+    if(!conn || !conn._real) return Promise.reject(new Error("当前连接未接入后台"));
+    if(conn.db === "mongo" || conn.db === "redis") return Promise.reject(new Error("当前引擎暂不支持后台 SQL 导出"));
+    return ensureSession(conn).then(function(cid){
+      return apiCall("/api/table/export_sql", { method:"POST", body:{ connection_id:cid, schema:opts.schema, tables:opts.tables, mode:opts.mode || "both", drop:!!opts.drop, preview:!!opts.preview } });
+    }).then(function(j){
+      if(!j || !j.ok) throw new Error((j && j.error) || "导出失败");
+      return j;
+    });
+  };
+  var origOpenDesignTab = window.openDesignTab;
+  if(typeof origOpenDesignTab === "function"){
+    window.openDesignTab = function(name, opts){
+      opts = opts || {};
+      var conn = (TREE.connections || []).filter(function(c){ return c.id === opts.connId; })[0];
+      if(!window.__uvBackend || !conn || !conn._real) return origOpenDesignTab.apply(this, arguments);
+      var schema = opts.dbName || conn.dbname || "";
+      ensureSession(conn).then(function(cid){
+        var q = enc({ connection_id:cid, schema:schema, table:name });
+        return Promise.all([
+          apiCall("/api/meta/columns?" + q).then(function(j){ return (j && j.columns) || []; }),
+          apiCall("/api/meta/indexes?" + q).then(function(j){ return (j && j.indexes) || []; })
+        ]).then(function(arr){
+          var cols = arr[0].map(function(c){
+            var notNull = (c.nullable === "NO" || c.nullable === false) || c.key === "PRI" || c.key === "PK" || c.key === "PRIMARY" || !!c.pk;
+            return { name:c.name, type:c.column_type || c.data_type || c.type || "", pk:(c.key === "PRI" || c.key === "PK" || c.key === "PRIMARY" || !!c.pk), comment:c.comment || "", nullable:!notNull, notNull:notNull, def:(c.default != null ? String(c.default) : ""), extra:c.extra || "", _raw:c };
+          });
+          var ds = (typeof TABLES !== "undefined" && TABLES[name]) || null;
+          if(!ds){ ds = { kind:"table", schema:schema, rows:0, columns:[], data:[] }; TABLES[name] = ds; }
+          if(cols.length) ds.columns = cols;
+          ds._indexes = arr[1];
+          ds._real = true; ds._connId = conn.id; if(!ds.schema) ds.schema = schema;
+          origOpenDesignTab.call(window, name, Object.assign({}, opts, { engine: opts.engine || conn.db, dbName: schema, connId: conn.id }));
+        });
+      }).catch(function(e){ toast("读取表结构失败：" + (e && e.message || e), "i-x"); });
+      return true;
+    };
+  }
+
+  /* ---------- 表工具栏：真实刷新 / 导出 ---------- */
+  document.addEventListener("click", function(e){
+    if(!window.__uvBackend) return;
+    var ref = e.target.closest && e.target.closest("#tbRef");
+    if(!ref) return;
+    var t = null; try{ t = state.tabs.filter(function(x){ return x.id === state.activeTab; })[0]; }catch(e2){}
+    if(!t || t.type !== "table") return;
+    var ds = (typeof TABLES !== "undefined" && TABLES[t.name]) || null;
+    if(!ds || !ds._real) return;
+    var conn = findRealConn(t, ds);
+    if(!conn || !conn._real) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    var pane = ref.closest(".pane"); if(!pane) return;
+    var schema = ds.schema || conn.dbname || "";
+    var key = conn.id + "|" + schema + "|" + t.name;
+    delete TABLE_CACHE[key]; delete TABLE_LOADING[key];
+    toast("正在从数据库刷新…", "i-refresh");
+    loadRealTable(conn, schema, t.name, t.kind === "view").then(function(newds){
+      if(window.__uvRealCommitDone){
+        window.__uvRealCommitDone(t, pane, ds, { columns:newds.columns, data:newds.data });
+      } else {
+        ds.columns = newds.columns; ds.data = newds.data; ds.rows = newds.data.length;
+      }
+      if(typeof window.__uvClearSort === "function") { try{ window.__uvClearSort(t, pane, ds); }catch(e3){} }
+      toast("已刷新 " + t.name + "（" + newds.data.length + " 行，来自数据库）", "i-check");
+    }).catch(function(err){ toast("刷新失败：" + (err && err.message || err), "i-x"); });
+  }, true);
+  document.addEventListener("click", function(e){
+    if(!window.__uvBackend) return;
+    var ex = e.target.closest && e.target.closest("#tbExport");
+    if(!ex) return;
+    var t = null; try{ t = state.tabs.filter(function(x){ return x.id === state.activeTab; })[0]; }catch(e2){}
+    if(!t || t.type !== "table") return;
+    var ds = (typeof TABLES !== "undefined" && TABLES[t.name]) || null;
+    if(!ds || !ds._real) return;
+    var conn = findRealConn(t, ds);
+    if(!conn || !conn._real) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    if(window.__uvOpenSqlExport) window.__uvOpenSqlExport({ connId:conn.id, engine:conn.db, dbName:ds.schema || conn.dbname || "", table:t.name });
+  }, true);
+
+  var inited = false;
+  function init(){
+    if(inited) return;
+    if(!window.__uvBackend) return;
+    if(typeof TREE === "undefined" || typeof renderTree !== "function") return;
+    var lp = document.getElementById("loginPage");
+    if(lp && !lp.classList.contains("hidden")) return;
+    inited = true;
+    loadSavedConnections();
+  }
+  var iv = setInterval(function(){ init(); if(inited) clearInterval(iv); }, 180);
+  setTimeout(function(){ init(); }, 900);
 })();
 
 </script>
