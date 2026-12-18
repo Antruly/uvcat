@@ -18466,5 +18466,621 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   };
 })();
 </script>
+<script>
+/* ===== 数据字典：真实 POST /api/dictionary ===== */
+(function(){
+  var orig = MODULE_RENDER["dictionary"];
+  var API = window.__uvApiCall;
+  var SQL_KINDS = ["mysql","mariadb","postgres","sqlserver","oracle","sqlite"];
+
+  function esc(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function num(v){ return (v == null || v === "") ? 0 : v; }
+  function enc(o){
+    return Object.keys(o).map(function(k){
+      return encodeURIComponent(k) + "=" + encodeURIComponent(o[k]);
+    }).join("&");
+  }
+  function sqlConns(){
+    try{
+      return (TREE.connections || []).filter(function(c){
+        return c && c._real && SQL_KINDS.indexOf(String(c.db || "").toLowerCase()) >= 0;
+      });
+    }catch(e){ return []; }
+  }
+  function cid(conn){ return Promise.resolve(window.__uvRealConnId(conn)); }
+  function fmtErr(e){
+    if(e && e.message) return e.message;
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function rawErr(j, fallback){
+    var status = (j && j.__status) ? j.__status : 0;
+    if(j && j.error != null && j.error !== ""){
+      var e = String(j.error);
+      if(status >= 400 && e.indexOf("HTTP " + status) < 0) e += "（HTTP " + status + "）";
+      return e;
+    }
+    if(status) return fallback + "（HTTP " + status + "）";
+    return fallback;
+  }
+  function pad2(n){ return (n < 10 ? "0" : "") + n; }
+  function stamp(d){
+    return d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + "_" +
+      pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds());
+  }
+  function errPrefix(code){
+    code = code ? String(code) : "";
+    if(code === "unsupported") return "该后端不支持（unsupported）：";
+    if(code) return "[" + code + "] ";
+    return "";
+  }
+  function getSchemas(conn){
+    return cid(conn).then(function(c){
+      return API("/api/meta/schemas?" + enc({ connection_id:c })).then(function(j){
+        if(Array.isArray(j)) return j;
+        if(!j || j.ok === false) throw new Error(rawErr(j, "读取库列表失败"));
+        var arr = j.schemas || j.items || [];
+        if(!Array.isArray(arr)) arr = [];
+        return arr.map(function(x){
+          return typeof x === "string" ? x : (x && (x.name || x.schema || x.database)) || "";
+        }).filter(Boolean);
+      });
+    });
+  }
+  function fillSelect(sel, items, value, placeholder){
+    if(!sel) return;
+    if(!items || !items.length){
+      sel.innerHTML = '<option value="">' + esc(placeholder || "（无）") + '</option>';
+      sel.value = "";
+      return;
+    }
+    sel.innerHTML = items.map(function(x){
+      return '<option value="' + esc(x) + '"' + (x === value ? ' selected' : '') + '>' + esc(x) + '</option>';
+    }).join("");
+    if(value && items.indexOf(value) >= 0) sel.value = value;
+  }
+
+  function renderRealDictionary(t){
+    var conns = sqlConns();
+    if(!conns.length) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    var chosen = null;
+    try{
+      if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN._real){
+        for(var i = 0; i < conns.length; i++){
+          if(conns[i].id === CUUR_CONN.id){ chosen = conns[i]; break; }
+        }
+      }
+    }catch(e){}
+    if(!chosen) chosen = conns[0];
+
+    var S = {
+      connId: chosen.id,
+      schemas: [],
+      schema: "",
+      doc: null,
+      objects: [],
+      fields: [],
+      filteredFields: [],
+      selectedObj: "",
+      search: "",
+      searchTimer: 0,
+      limit: 300,
+      seq: 0,
+      exportSeq: 0,
+      loading: false,
+      exporting: false,
+      refs: null
+    };
+
+    var p = paneWrap(
+      '<div class="card" style="margin-bottom:12px"><div class="card-h">' + ico("i-tb") + '数据字典 <span class="muted">POST /api/dictionary</span><span class="spacer"></span></div>' +
+        '<div class="card-b"><div class="muted" style="font-size:12px">真实 POST /api/dictionary · 仅 SQL 连接（Redis / MongoDB 不支持）</div></div></div>' +
+      '<div style="display:grid;grid-template-columns:minmax(240px,300px) minmax(0,1fr);gap:12px;align-items:start">' +
+        '<div class="card"><div class="card-h">' + ico("i-db") + '连接与库<span class="spacer"></span><span class="muted">GET /api/meta/schemas</span></div>' +
+          '<div class="card-b" style="display:flex;flex-direction:column;gap:8px">' +
+            '<label class="field">连接<select id="dcRealConn" class="inp">' + conns.map(function(c){
+              return '<option value="' + esc(c.id) + '"' + (c.id === S.connId ? ' selected' : '') + '>' + esc(c.name) + ' · ' + esc(c.db) + '</option>';
+            }).join("") + '</select></label>' +
+            '<label class="field">数据库 / Schema<select id="dcRealSchema" class="inp"><option value="">加载中…</option></select></label>' +
+            '<div style="display:flex;flex-direction:column;gap:4px">' +
+              '<label class="sw"><input type="checkbox" id="dcRealViews" checked> 视图（include_views）</label>' +
+              '<label class="sw"><input type="checkbox" id="dcRealRoutines" checked> 存储过程/函数（include_routines）</label>' +
+              '<label class="sw"><input type="checkbox" id="dcRealTriggers" checked> 触发器（include_triggers）</label>' +
+              '<label class="sw"><input type="checkbox" id="dcRealIndexes" checked> 索引（include_indexes）</label>' +
+              '<label class="sw"><input type="checkbox" id="dcRealFKs" checked> 外键（include_foreign_keys）</label>' +
+            '</div>' +
+            '<div id="dcRealErr" class="mono" style="color:var(--bad);font-size:12px;white-space:pre-wrap"></div>' +
+          '</div></div>' +
+        '<div class="card"><div class="card-h">' + ico("i-tb") + '结果<span class="spacer"></span>' +
+            '<button type="button" class="btn ghost" id="dcRealRefresh">' + ico("i-refresh") + '刷新</button>' +
+            '<button type="button" class="btn ghost" id="dcRealExport">' + ico("i-down") + '导出 CSV</button>' +
+          '</div>' +
+          '<div class="card-b">' +
+            '<div id="dcRealExportErr" class="mono" style="color:var(--bad);font-size:12px;white-space:pre-wrap;margin-bottom:8px"></div>' +
+            '<div id="dcRealResult"><div class="muted" style="font-size:12px">加载中…</div></div>' +
+          '</div></div>' +
+      '</div>');
+
+    var connSel = p.querySelector("#dcRealConn");
+    var schemaSel = p.querySelector("#dcRealSchema");
+    var viewsCb = p.querySelector("#dcRealViews");
+    var routinesCb = p.querySelector("#dcRealRoutines");
+    var triggersCb = p.querySelector("#dcRealTriggers");
+    var indexesCb = p.querySelector("#dcRealIndexes");
+    var fksCb = p.querySelector("#dcRealFKs");
+    var errEl = p.querySelector("#dcRealErr");
+    var exportErrEl = p.querySelector("#dcRealExportErr");
+    var refreshBtn = p.querySelector("#dcRealRefresh");
+    var exportBtn = p.querySelector("#dcRealExport");
+    var resultEl = p.querySelector("#dcRealResult");
+
+    function findConn(id){
+      var list = sqlConns();
+      for(var i = 0; i < list.length; i++) if(list[i].id === id) return list[i];
+      return null;
+    }
+    function setErr(msg){ errEl.textContent = msg || ""; }
+    function setExportErr(msg){ exportErrEl.textContent = msg || ""; }
+    function syncButtons(){
+      refreshBtn.disabled = !!S.loading;
+      refreshBtn.innerHTML = ico("i-refresh") + (S.loading ? '加载中…' : '刷新');
+      exportBtn.disabled = !!(S.loading || S.exporting);
+      exportBtn.innerHTML = ico("i-down") + (S.exporting ? '导出中…' : '导出 CSV');
+    }
+    function clearSearchTimer(){
+      if(S.searchTimer){ clearTimeout(S.searchTimer); S.searchTimer = 0; }
+    }
+    function resetView(){
+      clearSearchTimer();
+      S.doc = null;
+      S.objects = [];
+      S.fields = [];
+      S.filteredFields = [];
+      S.selectedObj = "";
+      S.search = "";
+      S.limit = 300;
+      S.refs = null;
+    }
+    function renderResultLoading(){
+      resultEl.innerHTML = '<div class="muted" style="font-size:12px">正在加载数据字典…</div>';
+    }
+    function renderResultError(prefix, msg){
+      resultEl.innerHTML = '<div class="mono" style="color:var(--bad);font-size:12px;white-space:pre-wrap;line-height:1.6">' + esc(prefix + msg) + '</div>';
+    }
+    function payload(connectionId, schema, format){
+      return {
+        connection_id: connectionId,
+        schema: schema,
+        format: format,
+        include_views: !!viewsCb.checked,
+        include_routines: !!routinesCb.checked,
+        include_triggers: !!triggersCb.checked,
+        include_indexes: !!indexesCb.checked,
+        include_foreign_keys: !!fksCb.checked
+      };
+    }
+
+    function buildData(doc){
+      var objects = [];
+      var tables = Array.isArray(doc.tables) ? doc.tables : [];
+      tables.forEach(function(t){
+        t = t || {};
+        objects.push({
+          name: txt(t.name),
+          type: txt(t.type) || "BASE TABLE",
+          engine: txt(t.engine),
+          columns: Array.isArray(t.columns) ? t.columns : [],
+          comment: txt(t.comment)
+        });
+      });
+      var views = Array.isArray(doc.views) ? doc.views : [];
+      views.forEach(function(v){
+        v = v || {};
+        objects.push({
+          name: txt(v.name),
+          type: "VIEW",
+          engine: "",
+          columns: Array.isArray(v.columns) ? v.columns : [],
+          comment: txt(v.comment)
+        });
+      });
+      var fields = [];
+      objects.forEach(function(ob){
+        ob.columns.forEach(function(c){
+          c = c || {};
+          fields.push({
+            obj: ob.name,
+            name: txt(c.name),
+            type: txt(c.column_type || c.data_type || c.type || ""),
+            nullable: (c.nullable == null ? "" : String(c.nullable)),
+            key: txt(c.key),
+            def: (c.default == null ? "" : String(c.default)),
+            extra: txt(c.extra),
+            comment: txt(c.comment)
+          });
+        });
+      });
+      return { objects: objects, fields: fields };
+    }
+
+    function matchText(s, q){
+      return String(s == null ? "" : s).toLowerCase().indexOf(q) >= 0;
+    }
+    function objMatches(ob, q){
+      if(matchText(ob.name, q) || matchText(ob.type, q) || matchText(ob.engine, q) || matchText(ob.comment, q)) return true;
+      for(var i = 0; i < ob.columns.length; i++){
+        var c = ob.columns[i] || {};
+        if(matchText(c.name, q) || matchText(c.comment, q) || matchText(c.column_type || c.data_type || c.type || "", q)) return true;
+      }
+      return false;
+    }
+    function fieldMatches(f, q){
+      return matchText(f.obj, q) || matchText(f.name, q) || matchText(f.comment, q) || matchText(f.type, q);
+    }
+    function objRowHtml(ob){
+      var on = !!(S.selectedObj && S.selectedObj === ob.name);
+      return '<tr data-obj="' + esc(ob.name) + '" class="' + (on ? 'on' : '') + '" style="cursor:pointer;' + (on ? 'background:var(--accent-soft);' : '') + '">' +
+        '<td class="mono">' + esc(ob.name) + '</td>' +
+        '<td class="mono">' + esc(ob.type) + '</td>' +
+        '<td class="mono dim">' + esc(ob.engine || "—") + '</td>' +
+        '<td class="mono">' + esc(String(ob.columns.length)) + '</td>' +
+        '<td>' + esc(ob.comment || "") + '</td></tr>';
+    }
+    function fieldRowHtml(f){
+      return '<tr>' +
+        '<td class="mono">' + esc(f.obj) + '</td>' +
+        '<td class="mono">' + esc(f.name) + '</td>' +
+        '<td class="mono dim">' + esc(f.type) + '</td>' +
+        '<td class="mono">' + esc(f.nullable) + '</td>' +
+        '<td class="mono">' + esc(f.key) + '</td>' +
+        '<td class="mono">' + esc(f.def) + '</td>' +
+        '<td class="mono">' + esc(f.extra) + '</td>' +
+        '<td>' + esc(f.comment) + '</td></tr>';
+    }
+    function updateFieldTbody(){
+      var refs = S.refs;
+      if(!refs) return;
+      var list = S.filteredFields || [];
+      var shown = list.slice(0, S.limit);
+      refs.fieldBody.innerHTML = shown.map(fieldRowHtml).join("");
+      refs.emptyEl.style.display = list.length ? "none" : "block";
+      var remaining = Math.max(0, list.length - shown.length);
+      if(remaining > 0){
+        refs.moreWrap.innerHTML = '<button type="button" class="btn ghost">显示更多（剩余 ' + remaining + ' 行）</button>';
+      } else {
+        refs.moreWrap.innerHTML = "";
+      }
+      refs.fieldCount.textContent = "字段 " + list.length + " / " + S.fields.length;
+    }
+    function applyFilter(){
+      var refs = S.refs;
+      if(!refs || !S.doc) return;
+      var q = String(S.search || "").trim().toLowerCase();
+      var objs = S.objects.filter(function(ob){ return !q || objMatches(ob, q); });
+      var fields = S.fields.filter(function(f){
+        if(S.selectedObj && f.obj !== S.selectedObj) return false;
+        if(!q) return true;
+        return fieldMatches(f, q);
+      });
+      S.filteredFields = fields;
+      refs.objBody.innerHTML = objs.map(objRowHtml).join("");
+      refs.objCount.textContent = "对象 " + objs.length;
+      updateFieldTbody();
+    }
+
+    function renderResult(j, doc){
+      var data = buildData(doc);
+      S.objects = data.objects;
+      S.fields = data.fields;
+      S.selectedObj = "";
+      S.search = "";
+      S.limit = 300;
+      var summary = '表 ' + String(num(j.tables)) +
+        ' · 视图 ' + String(num(j.views)) +
+        ' · 例程 ' + String(num(j.routines)) +
+        ' · 触发器 ' + String(num(j.triggers)) +
+        ' · 列 ' + String(num(j.columns)) +
+        ' · 索引 ' + String(num(j.indexes)) +
+        ' · 外键 ' + String(num(j.foreign_keys)) +
+        ' · 耗时 ' + String(num(j.elapsed_ms)) + 'ms' +
+        ' · 文档 ' + String(num(j.bytes)) + ' 字节';
+      var html =
+        '<div id="dcRealSummary" class="mono" style="font-size:12px;margin-bottom:4px">' + esc(summary) + '</div>' +
+        '<div id="dcRealMeta" class="muted" style="font-size:12px;margin-bottom:8px">生成时间 ' + esc(txt(doc.generated_at) || "—") + ' · 文档 ' + esc(String(num(j.bytes))) + ' 字节</div>' +
+        '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
+          '<input id="dcRealSearch" class="inp" placeholder="搜索对象名 / 列名 / 注释 / 类型" style="flex:1;min-width:180px">' +
+          '<span id="dcRealObjCount" class="muted" style="font-size:12px"></span>' +
+          '<span id="dcRealFieldCount" class="muted" style="font-size:12px"></span>' +
+        '</div>' +
+        '<div class="muted" style="font-size:12px;margin:6px 0 4px">对象（表 / 视图），点击一行按该对象筛选字段</div>' +
+        '<div style="overflow-x:auto"><table class="mini" id="dcRealObjTable"><thead><tr><th>对象名</th><th>类型</th><th>引擎</th><th>列数</th><th>注释</th></tr></thead><tbody id="dcRealObjBody"></tbody></table></div>' +
+        '<div class="muted" style="font-size:12px;margin:10px 0 4px">字段</div>' +
+        '<div style="overflow-x:auto"><table class="mini" id="dcRealFieldTable"><thead><tr><th>对象</th><th>列名</th><th>类型</th><th>可空</th><th>键</th><th>默认值</th><th>额外</th><th>注释</th></tr></thead><tbody id="dcRealFieldBody"></tbody></table></div>' +
+        '<div id="dcRealFieldEmpty" class="muted" style="font-size:12px;margin-top:6px;display:none">当前没有匹配的字段</div>' +
+        '<div id="dcRealMore" style="margin-top:8px"></div>';
+      resultEl.innerHTML = html;
+      var refs = {
+        summaryEl: resultEl.querySelector("#dcRealSummary"),
+        metaEl: resultEl.querySelector("#dcRealMeta"),
+        searchEl: resultEl.querySelector("#dcRealSearch"),
+        objCount: resultEl.querySelector("#dcRealObjCount"),
+        fieldCount: resultEl.querySelector("#dcRealFieldCount"),
+        objBody: resultEl.querySelector("#dcRealObjBody"),
+        fieldBody: resultEl.querySelector("#dcRealFieldBody"),
+        emptyEl: resultEl.querySelector("#dcRealFieldEmpty"),
+        moreWrap: resultEl.querySelector("#dcRealMore")
+      };
+      S.refs = refs;
+
+      refs.objBody.addEventListener("click", function(e){
+        var tr = e.target && e.target.closest ? e.target.closest("tr[data-obj]") : null;
+        if(!tr) return;
+        var name = tr.getAttribute("data-obj");
+        S.selectedObj = (S.selectedObj === name) ? "" : name;
+        S.limit = 300;
+        applyFilter();
+      });
+      refs.moreWrap.addEventListener("click", function(e){
+        var btn = e.target && e.target.closest ? e.target.closest("button") : null;
+        if(!btn) return;
+        S.limit += 300;
+        updateFieldTbody();
+      });
+      refs.searchEl.addEventListener("input", function(){
+        S.search = refs.searchEl.value;
+        clearSearchTimer();
+        S.searchTimer = setTimeout(function(){
+          S.searchTimer = 0;
+          if(S.refs !== refs) return;
+          S.limit = 300;
+          applyFilter();
+        }, 220);
+      });
+
+      applyFilter();
+    }
+
+    function loadDictionary(){
+      var conn = findConn(S.connId);
+      var schema = S.schema;
+      if(!conn || !schema){
+        S.loading = false;
+        syncButtons();
+        resetView();
+        renderResultLoading();
+        return;
+      }
+      if(!API){
+        S.loading = false;
+        syncButtons();
+        resetView();
+        setErr("后台接口不可用");
+        renderResultError("", "后台接口不可用");
+        return;
+      }
+      var seq = ++S.seq;
+      resetView();
+      setErr("");
+      setExportErr("");
+      S.loading = true;
+      syncButtons();
+      renderResultLoading();
+      cid(conn).then(function(connectionId){
+        return API("/api/dictionary", { method:"POST", body: payload(connectionId, schema, "json") });
+      }).then(function(j){
+        if(seq !== S.seq) return;
+        j = j || {};
+        S.loading = false;
+        syncButtons();
+        if(j.ok !== true){
+          var prefix = errPrefix(j.code);
+          var msg = rawErr(j, "加载数据字典失败");
+          setErr(msg);
+          renderResultError(prefix, msg);
+          return;
+        }
+        var doc = null;
+        try{
+          doc = (typeof j.content === "string") ? JSON.parse(j.content) : j.content;
+        }catch(e){
+          var pmsg = "解析数据字典 JSON 失败：" + fmtErr(e);
+          setErr(pmsg);
+          renderResultError("", pmsg);
+          return;
+        }
+        if(!doc || typeof doc !== "object"){
+          var emsg = "数据字典返回内容为空或格式错误";
+          setErr(emsg);
+          renderResultError("", emsg);
+          return;
+        }
+        S.doc = doc;
+        renderResult(j, doc);
+      }).catch(function(e){
+        if(seq !== S.seq) return;
+        S.loading = false;
+        syncButtons();
+        var msg = fmtErr(e);
+        setErr(msg);
+        renderResultError("", msg);
+      });
+    }
+
+    function loadSchemas(){
+      var conn = findConn(S.connId);
+      var seq = ++S.seq;
+      resetView();
+      setErr("");
+      setExportErr("");
+      S.schemas = [];
+      S.schema = "";
+      schemaSel.innerHTML = '<option value="">加载中…</option>';
+      S.loading = true;
+      syncButtons();
+      renderResultLoading();
+      if(!conn){
+        S.loading = false;
+        syncButtons();
+        schemaSel.innerHTML = '<option value="">（无连接）</option>';
+        setErr("未选择有效连接");
+        renderResultError("", "未选择有效连接");
+        return;
+      }
+      if(!API){
+        S.loading = false;
+        syncButtons();
+        schemaSel.innerHTML = '<option value="">（后台接口不可用）</option>';
+        setErr("后台接口不可用");
+        renderResultError("", "后台接口不可用");
+        return;
+      }
+      getSchemas(conn).then(function(arr){
+        if(seq !== S.seq) return;
+        S.schemas = Array.isArray(arr) ? arr : [];
+        var def = "";
+        try{
+          var curDb = window.__treeCurDb;
+          if(curDb && curDb.connId === conn.id && S.schemas.indexOf(curDb.name) >= 0){
+            def = curDb.name;
+          }
+        }catch(e){}
+        if(!def && conn.dbname && S.schemas.indexOf(conn.dbname) >= 0) def = conn.dbname;
+        if(!def && S.schemas.length) def = S.schemas[0];
+        S.schema = def;
+        fillSelect(schemaSel, S.schemas, S.schema, "（无库/模式）");
+        if(S.schema){
+          loadDictionary();
+        } else {
+          S.loading = false;
+          syncButtons();
+          renderResultError("", "当前连接没有可用的数据库 / Schema");
+        }
+      }).catch(function(e){
+        if(seq !== S.seq) return;
+        S.loading = false;
+        syncButtons();
+        S.schemas = [];
+        S.schema = "";
+        schemaSel.innerHTML = '<option value="">（加载失败）</option>';
+        var msg = fmtErr(e);
+        setErr(msg);
+        renderResultError("", msg);
+      });
+    }
+
+    function exportCsv(){
+      if(S.exporting) return;
+      var conn = findConn(S.connId);
+      var schema = S.schema;
+      if(!conn || !schema){
+        var nmsg = "请先选择有效的连接与数据库 / Schema";
+        setErr(nmsg);
+        setExportErr(nmsg);
+        toast("导出 CSV 失败：" + nmsg, "i-x");
+        return;
+      }
+      if(!API){
+        var amsg = "后台接口不可用";
+        setErr(amsg);
+        setExportErr(amsg);
+        toast("导出 CSV 失败：" + amsg, "i-x");
+        return;
+      }
+      var seq = ++S.exportSeq;
+      S.exporting = true;
+      syncButtons();
+      setErr("");
+      setExportErr("");
+      cid(conn).then(function(connectionId){
+        return API("/api/dictionary", { method:"POST", body: payload(connectionId, schema, "csv") });
+      }).then(function(j){
+        if(seq !== S.exportSeq) return;
+        j = j || {};
+        if(j.ok !== true){
+          S.exporting = false;
+          syncButtons();
+          var prefix = errPrefix(j.code);
+          var msg = rawErr(j, "导出 CSV 失败");
+          setErr(msg);
+          setExportErr(prefix + msg);
+          toast("导出 CSV 失败：" + prefix + msg, "i-x");
+          return;
+        }
+        var content = (typeof j.content === "string") ? j.content : (j.content == null ? "" : String(j.content));
+        var filename = String(schema) + "_dictionary_" + stamp(new Date()) + ".csv";
+        try{
+          var blob = new Blob([content], { type:"text/csv;charset=utf-8" });
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          a.style.display = "none";
+          document.body.appendChild(a);
+          a.click();
+          if(a.parentNode) a.parentNode.removeChild(a);
+          URL.revokeObjectURL(url);
+        }catch(e){
+          S.exporting = false;
+          syncButtons();
+          var dmsg = "生成下载文件失败：" + fmtErr(e);
+          setErr(dmsg);
+          setExportErr(dmsg);
+          toast("导出 CSV 失败：" + dmsg, "i-x");
+          return;
+        }
+        window.__uvLastDictExport = { filename: filename, bytes: content.length, content: content };
+        S.exporting = false;
+        syncButtons();
+        setExportErr("");
+        toast("已导出 CSV：" + filename + "（" + content.length + " 字节）", "i-down");
+      }).catch(function(e){
+        if(seq !== S.exportSeq) return;
+        S.exporting = false;
+        syncButtons();
+        var msg = fmtErr(e);
+        setErr(msg);
+        setExportErr(msg);
+        toast("导出 CSV 失败：" + msg, "i-x");
+      });
+    }
+
+    connSel.onchange = function(){
+      S.connId = connSel.value;
+      loadSchemas();
+    };
+    schemaSel.onchange = function(){
+      S.schema = schemaSel.value;
+      S.selectedObj = "";
+      S.limit = 300;
+      loadDictionary();
+    };
+    viewsCb.onchange = function(){ loadDictionary(); };
+    routinesCb.onchange = function(){ loadDictionary(); };
+    triggersCb.onchange = function(){ loadDictionary(); };
+    indexesCb.onchange = function(){ loadDictionary(); };
+    fksCb.onchange = function(){ loadDictionary(); };
+    refreshBtn.onclick = function(){
+      if(S.loading) return;
+      if(S.schema) loadDictionary();
+      else loadSchemas();
+    };
+    exportBtn.onclick = function(){ exportCsv(); };
+
+    syncButtons();
+    loadSchemas();
+    return p;
+  }
+
+  MODULE_RENDER["dictionary"] = function(t){
+    if(window.__uvBackend && sqlConns().length) return renderRealDictionary(t);
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+  };
+})();
+</script>
 </body>
 </html>
