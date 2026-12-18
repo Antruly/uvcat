@@ -53,6 +53,12 @@
 - [ ] **terminal 终端命令窗口**：核对是否真实调用后端执行接口；若后端没有执行端点则改为明确的「不支持」提示，不放模拟输出。
 - [ ] **终检与收尾**：全部模块设置真实后端后，逐模块抽测一遍并记录结果；更新此文件为全部 `[x]`；确认部署文件与 `master` 一致；暂停巡检任务。
 
+## 测试证据（硬性）
+
+- 每一项勾选 `[x]` 之前必须有**已通过的测试证据**：给出实际执行的命令、原始返回/统计（如 `PASS n FAIL 0`、真实 JSON 字段、行数、字节数、页面状态）；没有跑通或失败项未清零就不得勾选、不得汇报完成。
+- 后端改动除真实 API 调用外，要运行对应的 `scripts/verify_*.py`（例如 `verify_profile.py`、`verify_monitor.py`、`verify_sync.py`、`verify_transfer*.py`、`verify_masking.py`、`verify_schedule.py`、`verify_bi.py`、`verify_model.py`、`verify_ai_governance.py` 等）或相关 `ctest` 用例，并确认 `FAIL 0`。
+- 前端改动要附真实页面/接口验证结果（如浏览器或 curl 输出），不能只凭代码阅读或「应该可以」。
+
 ## 每轮检查
 
 - `curl -s http://127.0.0.1:8730/api/health` 返回 ok。
