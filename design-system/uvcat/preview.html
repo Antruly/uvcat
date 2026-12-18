@@ -16979,7 +16979,8 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         listBox.innerHTML = '<table class="mini"><thead><tr><th>用户</th><th>主机/角色</th><th></th></tr></thead><tbody>' + users.map(function(u, i){
           var nm = typeof u === "string" ? u : (u.user || u.username || u.name || u.login || "");
           var ho = typeof u === "string" ? "" : (u.host || u.address || "");
-          return '<tr><td class="mono">' + esc(nm) + '</td><td class="mono">' + esc(ho) + '</td><td class="right"><button class="btn ghost duDel" data-i="' + i + '">' + ico("i-tr") + '删除</button></td></tr>';
+          var protectedUser = /^(root|mysql\.|mariadb\.|system)/i.test(nm) || nm === String(c.user || "") || /\.infoschema$/.test(JSON.stringify(u));
+          return '<tr><td class="mono">' + esc(nm) + '</td><td class="mono">' + esc(ho) + '</td><td class="right">' + (protectedUser ? '<span class="muted" style="font-size:11px">系统账号</span>' : '<button class="btn ghost duDel" data-i="' + i + '">' + ico("i-tr") + '删除</button>') + '</td></tr>';
         }).join("") + '</tbody></table>';
         listBox.querySelectorAll(".duDel").forEach(function(b){
           b.onclick = function(){
