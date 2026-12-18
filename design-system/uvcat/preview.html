@@ -931,17 +931,6 @@ select.dbsel-native{position:absolute!important;left:0;bottom:0;opacity:0!import
 
 /* 终端命令窗口（系统功能） */
 .tm-card .card-h{flex-wrap:wrap;gap:6px}
-.tm-body{background:#0d1117;color:#d6e2ea;font:12.5px/1.65 var(--font-mono);padding:12px 14px;height:390px;overflow:auto;border-top:1px solid var(--border-soft);white-space:pre-wrap;word-break:break-word}
-.tm-line{margin:0}
-.tm-out{color:#c9d1d9}
-.tm-ps1{color:#7ee787;font-weight:600}
-.tm-cmd{color:#e6edf3}
-.tm-inputrow{display:flex;align-items:center;gap:8px;background:#0d1117;border-top:1px solid #21262d;padding:8px 14px}
-.tm-inputrow .tm-ps1{font:600 12.5px var(--font-mono);white-space:nowrap}
-.tm-inp{flex:1;min-width:0;background:transparent;border:0;outline:0;color:#e6edf3;font:12.5px var(--font-mono)}
-.tm-quick{display:flex;flex-wrap:wrap;gap:6px;padding:8px 14px 10px;background:#0d1117;border-top:1px solid #161b22}
-.tm-chip{font:11px var(--font-mono);color:#9fb3c8;background:#161b22;border:1px solid #30363d;border-radius:6px;padding:3px 8px;cursor:pointer}
-.tm-chip:hover{color:#e6edf3;border-color:#58a6ff}
 
 /* SQL 命令窗口（数据库功能：模拟 SQL REPL） */
 .sc-card .card-h{flex-wrap:wrap;gap:6px}
@@ -10863,7 +10852,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 </script>
 
 <script>
-/* ===== 系统功能：终端命令窗口（仅 DBA 默认授权 terminal.execute，可在「用户角色」里授予其他角色） ===== */
+/* ===== 系统功能：终端命令窗口（后端没有 shell 执行端点，如实显示「不支持」，不提供模拟终端） ===== */
 (function(){
   try{
     if(!MODS.some(function(x){ return x[0] === "terminal"; })) MODS.push(["terminal","终端命令窗口","i-proc","#4ade80"]);
@@ -10883,143 +10872,52 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         '<span>终端命令窗口默认仅 DBA 角色可用；请联系管理员在「用户角色 → 角色与权限」中为你的角色勾选「终端命令窗口」。</span></div></div></div>';
       return p;
     }
-    var st = t._term || (t._term = { cwd:"/home/zhuweiye", hist:[], hi:-1, log:[
-      { p:true, c:"zhuweiye@uvcat:~$", t:"uvcat --version" },
-      { t:"uvcat v0.14 · 本地数据库管理工具（MIT）" },
-      { p:true, c:"zhuweiye@uvcat:~$", t:"whoami" },
-      { t:"zhuweiye（角色 DBA · 已授权 terminal.execute）" }
-    ]});
     var conn = (typeof CUUR_CONN !== "undefined" && CUUR_CONN) ? CUUR_CONN : null;
-    function promptText(){ return "zhuweiye@uvcat:" + (st.cwd === "/home/zhuweiye" ? "~" : st.cwd.replace("/home/zhuweiye", "~")) + "$"; }
-    function esc2(x){ return esc(String(x)); }
-    function engineHint(){
-      var e = conn ? conn.db : "mysql";
-      if(e === "postgres") return "psql 16 · PostgreSQL 16.3 · devdb";
-      if(e === "oracle") return "sqlplus 19c · Oracle 19c · ORCLPDB";
-      if(e === "sqlserver") return "sqlcmd 16 · SQL Server 2022 · uvcat_sqlsrv";
-      if(e === "redis") return "redis-cli 7.2 · Redis 7 · db0";
-      if(e === "mongo") return "mongosh 2.2 · MongoDB 7 · devdb";
-      if(e === "sqlite") return "sqlite3 3.46 · local.db";
-      return "mysql 8.0.42 · MySQL 8.4 · devdb";
-    }
-    function run(raw){
-      var cmd = raw.trim();
-      var cur = promptText();
-      if(!cmd){ st.log.push({ p:true, c:cur, t:"" }); return; }
-      st.hist.push(cmd); st.hi = st.hist.length;
-      st.log.push({ p:true, c:st.cwd === "/home/zhuweiye" ? "zhuweiye@uvcat:~$" : cur, t:cmd });
-      var parts = cmd.split(/\s+/), head = parts[0], rest = cmd.slice(head.length).trim();
-      function out(s){ st.log.push({ t:s }); }
-      if(head === "clear"){ st.log = []; return; }
-      if(head === "help"){
-        out("可用命令："); out("  help                   显示帮助"); out("  pwd / cd [dir]         显示 / 切换当前目录"); out("  ls [-la]               列出目录内容");
-        out("  whoami / date / echo   基础信息"); out("  history                命令历史"); out("  cat uvcat.conf         查看 uvcat 配置（口令已脱敏）");
-        out("  " + engineHint().split(" ")[0] + " [参数]              连接当前数据库：" + (conn ? conn.name : "未选择连接"));
-        out("  mysqldump / pg_dump / expdp / mongodump   备份命令（需要 backup 权限）");
-        out("  uvcat [--version|status|backup ...]       uvcat 自有命令"); out("  clear                  清屏");
-        out("提示：箭头 ↑ / ↓ 可浏览历史命令；终端默认仅 DBA 授权（terminal.execute）。");
-        return;
-      }
-      if(head === "pwd"){ out(st.cwd); return; }
-      if(head === "whoami"){ out("zhuweiye"); return; }
-      if(head === "date"){ out(new Date().toString()); return; }
-      if(head === "echo"){ out(rest.replace(/^["']|["']$/g, "")); return; }
-      if(head === "ls"){
-        if(/-la/.test(rest)){ out("total 28"); out("drwxr-xr-x  5 zhuweiye zhuweiye 4096 Dec 18 01:20 ."); out("drwxr-xr-x  8 root     root     4096 Dec 15 09:02 ..");
-          out("-rw-r--r--  1 zhuweiye zhuweiye 1024 Dec 18 00:14 uvcat.conf"); out("-rw-r--r--  1 zhuweiye zhuweiye 2048 Dec 10 11:30 README.md");
-          out("drwxr-xr-x  2 zhuweiye zhuweiye 4096 Dec 18 02:00 backups"); out("drwxr-xr-x  2 zhuweiye zhuweiye 4096 Dec 17 22:10 logs"); out("drwxr-xr-x  2 zhuweiye zhuweiye 4096 Dec 18 01:05 scripts"); }
-        else out("backups  logs  scripts  uvcat.conf  README.md");
-        return;
-      }
-      if(head === "cd"){
-        var target = rest || "~";
-        if(target === "~" || target === "/home/zhuweiye"){ st.cwd = "/home/zhuweiye"; return; }
-        if(target === ".."){ st.cwd = st.cwd.split("/").slice(0, -1).join("/") || "/"; return; }
-        if(["backups","logs","scripts"].indexOf(target.replace(/^\.\//, "")) >= 0){ st.cwd = "/home/zhuweiye/" + target.replace(/^\.\//, ""); return; }
-        out("bash: cd: " + target + ": No such file or directory"); return;
-      }
-      if(head === "history"){ st.hist.forEach(function(h, i){ out(String(i + 1).padStart(4, " ") + "  " + h); }); return; }
-      if(head === "cat"){
-        if(rest === "uvcat.conf"){ out("# uvcat 服务配置（原型脱敏展示）"); out("[server]"); out("listen = 0.0.0.0:8730"); out("data_dir = /var/lib/uvcat"); out("[database]");
-          out("host = 192.168.2.112"); out("port = 3306"); out("user = dev"); out("password = ********"); out("[auth]"); out("session_ttl = 24h"); return; }
-        out("cat: " + (rest || "") + ": No such file or directory"); return;
-      }
-      if(/^(mysql|psql|sqlite3|oracle|sqlcmd|redis-cli|mongosh)$/.test(head)){
-        var e = conn ? conn.db : "mysql";
-        if(head === "mysql"){
-          out("mysql  Ver 8.0.42 for Linux on x86_64 (MySQL Community Server - GPL)");
-          out("已连接 " + (conn ? conn.name + " · " + conn.host + ":" + conn.port + " · 用户 " + conn.user : "devdb-mysql · 127.0.0.1:3306"));
-          if(/-e\s+["']?(.+?)["']?$/.test(rest)) out("-- 执行：" + rest.replace(/^.*?-e\s+/, "").replace(/^["']|["']$/g, "") + "（原型为模拟输出）");
-          else out("Server version: 8.4.0  Type 'help;' or '\\q' to quit.  （原型终端为模拟会话）");
-        } else if(head === "psql"){ out("psql (16.3 (Debian 16.3-1))"); out("已连接 devdb-postgres · 用户 dev · 数据库 " + ((conn && conn.dbname) || "devdb")); out("Type \"help\" for help."); }
-        else if(head === "redis-cli"){ out("redis-cli 7.2.4"); out("127.0.0.1:6379> PING -> PONG"); out("已连接 uvcat-redis · db0"); }
-        else if(head === "sqlite3"){ out("SQLite version 3.46.0 2024-05-23"); out("已打开 local.db（原型为模拟会话）"); }
-        else if(head === "mongosh"){ out("Current Mongosh Log ID: 6752a1c9e2b1a"); out("Connecting to: mongodb://127.0.0.1:27017/devdb"); out("test> "); }
-        else if(head === "sqlcmd"){ out("Sqlcmd: Microsoft SQL Server 2022 · uvcat_sqlsrv"); out("1> "); }
-        else { out("SQL*Plus: Release 19.0.0.0.0"); out("Connected to Oracle 19c · ORCLPDB"); out("SQL> "); }
-        out("（当前连接引擎：" + e + " · " + engineHint() + "）");
-        return;
-      }
-      if(/^(mysqldump|mariadb-dump|pg_dump|expdp|mongodump|mysqldump2)$/.test(head) || head === "pg_dumpall"){
-        out("-- " + cmd + "（需要 backup 权限 · 当前连接 " + (conn ? conn.name : "—") + "）");
-        out("-- 备份已开始：out/backup/" + ((conn && conn.name) || "devdb") + "_20261218.sql（模拟，流式写入中…）");
-        out("-- 完成：204 MB · 用时 3.2s");
-        return;
-      }
-      if(head === "uvcat"){
-        if(rest === "--version" || rest === "-v"){ out("uvcat v0.14 · 本地数据库管理工具（MIT）"); return; }
-        if(rest === "status"){ out("uvcat service: running (127.0.0.1:8730) · 连接数 " + TREE.connections.length + " · 当前连接 " + (conn ? conn.name : "—")); return; }
-        if(/^backup/.test(rest)){ out("uvcat backup write --format uvb --connection " + (conn ? conn.name : "devdb-mysql") + " --out out/backup/" + (conn ? conn.name : "devdb-mysql") + "_20261218.uvb"); out("备份完成：186 MB（模拟，需 backup 权限）"); return; }
-        out("uvcat: 子命令 --version | status | backup（输入 uvcat --version 查看版本）"); return;
-      }
-      if(head === "rm" && /-rf/.test(cmd) && /(\/|\*)/.test(rest)){ out("已拦截：危险命令 rm " + rest + " 不允许在终端窗口执行"); return; }
-      out("bash: " + head + ": command not found");
-    }
-    function render(){
-      wrap.innerHTML =
-        '<div class="card tm-card"><div class="card-h">' + ico("i-proc") + '<span class="bk-ttl">终端命令窗口</span><span class="badge y" title="服务端 PTY · WebSocket /api/terminal；可直接运行真实 shell 命令">真实虚拟控制台</span>' +
-          '<span class="muted">' + esc(conn ? conn.name : "未选择连接") + ' · ' + esc(engineHint()) + '</span><span class="spacer"></span>' +
-          '<span class="badge g" title="权限键 terminal.execute；仅 DBA 默认授权，可在用户角色中授予">terminal.execute · DBA 授权</span>' +
-          '<button class="btn ghost" id="tmCopy">' + ico("i-copy") + '复制输出</button>' +
-          '<button class="btn ghost" id="tmClear">' + ico("i-tr") + '清屏</button>' +
-          '<button class="btn ghost" id="tmReset">' + ico("i-refresh") + '重置会话</button>' +
+    wrap.innerHTML =
+      '<div class="card tm-na-card"><div class="card-h">' + ico("i-proc") + '<span class="bk-ttl">终端命令窗口</span>' +
+        '<span class="badge r" title="后端没有 shell / PTY 执行接口">后端不支持</span>' +
+        '<span class="badge" title="权限键 terminal.execute">terminal.execute</span>' +
+        '<span class="spacer"></span>' +
+        '<span class="muted">当前连接 ' + esc(conn ? conn.name : "未选择") + '</span>' +
+      '</div>' +
+      '<div class="card-b">' +
+        '<div class="empty" style="padding:28px 12px">' + ico("i-proc") +
+          '<b>当前后端不支持终端命令执行（unsupported）</b>' +
+          '<span>uvcat 后端没有 shell / PTY / WebSocket 终端执行端点，本窗口不执行命令，也不显示任何模拟输出。</span>' +
         '</div>' +
-        '<div class="tm-body" id="tmBody"></div>' +
-        '<div class="tm-inputrow"><span class="tm-ps1" id="tmPs1">' + esc(promptText()) + '</span><input class="tm-inp" id="tmInp" autocomplete="off" spellcheck="false" placeholder="输入命令，回车执行；help 查看可用命令"></div>' +
-        '<div class="tm-quick">' + ["help","whoami","pwd","ls -la","mysql -e 'SELECT 1'","mysqldump --version","redis-cli PING","uvcat --version","date","clear"].map(function(c){ return '<button class="tm-chip" data-cmd="' + esc(c) + '">' + esc(c) + '</button>'; }).join("") + '</div>' +
-        '</div>' +
-        '<div class="muted" style="font-size:11.5px;margin-top:8px">终端命令窗口属于系统功能：直接打开真实虚拟控制台（服务端 PTY / shell，WebSocket 通道），默认仅 DBA 角色授权（权限键 <span class="mono">terminal.execute</span>）；管理员可在「用户角色 → 角色与权限」中为其他角色勾选「终端命令窗口」。与数据库功能里的「SQL 命令窗口」（模拟 SQL REPL）不同。</div>';
-      var body = wrap.querySelector("#tmBody");
-      function draw(){
-        body.innerHTML = st.log.map(function(l){
-          if(l.p) return '<div class="tm-line"><span class="tm-ps1">' + esc2(l.c) + '</span> <span class="tm-cmd">' + esc2(l.t) + '</span></div>';
-          return '<div class="tm-line tm-out">' + esc2(l.t) + '</div>';
-        }).join("");
-        body.scrollTop = body.scrollHeight;
-      }
-      draw();
-      var inp = wrap.querySelector("#tmInp");
-      function submit(){
-        var v = inp.value;
-        if(v.trim() === "clear"){ st.log = []; inp.value = ""; draw(); return; }
-        run(v); inp.value = ""; st.hi = st.hist.length;
-        wrap.querySelector("#tmPs1").textContent = promptText();
-        draw();
-      }
-      inp.addEventListener("keydown", function(e){
-        if(e.key === "Enter"){ e.preventDefault(); submit(); }
-        else if(e.key === "ArrowUp"){ e.preventDefault(); if(!st.hist.length) return; st.hi = Math.max(0, (st.hi == null ? st.hist.length : st.hi) - 1); inp.value = st.hist[st.hi] || ""; }
-        else if(e.key === "ArrowDown"){ e.preventDefault(); if(!st.hist.length) return; st.hi = Math.min(st.hist.length, (st.hi == null ? st.hist.length : st.hi) + 1); inp.value = st.hist[st.hi] || ""; }
+        '<div class="card" style="margin-top:10px"><div class="card-b">' +
+          '<div class="muted" style="line-height:1.8">' +
+            '• 已核查后端路由：服务端没有 <span class="mono">/api/terminal</span> 或等价的命令执行接口，也没有调用 popen / system / exec 的实现。<br>' +
+            '• 需要真实执行数据库命令，请使用由后端真实接口驱动的命令窗口：<span class="mono">SQL 命令窗口</span>（/api/query + 元数据）、<span class="mono">Redis 命令窗口</span>（/api/query）、<span class="mono">MongoDB 命令窗口</span>（/api/mongo/*）。<br>' +
+            '• 需要查看服务端真实运行状态，请使用 <span class="mono">服务器监控</span>（/api/admin/monitor 等）。' +
+          '</div>' +
+          '<div style="margin-top:12px;display:flex;flex-wrap:wrap;gap:8px">' +
+            '<button class="btn" id="tmOpenSql">打开 SQL 命令窗口</button>' +
+            '<button class="btn ghost" id="tmOpenRedis">打开 Redis 命令窗口</button>' +
+            '<button class="btn ghost" id="tmOpenMongo">打开 MongoDB 命令窗口</button>' +
+            '<button class="btn ghost" id="tmProbe">核验后端接口</button>' +
+          '</div>' +
+          '<div id="tmProbeOut" class="muted mono" style="margin-top:10px;font-size:12px"></div>' +
+        '</div></div>' +
+        '<div class="muted" style="font-size:11.5px;margin-top:8px">终端命令窗口属于系统功能，权限键 <span class="mono">terminal.execute</span>；默认仅 DBA 角色授权，可在「用户角色 → 角色与权限」中授予其他角色。后端补齐带权限校验与审计的真实执行端点后才会启用交互终端。</div>' +
+      '</div></div>';
+    function q(id){ return wrap.querySelector("#" + id); }
+    if(q("tmOpenSql")) q("tmOpenSql").onclick = function(){ try{ openModule("sqlcmd"); }catch(e){} };
+    if(q("tmOpenRedis")) q("tmOpenRedis").onclick = function(){ try{ openModule("rediscli"); }catch(e){} };
+    if(q("tmOpenMongo")) q("tmOpenMongo").onclick = function(){ try{ openModule("mongosh"); }catch(e){} };
+    if(q("tmProbe")) q("tmProbe").onclick = function(){
+      var out = q("tmProbeOut"); if(!out) return;
+      var btn = this; btn.disabled = true; out.textContent = "正在核验 GET /api/terminal …";
+      fetch("/api/terminal", { credentials: "same-origin" }).then(function(r){
+        return r.text().then(function(txt){
+          out.textContent = "GET /api/terminal → HTTP " + r.status + " · 响应：" + (txt || "").slice(0, 160).replace(/\s+/g, " ").trim() + " · 后端未提供终端执行接口";
+          btn.disabled = false;
+        });
+      }).catch(function(err){
+        out.textContent = "GET /api/terminal → 请求失败：" + (err && err.message ? err.message : String(err)) + " · 后端未提供终端执行接口";
+        btn.disabled = false;
       });
-      wrap.querySelector("#tmCopy").onclick = function(){ copyText(body.innerText); };
-      wrap.querySelector("#tmClear").onclick = function(){ st.log = []; draw(); inp.focus(); };
-      wrap.querySelector("#tmReset").onclick = function(){ t._term = null; toast("终端会话已重置"); render(); };
-      wrap.querySelectorAll(".tm-chip").forEach(function(b){
-        b.onclick = function(){ if(b.dataset.cmd === "clear"){ st.log = []; draw(); return; } inp.value = b.dataset.cmd; inp.focus(); };
-      });
-      setTimeout(function(){ try{ inp.focus(); }catch(e){} }, 30);
-    }
-    render();
+    };
     return p;
   };
 
