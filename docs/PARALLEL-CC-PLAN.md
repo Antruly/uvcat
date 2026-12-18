@@ -58,8 +58,10 @@
 - [x] **P2 PostgreSQL tablespace/triggers/events-unsupported（PR #43）**：CC 提交 `9a34db2`，Hermes 审核通过并合并 `7c03e4b`，部署到 8730（Vue 构建 `index-BntBVWVR.js` 421.91 kB）。实测：local-postgres 表空间真实列表 `pg_default`（234.3 MB）/`pg_global`（636.6 KB）；触发器模块按 Schema 真实查询并显示空态；事件组件已注册（参考能力面板中 PG 不显示事件入口）；`npm build` 成功。
 - [ ] **P3 PostgreSQL 设计表方言（PR）**。
 - [x] **P4 通用导入向导与导出共享模块（PR #46）**：CC 提交 `84c4174`，Hermes 审核通过并合并 `94f53cd`，部署到 8730（Vue 构建 `index-BnCwmaOj.js`）。实测：导出页真实预览 `/api/export` 返回 `id,v / 901,ui-test`（devdb.dup1）并含多格式/列选/WHERE/LIMIT/输出路径/分批；导入向导真实表单（CSV/SQL/JSON/XML/TXT/DBF、目标库/表、字段映射、编码/分隔符/冲突策略/dry-run/预览/进度/取消）；`npm build` 成功。
-- [ ] **M5 安全与审计 + 用户角色共享模块（PR，CC 会话 A）**：进行中（`shared/security.vue`、`shared/user-roles.vue`）。
+- [x] **M5 安全与审计 + 用户角色共享模块（PR #48）**：CC 提交 `c28d04c`，Hermes 审核通过并合并 `e0112b5`，部署到 8730（Vue 构建 `index-Cugb5N64.js`）。实测：安全与审计页真实读取 `/api/audit` 共 100 条日志、页签齐全（审计日志/危险操作审批/隐私模式/Skills/危险拦截/用户与角色）；用户角色页真实显示 0 用户/3 内置角色，UI 创建 `cc_ui_rbac_review`（角色 masked）成功并确认删除回到 0 用户；`npm build` 成功。
 - [x] **P5 任务调度 + 服务器监控共享模块（PR #47）**：CC 提交 `ae344c1`，Hermes 审核通过并合并 `0547cf6`，部署到 8730（Vue 构建 `index-44Tym2CS.js`）。实测：任务调度真实列表（`/api/schedule/list` 返回 0 个任务/后端耗时 6 ms，系统面板可达）与新建/运行历史控件完整；服务器监控真实数据：local-postgres 10 项指标（uptime_seconds=438074/connections_total=40/transactions_commit=644622）+ QPS 历史采样，local-mysql 18 项指标（uptime_seconds=438191/threads_connected=2/queries=26408843）；期间发现本地 MySQL 出现 `Too many connections`，重启 uvcat 释放旧会话后恢复。
+- [ ] **M6 设计表 / ER 图 / 对象操作（PR，CC 会话 A）**：进行中（参考 `feat/vue3-design-er` WIP；完成设计表字段/类型/索引/外键/DDL预览与应用、ER 图、对象树右键菜单与新建数据库等真实后端）。
+- [ ] **P6 API Keys + MCP / Skills 共享模块（PR，CC 会话 B）**：进行中（`shared/api-keys.vue`、`shared/mcp-skills.vue`）。
 - [ ] 后续引擎：SQL Server、Oracle、SQLite、MongoDB、Redis 按同样双会话/PR 流程推进。
 - [ ] 全局 Vue3 模块清单继续按 `docs/WEB-VUE3-PLAN.md` 完成 100% 还原。
 
