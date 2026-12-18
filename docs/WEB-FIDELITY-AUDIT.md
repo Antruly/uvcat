@@ -21,7 +21,10 @@
 
 ## 模块清单（按基准页面顺序，一轮一项）
 
-- [ ] **backup 备份与还原**（已恢复 UVB/原生/两者、整库/选定表/仅结构、服务端默认存储/可选下载、列表还原/下载/删除；本轮按基准 `6d01732` 完整截图逐项核对布局/工具区/最近列表，补齐仍缺失的细节）
+- [!] **backup 备份与还原**（2026-12-18 保真核对：三张卡片「备份与还原 / 原生备份工具路径 / 最近备份」、字段（备份格式/备份范围/备份类型/额外参数）、提示条结构、命令预览标题「将执行的命令预览」、按钮（开始备份/复制命令/保存工具路径/恢复默认路径/还原备份文件（上传）…）、工具徽标「按连接保存 · /api/backup/native」、最近备份 7 列表头与 还原/下载/删除 全部与基准一致；差异：①基准「备份类型→增量」按引擎可选并显示「支持增量」说明，后端无增量实现（见冲突记录 C1），现为禁用 +「增量（暂不支持）」并在提示条如实写明，未伪造成功；②基准无「库 / 模式」字段，为真实后端 schema 必需保留（真实数据新增）。
+  截图：`.cc/fidelity/backup-baseline.png`（基准 6d01732）与 `.cc/fidelity/backup-current.png`（当前 8730），逐项 DOM 对照见 `.cc/logs/backup_fidelity_*.log`。
+  验收证据：`.cc/probe_backup_ui.py` PASS 27 FAIL 0 —— 打开模块 11ms / longtask 0；真实 UVB 备份 1408ms（1 对象 · 2 行 · 4.5 KB）、真实原生备份 1605ms（多参数 `--single-transaction --routines --triggers` 生效）、无效自定义路径→「未找到」+ 备份如实失败「缺少工具 mysqldump（/no/such/mysqldump 不可执行…）」、有效路径→「已找到」、保存/恢复默认路径、复制命令、列表 dry-run 还原「校验通过」、下载触发、删除 2 条全部经真实接口。`scripts/verify_uvb.py` PASS 40 FAIL 0；`scripts/verify_native_backup.py` PASS 17 FAIL 0；`scripts/verify_restore.py` PASS 41 FAIL 0；`scripts/verify_perf.py` PASS 9 FAIL 0（点查 0.30ms、并发 100 次 17.4ms）；`tests/tools/check_routes_docs.py` OK 52。
+  后端补齐：`/api/backup/native` 支持 `dump_tool`/`restore_tool` 自定义工具完整路径；`extra_opts` 按空白切分为 argv（MySQL/PostgreSQL/MongoDB，支持引号包裹）；`/api/backup/tools?check=` 真实校验自定义工具路径可执行性。）
 - [ ] **sync-struct 结构对比**：对照基准全部控件/结果区；接真实 `/api/sync/structure`
 - [ ] **sync-data 数据同步传输**：对照基准三页签/模板/任务进度/取消续传；接真实 `/api/transfer*` 或 `/api/sync/data`
 - [ ] **import 导入向导**：对照基准全部格式/选项/步骤/预览/进度/结果；接真实 `/api/import/*`
@@ -59,6 +62,8 @@
 ## 冲突记录
 
 （格式：模块 — 基准要求 — 当前后端能力/原因 — 证据 — 建议）
+
+- **C1 backup 增量备份** — 基准：备份类型「全量 / 增量」可选，MySQL/MariaDB 显示「支持增量 binlog（--flush-logs + 定期归档 binlog）」，PG/Oracle/SQL Server/Mongo 各给增量说明，Redis/SQLite 仅全量 — 当前后端：`/api/backup/uvb/write` 与 `/api/backup/native` 只实现全量快照，源码无任何备份增量实现（`grep -rn 'incremental' src include` 无备份相关代码），无法在本轮补齐 binlog/WAL/RMAN/oplog 归档链路 — 证据：页面「增量（暂不支持）」禁用（`#bkType option[value=inc][disabled]`），提示条按引擎如实写「仅支持全量 / 后端当前未实现增量备份（binlog…）；备份类型仅全量可用」，未伪造成功 — 建议：单独立项实现引擎级增量（MySQL binlog 归档、PG WAL/pg_basebackup、SQL Server DIFF/LOG、Mongo oplog），后端路由支持 `incremental:true` 后再放开选项与文案。
 
 ## 每轮截图与证据要求
 
