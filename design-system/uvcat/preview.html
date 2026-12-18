@@ -9506,7 +9506,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var btn = e.target.closest && e.target.closest("button");
     if(!btn || btn.disabled) return;
     if(btn.closest("#confirmModal")) return;
-    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody, #gnProfDel, #mdList, #mdDetail, #secBody, #akRealWrap")) return;
+    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody, #gnProfDel, #mdList, #mdDetail, #secBody, #akRealWrap, #msRealWrap")) return;
     if(btn.dataset.confirmed === "1"){ delete btn.dataset.confirmed; return; }
     var label = (btn.textContent || "").replace(/无权限/g, "").replace(/\s+/g, " ").trim();
     if(!label || !SENS.test(label)) return;
@@ -31614,6 +31614,1488 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 
   MODULE_RENDER["api-keys"] = function(t){
     if(window.__uvBackend) return renderRealApiKeys(t);
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
+  };
+})();
+</script>
+<script>
+/* ===== MCP / Skills（mcp-skills）真实后端：/api/skills* · POST /mcp（JSON-RPC 2.0）· /api/audit?action=mcp_query ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["mcp-skills"];
+  var MS_LIVE = {};
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function pad2(n){ n = Number(n) || 0; return (n < 10 ? "0" : "") + n; }
+  function fmtMs(ms){
+    var n = Number(ms);
+    if(!isFinite(n) || n <= 0) return "—";
+    var d = new Date(n);
+    if(isNaN(d.getTime())) return "—";
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+      pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+  function fmtTs(ts){
+    if(ts === null || ts === undefined || ts === "") return "—";
+    if(typeof ts === "number" || /^\d+$/.test(String(ts))) return fmtMs(ts);
+    var s = String(ts);
+    var d = new Date(s);
+    if(!isNaN(d.getTime())) return fmtMs(d.getTime());
+    var d2 = new Date(s.replace(" ", "T"));
+    if(!isNaN(d2.getTime())) return fmtMs(d2.getTime());
+    return s;
+  }
+  function api(path, opts){ return window.__uvApiCall(path, opts); }
+  function token(){
+    try{ return localStorage.getItem("uvcat.token") || sessionStorage.getItem("uvcat.token") || ""; }catch(e){ return ""; }
+  }
+  function netErr(e){
+    return (e && e.message) ? String(e.message) : String(e || "网络错误");
+  }
+  function apiErr(j){
+    return !j || j.ok === false || (typeof j.__status === "number" && j.__status >= 400);
+  }
+  function errText(j, fallback){
+    var msg = fallback || "请求失败";
+    if(j){
+      if(j.error){
+        if(typeof j.error === "string") msg = j.error;
+        else if(j.error.message) msg = String(j.error.message);
+        else msg = String(j.error);
+      } else if(j.message){
+        msg = String(j.message);
+      }
+      if(j.__status !== undefined && j.__status !== null && String(msg).indexOf("（HTTP " + j.__status + "）") < 0){
+        msg = String(msg) + "（HTTP " + j.__status + "）";
+      }
+    }
+    return String(msg);
+  }
+  function rpcError(j, fallback){
+    var status = j && j.__status;
+    var msg = fallback || "请求失败";
+    if(j && j.error){
+      if(typeof j.error === "string") msg = j.error;
+      else {
+        var code = (j.error.code !== undefined && j.error.code !== null) ? j.error.code : "?";
+        msg = "JSON-RPC " + code + ": " + (j.error.message || "未知错误");
+      }
+    } else if(j && j.__parseError){
+      msg = "服务端返回非 JSON（HTTP " + (status || "?") + "）";
+    } else if(j && j.__raw){
+      msg = String(j.__raw).slice(0, 200);
+    }
+    if(status && status !== 200 && String(msg).indexOf("HTTP " + status) < 0) msg += "（HTTP " + status + "）";
+    return String(msg);
+  }
+  function disAttr(cond){ return cond ? ' disabled' : ''; }
+  function cellText(v){
+    if(v === null || v === undefined) return "NULL";
+    if(typeof v === "object") return JSON.stringify(v);
+    return String(v);
+  }
+  function emptyUploadFields(){ return { name:"", title:"", desc:"", content:"" }; }
+
+  function renderRealMcpSkills(t){
+    var S = t._msReal;
+    if(!S || S._live !== MS_LIVE){
+      S = t._msReal = {
+        _live: MS_LIVE,
+        tab: "skills",
+        instName: "",
+        key: "",
+        keyName: "",
+        keyPrefix: "",
+        keyBusy: "",
+        keySeq: 0,
+        mcpErr: "",
+        upload: { open:false, err:"", busy:false, seq:0, fields:emptyUploadFields() },
+        skills: {
+          loaded:false, loading:false, err:"", actionErr:"",
+          items:[], count:0, storage:"", skillsDir:"",
+          seq:0, actSeq:0, detailSeq:0, busyOp:""
+        },
+        mcp: {
+          handshaked:false, loading:false,
+          protocolVersion:"", server:null, capabilities:null, instructions:"",
+          tools:[], resources:[], conns:[],
+          toolSel:"", argText:"{}",
+          callBusy:false, callErr:"", callOut:null,
+          readBusy:"", resErr:"",
+          rpcId:0,
+          seq:0, callSeq:0, readSeq:0
+        },
+        audit: { loaded:false, loading:false, err:"", entries:[], count:0, hasMore:false, storage:"", seq:0 },
+        modalEl:null, modalKey:null,
+        mount:null
+      };
+    }
+
+    var styleHtml =
+      '<style>' +
+        '.ms-wrap .kpis{grid-template-columns:repeat(4,minmax(0,1fr))}' +
+        '@media(max-width:900px){.ms-wrap .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}' +
+        '.ms-err{color:var(--danger);font-size:12px;white-space:pre-wrap;word-break:break-word;display:none;margin:6px 0}' +
+        '.ms-err.on{display:block}' +
+        '.ms-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin:8px 0}' +
+        '.ms-storage{font-size:11.5px;margin-top:6px;word-break:break-all}' +
+        '.ms-pre{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font-size:11.5px;background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px;font-family:var(--font-mono);max-height:420px;overflow:auto}' +
+        '.ms-sql{display:inline-block;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}' +
+        '.ms-rowacts{white-space:nowrap}' +
+        '.ms-rowacts .btn{font-size:11px;padding:3px 8px;margin-left:4px}' +
+        '.ms-result-scroll{overflow:auto;margin:6px 0;max-height:340px}' +
+        '.ms-result-scroll table.mini{min-width:max-content}' +
+        '.ms-modal-meta{font-size:12px;color:var(--fg-muted);margin-bottom:8px;word-break:break-all}' +
+        '.ms-upcard{border:1px dashed var(--border);border-radius:10px;padding:10px;margin:8px 0;background:var(--bg-soft)}' +
+        '.ms-upgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px}' +
+        '.ms-wrap .badge.ms-b-official{background:color-mix(in srgb,#4f8cff 18%,transparent);color:#7fb0ff;border-color:color-mix(in srgb,#4f8cff 40%,transparent)}' +
+        '.ms-wrap .badge.ms-b-custom{background:color-mix(in srgb,#a78bfa 18%,transparent);color:#b79cff;border-color:color-mix(in srgb,#a78bfa 40%,transparent)}' +
+        '.ms-keystatus{font-size:12px;margin-top:6px;word-break:break-all}' +
+        '.ms-out-head{margin-bottom:4px}' +
+        '.ms-note{font-size:11.5px;margin-top:8px}' +
+        '.ms-kv{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:12px;margin-bottom:6px}' +
+      '</style>';
+
+    var p = paneWrap('<div id="msRealWrap" class="ms-wrap"></div>');
+    var wrap = p.querySelector("#msRealWrap");
+
+    function closeModal(){
+      if(S.modalKey){
+        try{ document.removeEventListener("keydown", S.modalKey, true); }catch(e){}
+        S.modalKey = null;
+      }
+      if(S.modalEl && S.modalEl.parentNode) S.modalEl.parentNode.removeChild(S.modalEl);
+      S.modalEl = null;
+    }
+
+    function resetRuntimeState(){
+      S.skills.seq++; S.skills.actSeq++; S.skills.detailSeq++;
+      S.skills.loading = false;
+      S.skills.busyOp = "";
+      S.upload.seq++;
+      S.upload.busy = false;
+      S.keySeq++;
+      S.keyBusy = "";
+      S.mcp.seq++; S.mcp.callSeq++; S.mcp.readSeq++;
+      S.mcp.loading = false;
+      S.mcp.callBusy = false;
+      S.mcp.readBusy = "";
+      S.audit.seq++;
+      S.audit.loading = false;
+      closeModal();
+    }
+
+    if(S.mount && S.mount.p !== p) resetRuntimeState();
+    S.mount = { p: p };
+    function active(){ return !!(S.mount && S.mount.p === p); }
+
+    function cleanup(){
+      if(!S.mount || S.mount.p !== p) return;
+      S.mount = null;
+      resetRuntimeState();
+    }
+
+    function showErr(el2, msg){
+      if(!el2) return;
+      el2.textContent = msg;
+      el2.classList.add("on");
+    }
+    function clearErr(el2){
+      if(!el2) return;
+      el2.textContent = "";
+      el2.classList.remove("on");
+    }
+
+    function openModal(title, metaHtml, text){
+      closeModal();
+      var raw = txt(text);
+      var truncated = raw.length > 20000;
+      var shown = truncated ? raw.slice(0, 20000) : raw;
+      if(!shown) shown = "（空）";
+      if(truncated) shown += "\n…（已截断，全文共 " + raw.length + " 字符）";
+      var d = el('<div class="modal-backdrop" id="msModal" style="z-index:250">' +
+        '<div class="modal" style="width:780px;max-width:94vw" role="dialog" aria-modal="true">' +
+          '<div class="modal-h"><span>' + escH(title) + '</span><span class="spacer"></span>' +
+            '<button type="button" class="icon-btn" data-ms-act="modal-close" title="关闭">' + ico("i-x") + '</button></div>' +
+          '<div class="modal-b">' + (metaHtml || '') +
+            '<pre class="ms-pre" style="max-height:60vh">' + escH(shown) + '</pre>' +
+          '</div>' +
+        '</div>' +
+      '</div>');
+      document.body.appendChild(d);
+      S.modalEl = d;
+      var closeBtn = d.querySelector('[data-ms-act="modal-close"]');
+      if(closeBtn) closeBtn.addEventListener("click", function(e){ e.preventDefault(); closeModal(); });
+      d.addEventListener("click", function(e){ if(e.target === d) closeModal(); });
+      var keyHandler = function(e){ if(e.key === "Escape"){ e.preventDefault(); closeModal(); } };
+      S.modalKey = keyHandler;
+      document.addEventListener("keydown", keyHandler, true);
+    }
+
+    /* ---------- 通用 / Key / MCP ---------- */
+    function syncKeyFromDom(){
+      var ki = wrap.querySelector("#msKeyInp");
+      if(ki) S.key = ki.value;
+    }
+    function currentKey(){
+      syncKeyFromDom();
+      return String(S.key || "").trim();
+    }
+    function mcpPost(body){
+      var key = currentKey();
+      var headers = { "Content-Type":"application/json", "Accept":"application/json" };
+      if(key) headers["Authorization"] = "Bearer " + key;
+      return fetch("/mcp", {
+        method: "POST",
+        headers: headers,
+        credentials: "same-origin",
+        body: JSON.stringify(body)
+      }).then(function(r){
+        return r.text().then(function(text){
+          var j = null;
+          try{ j = text ? JSON.parse(text) : {}; }catch(e){ j = { __raw: text, __parseError: true }; }
+          if(!j || typeof j !== "object") j = {};
+          j.__status = r.status;
+          return j;
+        });
+      });
+    }
+
+    function renderTabs(){
+      var tabs = [["skills","Skills"],["mcp","MCP 工具"],["docs","接入与记录"]];
+      return '<div class="tabs2" style="margin-top:12px">' +
+        tabs.map(function(tb){
+          return '<button type="button" class="tb-btn' + (S.tab === tb[0] ? " on" : "") + '" data-ms-act="tab" data-ms-v="' + tb[0] + '">' + escH(tb[1]) + '</button>';
+        }).join("") +
+      '</div>';
+    }
+
+    /* ---------- Skills ---------- */
+    function renderUploadForm(){
+      if(!S.upload.open) return "";
+      var f = S.upload.fields;
+      var busy = !!S.upload.busy;
+      return '<div class="ms-upcard" id="msUpCard">' +
+        '<div style="font-weight:600;font-size:12.5px;margin-bottom:8px">' + ico("i-plus") + '上传自定义技能 <span class="muted" style="font-weight:400">POST /api/skills/upload</span></div>' +
+        '<div class="ms-upgrid">' +
+          '<label class="field">名称 name（必填）<input class="inp" id="msUpName" value="' + escH(f.name) + '" placeholder="例如 my-skill" autocomplete="off"></label>' +
+          '<label class="field">标题 title（可选）<input class="inp" id="msUpTitle" value="' + escH(f.title) + '" autocomplete="off"></label>' +
+          '<label class="field">描述 description（可选）<input class="inp" id="msUpDesc" value="' + escH(f.desc) + '" autocomplete="off"></label>' +
+        '</div>' +
+        '<label class="field" style="margin-top:8px">内容 content（SKILL.md Markdown，必填）<textarea class="inp" id="msUpContent" rows="8" style="height:auto;padding:8px;font-family:var(--font-mono);font-size:12px;resize:vertical">' + escH(f.content) + '</textarea></label>' +
+        '<div class="ms-err' + (S.upload.err ? ' on' : '') + '" id="msUpErr">' + escH(S.upload.err || "") + '</div>' +
+        '<div class="preview-actions" style="border:0;padding:8px 0 0">' +
+          '<button type="button" class="btn ghost" data-ms-act="upload-cancel"' + disAttr(busy) + '>取消</button>' +
+          '<button type="button" class="btn run" data-ms-act="upload-submit"' + disAttr(busy) + '>' + ico("i-check") + (busy ? '上传中…' : '上传技能') + '</button>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderSkillsTab(){
+      var sk = S.skills;
+      var items = Array.isArray(sk.items) ? sk.items : [];
+      var busy = !!sk.busyOp;
+      var kpiHtml = "";
+      if(sk.loaded){
+        var total = items.length, installed = 0, enabled = 0, official = 0, custom = 0;
+        items.forEach(function(s){
+          if(s && s.installed) installed++;
+          if(s && s.enabled) enabled++;
+          if(s && s.source === "official") official++;
+          else if(s && s.source === "custom") custom++;
+        });
+        kpiHtml = '<div class="kpis">' +
+          kpi(escH(total), "技能总数") +
+          kpi(escH(installed), "已安装") +
+          kpi(escH(enabled), "已启用") +
+          kpi(escH(official + " / " + custom), "官方 / 自定义") +
+        '</div>' +
+        '<div class="muted ms-storage">存储：<span class="mono" style="word-break:break-all">' + escH(sk.storage || "—") + '</span> · 目录：<span class="mono" style="word-break:break-all">' + escH(sk.skillsDir || "—") + '</span></div>';
+      }
+      var toolbar = '<div class="ms-toolbar">' +
+        '<button type="button" class="btn ghost" data-ms-act="refresh-skills"' + disAttr(sk.loading) + '>' + ico("i-refresh") + (sk.loading ? '刷新中…' : '刷新') + '</button>' +
+        '<button type="button" class="btn ghost" data-ms-act="upload-open"' + disAttr(S.upload.busy) + '>' + ico("i-plus") + '上传自定义技能</button>' +
+        '<span style="flex:1"></span>' +
+        '<label class="field" style="flex-direction:row;align-items:center;gap:6px;margin:0;flex-wrap:wrap">按名称安装官方技能 ' +
+          '<input class="inp mono" id="msInstName" placeholder="例如 uvcat-db-query" autocomplete="off" style="width:200px" value="' + escH(S.instName) + '">' +
+        '</label>' +
+        '<button type="button" class="btn run" data-ms-act="install-name"' + disAttr(busy || sk.loading) + '>' + (sk.busyOp === "install-name" ? '安装中…' : '安装') + '</button>' +
+      '</div>';
+      var errMsg = [sk.err, sk.actionErr].filter(Boolean).join("\n");
+      var tableHtml;
+      if(!sk.loaded){
+        tableHtml = '<div class="muted" style="padding:12px 0">' + (sk.loading ? "加载中…" : "暂无技能数据") + '</div>';
+      } else {
+        var shown = items.slice(0, 200);
+        var rows = shown.map(function(s){
+          var name = txt(s && s.name);
+          var nmAttr = escH(name);
+          var official = s && s.source === "official";
+          var srcText = official ? "official" : (s && s.source === "custom" ? "custom" : (txt(s && s.source) || "unknown"));
+          var srcBadge = '<span class="badge ' + (official ? "ms-b-official" : "ms-b-custom") + '">' + escH(srcText) + '</span>';
+          var st = !s || !s.installed ? bdg("未安装","n") : (s.enabled ? bdg("已安装·启用","g") : bdg("已安装·停用","y"));
+          var acts = '<button type="button" class="btn ghost" data-ms-act="view" data-ms-name="' + nmAttr + '"' + disAttr(busy) + '>' + (sk.busyOp === "view:" + name ? "加载中…" : "查看") + '</button>' +
+            '<button type="button" class="btn ghost" data-ms-act="download" data-ms-name="' + nmAttr + '"' + disAttr(busy) + '>' + ico("i-down") + (sk.busyOp === "download:" + name ? "下载中…" : "下载") + '</button>';
+          if(!s || !s.installed){
+            acts += '<button type="button" class="btn ghost" data-ms-act="install" data-ms-name="' + nmAttr + '"' + disAttr(busy) + '>' + (sk.busyOp === "install:" + name ? "安装中…" : "安装") + '</button>';
+          } else {
+            acts += '<button type="button" class="btn ghost" data-ms-act="toggle" data-ms-name="' + nmAttr + '" data-ms-enable="' + (s.enabled ? "0" : "1") + '"' + disAttr(busy) + '>' + (sk.busyOp === "toggle:" + name ? "处理中…" : (s.enabled ? "停用" : "启用")) + '</button>';
+            acts += '<button type="button" class="btn ghost" data-ms-act="delete" data-ms-name="' + nmAttr + '"' + (official ? ' data-ms-official="1"' : '') + disAttr(busy) + '>' + (sk.busyOp === "delete:" + name ? "处理中…" : (official ? "卸载" : "删除")) + '</button>';
+          }
+          return '<tr data-ms-skill="' + nmAttr + '">' +
+            '<td><strong class="mono">' + nmAttr + '</strong><div class="muted" style="font-size:11.5px">' + escH(txt(s && s.title) || "—") + '</div></td>' +
+            '<td>' + srcBadge + '</td>' +
+            '<td class="mono dim">' + escH(txt(s && s.version) || "—") + '</td>' +
+            '<td>' + st + '</td>' +
+            '<td class="mono dim">' + escH(fmtMs(s && s.updated_at_ms)) + '</td>' +
+            '<td class="right ms-rowacts">' + acts + '</td>' +
+          '</tr>';
+        }).join("");
+        if(!rows) rows = '<tr><td colspan="6" class="dim" style="text-align:center;padding:14px">暂无技能</td></tr>';
+        tableHtml = '<table class="mini"><thead><tr><th>名称</th><th>来源</th><th>版本</th><th>状态</th><th>更新时间</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>' +
+          (items.length > 200 ? '<div class="muted ms-note">共 ' + items.length + ' 个技能，仅渲染前 200 条。</div>' : '');
+      }
+      return '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-cat") + 'Skills <span class="muted">GET/POST /api/skills · install / upload / enable / delete</span></div>' +
+        '<div class="card-b">' +
+          kpiHtml + toolbar +
+          '<div class="ms-err' + (errMsg ? ' on' : '') + '" id="msSkillsErr">' + escH(errMsg) + '</div>' +
+          renderUploadForm() +
+          tableHtml +
+        '</div>' +
+      '</div>';
+    }
+
+    function loadSkills(force){
+      if(S.skills.loading && !force) return;
+      S.skills.seq++;
+      var seq = S.skills.seq;
+      S.skills.loading = true;
+      S.skills.err = "";
+      S.skills.actionErr = "";
+      render();
+      api("/api/skills", { method:"GET" }).then(function(j){
+        if(seq !== S.skills.seq || !active()) return;
+        S.skills.loading = false;
+        if(apiErr(j)){
+          S.skills.err = errText(j, "读取技能列表失败");
+          render();
+          return;
+        }
+        var items = Array.isArray(j.skills) ? j.skills : [];
+        S.skills.items = items;
+        S.skills.count = (typeof j.count === "number") ? j.count : items.length;
+        S.skills.storage = j.storage ? String(j.storage) : "";
+        S.skills.skillsDir = j.skills_dir ? String(j.skills_dir) : "";
+        S.skills.loaded = true;
+        render();
+      }).catch(function(e){
+        if(seq !== S.skills.seq || !active()) return;
+        S.skills.loading = false;
+        S.skills.err = netErr(e);
+        render();
+      });
+    }
+
+    function doInstallName(){
+      if(S.skills.busyOp) return;
+      var inp = wrap.querySelector("#msInstName");
+      if(inp) S.instName = inp.value;
+      var name = String(S.instName || "").trim();
+      S.skills.actionErr = "";
+      if(!name){
+        S.skills.actionErr = "请输入技能名称";
+        render();
+        return;
+      }
+      S.skills.busyOp = "install-name";
+      var seq = ++S.skills.actSeq;
+      render();
+      api("/api/skills/install", { method:"POST", body:{ name:name } }).then(function(j){
+        if(seq !== S.skills.actSeq || !active()) return;
+        S.skills.busyOp = "";
+        if(apiErr(j)){
+          S.skills.actionErr = errText(j, "安装技能失败");
+          render();
+          return;
+        }
+        toast("已安装技能 " + name);
+        render();
+        loadSkills(true);
+      }).catch(function(e){
+        if(seq !== S.skills.actSeq || !active()) return;
+        S.skills.busyOp = "";
+        S.skills.actionErr = netErr(e);
+        render();
+      });
+    }
+
+    function doInstall(name){
+      if(S.skills.busyOp) return;
+      S.skills.busyOp = "install:" + name;
+      S.skills.actionErr = "";
+      var seq = ++S.skills.actSeq;
+      render();
+      api("/api/skills/install", { method:"POST", body:{ name:name } }).then(function(j){
+        if(seq !== S.skills.actSeq || !active()) return;
+        S.skills.busyOp = "";
+        if(apiErr(j)){
+          S.skills.actionErr = errText(j, "安装技能失败");
+          render();
+          return;
+        }
+        toast("已安装技能 " + name);
+        render();
+        loadSkills(true);
+      }).catch(function(e){
+        if(seq !== S.skills.actSeq || !active()) return;
+        S.skills.busyOp = "";
+        S.skills.actionErr = netErr(e);
+        render();
+      });
+    }
+
+    function doToggle(name, nextEnabled){
+      if(S.skills.busyOp) return;
+      S.skills.busyOp = "toggle:" + name;
+      S.skills.actionErr = "";
+      var seq = ++S.skills.actSeq;
+      render();
+      api("/api/skills/enable", { method:"POST", body:{ name:name, enabled:!!nextEnabled } }).then(function(j){
+        if(seq !== S.skills.actSeq || !active()) return;
+        S.skills.busyOp = "";
+        if(apiErr(j)){
+          S.skills.actionErr = errText(j, "更新技能状态失败");
+          render();
+          return;
+        }
+        toast((nextEnabled ? "已启用技能 " : "已停用技能 ") + name);
+        render();
+        loadSkills(true);
+      }).catch(function(e){
+        if(seq !== S.skills.actSeq || !active()) return;
+        S.skills.busyOp = "";
+        S.skills.actionErr = netErr(e);
+        render();
+      });
+    }
+
+    function findSkill(name){
+      var items = S.skills.items || [];
+      for(var i = 0; i < items.length; i++){ if(items[i] && items[i].name === name) return items[i]; }
+      return null;
+    }
+
+    function doDelete(name, official){
+      if(S.skills.busyOp) return;
+      var sk = findSkill(name);
+      var ask;
+      var opts = {
+        action: "删除",
+        title: (official ? "卸载技能 " : "删除技能 ") + name,
+        target: (sk && sk.path) ? String(sk.path) : name,
+        message: official ? "卸载后该官方技能回到未安装状态，可再次安装。" : "删除后自定义技能的 SKILL.md 及其定义将从存储中移除，不可恢复。",
+        okText: "删除",
+        danger: true
+      };
+      if(typeof window.uvConfirm === "function") ask = window.uvConfirm(opts);
+      else ask = Promise.resolve(window.confirm("确定" + opts.title + " ？"));
+      ask.then(function(yes){
+        if(!yes || !active() || S.skills.busyOp) return;
+        S.skills.busyOp = "delete:" + name;
+        S.skills.actionErr = "";
+        var seq = ++S.skills.actSeq;
+        render();
+        return api("/api/skills/delete", { method:"POST", body:{ name:name } }).then(function(j){
+          if(seq !== S.skills.actSeq || !active()) return;
+          S.skills.busyOp = "";
+          if(apiErr(j)){
+            S.skills.actionErr = errText(j, "删除技能失败");
+            render();
+            return;
+          }
+          toast((official ? "已卸载技能 " : "已删除技能 ") + name);
+          render();
+          loadSkills(true);
+        }).catch(function(e){
+          if(seq !== S.skills.actSeq || !active()) return;
+          S.skills.busyOp = "";
+          S.skills.actionErr = netErr(e);
+          render();
+        });
+      });
+    }
+
+    function doView(name){
+      if(S.skills.busyOp) return;
+      S.skills.detailSeq++;
+      var seq = S.skills.detailSeq;
+      S.skills.busyOp = "view:" + name;
+      S.skills.actionErr = "";
+      render();
+      api("/api/skills?name=" + encodeURIComponent(name) + "&include_content=1", { method:"GET" }).then(function(j){
+        if(seq !== S.skills.detailSeq || !active()) return;
+        S.skills.busyOp = "";
+        if(apiErr(j) || !j.skill){
+          S.skills.actionErr = errText(j, "读取技能详情失败");
+          render();
+          return;
+        }
+        var sk = j.skill || {};
+        var content = txt(sk.content);
+        var bytes = new Blob([content]).size;
+        render();
+        var meta = '<div class="ms-modal-meta mono">name: ' + escH(txt(sk.name || name)) +
+          ' · version: ' + escH(txt(sk.version) || "—") +
+          ' · source: ' + escH(txt(sk.source) || "—") +
+          ' · ' + bytes + ' 字节</div>';
+        openModal("技能 · " + txt(sk.name || name), meta, content);
+      }).catch(function(e){
+        if(seq !== S.skills.detailSeq || !active()) return;
+        S.skills.busyOp = "";
+        S.skills.actionErr = netErr(e);
+        render();
+      });
+    }
+
+    function doDownload(name){
+      if(S.skills.busyOp) return;
+      S.skills.busyOp = "download:" + name;
+      S.skills.actionErr = "";
+      var seq = ++S.skills.actSeq;
+      render();
+      var headers = {};
+      var tk = token();
+      if(tk) headers["Authorization"] = "Bearer " + tk;
+      fetch("/api/skills/download?name=" + encodeURIComponent(name), {
+        method: "GET",
+        headers: headers,
+        credentials: "same-origin"
+      }).then(function(r){
+        return r.text().then(function(body){
+          if(!r.ok){
+            var j = null;
+            try{ j = body ? JSON.parse(body) : {}; }catch(e){}
+            if(!j || typeof j !== "object") j = {};
+            j.__status = r.status;
+            throw new Error(errText(j, "下载技能失败"));
+          }
+          return body;
+        });
+      }).then(function(body){
+        if(seq !== S.skills.actSeq || !active()) return;
+        S.skills.busyOp = "";
+        render();
+        var text = txt(body);
+        var bytes = new Blob([text]).size;
+        var filename = name + "-SKILL.md";
+        window.__uvLastSkillDownload = { name: name, filename: filename, bytes: bytes, text: text };
+        try{
+          var blob = new Blob([text], { type:"text/markdown;charset=utf-8" });
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(function(){ try{ URL.revokeObjectURL(url); }catch(e){} }, 1000);
+        }catch(e){}
+        toast("已下载 " + filename + "（" + bytes + " 字节）");
+      }).catch(function(e){
+        if(seq !== S.skills.actSeq || !active()) return;
+        S.skills.busyOp = "";
+        var msg = netErr(e);
+        S.skills.actionErr = msg;
+        render();
+        toast(msg, "i-x");
+      });
+    }
+
+    function doUpload(){
+      if(S.upload.busy) return;
+      var nameEl = wrap.querySelector("#msUpName");
+      var titleEl = wrap.querySelector("#msUpTitle");
+      var descEl = wrap.querySelector("#msUpDesc");
+      var contentEl = wrap.querySelector("#msUpContent");
+      var f = S.upload.fields;
+      if(nameEl) f.name = nameEl.value;
+      if(titleEl) f.title = titleEl.value;
+      if(descEl) f.desc = descEl.value;
+      if(contentEl) f.content = contentEl.value;
+      var name = String(f.name || "").trim();
+      var content = String(f.content || "");
+      var errEl = wrap.querySelector("#msUpErr");
+      var msg = "";
+      if(!name) msg = "请输入技能名称 name";
+      else if(!/^[a-z0-9][a-z0-9._-]*$/.test(name)) msg = "技能名称不合法：需以小写字母或数字开头，且仅包含小写字母、数字、点、下划线或连字符";
+      else if(!content.trim()) msg = "请输入技能内容 content";
+      if(msg){
+        S.upload.err = msg;
+        showErr(errEl, msg);
+        return;
+      }
+      S.upload.err = "";
+      clearErr(errEl);
+      S.upload.busy = true;
+      S.upload.seq++;
+      var seq = S.upload.seq;
+      var btn = wrap.querySelector('[data-ms-act="upload-submit"]');
+      var cancelBtn = wrap.querySelector('[data-ms-act="upload-cancel"]');
+      if(btn){ btn.disabled = true; btn.innerHTML = ico("i-check") + '上传中…'; }
+      if(cancelBtn) cancelBtn.disabled = true;
+      var body = { name:name, content:content };
+      if(String(f.title || "").trim()) body.title = String(f.title).trim();
+      if(String(f.desc || "").trim()) body.description = String(f.desc).trim();
+      api("/api/skills/upload", { method:"POST", body:body }).then(function(j){
+        if(seq !== S.upload.seq || !active()) return;
+        S.upload.busy = false;
+        if(apiErr(j)){
+          var m = errText(j, "上传技能失败");
+          S.upload.err = m;
+          showErr(wrap.querySelector("#msUpErr"), m);
+          if(btn){ btn.disabled = false; btn.innerHTML = ico("i-check") + '上传技能'; }
+          if(cancelBtn) cancelBtn.disabled = false;
+          return;
+        }
+        S.upload.open = false;
+        S.upload.err = "";
+        S.upload.fields = emptyUploadFields();
+        toast("已上传自定义技能 " + name);
+        render();
+        loadSkills(true);
+      }).catch(function(e){
+        if(seq !== S.upload.seq || !active()) return;
+        S.upload.busy = false;
+        var m2 = netErr(e);
+        S.upload.err = m2;
+        showErr(wrap.querySelector("#msUpErr"), m2);
+        if(btn){ btn.disabled = false; btn.innerHTML = ico("i-check") + '上传技能'; }
+        if(cancelBtn) cancelBtn.disabled = false;
+      });
+    }
+
+    /* ---------- MCP ---------- */
+    function generateKey(){
+      if(S.keyBusy) return;
+      S.keySeq++;
+      var seq = S.keySeq;
+      S.keyBusy = "gen";
+      S.mcpErr = "";
+      render();
+      api("/api/api-keys", { method:"POST", body:{ name:"ui-mcp-" + Date.now(), permissions:["data:real","data:edit"] } }).then(function(j){
+        if(seq !== S.keySeq || !active()) return;
+        S.keyBusy = "";
+        if(apiErr(j)){
+          S.mcpErr = errText(j, "生成测试 Key 失败");
+          render();
+          return;
+        }
+        if(!j.key){
+          S.mcpErr = "生成测试 Key 失败：响应缺少 key";
+          render();
+          return;
+        }
+        S.key = String(j.key);
+        var ak = j.api_key || {};
+        S.keyName = ak.name ? String(ak.name) : "";
+        S.keyPrefix = ak.key_prefix ? String(ak.key_prefix) : "";
+        render();
+        toast("已生成测试 Key" + (S.keyName ? "：" + S.keyName : ""));
+      }).catch(function(e){
+        if(seq !== S.keySeq || !active()) return;
+        S.keyBusy = "";
+        S.mcpErr = netErr(e);
+        render();
+      });
+    }
+
+    function deleteTestKey(){
+      if(S.keyBusy) return;
+      var nm = S.keyName;
+      if(!nm) return;
+      var ask;
+      if(typeof window.uvConfirm === "function"){
+        ask = window.uvConfirm({
+          action: "删除",
+          title: "删除测试 API Key",
+          target: nm,
+          message: "删除后使用该 Key 的 MCP 请求将立即失败，且无法恢复。",
+          okText: "删除",
+          danger: true
+        });
+      } else {
+        ask = Promise.resolve(window.confirm("确定删除测试 API Key " + nm + " ？"));
+      }
+      ask.then(function(yes){
+        if(!yes || !active() || S.keyBusy) return;
+        S.keySeq++;
+        var seq = S.keySeq;
+        S.keyBusy = "del";
+        S.mcpErr = "";
+        render();
+        return api("/api/api-keys/delete", { method:"POST", body:{ name:nm } }).then(function(j){
+          if(seq !== S.keySeq || !active()) return;
+          S.keyBusy = "";
+          if(apiErr(j)){
+            S.mcpErr = errText(j, "删除测试 Key 失败");
+            render();
+            return;
+          }
+          if(j.removed === false){
+            S.mcpErr = (j && j.error) ? String(j.error) : ("删除失败：API Key 不存在（" + nm + "）");
+            render();
+            return;
+          }
+          S.key = "";
+          S.keyName = "";
+          S.keyPrefix = "";
+          toast("已删除测试 API Key：" + nm);
+          render();
+        }).catch(function(e){
+          if(seq !== S.keySeq || !active()) return;
+          S.keyBusy = "";
+          S.mcpErr = netErr(e);
+          render();
+        });
+      });
+    }
+
+    function doHandshake(){
+      if(S.mcp.loading) return;
+      syncKeyFromDom();
+      S.mcp.seq++;
+      var seq = S.mcp.seq;
+      S.mcp.loading = true;
+      S.mcpErr = "";
+      S.mcp.callErr = "";
+      render();
+      var t0 = Date.now();
+      var partial = { protocolVersion:"", server:null, capabilities:null, instructions:"", tools:[], resources:[], conns:[] };
+      var ABORT = {};
+      function guard(){
+        if(seq !== S.mcp.seq || !active()) throw ABORT;
+      }
+      function rpc(method, params){
+        guard();
+        var id = ++S.mcp.rpcId;
+        return mcpPost({ jsonrpc:"2.0", id:id, method:method, params: params || {} }).then(function(j){
+          guard();
+          if(!j || j.__status !== 200 || j.error || j.result === undefined){
+            throw new Error(rpcError(j, method + " 失败"));
+          }
+          return j.result;
+        });
+      }
+      rpc("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "uvcat-web", version: "1.0" }
+      }).then(function(res){
+        guard();
+        partial.protocolVersion = txt(res && res.protocolVersion);
+        partial.server = (res && res.serverInfo) ? res.serverInfo : null;
+        partial.capabilities = (res && res.capabilities) ? res.capabilities : null;
+        partial.instructions = txt(res && res.instructions);
+        return rpc("ping", {});
+      }).then(function(){
+        return rpc("tools/list", {});
+      }).then(function(res){
+        guard();
+        partial.tools = (res && Array.isArray(res.tools)) ? res.tools : [];
+        return rpc("resources/list", {});
+      }).then(function(res){
+        guard();
+        partial.resources = (res && Array.isArray(res.resources)) ? res.resources : [];
+        return rpc("tools/call", { name:"uvcat_list_connections", arguments:{} });
+      }).then(function(res){
+        guard();
+        var callText = "";
+        if(res && res.content && res.content[0]) callText = txt(res.content[0].text);
+        if(res && res.isError){
+          throw new Error("uvcat_list_connections 返回错误：" + callText);
+        }
+        var payload = null;
+        if(res && res.structuredContent && typeof res.structuredContent === "object") payload = res.structuredContent;
+        if(!payload && callText){ try{ payload = JSON.parse(callText); }catch(e){} }
+        partial.conns = (payload && Array.isArray(payload.connections)) ? payload.connections : null;
+        if(!partial.conns) partial.conns = [];
+        S.mcp.handshaked = true;
+        S.mcp.protocolVersion = partial.protocolVersion;
+        S.mcp.server = partial.server;
+        S.mcp.capabilities = partial.capabilities || {};
+        S.mcp.instructions = partial.instructions;
+        S.mcp.tools = partial.tools;
+        S.mcp.resources = partial.resources;
+        S.mcp.conns = partial.conns;
+        var found = false;
+        for(var i = 0; i < partial.tools.length; i++){
+          if(partial.tools[i] && partial.tools[i].name === S.mcp.toolSel){ found = true; break; }
+        }
+        if(!found) S.mcp.toolSel = partial.tools.length && partial.tools[0] ? txt(partial.tools[0].name) : "";
+        S.mcp.loading = false;
+        S.mcpErr = "";
+        S.mcp.resErr = "";
+        S.mcp.callOut = null;
+        window.__uvLastMcpHandshake = {
+          ok: true,
+          protocolVersion: S.mcp.protocolVersion,
+          server: {
+            name: (partial.server && partial.server.name) ? String(partial.server.name) : "",
+            version: (partial.server && partial.server.version) ? String(partial.server.version) : ""
+          },
+          tools: partial.tools.length,
+          resources: partial.resources.length,
+          connections: partial.conns.length,
+          elapsed_ms: Date.now() - t0
+        };
+        render();
+      }).catch(function(e){
+        if(e === ABORT) return;
+        if(seq !== S.mcp.seq || !active()) return;
+        var msg = netErr(e);
+        S.mcp.loading = false;
+        S.mcpErr = msg;
+        window.__uvLastMcpHandshake = {
+          ok: false,
+          protocolVersion: partial.protocolVersion || "",
+          server: {
+            name: (partial.server && partial.server.name) ? String(partial.server.name) : "",
+            version: (partial.server && partial.server.version) ? String(partial.server.version) : ""
+          },
+          tools: partial.tools.length,
+          resources: partial.resources.length,
+          connections: partial.conns.length,
+          elapsed_ms: Date.now() - t0,
+          error: msg
+        };
+        render();
+      });
+    }
+
+    function readResource(uri){
+      if(S.mcp.readBusy) return;
+      syncKeyFromDom();
+      S.mcp.readSeq++;
+      var seq = S.mcp.readSeq;
+      S.mcp.readBusy = uri;
+      S.mcp.resErr = "";
+      render();
+      var id = ++S.mcp.rpcId;
+      mcpPost({ jsonrpc:"2.0", id:id, method:"resources/read", params:{ uri:uri } }).then(function(j){
+        if(seq !== S.mcp.readSeq || !active()) return;
+        S.mcp.readBusy = "";
+        if(!j || j.__status !== 200 || j.error || j.result === undefined){
+          S.mcp.resErr = rpcError(j, "resources/read 失败");
+          render();
+          return;
+        }
+        var res = j.result || {};
+        var contents = Array.isArray(res.contents) ? res.contents : [];
+        var c0 = contents[0] || {};
+        var text = (c0.text !== undefined && c0.text !== null) ? String(c0.text) : "";
+        var bytes = new Blob([text]).size;
+        var mime = c0.mimeType ? String(c0.mimeType) : "text/markdown";
+        render();
+        var meta = '<div class="ms-modal-meta mono">uri: ' + escH(uri) + ' · mimeType: ' + escH(mime) + ' · ' + bytes + ' 字节</div>';
+        openModal("资源 · " + uri, meta, text);
+      }).catch(function(e){
+        if(seq !== S.mcp.readSeq || !active()) return;
+        S.mcp.readBusy = "";
+        S.mcp.resErr = netErr(e);
+        render();
+      });
+    }
+
+    function fillTool(name){
+      var tool = null;
+      var tools = S.mcp.tools || [];
+      for(var i = 0; i < tools.length; i++){ if(tools[i] && tools[i].name === name){ tool = tools[i]; break; } }
+      if(!tool) return;
+      var props = (tool.inputSchema && tool.inputSchema.properties && typeof tool.inputSchema.properties === "object") ? tool.inputSchema.properties : {};
+      var obj = {};
+      Object.keys(props).forEach(function(k){ obj[k] = ""; });
+      if(name === "uvcat_query"){
+        var c0 = (S.mcp.conns && S.mcp.conns[0]) ? S.mcp.conns[0] : null;
+        obj.connection_id = (c0 && c0.connection_id !== undefined && c0.connection_id !== null) ? String(c0.connection_id) : "";
+        obj.sql = "SELECT 1";
+      }
+      S.mcp.toolSel = name;
+      S.mcp.argText = JSON.stringify(obj, null, 2);
+      var sel = wrap.querySelector("#msToolSel");
+      if(sel) sel.value = name;
+      var ta = wrap.querySelector("#msArgText");
+      if(ta) ta.value = S.mcp.argText;
+    }
+
+    function effectiveStructured(o){
+      if(!o) return null;
+      if(o.structured && typeof o.structured === "object") return o.structured;
+      if(o.text){
+        try{
+          var pv = JSON.parse(o.text);
+          if(pv && typeof pv === "object" && (Array.isArray(pv.rows) || Array.isArray(pv.columns))) return pv;
+        }catch(e){}
+      }
+      return null;
+    }
+
+    function renderCallOut(){
+      var o = S.mcp.callOut;
+      if(!o) return '<div class="muted" style="font-size:12px">调用结果将显示在这里。</div>';
+      var html = '<div class="ms-out-head">' +
+        (o.isError ? bdg("工具返回错误","r") : bdg("成功","g")) +
+        ' <span class="muted mono" style="font-size:11.5px">' + escH(o.tool) + ' · 耗时 ' + escH(o.ms) + ' ms</span>';
+      var sc = effectiveStructured(o);
+      if(sc){
+        if(sc.affected_rows !== undefined) html += ' ' + bdg("affected_rows " + sc.affected_rows, "n");
+        if(sc.elapsed_ms !== undefined) html += ' ' + bdg("elapsed_ms " + sc.elapsed_ms, "n");
+        if(sc.masked !== undefined) html += ' ' + bdg("masked " + (sc.masked ? "true" : "false"), sc.masked ? "y" : "n");
+      }
+      html += '</div>';
+      if(sc && Array.isArray(sc.columns) && Array.isArray(sc.rows)){
+        var cols = sc.columns.slice(0, 100);
+        var rows = sc.rows.slice(0, 50);
+        var tblRows = rows.map(function(r){
+          return '<tr>' + cols.map(function(c, i){
+            var cname = (c && c.name !== undefined) ? c.name : c;
+            var v = Array.isArray(r) ? r[i] : (r ? r[cname] : undefined);
+            return '<td class="mono" style="font-size:11.5px">' + escH(cellText(v)) + '</td>';
+          }).join("") + '</tr>';
+        }).join("");
+        if(!tblRows) tblRows = '<tr><td colspan="' + Math.max(cols.length, 1) + '" class="dim" style="text-align:center;padding:10px">0 行</td></tr>';
+        html += '<div class="ms-result-scroll"><table class="mini"><thead><tr>' +
+          cols.map(function(c){
+            var cname = (c && c.name !== undefined) ? c.name : c;
+            var ctype = (c && c.type !== undefined) ? c.type : "";
+            return '<th>' + escH(cname) + (ctype ? ' <span class="muted" style="font-weight:400">' + escH(ctype) + '</span>' : '') + '</th>';
+          }).join("") +
+          '</tr></thead><tbody>' + tblRows + '</tbody></table>' +
+          (sc.rows.length > 50 ? '<div class="muted" style="font-size:11px;margin-top:4px">结果共 ' + sc.rows.length + ' 行，仅显示前 50 行。</div>' : '') +
+        '</div>';
+      }
+      var display = o.text || "";
+      if(o.text){
+        try{ display = JSON.stringify(JSON.parse(o.text), null, 2); }catch(e){ display = o.text; }
+      }
+      var fullLen = display.length;
+      var truncated = fullLen > 4000;
+      var shown = truncated ? display.slice(0, 4000) : display;
+      if(!shown) shown = "（空响应）";
+      if(truncated) shown += "\n…（已截断，全文共 " + fullLen + " 字符，完整原文已存 window.__uvLastMcpCall.raw）";
+      html += '<pre class="ms-pre">' + escH(shown) + '</pre>';
+      return html;
+    }
+
+    function callTool(){
+      if(S.mcp.callBusy) return;
+      syncKeyFromDom();
+      var sel = wrap.querySelector("#msToolSel");
+      var toolName = sel ? sel.value : S.mcp.toolSel;
+      S.mcp.toolSel = toolName || "";
+      var ta = wrap.querySelector("#msArgText");
+      var argRaw = ta ? ta.value : S.mcp.argText;
+      S.mcp.argText = argRaw == null ? "" : String(argRaw);
+      S.mcp.callErr = "";
+      if(!toolName){
+        S.mcp.callErr = "请先选择工具";
+        render();
+        return;
+      }
+      var argsObj;
+      try{
+        argsObj = JSON.parse(S.mcp.argText);
+      }catch(e){
+        S.mcp.callErr = "参数不是合法 JSON：" + ((e && e.message) ? e.message : String(e));
+        render();
+        return;
+      }
+      if(argsObj === null || typeof argsObj !== "object" || Array.isArray(argsObj)){
+        S.mcp.callErr = "参数不是合法 JSON：arguments 必须是 JSON 对象";
+        render();
+        return;
+      }
+      S.mcp.callSeq++;
+      var seq = S.mcp.callSeq;
+      S.mcp.callBusy = true;
+      render();
+      var t0 = (window.performance && performance.now) ? performance.now() : Date.now();
+      var id = ++S.mcp.rpcId;
+      mcpPost({ jsonrpc:"2.0", id:id, method:"tools/call", params:{ name:toolName, arguments:argsObj } }).then(function(j){
+        if(seq !== S.mcp.callSeq || !active()) return;
+        S.mcp.callBusy = false;
+        var now = (window.performance && performance.now) ? performance.now() : Date.now();
+        var ms = Math.max(0, Math.round(now - t0));
+        if(!j || j.__status !== 200 || j.error){
+          var msg = rpcError(j, "tools/call " + toolName + " 失败");
+          S.mcp.callErr = msg;
+          S.mcp.callOut = null;
+          window.__uvLastMcpCall = { ok:false, isError:false, tool:toolName, ms:ms, error:msg, raw:"" };
+          render();
+          return;
+        }
+        var res = j.result || {};
+        var isError = !!res.isError;
+        var content = Array.isArray(res.content) ? res.content : [];
+        var text = "";
+        if(content.length && content[0] && content[0].text !== undefined && content[0].text !== null){
+          text = String(content[0].text);
+        }
+        var sc = (res.structuredContent && typeof res.structuredContent === "object") ? res.structuredContent : null;
+        var eff = sc;
+        if(!eff && text){
+          try{
+            var pv = JSON.parse(text);
+            if(pv && typeof pv === "object") eff = pv;
+          }catch(e){}
+        }
+        S.mcp.callErr = "";
+        S.mcp.callOut = { tool: toolName, isError: isError, ms: ms, text: text, structured: eff };
+        var hook = { ok: !isError, isError: isError, tool: toolName, ms: ms, raw: text };
+        if(eff){
+          if(Array.isArray(eff.rows)) hook.rows = eff.rows;
+          if(eff.elapsed_ms !== undefined) hook.elapsed_ms = eff.elapsed_ms;
+        }
+        if(isError){
+          var errMsg = text;
+          try{
+            var pj = JSON.parse(text);
+            if(pj && pj.error) errMsg = String(pj.error);
+          }catch(e2){}
+          hook.error = errMsg;
+        }
+        window.__uvLastMcpCall = hook;
+        render();
+      }).catch(function(e){
+        if(seq !== S.mcp.callSeq || !active()) return;
+        S.mcp.callBusy = false;
+        var now2 = (window.performance && performance.now) ? performance.now() : Date.now();
+        var ms2 = Math.max(0, Math.round(now2 - t0));
+        var msg2 = netErr(e);
+        S.mcp.callErr = msg2;
+        S.mcp.callOut = null;
+        window.__uvLastMcpCall = { ok:false, isError:false, tool:toolName, ms:ms2, error:msg2, raw:"" };
+        render();
+      });
+    }
+
+    function renderMcpTab(){
+      var m = S.mcp;
+      var origin = (typeof location !== "undefined" && location.origin) ? location.origin : "";
+      var endpoint = origin + "/mcp";
+      var ktrim = String(S.key || "").trim();
+      var keyStatus;
+      if(ktrim || S.keyName || S.keyPrefix){
+        var mask = ktrim ? (ktrim.slice(0, 12) + "…") : "";
+        keyStatus = '<div class="muted ms-keystatus">已配置 API Key：' +
+          (S.keyName ? '<span class="mono">' + escH(S.keyName) + '</span>' : '') +
+          (S.keyPrefix ? ((S.keyName ? ' · ' : '') + 'key_prefix <span class="mono">' + escH(S.keyPrefix) + '</span>') : '') +
+          (mask ? ((S.keyName || S.keyPrefix) ? ' · ' : '') + '<span class="mono">' + escH(mask) + '</span>' : '') +
+        '</div>';
+      } else {
+        keyStatus = '<div class="muted ms-keystatus">未配置 API Key：可点击「生成测试 Key」或在下方粘贴自己的 uvk_… Key。</div>';
+      }
+      var cardKey = '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-key") + 'MCP 端点与 API Key</div>' +
+        '<div class="card-b">' +
+          '<div class="muted" style="font-size:12px;margin-bottom:8px">端点：<span class="mono">POST ' + escH(endpoint) + '</span> · JSON-RPC 2.0 · 需要 <span class="mono">Authorization: Bearer &lt;API Key&gt;</span></div>' +
+          '<div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap">' +
+            '<label class="field" style="flex:1;min-width:240px;margin:0">API Key（仅保存在页面内存，不写入 localStorage）' +
+              '<input class="inp mono" id="msKeyInp" type="password" autocomplete="off" placeholder="uvk_…" value="' + escH(S.key) + '">' +
+            '</label>' +
+            '<button type="button" class="btn ghost" data-ms-act="gen-key"' + disAttr(!!S.keyBusy) + '>' + ico("i-key") + (S.keyBusy === "gen" ? '生成中…' : '生成测试 Key') + '</button>' +
+            (S.keyName ? '<button type="button" class="btn ghost" data-ms-act="del-key"' + disAttr(!!S.keyBusy) + '>' + (S.keyBusy === "del" ? '删除中…' : '删除测试 Key') + '</button>' : '') +
+            '<button type="button" class="btn run" data-ms-act="handshake"' + disAttr(m.loading) + '>' + ico("i-play") + (m.loading ? '握手中…' : '握手并加载') + '</button>' +
+          '</div>' +
+          keyStatus +
+          '<div class="ms-err' + (S.mcpErr ? ' on' : '') + '" id="msMcpErr">' + escH(S.mcpErr || "") + '</div>' +
+        '</div>' +
+      '</div>';
+
+      var serverRefreshBtn = '<span class="spacer"></span><button type="button" class="btn ghost" data-ms-act="refresh-mcp"' + disAttr(m.loading) + '>' + ico("i-refresh") + (m.loading ? '刷新中…' : '刷新') + '</button>';
+      var cardServer;
+      if(!m.handshaked){
+        cardServer = '<div class="card" style="margin-top:12px">' +
+          '<div class="card-h">' + ico("i-proc") + '服务端信息 <span class="muted">initialize</span>' + serverRefreshBtn + '</div>' +
+          '<div class="card-b"><div class="muted" id="msServerInfo">未握手：点击上方「握手并加载」</div></div>' +
+        '</div>';
+      } else {
+        var caps = m.capabilities || {};
+        var capHtml = ["tools","resources","prompts"].map(function(k){
+          var on = Object.prototype.hasOwnProperty.call(caps, k) && caps[k] !== null && caps[k] !== undefined;
+          return bdg(k + (on ? "" : "（无）"), on ? "g" : "n");
+        }).join(" ");
+        cardServer = '<div class="card" style="margin-top:12px">' +
+          '<div class="card-h">' + ico("i-proc") + '服务端信息 <span class="muted">initialize</span>' + serverRefreshBtn + '</div>' +
+          '<div class="card-b"><div id="msServerInfo">' +
+            '<div class="ms-kv">' +
+              '<span>serverInfo：<span class="mono">' + escH((m.server && m.server.name) || "—") + '</span> <span class="mono dim">' + escH((m.server && m.server.version) || "—") + '</span></span>' +
+              '<span>protocolVersion：<span class="mono">' + escH(m.protocolVersion || "—") + '</span></span>' +
+              '<span>capabilities：' + capHtml + '</span>' +
+            '</div>' +
+            '<pre class="ms-pre" style="margin-top:4px">' + escH(m.instructions || "（无 instructions）") + '</pre>' +
+          '</div></div>' +
+        '</div>';
+      }
+
+      var tools = Array.isArray(m.tools) ? m.tools : [];
+      var toolRows = tools.slice(0, 100).map(function(tool){
+        var tn = txt(tool && tool.name);
+        var desc = txt(tool && tool.description);
+        var req = (tool && tool.inputSchema && Array.isArray(tool.inputSchema.required)) ? tool.inputSchema.required.join(", ") : "";
+        return '<tr data-ms-tool="' + escH(tn) + '">' +
+          '<td class="mono">' + escH(tn) + '</td>' +
+          '<td>' + escH(desc || "—") + '</td>' +
+          '<td class="mono dim">' + escH(req || "—") + '</td>' +
+          '<td class="right ms-rowacts"><button type="button" class="btn ghost" data-ms-act="fill-tool" data-ms-tool="' + escH(tn) + '">' + ico("i-copy") + '填入调用</button></td>' +
+        '</tr>';
+      }).join("");
+      if(!toolRows){
+        toolRows = '<tr><td colspan="4" class="dim" style="text-align:center;padding:14px">' + (m.handshaked ? "tools/list 为空" : "未握手：点击上方「握手并加载」") + '</td></tr>';
+      }
+      var cardTools = '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-plan") + '工具清单 tools/list</div>' +
+        '<div class="card-b">' +
+          '<table class="mini"><thead><tr><th>工具</th><th>说明</th><th>必填参数</th><th></th></tr></thead>' +
+          '<tbody id="msToolsBody">' + toolRows + '</tbody></table>' +
+          (tools.length > 100 ? '<div class="muted ms-note">共 ' + tools.length + ' 个工具，仅渲染前 100 条。</div>' : '') +
+        '</div>' +
+      '</div>';
+
+      var resources = Array.isArray(m.resources) ? m.resources : [];
+      var resRows = resources.slice(0, 200).map(function(r){
+        var uri = txt(r && r.uri);
+        var nm = txt(r && r.name);
+        var title = txt(r && r.title);
+        return '<tr data-ms-res="' + escH(uri) + '">' +
+          '<td class="mono">' + escH(uri) + '</td>' +
+          '<td>' + escH(nm) + (title ? ' <span class="muted">' + escH(title) + '</span>' : '') + '</td>' +
+          '<td>' + escH(txt(r && r.description) || "—") + '</td>' +
+          '<td class="right ms-rowacts"><button type="button" class="btn ghost" data-ms-act="read-res" data-ms-uri="' + escH(uri) + '"' + disAttr(!!m.readBusy) + '>' + (m.readBusy === uri ? '读取中…' : '读取') + '</button></td>' +
+        '</tr>';
+      }).join("");
+      if(!resRows){
+        var resEmpty = m.handshaked ?
+          "resources/list 为空：没有已安装并启用的技能（先到 Skills 页签安装并启用）" :
+          "未握手：点击上方「握手并加载」";
+        resRows = '<tr><td colspan="4" class="dim" style="text-align:center;padding:14px">' + escH(resEmpty) + '</td></tr>';
+      }
+      var cardRes = '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-cat") + '资源 resources/list（已启用技能）</div>' +
+        '<div class="card-b">' +
+          '<div class="ms-err' + (m.resErr ? ' on' : '') + '" id="msResErr">' + escH(m.resErr || "") + '</div>' +
+          '<table class="mini"><thead><tr><th>uri</th><th>name / title</th><th>说明</th><th></th></tr></thead>' +
+          '<tbody id="msResBody">' + resRows + '</tbody></table>' +
+        '</div>' +
+      '</div>';
+
+      var conns = Array.isArray(m.conns) ? m.conns : [];
+      var connRows = conns.map(function(c){
+        return '<tr>' +
+          '<td class="mono">' + escH(txt(c && c.connection_id) || "—") + '</td>' +
+          '<td class="mono">' + escH(txt(c && c.kind) || "—") + '</td>' +
+          '<td class="mono">' + escH(txt(c && c.database) || "—") + '</td>' +
+          '<td class="mono">' + escH(txt(c && c.saved_name) || "—") + '</td>' +
+        '</tr>';
+      }).join("");
+      if(!connRows){
+        connRows = '<tr><td colspan="4" class="dim" style="text-align:center;padding:14px">' + (m.handshaked ? "暂无连接" : "未握手：点击上方「握手并加载」") + '</td></tr>';
+      }
+      var cardConns = '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-db") + '连接列表（uvcat_list_connections）</div>' +
+        '<div class="card-b">' +
+          '<table class="mini"><thead><tr><th>connection_id</th><th>kind</th><th>database</th><th>saved_name</th></tr></thead>' +
+          '<tbody id="msConnsBody">' + connRows + '</tbody></table>' +
+          '<div class="muted" style="font-size:11.5px;margin-top:6px">uvcat_query 的 connection_id 必须是这里的会话 id（如 c190），不是保存名</div>' +
+        '</div>' +
+      '</div>';
+
+      var toolOpts = tools.length ? tools.map(function(tool){
+        var tn = txt(tool && tool.name);
+        return '<option value="' + escH(tn) + '"' + (tn === m.toolSel ? " selected" : "") + '>' + escH(tn) + '</option>';
+      }).join("") : '<option value="">（暂无工具，请先握手并加载）</option>';
+      var cardCall = '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-play") + '调用工具 tools/call <span class="muted">POST /mcp</span></div>' +
+        '<div class="card-b">' +
+          '<div class="du-form" style="grid-template-columns:minmax(180px,260px) 1fr;align-items:start">' +
+            '<label class="field">工具<select class="inp mono" id="msToolSel">' + toolOpts + '</select></label>' +
+            '<label class="field">arguments（JSON）<textarea class="inp mono" id="msArgText" rows="6" style="height:auto;padding:8px;font-family:var(--font-mono);font-size:12px;resize:vertical">' + escH(m.argText == null ? "{}" : m.argText) + '</textarea></label>' +
+          '</div>' +
+          '<div class="ms-err' + (m.callErr ? ' on' : '') + '" id="msCallErr">' + escH(m.callErr || "") + '</div>' +
+          '<div class="preview-actions" style="border:0;padding:8px 0 0">' +
+            '<button type="button" class="btn run" data-ms-act="call-tool"' + disAttr(m.callBusy) + '>' + ico("i-play") + (m.callBusy ? '调用中…' : '调用') + '</button>' +
+          '</div>' +
+          '<div id="msCallOut" style="margin-top:8px">' + renderCallOut() + '</div>' +
+        '</div>' +
+      '</div>';
+
+      return cardKey + cardServer + cardTools + cardRes + cardConns + cardCall;
+    }
+
+    /* ---------- 接入与记录 ---------- */
+    function buildCfg(){
+      var origin = (typeof location !== "undefined" && location.origin) ? location.origin : "";
+      var k = String(S.key || "").trim();
+      var bearer = k ? (k.slice(0, 10) + "…") : "uvc_your_api_key";
+      var obj = {
+        mcpServers: {
+          uvcat: {
+            type: "http",
+            url: origin + "/mcp",
+            headers: { Authorization: "Bearer " + bearer }
+          }
+        }
+      };
+      return JSON.stringify(obj, null, 2);
+    }
+
+    function loadAudit(force){
+      if(S.audit.loading && !force) return;
+      S.audit.seq++;
+      var seq = S.audit.seq;
+      S.audit.loading = true;
+      S.audit.err = "";
+      render();
+      api("/api/audit?action=mcp_query&limit=30", { method:"GET" }).then(function(j){
+        if(seq !== S.audit.seq || !active()) return;
+        S.audit.loading = false;
+        if(apiErr(j)){
+          S.audit.err = errText(j, "读取 MCP 审计记录失败");
+          render();
+          return;
+        }
+        var entries = Array.isArray(j.entries) ? j.entries.slice(0, 50) : [];
+        S.audit.entries = entries;
+        S.audit.count = (typeof j.count === "number") ? j.count : entries.length;
+        S.audit.hasMore = !!j.has_more;
+        S.audit.storage = j.storage ? String(j.storage) : "";
+        S.audit.loaded = true;
+        window.__uvLastMcpAudit = { count: S.audit.count, entries: entries.slice(0, 50) };
+        render();
+      }).catch(function(e){
+        if(seq !== S.audit.seq || !active()) return;
+        S.audit.loading = false;
+        S.audit.err = netErr(e);
+        render();
+      });
+    }
+
+    function ensureAuditLoaded(){
+      if(S.tab !== "docs") return;
+      if(S.audit.loaded || S.audit.loading) return;
+      loadAudit(false);
+    }
+
+    function renderDocsTab(){
+      var cfg = buildCfg();
+      var cardCfg = '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-proc") + 'MCP 客户端配置（mcpServers JSON）<span class="spacer"></span>' +
+          '<button type="button" class="btn ghost" data-ms-act="copy-cfg">' + ico("i-copy") + '复制配置</button>' +
+        '</div>' +
+        '<div class="card-b">' +
+          '<pre class="mono ms-pre" id="msCfgPre">' + escH(cfg) + '</pre>' +
+          '<div class="muted" style="font-size:11.5px;margin-top:6px">密钥仅保存在页面内存中；配置里使用掩码，实际调用请替换为完整 Key。</div>' +
+        '</div>' +
+      '</div>';
+
+      var items = Array.isArray(S.skills.items) ? S.skills.items : [];
+      var pathHtml = items.length ? items.map(function(s){
+        return '<div class="mono" style="font-size:11.5px;word-break:break-all">' + escH(txt(s && s.name)) + '：' + escH(txt(s && s.path) || "—") + '</div>';
+      }).join("") : '<div class="muted" style="font-size:11.5px">' + (S.skills.loading ? "加载中…" : "暂无技能路径") + '</div>';
+      var cardStorage = '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-db") + 'Skills 存储</div>' +
+        '<div class="card-b">' +
+          '<div style="font-size:12px;margin-bottom:6px">存储：<span class="mono" style="word-break:break-all">' + escH(S.skills.storage || "—") + '</span></div>' +
+          '<div style="font-size:12px;margin-bottom:8px">目录：<span class="mono" style="word-break:break-all">' + escH(S.skills.skillsDir || "—") + '</span></div>' +
+          '<div class="muted" style="font-size:11.5px;margin-bottom:4px">技能路径：</div>' +
+          pathHtml +
+          '<div class="muted" style="font-size:11.5px;margin-top:8px">安全提示：写操作接口需要 security:manage 权限</div>' +
+        '</div>' +
+      '</div>';
+
+      var A = S.audit;
+      var storageText = A.storage || S.skills.storage || "—";
+      var entries = Array.isArray(A.entries) ? A.entries.slice(0, 50) : [];
+      var auditRows = entries.map(function(e){
+        var sql = txt(e && e.sql);
+        var ok = !!(e && e.ok);
+        var resBadge = ok ? bdg("成功","g") : bdg("失败" + (e && e.code ? " · " + txt(e.code) : ""), "r");
+        var elapsed = (e && e.elapsed_ms !== null && e.elapsed_ms !== undefined) ? (txt(e.elapsed_ms) + " ms") : "—";
+        return '<tr>' +
+          '<td class="mono dim">' + escH(fmtTs(e && e.ts)) + '</td>' +
+          '<td class="mono">' + escH(txt(e && e.actor) || "—") + '</td>' +
+          '<td class="mono">' + escH(txt(e && e.connection_id) || "—") + '</td>' +
+          '<td class="mono">' + escH(txt(e && e.schema) || "—") + '</td>' +
+          '<td>' + (sql ? '<span class="ms-sql mono" title="' + escH(sql) + '">' + escH(sql.replace(/\s+/g, " ")) + '</span>' : '<span class="dim">—</span>') + '</td>' +
+          '<td>' + resBadge + '</td>' +
+          '<td class="mono">' + escH(elapsed) + '</td>' +
+        '</tr>';
+      }).join("");
+      if(!auditRows){
+        var emptyText = A.err ? "—" : (A.loaded ? "暂无 MCP 调用记录（通过 /mcp 调用 uvcat_query 后会出现在这里）" : "加载中…");
+        auditRows = '<tr><td colspan="7" class="dim" style="text-align:center;padding:14px">' + escH(emptyText) + '</td></tr>';
+      }
+      var cardAudit = '<div class="card" style="margin-top:12px">' +
+        '<div class="card-h">' + ico("i-hist") + '最近 MCP 调用（审计 /api/audit?action=mcp_query）<span class="spacer"></span>' +
+          '<span class="muted" style="font-size:11.5px" id="msAuditMeta">共 ' + escH(A.count) + ' 条 · 存储 ' + escH(storageText) + '</span>' +
+          '<button type="button" class="btn ghost" data-ms-act="refresh-audit"' + disAttr(A.loading) + '>' + ico("i-refresh") + (A.loading ? '刷新中…' : '刷新') + '</button>' +
+        '</div>' +
+        '<div class="card-b">' +
+          '<div class="ms-err' + (A.err ? ' on' : '') + '" id="msAuditErr">' + escH(A.err || "") + '</div>' +
+          '<table class="mini"><thead><tr><th>时间</th><th>actor</th><th>连接</th><th>Schema</th><th>SQL 摘要</th><th>结果</th><th>耗时</th></tr></thead>' +
+          '<tbody id="msAuditBody">' + auditRows + '</tbody></table>' +
+        '</div>' +
+      '</div>';
+
+      return cardCfg + cardStorage + cardAudit;
+    }
+
+    /* ---------- 主渲染 ---------- */
+    function renderSkeleton(){
+      wrap.innerHTML = styleHtml +
+        '<div id="msRoot"><div class="card"><div class="card-h">' + ico("i-cat") + 'MCP / Skills <span class="muted">GET/POST /api/skills · POST /mcp</span></div>' +
+        '<div class="card-b"><div class="muted">加载中…</div></div></div></div>';
+    }
+
+    function render(){
+      if(!active()) return;
+      if(!S.skills.loaded && !S.skills.err){
+        renderSkeleton();
+        return;
+      }
+      var tools = Array.isArray(S.mcp.tools) ? S.mcp.tools : [];
+      if(tools.length){
+        var found = false;
+        for(var i = 0; i < tools.length; i++){
+          if(tools[i] && tools[i].name === S.mcp.toolSel){ found = true; break; }
+        }
+        if(!found) S.mcp.toolSel = tools[0] && tools[0].name ? txt(tools[0].name) : "";
+      } else if(S.mcp.toolSel){
+        S.mcp.toolSel = "";
+      }
+      var body;
+      if(S.tab === "mcp") body = renderMcpTab();
+      else if(S.tab === "docs") body = renderDocsTab();
+      else body = renderSkillsTab();
+      wrap.innerHTML = styleHtml + '<div id="msRoot">' + renderTabs() + body + '</div>';
+    }
+
+    /* ---------- 事件委托 ---------- */
+    function onClick(e){
+      var b = e.target && e.target.closest ? e.target.closest("[data-ms-act]") : null;
+      if(!b || !p.contains(b)) return;
+      var act = b.getAttribute("data-ms-act");
+      var name = b.getAttribute("data-ms-name") || "";
+      if(act === "modal-close"){
+        closeModal();
+      } else if(act === "tab"){
+        var v = b.getAttribute("data-ms-v") || "skills";
+        if(S.tab === v) return;
+        syncKeyFromDom();
+        S.tab = v;
+        render();
+        if(S.tab === "docs") ensureAuditLoaded();
+      } else if(act === "refresh-skills"){
+        if(S.skills.loading) return;
+        S.skills.actionErr = "";
+        loadSkills(true);
+      } else if(act === "upload-open"){
+        if(S.upload.busy) return;
+        S.upload.open = true;
+        S.upload.err = "";
+        S.upload.fields = emptyUploadFields();
+        render();
+        try{ var fn = wrap.querySelector("#msUpName"); if(fn) fn.focus(); }catch(e2){}
+      } else if(act === "upload-cancel"){
+        if(S.upload.busy) return;
+        S.upload.open = false;
+        S.upload.err = "";
+        S.upload.fields = emptyUploadFields();
+        render();
+      } else if(act === "upload-submit"){
+        doUpload();
+      } else if(act === "install-name"){
+        doInstallName();
+      } else if(act === "view"){
+        doView(name);
+      } else if(act === "download"){
+        doDownload(name);
+      } else if(act === "install"){
+        doInstall(name);
+      } else if(act === "toggle"){
+        doToggle(name, b.getAttribute("data-ms-enable") === "1");
+      } else if(act === "delete"){
+        doDelete(name, b.getAttribute("data-ms-official") === "1");
+      } else if(act === "gen-key"){
+        generateKey();
+      } else if(act === "del-key"){
+        deleteTestKey();
+      } else if(act === "handshake" || act === "refresh-mcp"){
+        doHandshake();
+      } else if(act === "fill-tool"){
+        fillTool(b.getAttribute("data-ms-tool") || "");
+      } else if(act === "read-res"){
+        readResource(b.getAttribute("data-ms-uri") || "");
+      } else if(act === "call-tool"){
+        callTool();
+      } else if(act === "copy-cfg"){
+        syncKeyFromDom();
+        var cfg = buildCfg();
+        if(typeof window.copyText === "function") window.copyText(cfg);
+        else toast("配置：" + cfg, "i-copy");
+      } else if(act === "refresh-audit"){
+        if(S.audit.loading) return;
+        loadAudit(true);
+      }
+    }
+
+    function syncField(el2, value){
+      if(!el2) return;
+      var id = el2.id;
+      if(id === "msInstName") S.instName = value;
+      else if(id === "msKeyInp") S.key = value;
+      else if(id === "msArgText") S.mcp.argText = value;
+      else if(id === "msUpName") S.upload.fields.name = value;
+      else if(id === "msUpTitle") S.upload.fields.title = value;
+      else if(id === "msUpDesc") S.upload.fields.desc = value;
+      else if(id === "msUpContent") S.upload.fields.content = value;
+    }
+    function onInput(e){
+      var el2 = e.target;
+      if(!el2) return;
+      if(el2.tagName === "INPUT" || el2.tagName === "TEXTAREA") syncField(el2, el2.value);
+    }
+    function onChange(e){
+      var el2 = e.target;
+      if(!el2) return;
+      if(el2.id === "msToolSel"){ S.mcp.toolSel = el2.value; return; }
+      if(el2.tagName === "INPUT" || el2.tagName === "TEXTAREA") syncField(el2, el2.value);
+    }
+
+    p.addEventListener("click", onClick);
+    p.addEventListener("change", onChange);
+    p.addEventListener("input", onInput);
+    p.addEventListener("uvcat:dispose", cleanup);
+    var _origRemove = p.remove;
+    p.remove = function(){
+      cleanup();
+      return _origRemove.call(this);
+    };
+
+    if(S.skills.loaded || S.skills.err) render();
+    else renderSkeleton();
+    loadSkills(false);
+    if(S.tab === "docs") ensureAuditLoaded();
+    return p;
+  }
+
+  MODULE_RENDER["mcp-skills"] = function(t){
+    if(window.__uvBackend) return renderRealMcpSkills(t);
     return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
   };
 })();
