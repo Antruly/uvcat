@@ -17,9 +17,10 @@ import urllib.request
 
 import os as _uvc_os
 API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
-_src = (pathlib.Path(__file__).resolve().parent / "verify_create.py").read_text()
-ROOT_MYSQL = ast.literal_eval(
-    re.search(r"ROOT_MYSQL\s*=\s*(\{[^}]*\})", _src, re.S).group(1))
+ROOT_MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
+              "user": "root",
+              "password": _vc("UVDB_MYSQL_ROOT_PASS"),
+              "database": "mysql"}
 PG = {"kind": "postgres", "host": "127.0.0.1", "port": 5432, "user": "dev",
       "password": _vc("UVCAT_PG_PASSWORD"), "database": "uvcat_pg"}
 SQLITE = {"kind": "sqlite", "database": "/tmp/uvcat_dbops_test.db"}

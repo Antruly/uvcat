@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 
 import os as _os
+from verify_creds import cred as _vc
 API = _os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 SRC = "/tmp/uvcat_perf_src.db"
 DST = "/tmp/uvcat_perf_dst.db"
@@ -192,10 +193,10 @@ ck("S2 结构已一致时再次 diff：changes=0 且耗时 < 2s",
    f"changes={r2.get('changes')} time={t_struct2:.3f}s")
 
 # D5 MySQL 跨库 10,000 行比较/同步/幂等
-import ast, pathlib, re
-_src0 = (pathlib.Path(__file__).resolve().parent / "verify_create.py").read_text()
-ROOT_MYSQL = ast.literal_eval(
-    re.search(r"ROOT_MYSQL\s*=\s*(\{[^}]*\})", _src0, re.S).group(1))
+ROOT_MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
+              "user": "root",
+              "password": _vc("UVDB_MYSQL_ROOT_PASS"),
+              "database": "mysql"}
 mc = post("/api/connect", ROOT_MYSQL)[2]
 if mc.get("ok"):
     mcid = mc["connection_id"]

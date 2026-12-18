@@ -24,6 +24,8 @@ import time
 import urllib.error
 import urllib.request
 
+from verify_creds import cred as _vc
+
 API = os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 SRC = "/tmp/uvcat_smart_src.db"
 DST = "/tmp/uvcat_smart_dst.db"
@@ -361,9 +363,10 @@ else:
     print("  [SKIP] E4 Redis 不可连接，跳过 unsupported 用例")
 
 print("\n[F] MySQL 跨库多并发自适应同步")
-_src0 = (pathlib.Path(__file__).resolve().parent / "verify_create.py").read_text()
-ROOT_MYSQL = ast.literal_eval(
-    re.search(r"ROOT_MYSQL\s*=\s*(\{[^}]*\})", _src0, re.S).group(1))
+ROOT_MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
+              "user": "root",
+              "password": _vc("UVDB_MYSQL_ROOT_PASS"),
+              "database": "mysql"}
 mc = post("/api/connect", ROOT_MYSQL)[2]
 if mc.get("ok"):
     mcid = mc["connection_id"]

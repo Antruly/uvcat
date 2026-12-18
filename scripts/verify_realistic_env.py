@@ -31,6 +31,8 @@ import time
 import urllib.error
 import urllib.request
 
+from verify_creds import cred as _vc
+
 API = os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 SRC_DB = "uv_real_src"
 DST_DB = "uv_real_dst"
@@ -98,10 +100,11 @@ def rows(cid, sql, token=None):
             for row in r.get("rows") or []]
 
 
-_src0 = (pathlib.Path(__file__).resolve().parent / "verify_create.py").read_text()
-ROOT = ast.literal_eval(
-    re.search(r"ROOT_MYSQL\s*=\s*(\{[^}]*\})", _src0, re.S).group(1))
-
+ROOT_MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
+              "user": "root",
+              "password": _vc("UVDB_MYSQL_ROOT_PASS"),
+              "database": "mysql"}
+ROOT = ROOT_MYSQL
 conns = []
 admin_tok = None
 burners = []

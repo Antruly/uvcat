@@ -156,8 +156,32 @@ check("V2 有 Uptime", find(sit, "Uptime") is not None,
 
 # ---------- V3 改变量 ----------
 print("\n[V3] 改 MySQL 变量")
-# dev 没有 SUPER：SET GLOBAL 必须如实失败（不能假装成功）。
-_, raw, b = post("/api/admin/set_variable", {"connection_id": cid,
+# 需要一个没有 SUPER 的账号：SET GLOBAL 必须如实失败（不能假装成功）。
+# 本机 dev 账号在前一次环境修复里被授予了全局权限，这里临时建一个只有
+# SELECT 的受限账号（root 建、测完删），保持断言与账号权限环境无关。
+_nosuper_pw = "uvcat_nosuper_pw"
+_nosuper_cid = None
+_root_cid = connect({"kind": "mysql", "host": "127.0.0.1", "port": 3306,
+                     "user": "root",
+                     "password": _vc("UVDB_MYSQL_ROOT_PASS"),
+                     "database": "mysql"})
+if _root_cid:
+    post("/api/query", {"connection_id": _root_cid,
+                        "sql": "DROP USER IF EXISTS 'uvcat_nosuper'@'%'"})
+    _r = post("/api/query", {"connection_id": _root_cid,
+                             "sql": "CREATE USER 'uvcat_nosuper'@'%' "
+                                    "IDENTIFIED BY " + "'" + _nosuper_pw + "'"})[2]
+    _r2 = post("/api/query", {"connection_id": _root_cid,
+                              "sql": "GRANT SELECT ON `uvcat_test`.* TO "
+                                     "'uvcat_nosuper'@'%'"})[2]
+    disconnect(_root_cid)
+    if _r.get("ok") and _r2.get("ok"):
+        _nosuper_cid = connect({"kind": "mysql", "host": "127.0.0.1",
+                                "port": 3306, "user": "uvcat_nosuper",
+                                "password": _nosuper_pw,
+                                "database": "uvcat_test"})
+_var_cid = _nosuper_cid or cid
+_, raw, b = post("/api/admin/set_variable", {"connection_id": _var_cid,
                                              "name": "long_query_time",
                                              "value": "3.5"})
 check("V3 无 SUPER 时 SET GLOBAL 如实失败",
@@ -196,6 +220,16 @@ status, raw, _ = get("/api/admin/variables?connection_id=%s&limit=x" % cid)
 check("V3 非数字 limit → 400", status == 400, raw[:120])
 status, raw, _ = post("/api/admin/set_variable", {"connection_id": cid})
 check("V3 缺 name → 400", status == 400, raw[:120])
+if _nosuper_cid:
+    disconnect(_nosuper_cid)
+    _rc = connect({"kind": "mysql", "host": "127.0.0.1", "port": 3306,
+                   "user": "root",
+                   "password": _vc("UVDB_MYSQL_ROOT_PASS"),
+                   "database": "mysql"})
+    if _rc:
+        post("/api/query", {"connection_id": _rc,
+                            "sql": "DROP USER IF EXISTS 'uvcat_nosuper'@'%'"})
+        disconnect(_rc)
 disconnect(cid)
 
 # ---------- V4 PostgreSQL ----------
