@@ -29,6 +29,10 @@ struct Nb3WriteOptions {
   bool include_views = true;
   /// 写入触发器/存储过程/函数
   bool include_routines = true;
+  /// 是否写入表数据（false = 仅结构）
+  bool include_data = true;
+  /// 只导出这些表（空 = 全部）
+  std::vector<std::string> tables;
   /// 每行 VALUES 的文本上限（字节），超过则分片
   size_t max_shard_bytes = 64 * 1024 * 1024;
   /// 可选单元格脱敏回调 (table, column, value) -> 新值；NULL 不回调。

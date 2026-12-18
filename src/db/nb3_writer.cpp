@@ -199,6 +199,15 @@ bool Nb3Writer::write_schema(const std::string& schema,
 
   std::vector<TableInfo> tables;
   if (!meta_.list_tables(schema, &tables, err)) return false;
+  if (!opt.tables.empty()) {
+    std::vector<TableInfo> filtered;
+    for (const auto& t : tables) {
+      for (const auto& w : opt.tables) {
+        if (t.name == w) { filtered.push_back(t); break; }
+      }
+    }
+    tables.swap(filtered);
+  }
 
   // 收集对象
   struct Obj {
@@ -348,10 +357,11 @@ bool Nb3Writer::write_schema(const std::string& schema,
         }
       }
 
-      // 数据：分片导出
+      // 数据：分片导出（仅结构模式跳过数据）
       size_t shard = 0;
       size_t offset = 0;
       const size_t batch = opt.rows_per_shard ? opt.rows_per_shard : 1000;
+      if (opt.include_data) {
       while (true) {
         std::ostringstream sql;
         sql << "SELECT ";
@@ -411,9 +421,11 @@ bool Nb3Writer::write_schema(const std::string& schema,
         offset += rs.rows.size();
         if (rs.rows.size() < batch) break;
       }
-      o.rows = std::to_string(report->rows ? report->rows : 0);
       // 每表行数单独统计
       o.rows = std::to_string(offset);
+      } else {
+        o.rows = "0";
+      }
     }
 
     objs.push_back(std::move(o));

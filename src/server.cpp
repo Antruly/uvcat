@@ -4068,6 +4068,7 @@ class UvcatServer::Impl {
       bool with_schema = json_get_bool(body, "schema_part", true);
       bool with_data = json_get_bool(body, "data", true);
       auto tables = json_get_array(body, "tables");
+      const std::string extra_opts = json_get(body, "extra_opts");
       if (json_get_bool(body, "masked", false) ||
           !json_get(body, "mask_template").empty()) {
         resp.status(400).json_str(
@@ -4089,7 +4090,7 @@ class UvcatServer::Impl {
       else if (fmt == "sqlite_file") nf = NativeFormat::SqliteFile;
 
       run_async(resp, next, [sess, kind, spec, schema, output, nf, restore_from,
-                             with_schema, with_data, tables](std::string* out) {
+                             with_schema, with_data, tables, extra_opts](std::string* out) {
         NativeBackupService svc(*sess, spec);
         NativeResult r;
         if (!restore_from.empty()) {
@@ -4101,6 +4102,7 @@ class UvcatServer::Impl {
           opt.with_schema = with_schema;
           opt.with_data = with_data;
           opt.tables = tables;
+          opt.extra_opts = extra_opts;
           r = svc.backup(schema, opt);
         }
         std::ostringstream o;
@@ -15572,6 +15574,283 @@ class UvcatServer::Impl {
         });
     });
 
+    // ---- 备份文件服务端存储：列表 / 下载 / 删除 / UVB 还原 ----
+    app_.get("/api/backup/list", [this](uvcpp_web_request& req,
+                                        uvcpp_web_response& resp,
+                                        uvcpp_web_next) {
+      (void)req;
+      std::string root = cfg_.data_dir + "/backups";
+      std::string cur;
+      for (size_t i = 0; i < root.size(); ++i) {
+        if (root[i] == '/' && i > 0) ::mkdir(cur.c_str(), 0755);
+        cur += root[i];
+      }
+      ::mkdir(cur.c_str(), 0755);
+      struct Item { nlohmann::json j; long long ts; };
+      std::vector<Item> vec;
+      DIR* d = opendir(root.c_str());
+      if (d) {
+        struct dirent* e;
+        while ((e = readdir(d)) != nullptr) {
+          std::string name = e->d_name;
+          if (name == "." || name == "..") continue;
+          std::string abs = root + "/" + name;
+          struct stat st;
+          if (::lstat(abs.c_str(), &st) != 0) continue;
+          std::string fmt;
+          if (S_ISDIR(st.st_mode)) {
+            struct stat mst;
+            if (::stat((abs + "/manifest.json").c_str(), &mst) == 0) fmt = "dir";
+            else continue;
+          } else if (S_ISREG(st.st_mode)) {
+            std::string low = name;
+            for (char& c : low) c = (char)std::tolower((unsigned char)c);
+            size_t dot = low.rfind('.');
+            std::string ext = dot == std::string::npos ? std::string() : low.substr(dot + 1);
+            if (ext == "uvb") fmt = "uvb";
+            else if (ext == "sql" && name.find("__native__") != std::string::npos) fmt = "native";
+            else if (ext == "sql") fmt = "sql";
+            else fmt = "native";
+          } else {
+            continue;
+          }
+          char tbuf[32] = {0};
+          time_t tt = st.st_mtime;
+          struct tm tmv;
+          localtime_r(&tt, &tmv);
+          strftime(tbuf, sizeof tbuf, "%Y-%m-%d %H:%M:%S", &tmv);
+          nlohmann::json it;
+          it["name"] = name;
+          it["rel"] = name;
+          it["abs"] = abs;
+          it["format"] = fmt;
+          it["size"] = (long long)st.st_size;
+          it["mtime_ms"] = (long long)st.st_mtime * 1000LL;
+          it["mtime"] = tbuf;
+          vec.push_back(Item{it, (long long)st.st_mtime});
+        }
+        closedir(d);
+      }
+      std::sort(vec.begin(), vec.end(), [](const Item& a, const Item& b) { return a.ts > b.ts; });
+      nlohmann::json arr = nlohmann::json::array();
+      for (auto& it : vec) arr.push_back(it.j);
+      nlohmann::json r;
+      r["ok"] = true;
+      r["dir"] = root;
+      r["count"] = arr.size();
+      r["items"] = arr;
+      resp.json_str(r.dump());
+      resp.end();
+    });
+
+    app_.post("/api/backup/download", [this](uvcpp_web_request& req,
+                                             uvcpp_web_response& resp,
+                                             uvcpp_web_next next) {
+      std::string body(req.body_data(), req.body_size());
+      std::string rel = json_get(body, "rel");
+      if (rel.empty()) rel = json_get(body, "path");
+      if (rel.empty() || rel.find('/') != std::string::npos ||
+          rel.find("..") != std::string::npos) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"非法备份文件名\"}");
+        resp.end(); next(); return;
+      }
+      std::string abs = cfg_.data_dir + "/backups/" + rel;
+      struct stat st;
+      if (::stat(abs.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        resp.status(404).json_str("{\"ok\":false,\"error\":\"备份文件不存在\"}");
+        resp.end(); next(); return;
+      }
+      resp.set_header("Content-Type", "application/octet-stream");
+      resp.set_header("Content-Disposition", "attachment; filename=\"" + rel + "\"");
+      resp.send_file(abs, (int64_t)st.st_size, [](int, uint64_t) {});
+      resp.end();
+      next();
+    });
+
+    app_.post("/api/backup/delete", [this](uvcpp_web_request& req,
+                                           uvcpp_web_response& resp,
+                                           uvcpp_web_next) {
+      std::string body(req.body_data(), req.body_size());
+      std::string rel = json_get(body, "rel");
+      if (rel.empty()) rel = json_get(body, "path");
+      if (rel.empty() || rel.find('/') != std::string::npos ||
+          rel.find("..") != std::string::npos) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"非法备份文件名\"}");
+        resp.end(); return;
+      }
+      std::string abs = cfg_.data_dir + "/backups/" + rel;
+      struct stat st;
+      if (::stat(abs.c_str(), &st) != 0) {
+        resp.status(404).json_str("{\"ok\":false,\"error\":\"备份文件不存在\"}");
+        resp.end(); return;
+      }
+      bool ok = true;
+      if (S_ISDIR(st.st_mode)) {
+        // 仅支持删除备份根目录下的目录型备份（manifest.json 存在）
+        if (::stat((abs + "/manifest.json").c_str(), &st) != 0) ok = false;
+        else {
+          std::function<bool(const std::string&)> rm_all =
+              [&rm_all](const std::string& p) -> bool {
+            struct stat ps;
+            if (::lstat(p.c_str(), &ps) != 0) return false;
+            if (!S_ISDIR(ps.st_mode)) return ::unlink(p.c_str()) == 0;
+            DIR* dd = opendir(p.c_str());
+            if (!dd) return false;
+            bool good = true;
+            struct dirent* de;
+            while ((de = readdir(dd)) != nullptr) {
+              std::string n = de->d_name;
+              if (n == "." || n == "..") continue;
+              if (!rm_all(p + "/" + n)) good = false;
+            }
+            closedir(dd);
+            return good && ::rmdir(p.c_str()) == 0;
+          };
+          ok = rm_all(abs);
+        }
+      } else {
+        ok = (::unlink(abs.c_str()) == 0);
+      }
+      if (!ok) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"删除备份失败\"}");
+        resp.end(); return;
+      }
+      resp.json_str("{\"ok\":true,\"deleted\":true,\"name\":\"" + json_escape(rel) + "\"}");
+      resp.end();
+    });
+
+    app_.get("/api/backup/tools", [](uvcpp_web_request& req,
+                                     uvcpp_web_response& resp,
+                                     uvcpp_web_next) {
+      (void)req;
+      nlohmann::json j;
+      j["ok"] = true;
+      j["tool_dir"] = NativeBackupService::tool_dir();
+      nlohmann::json tools = nlohmann::json::object();
+      const char* names[] = {"mysqldump", "mysql", "pg_dump", "pg_restore",
+                             "sqlite3", "tsql", "mongodump", "mongorestore",
+                             "cp", "expdp", "impdp", "redis-cli"};
+      for (const char* n : names)
+        tools[n] = NativeBackupService::tool_available(n);
+      j["tools"] = tools;
+      resp.json_str(j.dump());
+      resp.end();
+    });
+
+    app_.post("/api/backup/uvb/restore", [this](uvcpp_web_request& req,
+                                               uvcpp_web_response& resp,
+                                               uvcpp_web_next next) {
+      std::string body(req.body_data(), req.body_size());
+      std::string id = json_get(body, "connection_id");
+      std::string path = json_get(body, "path");
+      std::string rel = json_get(body, "rel");
+      std::string target_schema = json_get(body, "target_schema");
+      bool dry_run = json_get_bool(body, "dry_run", false);
+      bool overwrite = json_get_bool(body, "overwrite", false);
+      if (path.empty() && !rel.empty()) path = cfg_.data_dir + "/backups/" + rel;
+      if (id.empty() || path.empty()) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"缺少 connection_id 或 path\"}");
+        resp.end(); return;
+      }
+      if (path.find("..") != std::string::npos) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"非法备份路径\"}");
+        resp.end(); return;
+      }
+      auto* sess = sessions_.get(id);
+      if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
+      const DbKind kind = sessions_.kind_of(id);
+      run_async(resp, next, [sess, kind, path, target_schema, dry_run, overwrite](std::string* out) {
+        auto t0 = std::chrono::steady_clock::now();
+        Nb3Reader rd;
+        Nb3Backup bk;
+        std::string err;
+        if (!rd.read_metadata(path, &bk, &err)) {
+          nlohmann::json e; e["ok"] = false; e["format"] = "uvb";
+          e["error"] = "读取 UVB 失败: " + err;
+          *out = e.dump(); return true;
+        }
+        auto meta = make_metadata_provider(kind, *sess);
+        if (!meta) { *out = kNoMetaJson; return true; }
+        const std::string tschema = target_schema.empty() ? bk.schema : target_schema;
+        nlohmann::json errors = nlohmann::json::array();
+        uint64_t statements = 0, rows = 0, objects = 0;
+        auto exec_sql = [&](const std::string& sql) -> bool {
+          if (dry_run) { ++statements; return true; }
+          ResultSet rs = sess->query(sql);
+          if (!rs.ok) {
+            errors.push_back(sql.substr(0, 160) + " => " + rs.error);
+            return false;
+          }
+          ++statements;
+          return true;
+        };
+        // 让未限定的 DDL 落到目标 schema（MySQL USE / PostgreSQL search_path）
+        if (!dry_run) {
+          const std::string be = sess->backend();
+          if (be == "mysql" || be == "mariadb") {
+            sess->query("USE " + meta->quote_ident(tschema));
+          } else if (be == "postgres") {
+            sess->query("SET search_path TO " + meta->quote_ident(tschema));
+          }
+        }
+        // 先建表并灌数据，再建索引/触发器；视图/例程/事件最后
+        for (const auto& obj : bk.objects) {
+          if (obj.type != "Table") continue;
+          ++objects;
+          if (overwrite && !dry_run) {
+            ResultSet dr = sess->query("DROP TABLE IF EXISTS " +
+                                       meta->quote_ident(tschema) + "." +
+                                       meta->quote_ident(obj.name));
+            (void)dr;
+          }
+          if (!obj.ddl.empty()) exec_sql(obj.ddl);
+          if (!obj.data_files.empty()) {
+            std::vector<std::string> data_rows;
+            std::string derr;
+            if (!rd.read_object_data(path, obj, &data_rows, &derr)) {
+              errors.push_back(obj.name + " 数据读取失败: " + derr);
+            } else if (dry_run) {
+              rows += data_rows.size();
+              statements += data_rows.size();
+            } else {
+              std::vector<std::string> inserts;
+              std::string terr;
+              if (!Nb3Reader::to_inserts(obj, tschema, data_rows, &inserts, &terr)) {
+                errors.push_back(obj.name + " 生成 INSERT 失败: " + terr);
+              } else {
+                for (const auto& ins : inserts) {
+                  if (exec_sql(ins)) ++rows;
+                }
+              }
+            }
+          }
+          for (const auto& d : obj.index_ddl) exec_sql(d);
+          for (const auto& d : obj.trigger_ddl) exec_sql(d);
+        }
+        for (const auto& obj : bk.objects) {
+          if (obj.type == "Table" || obj.type == "Index" || obj.type == "Trigger") continue;
+          if (obj.ddl.empty()) continue;
+          ++objects;
+          exec_sql(obj.ddl);
+        }
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - t0).count();
+        nlohmann::json r;
+        r["ok"] = errors.empty();
+        r["format"] = "uvb";
+        r["dry_run"] = dry_run;
+        r["target_schema"] = tschema;
+        r["objects"] = objects;
+        r["rows"] = rows;
+        r["statements"] = statements;
+        r["errors"] = errors;
+        r["elapsed_ms"] = (long long)ms;
+        if (!errors.empty()) r["error"] = errors[0];
+        *out = r.dump();
+        return true;
+      });
+    });
+
     // ---- `.uvb` 备份读写 ----
     //
     // `.uvb` 与 `.nb3` 同构：同一套 tar + gzip + JSON 归档，本工具对外产出的
@@ -15668,6 +15947,8 @@ class UvcatServer::Impl {
       // 默认产物落到 `<schema>.uvb`；显式给出的 output_path 原样使用。
       if (out_path.empty()) out_path = cfg_.data_dir + "/" + schema + ".uvb";
       bool no_routines = !json_get_bool(body, "include_routines", true);
+      bool include_data = json_get_bool(body, "include_data", true);
+      auto want_tables = json_get_array(body, "tables");
       auto* sess = sessions_.get(id);
       if (!sess) {
         resp.status(400).json_str(
@@ -15687,6 +15968,7 @@ class UvcatServer::Impl {
         resp.status(400).json_str(e.dump()); resp.end(); return;
       }
       run_async(resp, next, [sess, kind, schema, out_path, no_routines,
+                             include_data, want_tables,
                              mask_rt, do_mask](std::string* out) {
         auto meta = make_metadata_provider(kind, *sess);
         if (!meta) {
@@ -15697,6 +15979,8 @@ class UvcatServer::Impl {
         Nb3Writer w(*sess, *meta);
         Nb3WriteOptions opt;
         opt.include_routines = !no_routines;
+        opt.include_data = include_data;
+        opt.tables = want_tables;
         if (do_mask) {
           MaskRuntime rt = mask_rt;
           std::string sch = schema;

@@ -30,7 +30,7 @@
 - [x] 表数据编辑批量提交 / 设计表 DDL / 类型目录
 - [x] SQL 导出（表右键 / 工具栏 / 功能模块）
 - [x] Redis 工作台 / MongoDB 工作台
-- [x] 备份与还原 / 导入向导 / 导出
+- [x] 备份与还原 / 导入向导 / 导出（备份模块已恢复完整设计：UVB / 原生工具 mysqldump·pg_dump·mongodump 等 / 两者都做；整库 / 选定表 / 仅结构；默认落盘服务端 `data_dir/backups`，列表可选下载/还原/删除；UVB 支持读取校验与还原；实测 UVB 备份 2 对象 3 行、原生 mysqldump、UVB 还原 rows=2、原生还原 rows=2；`verify_uvb` PASS 40 FAIL 0、`verify_restore` PASS 41 FAIL 0、`verify_native_backup` PASS 17 FAIL 0、路由检查 OK 52）
 - [x] 数据库用户 / 登录用户
 - [x] 新建数据库（MySQL / PostgreSQL / SQL Server / Oracle / MongoDB 入口）
 
