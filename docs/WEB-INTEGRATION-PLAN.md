@@ -1,0 +1,54 @@
+# Web 前后端对接计划
+
+目标：`design-system/uvcat/preview.html` 的功能模块全部接真实后端 `/api/*`，不再保留「模拟 / Toast 提示」作为操作结果。
+执行方式：每个巡检周期完成 **一个** 未勾选项目，真实验证后在本文件勾选并提交。
+
+## 通用约定
+
+- 前端源文件：`design-system/uvcat/preview.html`，部署到 `build/web/index.html`。构建会覆盖 `build/web/index.html`，构建后必须重新复制。
+- 后端源文件：`src/server.cpp` 等；修改后 `cmake --build build -j8` 并重启服务。
+- 真实验证：用 `curl` / Python / 浏览器对本地 `http://127.0.0.1:8730` 发起真实请求，并记录原始返回或页面状态；不能只写「已通过」。
+- 后端不支持的引擎：页面明确提示「该后端不支持」，不得伪装成功。
+- 完成一个模块后同步更新此文件，提交时只包含相关代码与本文件。
+- 全部项完成后做终检，暂停巡检任务并在汇报里给出最终状态。
+
+## 已完成（基线）
+
+- [x] 连接管理 / 对象树 / 打开表 / 查询执行 / 停止查询
+- [x] 表数据编辑批量提交 / 设计表 DDL / 类型目录
+- [x] SQL 导出（表右键 / 工具栏 / 功能模块）
+- [x] Redis 工作台 / MongoDB 工作台
+- [x] 备份与还原 / 导入向导 / 导出
+- [x] 数据库用户 / 登录用户
+- [x] 新建数据库（MySQL / PostgreSQL / SQL Server / Oracle / MongoDB 入口）
+
+## 待对接模块（每轮完成一项）
+
+- [ ] **query-builder 查询构建器**：接 `POST /api/query/build` + `POST /api/query`。选择连接/库/表后构建查询并真实执行，展示 SQL 与结果；错误原样展示。
+- [ ] **profile 数据剖析**：接 `POST /api/profile/table`。选择连接/库/表/列，真实返回非空/空值/去重/TOP 值，显示表格。
+- [ ] **dictionary 数据字典**：接 `GET /api/dictionary`。选择连接/库后真实列出表/字段/类型/注释，支持导出 CSV。
+- [ ] **snippets 代码片段**：接 `GET/POST /api/snippets`、`POST /api/snippets/delete`。真实列出/新建/删除片段，点击可插入或复制。
+- [ ] **bi BI 图表**：接 `GET/POST /api/bi/charts`、`/api/bi/dashboards`、`POST /api/bi/query`。至少能列出/新建图表并执行查询显示结果（可用简单表格/柱状图）。
+- [ ] **monitor 服务器监控**：接 `GET /api/admin/monitor`、`/api/admin/monitor/history`、`/api/admin/processes`、`/api/admin/variables`、`/api/admin/locks`、`/api/admin/slow_queries`、`POST /api/admin/kill_process`。真实状态、进程列表、刷新与结束会话。
+- [ ] **schedule 任务调度**：接 `GET /api/schedule/list`、`POST /api/schedule/add|remove|enable|run_now`、`GET /api/tasks/runs`。真实列表、新建、启停、立即执行、删除，展示运行历史。
+- [ ] **sync-struct 结构对比同步**：接 `POST /api/sync/structure`（或 `/api/sync/smart`）。选择源/目标连接与库，真实比对并展示差异/执行结果。
+- [ ] **sync-data 数据同步传输**：接 `/api/transfer`、`/api/transfer/jobs`、`/api/transfer/status`、`/api/transfer/cancel`、`/api/transfer/resume` 或 `/api/sync/data`。至少能启动同步/传输任务并真实轮询状态。
+- [ ] **masking 数据脱敏**：接 `GET/POST /api/mask/templates`、`/api/mask/templates/scan|activate|delete`、`POST /api/mask/table`、`GET/POST /api/privacy`。真实列出模板、扫描生成、启用、对表预览脱敏。
+- [ ] **generate 数据生成**：接 `POST /api/generate/table`。选择连接/库/表/行数真实生成数据并返回写入行数。
+- [ ] **models 数据模型**：接 `GET/POST /api/models`、`/api/models/reverse`、`/api/models/forward`、`/api/models/delete`。真实列出模型、反向生成、执行 DDL、删除。
+- [ ] **security 安全与审计**：接 `/api/audit`、`/api/audit/replay`、`/api/audit/clear`、`/api/approvals`、`/api/approvals/request|approve|reject|execute`、`/api/privacy`、`/api/skills`。至少审计日志、审批、隐私模式三块真实读写。
+- [ ] **api-keys API Keys**：接 `GET/POST /api/api-keys`、`/api/api-keys/rotate`、`/api/api-keys/delete`。真实列表/新建（显示一次性明文）/轮换/删除。
+- [ ] **mcp-skills MCP / Skills**：接 `GET/POST /api/skills`、`/api/skills/install|upload|enable|delete|download`。真实列出/启用/删除/下载，安装/上传按后端能力展示错误。
+- [ ] **tablespace 表空间**：接 `GET /api/meta/tablespaces`、`POST /api/maintenance`。真实列表并执行维护操作。
+- [ ] **events 事件**：接 `GET /api/meta/events`、`POST /api/alter/event`。真实列出/新建/修改/删除事件（不支持的引擎明确提示）。
+- [ ] **triggers 触发器**：接 `GET /api/meta/triggers`、`POST /api/alter/trigger`。真实列出/查看/创建/删除触发器。
+- [ ] **sqlcmd / rediscli / mongosh 命令窗口**：逐一核对当前实现是否真实调用后端（`/api/query`、Redis / Mongo 接口）；若是模拟输入则改为真实执行并显示原始结果/错误。
+- [ ] **terminal 终端命令窗口**：核对是否真实调用后端执行接口；若后端没有执行端点则改为明确的「不支持」提示，不放模拟输出。
+- [ ] **终检与收尾**：全部模块设置真实后端后，逐模块抽测一遍并记录结果；更新此文件为全部 `[x]`；确认部署文件与 `master` 一致；暂停巡检任务。
+
+## 每轮检查
+
+- `curl -s http://127.0.0.1:8730/api/health` 返回 ok。
+- `sha256sum design-system/uvcat/preview.html build/web/index.html` 一致（前端改动后）。
+- 修改后端时 `cmake --build build -j8` 成功、`uvcat-restart.sh` 后进程存活。
+- `python3 tests/tools/check_routes_docs.py` 仍通过。
