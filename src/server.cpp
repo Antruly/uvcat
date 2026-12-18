@@ -15218,15 +15218,49 @@ class UvcatServer::Impl {
         }
         if (backend == "mysql" || backend == "mariadb") content += "SET FOREIGN_KEY_CHECKS = 1;\n";
         if (backend == "sqlserver") content += "GO\n";
+        // JSON 字符串必须是合法 UTF-8；二进制/非 UTF-8 列值若原样写入
+        // content 会让 nlohmann::json::dump() 抛 type_error.316 直接终止进程。
+        auto utf8_safe = [](const std::string& s) {
+          std::string o;
+          o.reserve(s.size());
+          size_t i = 0;
+          while (i < s.size()) {
+            unsigned char c = (unsigned char)s[i];
+            size_t len = 0;
+            if (c < 0x80) len = 1;
+            else if ((c & 0xE0) == 0xC0) len = 2;
+            else if ((c & 0xF0) == 0xE0) len = 3;
+            else if ((c & 0xF8) == 0xF0) len = 4;
+            bool ok = len > 0 && i + len <= s.size();
+            if (ok) {
+              for (size_t k = 1; k < len; ++k) {
+                unsigned char cc = (unsigned char)s[i + k];
+                if ((cc & 0xC0) != 0x80) { ok = false; break; }
+              }
+              if (ok && len == 2 && c < 0xC2) ok = false;
+              if (ok && len == 3) {
+                unsigned char c1 = (unsigned char)s[i + 1];
+                if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0)) ok = false;
+              }
+              if (ok && len == 4) {
+                unsigned char c1 = (unsigned char)s[i + 1];
+                if (c > 0xF4 || (c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90)) ok = false;
+              }
+            }
+            if (ok) { o.append(s, i, len); i += len; }
+            else { o.push_back('?'); ++i; }
+          }
+          return o;
+        };
         nlohmann::json r;
         r["ok"] = failed.empty();
-        if (!failed.empty()) r["error"] = failed;
+        if (!failed.empty()) r["error"] = utf8_safe(failed);
         r["engine"] = backend;
         r["schema"] = schema;
         r["mode"] = mode;
         r["preview"] = preview;
         r["generated_at"] = ts;
-        r["content"] = content;
+        r["content"] = utf8_safe(content);
         r["bytes"] = content.size();
         r["tables"] = exported_tables;
         r["rows"] = total_rows;
@@ -15416,6 +15450,98 @@ class UvcatServer::Impl {
         *out = o.str();
         return true;
       });
+    });
+
+    // 整库/整 schema SQL 备份：工作线程直接写到临时文件，再以 chunked send_file
+    // 下发给浏览器。避免把数百 MB 的 SQL 放进 JSON 字符串（既慢又可能触发
+    // nlohmann::json::dump() 的 UTF-8 / 内存问题）。
+    app_.post("/api/backup/sql_stream", [this](uvcpp_web_request& req,
+                                               uvcpp_web_response& resp,
+                                               uvcpp_web_next next) {
+      std::string body(req.body_data(), req.body_size());
+      std::string id = json_get(body, "connection_id");
+      std::string schema = json_get(body, "schema");
+      bool include_data = json_get_bool(body, "include_data", true);
+      bool include_schema = json_get_bool(body, "include_schema", true);
+      long long max_rows = json_get_num(body, "max_rows_per_table", 0);
+      if (max_rows < 0) max_rows = 0;
+      if (id.empty() || schema.empty()) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"缺少 connection_id 或 schema\"}");
+        resp.end(); return;
+      }
+      auto* sess = sessions_.get(id);
+      if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
+      const DbKind kind = sessions_.kind_of(id);
+      if (kind == DbKind::MongoDB || kind == DbKind::Redis) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"该后端暂不支持 SQL 备份\"}");
+        resp.end(); return;
+      }
+      char tmpl[] = "/tmp/uvcat-backup-XXXXXX";
+      const int fd = mkstemp(tmpl);
+      if (fd < 0) { resp.status(500).json_str("{\"ok\":false,\"error\":\"无法创建临时文件\"}"); resp.end(); return; }
+      ::close(fd);
+      std::string path = tmpl;
+      std::string safe_schema = schema;
+      for (char& ch : safe_schema) {
+        if (!(std::isalnum((unsigned char)ch) || ch == '_' || ch == '-' || ch == '.')) ch = '_';
+      }
+      std::string filename = "backup-" + safe_schema + ".sql";
+      struct BkJob {
+        int status = 200;
+        std::string error;
+        uint64_t tables = 0;
+        uint64_t rows = 0;
+        uint64_t bytes = 0;
+      };
+      auto* job = new BkJob();
+      auto* w = new uvcpp_work();
+      w->init();
+      uvcpp_web_next n = next;
+      uvcpp_web_response* rp = &resp;
+      w->queue_work(app_.loop(),
+        [sess, kind, schema, path, include_data, include_schema, max_rows, job](uvcpp_work*) {
+          auto meta = make_metadata_provider(kind, *sess);
+          if (!meta) { job->status = 400; job->error = "该后端暂不支持 SQL 备份"; ::unlink(path.c_str()); return; }
+          BackupService bs(*sess, *meta);
+          BackupOptions opt;
+          opt.include_data = include_data;
+          opt.include_schema = include_schema;
+          opt.max_rows_per_table = static_cast<size_t>(max_rows);
+          BackupReport rep;
+          std::string err;
+          bool ok = bs.dump_sql(schema, path, opt, &rep, &err);
+          if (!ok) {
+            job->status = 400;
+            job->error = err.empty() ? "备份失败" : err;
+            ::unlink(path.c_str());
+            return;
+          }
+          struct stat st;
+          if (::stat(path.c_str(), &st) == 0) job->bytes = (uint64_t)st.st_size;
+          job->tables = rep.tables;
+          job->rows = rep.total_rows;
+        },
+        [rp, n, job, w, filename, path](uvcpp_work*, int) {
+          if (!job->error.empty()) {
+            rp->status(job->status).json_str(
+                "{\"ok\":false,\"error\":\"" + json_escape(job->error) + "\"}");
+            rp->end();
+            n();
+            delete job;
+            delete w;
+            return;
+          }
+          rp->set_header("Content-Type", "application/sql; charset=utf-8");
+          rp->set_header("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+          rp->set_header("X-Uvcat-Tables", std::to_string(job->tables));
+          rp->set_header("X-Uvcat-Rows", std::to_string(job->rows));
+          rp->set_header("X-Uvcat-Bytes", std::to_string(job->bytes));
+          rp->send_file(path, static_cast<int64_t>(-1),
+                        [path](int, uint64_t) { ::unlink(path.c_str()); });
+          n();
+          delete job;
+          delete w;
+        });
     });
 
     // ---- `.uvb` 备份读写 ----

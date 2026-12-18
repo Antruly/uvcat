@@ -5420,7 +5420,7 @@ function connMenuItems(conn){
   } else if(c.mongo){
     items.push(act("打开集合工作台", "i-db", ()=>{ switchConnection(conn); openModule("mongo"); }));
     items.push(act("打开 MongoDB 命令窗口", "i-play", ()=>{ switchConnection(conn); window.__uvMongoCmdPendingDb = null; openModule("mongosh"); }));
-    items.push(act("新建数据库…", "i-plus", ()=>toast("use <dbName> —— 新库首次写入时创建")));
+    items.push(act("新建数据库…", "i-plus", ()=>{ if(window.__uvRealCreateDatabase && conn._real) window.__uvRealCreateDatabase(conn); else toast("use <dbName> —— 新库首次写入时创建"); }));
     items.push(act("新建集合…", "i-plus", ()=>toast("db.createCollection('new_collection')")));
     items.push(act("导入 JSON…", "i-down", ()=>toast("mongoimport --file …（JSON/CSV）")));
     items.push(act("导出集合…", "i-copy", ()=>toast("mongoexport --collection …")));
@@ -5431,7 +5431,7 @@ function connMenuItems(conn){
     items.push(act("新建查询", "i-play", ()=>{ switchConnection(conn); newQueryTab(); }));
     items.push(act("打开 SQL 命令窗口", "i-play", ()=>{ switchConnection(conn); window.__uvSqlCmdPendingDb = null; openModule("sqlcmd"); }));
     items.push(act("运行 SQL 文件…", "i-plus-tab", ()=>{ if(window.__uvRunSqlFile) window.__uvRunSqlFile(conn, conn.dbname); }));
-    items.push(act("新建数据库…", "i-db", ()=>{ switchConnection(conn); toast("CREATE DATABASE `new_db` DEFAULT CHARACTER SET utf8mb4"); }, !c.newDb));
+    items.push(act("新建数据库…", "i-db", ()=>{ switchConnection(conn); if(window.__uvRealCreateDatabase && conn._real) window.__uvRealCreateDatabase(conn); else toast("CREATE DATABASE `new_db` DEFAULT CHARACTER SET utf8mb4"); }, !c.newDb));
     if(c.extensions) items.push(act("安装扩展 / 插件…", "i-key", ()=>{ switchConnection(conn); toast("CREATE EXTENSION IF NOT EXISTS …"); }));
     items.push(sepItem());
     items.push(act("备份数据库…", "i-down", ()=>{ switchConnection(conn); openModule("backup"); }));
@@ -16401,6 +16401,891 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   }
   var iv = setInterval(function(){ init(); if(inited) clearInterval(iv); }, 180);
   setTimeout(function(){ init(); }, 900);
+})();
+
+</script>
+<script>
+/* ===== 真实后台模块：新建库 / 备份还原 / 导入 / 导出 / 数据库用户 / 系统用户 ===== */
+(function(){
+  var API = window.__uvApiCall;
+  if(!API) return;
+  function fmtSize(n){ n = Number(n||0); if(n < 1024) return n + " B"; if(n < 1024*1024) return (n/1024).toFixed(1) + " KB"; return (n/1024/1024).toFixed(1) + " MB"; }
+  function openModal(title, iconId, width){
+    var back = document.createElement("div");
+    back.className = "modal-backdrop"; back.style.zIndex = 280;
+    back.innerHTML = '<div class="modal" style="width:' + (width || 720) + 'px" role="dialog" aria-modal="true">' +
+      '<div class="modal-h"><span class="cf-ico">' + ico(iconId || "i-play") + '</span><span>' + esc(title) + '</span><span class="spacer"></span><button class="icon-btn" id="rmX" title="关闭">' + ico("i-x") + '</button></div>' +
+      '<div class="modal-b" id="rmBody" style="max-height:74vh;overflow:auto"></div>' +
+      '<div class="modal-f" id="rmFoot"></div></div>';
+    document.body.appendChild(back);
+    var timers = [];
+    function close(){ timers.forEach(clearInterval); back.remove(); }
+    back.querySelector("#rmX").onclick = close;
+    back.addEventListener("click", function(e){ if(e.target === back) close(); });
+    return { back: back, body: back.querySelector("#rmBody"), foot: back.querySelector("#rmFoot"), close: close, timers: timers };
+  }
+  function enc(o){ return Object.keys(o).map(function(k){ return encodeURIComponent(k)+"="+encodeURIComponent(o[k]); }).join("&"); }
+  function allConns(){ try{ return (TREE.connections || []).filter(function(c){ return c._real; }); }catch(e){ return []; } }
+  function sqlConns(){ return allConns().filter(function(c){ return ["mysql","mariadb","postgres","sqlserver","oracle","sqlite"].indexOf(String(c.db||"").toLowerCase()) >= 0; }); }
+  function curConn(){ try{ if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN._real) return CUUR_CONN; }catch(e){} var a = allConns(); return a[0] || null; }
+  function token(){ try{ return localStorage.getItem("uvcat.token") || sessionStorage.getItem("uvcat.token") || ""; }catch(e){ return ""; } }
+  function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]; }); }
+  function cid(conn){ return window.__uvRealConnId(conn); }
+  function downloadBlob(name, blob){
+    var a = document.createElement("a"), url = URL.createObjectURL(blob);
+    a.href = url; a.download = name; document.body.appendChild(a); a.click();
+    setTimeout(function(){ URL.revokeObjectURL(url); a.remove(); }, 1000);
+  }
+  function stamp(){ var d = new Date(), p = function(n){ return (n<10?"0":"")+n; }; return d.getFullYear()+p(d.getMonth()+1)+p(d.getDate())+"_"+p(d.getHours())+p(d.getMinutes())+p(d.getSeconds()); }
+  function connOptions(list, chosen){
+    return list.map(function(c){ return '<option value="' + esc(c.id) + '"' + (chosen && c.id === chosen.id ? ' selected' : '') + '>' + esc(c.name) + ' · ' + esc(c.db) + '</option>'; }).join('');
+  }
+  function findConn(id){ var a = allConns(); for(var i=0;i<a.length;i++) if(a[i].id === id) return a[i]; return null; }
+  function getSchemas(conn){
+    return cid(conn).then(function(c){
+      if(String(conn.db || "").toLowerCase() === "mongo" || String(conn.db || "").toLowerCase() === "mongodb") return [conn.dbname || "test"];
+      return API("/api/meta/schemas?" + enc({ connection_id:c })).then(function(j){
+        if(!j || j.ok === false) throw new Error((j && j.error) || "读取库列表失败");
+        var arr = Array.isArray(j) ? j : (j.schemas || j.items || []);
+        var out = arr.map(function(x){ return typeof x === "string" ? x : (x && (x.name || x.schema || x.database)) || ""; }).filter(Boolean);
+        if(!out.length && conn.dbname) out = [conn.dbname];
+        return out;
+      });
+    });
+  }
+  function fmtErr(e){ return (e && e.message) ? e.message : String(e || "操作失败"); }
+  function showErr(node, msg){ if(node){ node.innerHTML = '<span style="color:var(--bad)">' + esc(msg) + '</span>'; } }
+
+  /* ---------- 新建数据库（右键菜单 / 对象树） ---------- */
+  window.__uvRealCreateDatabase = function(conn){
+    if(!conn || !conn._real) return;
+    var kind = String(conn.db || "").toLowerCase();
+    var isMongo = (kind === "mongo" || kind === "mongodb");
+    var m = openModal("新建数据库", "i-db", 620);
+    if(isMongo){
+      m.body.innerHTML =
+        '<div class="cf-target" style="margin-bottom:10px">' + esc(conn.name) + ' · MongoDB</div>' +
+        '<div class="bk-form" style="grid-template-columns:repeat(2,minmax(0,1fr))">' +
+          '<label class="field">数据库名<input class="inp" id="cdName" placeholder="例如 shop"></label>' +
+          '<label class="field">初始集合名<input class="inp" id="cdColl" value="init" placeholder="init"></label>' +
+        '</div>' +
+        '<div class="muted" style="font-size:12px;margin-top:8px">MongoDB 在首次创建集合时落库；会调用 POST /api/mongo/collection。</div>' +
+        '<div id="cdMsg" class="mono" style="font-size:12px;margin-top:10px"></div>';
+      m.foot.innerHTML = '<span class="spacer"></span><button class="btn ghost" id="cdCancel">取消</button><button class="btn run" id="cdGo">' + ico("i-plus") + '创建</button>';
+      m.foot.querySelector("#cdCancel").onclick = m.close;
+      m.foot.querySelector("#cdGo").onclick = function(){
+        var name = (m.body.querySelector("#cdName").value || "").trim();
+        var coll = (m.body.querySelector("#cdColl").value || "").trim() || "init";
+        var msg = m.body.querySelector("#cdMsg");
+        if(!name){ showErr(msg, "请输入数据库名"); return; }
+        this.disabled = true;
+        cid(conn).then(function(c){
+          return API("/api/mongo/collection", { method:"POST", body:{ connection_id:c, database:name, collection:coll, action:"create" } });
+        }).then(function(j){
+          if(!j || !j.ok) throw new Error((j && j.error) || "创建数据库失败");
+          if(!(conn.children || []).some(function(x){ return x.type === "db" && x.name === name; })) conn.children.push({ type:"db", name:name, children:[], open:false });
+          conn.open = true;
+          if(typeof renderTree === "function") renderTree(typeof treeFilter === "function" ? treeFilter() : "");
+          toast("已创建 MongoDB 数据库 " + name + "（集合 " + coll + "）");
+          m.close();
+        }).catch(function(e){ showErr(msg, "创建失败：" + fmtErr(e)); toast("创建数据库失败：" + fmtErr(e), "i-x"); this.disabled = false; }.bind(this));
+      };
+      return;
+    }
+    var isOracle = (kind === "oracle");
+    if(isOracle){
+      m.body.innerHTML =
+        '<div class="cf-target" style="margin-bottom:10px">' + esc(conn.name) + ' · Oracle</div>' +
+        '<div class="muted" style="font-size:12px;margin-bottom:10px">Oracle 没有 CREATE DATABASE；新「数据库」以用户/模式（Schema）创建。将执行 CREATE USER + GRANT CONNECT。</div>' +
+        '<div class="bk-form" style="grid-template-columns:repeat(2,minmax(0,1fr))">' +
+          '<label class="field">模式/用户名<input class="inp" id="cdName" placeholder="例如 app_user"></label>' +
+          '<label class="field">口令<input class="inp" id="cdPwd" type="password" placeholder="至少 4 位"></label>' +
+        '</div><div id="cdMsg" class="mono" style="font-size:12px;margin-top:10px"></div>';
+      m.foot.innerHTML = '<span class="spacer"></span><button class="btn ghost" id="cdCancel">取消</button><button class="btn run" id="cdGo">' + ico("i-plus") + '创建</button>';
+      m.foot.querySelector("#cdCancel").onclick = m.close;
+      m.foot.querySelector("#cdGo").onclick = function(){
+        var name = (m.body.querySelector("#cdName").value || "").trim();
+        var pwd = (m.body.querySelector("#cdPwd").value || "").trim();
+        var msg = m.body.querySelector("#cdMsg");
+        if(!name || !pwd){ showErr(msg, "请输入用户名与口令"); return; }
+        if(!/^[A-Za-z][A-Za-z0-9_$#]{0,63}$/.test(name)){ showErr(msg, "Oracle 用户名只能字母开头，包含字母/数字/_$#"); return; }
+        var sql = 'CREATE USER "' + name + '" IDENTIFIED BY "' + pwd.replace(/"/g, '""') + '"';
+        var sql2 = 'GRANT CONNECT, RESOURCE TO "' + name + '"';
+        this.disabled = true;
+        cid(conn).then(function(c){
+          return API("/api/query", { method:"POST", body:{ connection_id:c, sql:sql } }).then(function(j){
+            if(!j || !j.ok) throw new Error((j && j.error) || "创建用户失败");
+            return API("/api/query", { method:"POST", body:{ connection_id:c, sql:sql2 } });
+          });
+        }).then(function(){
+          toast("已创建 Oracle 模式 " + name);
+          m.close();
+          if(window.__uvRefreshTree) window.__uvRefreshTree(conn);
+        }).catch(function(e){ showErr(msg, "创建失败：" + fmtErr(e)); toast("创建失败：" + fmtErr(e), "i-x"); this.disabled = false; }.bind(this));
+      };
+      return;
+    }
+    if(kind === "sqlite"){
+      m.body.innerHTML = '<div class="muted">SQLite 的数据库就是本地文件；请在连接弹窗中新建或打开另一个 .db 文件。</div>';
+      m.foot.innerHTML = '<span class="spacer"></span><button class="btn run" id="cdCancel">知道了</button>';
+      m.foot.querySelector("#cdCancel").onclick = m.close;
+      return;
+    }
+    var isMy = (kind === "mysql" || kind === "mariadb");
+    var isPg = (kind === "postgres" || kind === "postgresql");
+    m.body.innerHTML =
+      '<div class="cf-target" style="margin-bottom:10px">' + esc(conn.name) + ' · ' + esc(conn.db) + '</div>' +
+      '<div class="bk-form" style="grid-template-columns:repeat(' + (isMy ? '2' : '1') + ',minmax(0,1fr))">' +
+        '<label class="field">数据库名<input class="inp" id="cdName" placeholder="例如 ' + (isPg ? 'app_db' : 'app_db') + '"></label>' +
+        (isMy ? '<label class="field">字符集<select class="inp" id="cdCharset"><option value="utf8mb4">utf8mb4（推荐）</option><option value="utf8">utf8</option><option value="gbk">gbk</option><option value="latin1">latin1</option></select></label>' : '') +
+      '</div>' +
+      '<div class="muted" style="font-size:12px;margin-top:8px">' + (isPg ? 'PostgreSQL 将在当前连接实例上执行 CREATE DATABASE；名称建议小写字母/数字/下划线。' : '将调用 POST /api/create/database 在目标实例上真实创建。') + '</div>' +
+      '<div id="cdMsg" class="mono" style="font-size:12px;margin-top:10px"></div>';
+    m.foot.innerHTML = '<span class="spacer"></span><button class="btn ghost" id="cdCancel">取消</button><button class="btn run" id="cdGo">' + ico("i-plus") + '创建</button>';
+    m.foot.querySelector("#cdCancel").onclick = m.close;
+    m.foot.querySelector("#cdGo").onclick = function(){
+      var name = (m.body.querySelector("#cdName").value || "").trim();
+      var msg = m.body.querySelector("#cdMsg");
+      if(!name){ showErr(msg, "请输入数据库名"); return; }
+      if(/[;`'"\s]/.test(name)){ showErr(msg, "数据库名不能包含空格、引号、反引号或分号"); return; }
+      var charset = isMy ? m.body.querySelector("#cdCharset").value : "";
+      var colls = { "utf8mb4":"utf8mb4_unicode_ci", "utf8":"utf8_general_ci", "gbk":"gbk_chinese_ci", "latin1":"latin1_swedish_ci" };
+      var body = { connection_id:"", name:name };
+      if(isMy){ body.charset = charset; body.collation = colls[charset] || "utf8mb4_unicode_ci"; }
+      this.disabled = true;
+      cid(conn).then(function(c){
+        body.connection_id = c;
+        return API("/api/create/database", { method:"POST", body: body });
+      }).then(function(j){
+        if(!j || !j.ok) throw new Error((j && j.error) || "创建数据库失败");
+        if(!(conn.children || []).some(function(x){ return x.type === "db" && x.name === name; })) conn.children.push({ type:"db", name:name, children:[], open:false });
+        conn.open = true;
+        if(typeof renderTree === "function") renderTree(typeof treeFilter === "function" ? treeFilter() : "");
+        toast("已创建数据库 " + name);
+        m.close();
+      }).catch(function(e){ showErr(msg, "创建失败：" + fmtErr(e)); toast("创建数据库失败：" + fmtErr(e), "i-x"); this.disabled = false; }.bind(this));
+    };
+  };
+
+  /* ---------- 备份 ---------- */
+  var BK_KEY = "uvcat.realBackups";
+  function loadRecs(){ try{ return JSON.parse(localStorage.getItem(BK_KEY) || "[]"); }catch(e){ return []; } }
+  function saveRec(r){ var a = loadRecs(); a.unshift(r); a = a.slice(0, 20); try{ localStorage.setItem(BK_KEY, JSON.stringify(a)); }catch(e){} }
+  function renderRealBackup(t){
+    var p = paneWrap('<div id="uvbkHost"><div class="muted">加载中…</div></div>');
+    var host = p.querySelector("#uvbkHost");
+    var list = sqlConns();
+    if(!list.length){ host.innerHTML = '<div class="card"><div class="card-b">当前没有已接入后台的 SQL 连接，无法备份。</div></div>'; return p; }
+    var cur = curConn();
+    if(!list.some(function(c){ return cur && c.id === cur.id; })) cur = list[0];
+    host.innerHTML =
+      '<div class="card"><div class="card-h">' + ico("i-down") + '备份数据库 <span class="muted">真实导出整库结构 + 数据 → 下载 .sql 文件</span></div><div class="card-b">' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+          '<label class="field">连接<select class="inp" id="bkConn">' + connOptions(list, cur) + '</select></label>' +
+          '<label class="field">数据库 / 模式<select class="inp" id="bkSchema"></select></label>' +
+          '<label class="field">备份内容<select class="inp" id="bkMode"><option value="both">结构 + 数据</option><option value="structure">仅结构</option><option value="data">仅数据</option></select></label>' +
+          '<label class="field">每表行数上限<input class="inp" id="bkMaxRows" value="0" style="width:110px" title="0 = 全量"></label>' +
+          '<button class="btn run" id="bkGo">' + ico("i-play") + '开始备份并下载</button>' +
+          '<button class="btn ghost" id="bkRestore">' + ico("i-refresh") + '还原 SQL 文件（上传）</button>' +
+        '</div>' +
+        '<div class="muted mono" style="font-size:12px;margin-top:8px">POST /api/table/export_sql · 整库 DROP + CREATE + INSERT</div>' +
+        '<div id="bkRes" style="margin-top:10px"></div>' +
+      '</div></div>' +
+      '<div class="card"><div class="card-h">' + ico("i-key") + '最近备份 <span class="muted">本机记录</span></div><div class="card-b" id="bkList"></div></div>';
+    var selC = host.querySelector("#bkConn"), selS = host.querySelector("#bkSchema"), res = host.querySelector("#bkRes");
+    function loadSchemas(){
+      var c = findConn(selC.value); selS.innerHTML = '<option>加载中…</option>';
+      getSchemas(c).then(function(arr){ selS.innerHTML = arr.map(function(x){ return '<option' + (x === c.dbname ? ' selected' : '') + '>' + esc(x) + '</option>'; }).join("") || '<option value="">无</option>'; }).catch(function(e){ selS.innerHTML = '<option value="">' + esc(fmtErr(e)) + '</option>'; });
+    }
+    function paintRecs(){
+      var recs = loadRecs(), q = host.querySelector("#bkList");
+      if(!recs.length){ q.innerHTML = '<span class="muted">还没有备份记录</span>'; return; }
+      q.innerHTML = '<table class="mini"><thead><tr><th>时间</th><th>文件</th><th>目标</th><th>内容</th><th>大小</th><th>状态</th></tr></thead><tbody>' +
+        recs.map(function(r){ return '<tr><td class="mono">' + esc(r.time) + '</td><td>' + esc(r.file) + '</td><td>' + esc(r.target) + '</td><td>' + esc(r.mode) + '</td><td class="mono">' + esc(r.size) + '</td><td>' + bdg("已下载", "g") + '</td></tr>'; }).join("") +
+        '</tbody></table>';
+    }
+    selC.onchange = loadSchemas;
+    host.querySelector("#bkRestore").onclick = function(){ window.__uvRestoreFile(findConn(selC.value) || cur); };
+    host.querySelector("#bkGo").onclick = function(){
+      var btn = this, c = findConn(selC.value), schema = selS.value;
+      if(!c || !schema){ toast("请选择连接与数据库", "i-x"); return; }
+      if(String(c.db||"").toLowerCase() === "sqlite" && c.dbname) schema = c.dbname;
+      btn.disabled = true; btn.classList.add("disabled");
+      res.innerHTML = '<span class="muted">正在导出 ' + esc(c.name) + " / " + esc(schema) + ' …（表多/数据量大时需要一些时间，服务端直接落盘再流式下发）</span>';
+      cid(c).then(function(cidv){
+        var md = host.querySelector("#bkMode").value;
+        var mx = parseInt(host.querySelector("#bkMaxRows").value || "0", 10) || 0;
+        return rawPost("/api/backup/sql_stream", { connection_id:cidv, schema:schema, include_schema:(md !== "data"), include_data:(md !== "structure"), max_rows_per_table:(mx > 0 ? mx : 0) });
+      }).then(function(r){
+        var ct = (r.headers.get("content-type") || "").toLowerCase();
+        if(!r.ok || ct.indexOf("application/json") >= 0){
+          return r.text().then(function(t){ var j = null; try{ j = JSON.parse(t); }catch(e){} throw new Error((j && j.error) || t || ("HTTP " + r.status)); });
+        }
+        var tables = parseInt(r.headers.get("X-Uvcat-Tables") || "0", 10);
+        var rows = parseInt(r.headers.get("X-Uvcat-Rows") || "0", 10);
+        var bytes = parseInt(r.headers.get("X-Uvcat-Bytes") || "0", 10);
+        return r.blob().then(function(blob){
+          var name = "backup_" + String(c.name).replace(/[^A-Za-z0-9_.-]+/g, "_") + "_" + String(schema).replace(/[^A-Za-z0-9_.-]+/g, "_") + "_" + stamp() + ".sql";
+          downloadBlob(name, blob);
+          saveRec({ time:new Date().toLocaleString(), file:name, target:c.name + "/" + schema, mode:host.querySelector("#bkMode").value, size:fmtSize(bytes || blob.size) });
+          res.innerHTML = '<span style="color:var(--good)">备份完成</span> <span class="mono">' + esc(name) + '</span> · ' + esc(tables) + ' 张表 · ' + esc(rows.toLocaleString ? rows.toLocaleString() : rows) + ' 行 · ' + esc(fmtSize(bytes || blob.size)) + '（已开始下载）';
+          paintRecs();
+          toast("备份完成：" + name);
+        });
+      }).catch(function(e){
+        res.innerHTML = '<span style="color:var(--bad)">备份失败：' + esc(fmtErr(e)) + '</span>';
+        toast("备份失败：" + fmtErr(e), "i-x");
+      }).then(function(){ btn.disabled = false; btn.classList.remove("disabled"); });
+    };
+    paintRecs(); loadSchemas();
+    return p;
+  }
+  window.__uvRefreshTree = function(conn){
+    if(!conn || !conn._real) return;
+    var c = conn;
+    c.children = (c.children || []).filter(function(x){ return x.type !== "db"; });
+    c._schemasLoaded = false;
+    getSchemas(c).then(function(arr){
+      c.children = arr.map(function(n){ return { type:"db", name:n, children:[], open:false }; });
+      c.open = true;
+      if(typeof renderTree === "function") renderTree(typeof treeFilter === "function" ? treeFilter() : "");
+    }).catch(function(){});
+  };
+
+  /* ---------- 还原（真实执行 SQL 文件导入） ---------- */
+  window.__uvRestoreFile = function(conn){
+    var picker = document.createElement("input"); picker.type = "file"; picker.accept = ".sql,text/plain";
+    picker.onchange = function(){
+      var f = picker.files && picker.files[0]; if(!f) return;
+      var ext = (f.name.split(".").pop() || "").toLowerCase();
+      if(ext !== "sql"){
+        var m0 = openModal("散件备份格式", "i-x", 560);
+        m0.body.innerHTML = '<div class="muted" style="line-height:1.7">当前真实还原通道接受 <b>.sql</b> 文本备份（由「备份数据库」导出或 mysqldump/pg_dump 生成）。<br>上传的文件是 <span class="mono">.' + esc(ext) + '</span>。请先用 SQL 工具转换为 .sql 后再还原。</div>';
+        m0.foot.innerHTML = '<span class="spacer"></span><button class="btn run" id="rsOk">知道了</button>';
+        m0.foot.querySelector("#rsOk").onclick = m0.close;
+        return;
+      }
+      f.text().then(function(text){
+        var list = sqlConns(); var target = (conn && conn._real && list.some(function(c){ return c.id === conn.id; })) ? conn : (list[0] || null);
+        if(!target){ toast("没有可用的 SQL 连接", "i-x"); return; }
+        var m = openModal("还原 SQL 备份文件", "i-refresh", 720);
+        m.body.innerHTML =
+          '<div class="cf-target" style="margin-bottom:8px">' + esc(f.name) + ' · ' + fmtSize(f.size) + ' · ' + esc(text.split(/\r?\n/).length) + ' 行</div>' +
+          '<div class="bk-form" style="grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:8px">' +
+            '<label class="field">目标连接<select class="inp" id="rsConn">' + connOptions(list, target) + '</select></label>' +
+            '<label class="field">目标库<input class="inp" id="rsSchema" value="' + esc(target.dbname || (target.children && target.children[0] ? target.children[0].name : "")) + '"></label>' +
+          '</div>' +
+          '<label class="sw"><input type="checkbox" id="rsDry">仅校验不写入（dry-run）</label>' +
+          '<div class="du-sec-t" style="margin-top:8px">SQL 预览</div>' +
+          '<pre class="bk-cmd mono" style="max-height:160px;overflow:auto">' + esc(text.split(/\r?\n/).slice(0,40).join("\n")) + '</pre>' +
+          '<div id="rsMsg" class="mono" style="font-size:12px;margin-top:10px"></div>';
+        m.foot.innerHTML = '<span class="muted" style="font-size:11.5px">真实调用 POST /api/import/sql 执行上传文件</span><span class="spacer"></span><button class="btn ghost" id="rsCancel">取消</button><button class="btn run" id="rsGo">' + ico("i-play") + '开始还原</button>';
+        m.foot.querySelector("#rsCancel").onclick = m.close;
+        m.foot.querySelector("#rsGo").onclick = function(){
+          var btn = this, c = findConn(m.body.querySelector("#rsConn").value), msg = m.body.querySelector("#rsMsg");
+          var dry = m.body.querySelector("#rsDry").checked;
+          btn.disabled = true; btn.classList.add("disabled");
+          msg.innerHTML = '<span class="muted">正在还原 ' + esc(f.name) + ' …</span>';
+          cid(c).then(function(cidv){
+            return API("/api/import/sql", { method:"POST", body:{ connection_id:cidv, sql:text, dry_run:dry } });
+          }).then(function(j){
+            if(!j || !j.ok) throw new Error((j && j.error) || "还原失败");
+            var info = "executed=" + (j.executed != null ? j.executed : (j.statements != null ? j.statements : 0)) + " rows=" + (j.rows != null ? j.rows : 0) + " failed=" + (j.failed != null ? j.failed : 0);
+            msg.innerHTML = '<span style="color:var(--good)">' + (dry ? "校验通过（dry-run，未写入）" : "还原完成") + '</span> <span class="mono">' + esc(info) + '</span>';
+            toast((dry ? "校验通过：" : "还原完成：") + f.name);
+            window.__uvRefreshTree(c);
+          }).catch(function(e){ showErr(msg, "还原失败：" + fmtErr(e)); toast("还原失败：" + fmtErr(e), "i-x"); })
+            .then(function(){ btn.disabled = false; btn.classList.remove("disabled"); });
+        };
+      });
+    };
+    picker.click();
+  };
+
+  /* ---------- 运行 SQL 文件（真实） ---------- */
+  window.__uvRunSqlFile = function(conn, dbName){
+    var target = (conn && conn._real) ? conn : curConn();
+    var list = sqlConns();
+    if(!list.length){ toast("没有可用的 SQL 连接", "i-x"); return; }
+    if(!target || !list.some(function(c){ return c.id === target.id; })) target = list[0];
+    var picker = document.createElement("input"); picker.type = "file"; picker.accept = ".sql,text/plain";
+    picker.onchange = function(){
+      var f = picker.files && picker.files[0]; if(!f) return;
+      f.text().then(function(text){
+        var m = openModal("运行 SQL 文件", "i-play", 760);
+        m.body.innerHTML =
+          '<div class="cf-target" style="margin-bottom:8px">' + esc(f.name) + ' · ' + fmtSize(f.size) + ' · ' + esc(text.split(/\r?\n/).length) + ' 行</div>' +
+          '<div class="bk-form" style="grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:8px">' +
+            '<label class="field">目标连接<select class="inp" id="foRConn2">' + connOptions(list, target) + '</select></label>' +
+            '<label class="field">目标库<input class="inp" id="foRDb2" value="' + esc(dbName || target.dbname || "") + '"></label>' +
+          '</div>' +
+          '<label class="sw"><input type="checkbox" id="foRDry2">仅校验不写入（dry-run）</label>' +
+          '<div class="du-sec-t" style="margin-top:8px">SQL 预览</div>' +
+          '<pre class="bk-cmd mono" style="max-height:170px;overflow:auto">' + esc(text.split(/\r?\n/).slice(0,60).join("\n")) + '</pre>' +
+          '<div id="foMsg2" class="mono" style="font-size:12px;margin-top:10px"></div>';
+        m.foot.innerHTML = '<span class="muted" style="font-size:11.5px">真实调用 POST /api/import/sql，不再模拟进度</span><span class="spacer"></span><button class="btn ghost" id="foCancel2">取消</button><button class="btn run" id="foGo2">' + ico("i-play") + '开始执行</button>';
+        m.foot.querySelector("#foCancel2").onclick = m.close;
+        m.foot.querySelector("#foGo2").onclick = function(){
+          var btn = this, c = findConn(m.body.querySelector("#foRConn2").value), msg = m.body.querySelector("#foMsg2"), dry = m.body.querySelector("#foRDry2").checked;
+          btn.disabled = true; btn.classList.add("disabled");
+          msg.innerHTML = '<span class="muted">执行中…</span>';
+          cid(c).then(function(cidv){
+            return API("/api/import/sql", { method:"POST", body:{ connection_id:cidv, sql:text, dry_run:dry } });
+          }).then(function(j){
+            if(!j || !j.ok) throw new Error((j && j.error) || "执行失败");
+            msg.innerHTML = '<span style="color:var(--good)">' + (dry ? "校验通过" : "执行完成") + '</span> <span class="mono">executed=' + esc(j.executed != null ? j.executed : 0) + ' failed=' + esc(j.failed != null ? j.failed : 0) + ' rows=' + esc(j.rows != null ? j.rows : 0) + '</span>';
+            toast("SQL 文件已执行：" + f.name);
+            window.__uvRefreshTree(c);
+          }).catch(function(e){ showErr(msg, "执行失败：" + fmtErr(e)); toast("执行失败：" + fmtErr(e), "i-x"); })
+            .then(function(){ btn.disabled = false; btn.classList.remove("disabled"); });
+        };
+      });
+    };
+    picker.click();
+  };
+
+  /* ---------- 导出 ---------- */
+  function rawPost(path, body){
+    var headers = { "Accept":"*/*" };
+    var tk = token(); if(tk) headers["Authorization"] = "Bearer " + tk;
+    if(body !== undefined){ headers["Content-Type"] = "application/json"; }
+    return fetch(path, { method:"POST", headers:headers, body: body !== undefined ? JSON.stringify(body) : undefined, credentials:"same-origin" });
+  }
+  function sqlQuote(engine, name){
+    engine = String(engine || "").toLowerCase(); name = String(name == null ? "" : name);
+    if(engine === "mysql" || engine === "mariadb") return "`" + name.replace(/`/g, "``") + "`";
+    if(engine === "sqlserver") return "[" + name.replace(/]/g, "]]") + "]";
+    if(engine === "oracle") return '"' + name.replace(/"/g, '""').toUpperCase() + '"';
+    return '"' + name.replace(/"/g, '""') + '"';
+  }
+  function renderRealExport(t){
+    var p = paneWrap('<div id="uvexHost"><div class="muted">加载中…</div></div>');
+    var host = p.querySelector("#uvexHost");
+    var list = sqlConns();
+    if(!list.length){ host.innerHTML = '<div class="card"><div class="card-b">当前没有已接入后台的 SQL 连接，无法导出。</div></div>'; return p; }
+    var cur = curConn(); if(!list.some(function(c){ return cur && c.id === cur.id; })) cur = list[0];
+    host.innerHTML =
+      '<div class="card"><div class="card-h">' + ico("i-down") + '数据导出 <span class="muted">真实 POST /api/export · /api/export/xlsx</span></div><div class="card-b">' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+          '<label class="field">连接<select class="inp" id="exConn">' + connOptions(list, cur) + '</select></label>' +
+          '<label class="field">数据库<select class="inp" id="exSchema"></select></label>' +
+          '<label class="field">表<select class="inp" id="exTable"></select></label>' +
+          '<label class="field">格式<select class="inp" id="exFmt">' + ["CSV","SQL","JSON","XLSX","XML","TXT","TSV","DBF"].map(function(f){ return '<option>' + f + '</option>'; }).join("") + '</select></label>' +
+          '<button class="btn run" id="exGo">' + ico("i-down") + '导出并下载</button>' +
+        '</div>' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:10px">' +
+          '<label class="field" style="flex:1;min-width:260px">筛选条件 WHERE（可选）<input class="inp" id="exWhere" placeholder="例如 status = 1 或 created_at > \'2026-01-01\'"></label>' +
+          '<label class="field">行数上限<input class="inp" id="exLimit" value="1000" style="width:120px"></label>' +
+          '<label class="sw"><input type="checkbox" id="exBom" checked>CSV BOM</label>' +
+        '</div>' +
+        '<div id="exMsg" class="mono" style="font-size:12px;margin-top:10px"></div>' +
+      '</div></div>';
+    var selC = host.querySelector("#exConn"), selS = host.querySelector("#exSchema"), selT = host.querySelector("#exTable"), msg = host.querySelector("#exMsg");
+    function loadTables(){
+      var c = findConn(selC.value), schema = selS.value;
+      selT.innerHTML = '<option>加载中…</option>';
+      window.__uvRealListTables(c, schema).then(function(names){ selT.innerHTML = names.map(function(n){ return '<option>' + esc(n) + '</option>'; }).join("") || '<option value="">无表</option>'; })
+        .catch(function(e){ selT.innerHTML = '<option value="">' + esc(fmtErr(e)) + '</option>'; });
+    }
+    function loadSchemas(){
+      var c = findConn(selC.value); selS.innerHTML = '<option>加载中…</option>';
+      getSchemas(c).then(function(arr){ selS.innerHTML = arr.map(function(x){ return '<option' + (x === c.dbname ? ' selected' : '') + '>' + esc(x) + '</option>'; }).join("") || '<option value="">无</option>'; loadTables(); })
+        .catch(function(e){ selS.innerHTML = '<option value="">' + esc(fmtErr(e)) + '</option>'; selT.innerHTML = ''; });
+    }
+    selC.onchange = loadSchemas; selS.onchange = loadTables;
+    host.querySelector("#exGo").onclick = function(){
+      var btn = this, c = findConn(selC.value), schema = selS.value, table = selT.value;
+      var fmt = host.querySelector("#exFmt").value.toLowerCase();
+      var where = (host.querySelector("#exWhere").value || "").trim();
+      var limit = parseInt(host.querySelector("#exLimit").value || "0", 10) || 0;
+      var bom = host.querySelector("#exBom").checked;
+      if(!c || !schema || !table){ toast("请选择连接、数据库与表", "i-x"); return; }
+      var eng = String(c.db || "").toLowerCase();
+      var qt = (eng === "sqlite") ? sqlQuote(eng, table) : (sqlQuote(eng, schema) + "." + sqlQuote(eng, table));
+      var sql = "SELECT * FROM " + qt + (where ? " WHERE " + where : "");
+      if(limit > 0){
+        if(eng === "sqlserver") sql = sql.replace(/^SELECT \*/, "SELECT TOP " + limit + " *");
+        else if(eng === "oracle") sql += " AND " + "ROWNUM <= " + limit;
+        else sql += " LIMIT " + limit;
+      }
+      btn.disabled = true; btn.classList.add("disabled");
+      msg.innerHTML = '<span class="muted">正在导出 ' + esc(table) + ' 为 ' + esc(fmt.toUpperCase()) + ' …</span>';
+      cid(c).then(function(cidv){
+        var path = (fmt === "xlsx") ? "/api/export/xlsx" : "/api/export";
+        return rawPost(path, { connection_id:cidv, sql:sql, format:fmt, schema:schema, table:table, bom:bom });
+      }).then(function(r){
+        var ct = (r.headers.get("content-type") || "").toLowerCase();
+        if(!r.ok || ct.indexOf("application/json") >= 0){
+          return r.text().then(function(t){
+            var j = null; try{ j = JSON.parse(t); }catch(e){}
+            throw new Error((j && j.error) || t || ("HTTP " + r.status));
+          });
+        }
+        var cd = r.headers.get("content-disposition") || "";
+        var m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
+        var fname = m ? decodeURIComponent(m[1]) : (table + "." + (fmt === "txt" ? "txt" : fmt));
+        return r.blob().then(function(blob){
+          downloadBlob(fname, blob);
+          msg.innerHTML = '<span style="color:var(--good)">导出完成</span> <span class="mono">' + esc(fname) + '</span> · ' + esc(fmtSize(blob.size)) + '（已开始下载）';
+          toast("导出完成：" + fname);
+        });
+      }).catch(function(e){ showErr(msg, "导出失败：" + fmtErr(e)); toast("导出失败：" + fmtErr(e), "i-x"); })
+        .then(function(){ btn.disabled = false; btn.classList.remove("disabled"); });
+    };
+    loadSchemas();
+    return p;
+  }
+
+  /* ---------- 导入 ---------- */
+  function renderRealImport(t){
+    var p = paneWrap('<div id="uvimHost"><div class="muted">加载中…</div></div>');
+    var host = p.querySelector("#uvimHost");
+    var list = sqlConns();
+    if(!list.length){ host.innerHTML = '<div class="card"><div class="card-b">当前没有已接入后台的 SQL 连接，无法导入。</div></div>'; return p; }
+    var cur = curConn(); if(!list.some(function(c){ return cur && c.id === cur.id; })) cur = list[0];
+    host.innerHTML =
+      '<div class="card"><div class="card-h">' + ico("i-plus") + '数据导入 <span class="muted">真实 POST /api/import/*</span></div><div class="card-b">' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+          '<label class="field">连接<select class="inp" id="imConn">' + connOptions(list, cur) + '</select></label>' +
+          '<label class="field">目标库<select class="inp" id="imSchema"></select></label>' +
+          '<label class="field">目标表<input class="inp" id="imTable" placeholder="CSV/JSON/XML/TXT/DBF 必填"></label>' +
+          '<label class="field">格式<select class="inp" id="imFmt"><option>CSV</option><option>JSON</option><option>SQL</option><option>XML</option><option>TXT</option><option>DBF</option></select></label>' +
+          '<button class="btn ghost" id="imPick">' + ico("i-plus-tab") + '选择文件</button>' +
+          '<button class="btn run" id="imGo">' + ico("i-play") + '开始导入</button>' +
+        '</div>' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:10px">' +
+          '<label class="sw"><input type="checkbox" id="imHeader" checked>首行作为表头</label>' +
+          '<label class="field">分隔符（TXT/CSV 可留空）<input class="inp" id="imDelim" placeholder="默认 , 或 \\t" style="width:170px"></label>' +
+          '<label class="sw"><input type="checkbox" id="imDry">仅校验（dry-run）</label>' +
+        '</div>' +
+        '<div id="imFile" class="muted mono" style="font-size:12px;margin-top:8px">未选择文件</div>' +
+        '<div id="imMsg" class="mono" style="font-size:12px;margin-top:10px"></div>' +
+      '</div></div>';
+    var selC = host.querySelector("#imConn"), selS = host.querySelector("#imSchema"), fileInput = null, picked = null;
+    var fileInfo = host.querySelector("#imFile"), msg = host.querySelector("#imMsg");
+    function loadSchemas(){
+      var c = findConn(selC.value); selS.innerHTML = '<option>加载中…</option>';
+      getSchemas(c).then(function(arr){ selS.innerHTML = arr.map(function(x){ return '<option' + (x === c.dbname ? ' selected' : '') + '>' + esc(x) + '</option>'; }).join("") || '<option value="">无</option>'; })
+        .catch(function(e){ selS.innerHTML = '<option value="">' + esc(fmtErr(e)) + '</option>'; });
+    }
+    selC.onchange = loadSchemas;
+    host.querySelector("#imPick").onclick = function(){
+      fileInput = document.createElement("input"); fileInput.type = "file";
+      fileInput.accept = ".csv,.json,.sql,.xml,.txt,.tsv,.dbf,text/*,application/json,application/sql";
+      fileInput.onchange = function(){
+        picked = fileInput.files && fileInput.files[0]; if(!picked) return;
+        var ext = (picked.name.split(".").pop() || "").toLowerCase();
+        var map = { csv:"CSV", json:"JSON", sql:"SQL", xml:"XML", txt:"TXT", tsv:"TXT", dbf:"DBF" };
+        if(map[ext]) host.querySelector("#imFmt").value = map[ext];
+        if(ext === "tsv") host.querySelector("#imDelim").value = "\\t";
+        fileInfo.innerHTML = esc(picked.name) + " · " + fmtSize(picked.size);
+      };
+      fileInput.click();
+    };
+    host.querySelector("#imGo").onclick = function(){
+      var btn = this, c = findConn(selC.value), schema = selS.value, table = (host.querySelector("#imTable").value || "").trim();
+      var fmt = host.querySelector("#imFmt").value, dry = host.querySelector("#imDry").checked;
+      var header = host.querySelector("#imHeader").checked, delim = (host.querySelector("#imDelim").value || "").trim();
+      if(!c || !schema){ toast("请选择连接与目标库", "i-x"); return; }
+      if(!picked){ toast("请先选择导入文件", "i-x"); return; }
+      if(fmt !== "SQL" && !table){ toast("导入 " + fmt + " 需要填写目标表名", "i-x"); return; }
+      btn.disabled = true; btn.classList.add("disabled");
+      msg.innerHTML = '<span class="muted">正在导入 ' + esc(picked.name) + ' …</span>';
+      var readP = (fmt === "DBF") ? picked.arrayBuffer().then(function(ab){
+        var bytes = new Uint8Array(ab), bin = "";
+        for(var i=0;i<bytes.length;i+=0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i+0x8000));
+        return { b64:btoa(bin) };
+      }) : picked.text().then(function(t){ return { text:t }; });
+      readP.then(function(data){
+        return cid(c).then(function(cidv){
+          if(fmt === "SQL"){
+            return API("/api/import/sql", { method:"POST", body:{ connection_id:cidv, sql:data.text, dry_run:dry } });
+          }
+          if(fmt === "CSV"){
+            var b = { connection_id:cidv, schema:schema, table:table, csv:data.text, has_header:header, dry_run:dry };
+            if(delim) b.delimiter = (delim === "\\t" ? "\t" : delim);
+            return API("/api/import/csv", { method:"POST", body:b });
+          }
+          if(fmt === "JSON"){
+            return API("/api/import/json", { method:"POST", body:{ connection_id:cidv, schema:schema, table:table, data:data.text, dry_run:dry } });
+          }
+          if(fmt === "XML"){
+            return API("/api/import/xml", { method:"POST", body:{ connection_id:cidv, schema:schema, table:table, xml:data.text, has_header:header, dry_run:dry } });
+          }
+          if(fmt === "TXT"){
+            return API("/api/import/txt", { method:"POST", body:{ connection_id:cidv, schema:schema, table:table, text:data.text, delimiter:(delim || "\t"), has_header:header, dry_run:dry } });
+          }
+          return API("/api/import/dbf", { method:"POST", body:{ connection_id:cidv, schema:schema, table:table, data_base64:data.b64, dry_run:dry } });
+        });
+      }).then(function(j){
+        if(!j || !j.ok) throw new Error((j && j.error) || "导入失败");
+        var summary = [];
+        ["rows","inserted","skipped","failed","executed","statements"].forEach(function(k){ if(j[k] !== undefined) summary.push(k + "=" + j[k]); });
+        var errs = (j.errors || []).slice(0, 4).map(function(x){ return typeof x === "string" ? x : JSON.stringify(x); });
+        msg.innerHTML = '<span style="color:var(--good)">' + (dry ? "校验完成（未写入）" : "导入完成") + '</span> <span class="mono">' + esc(summary.join(" ")) + '</span>' +
+          (errs.length ? '<div style="color:var(--bad);margin-top:6px">' + esc(errs.join("；")) + '</div>' : '');
+        toast((dry ? "校验完成：" : "导入完成：") + picked.name);
+        window.__uvRefreshTree(c);
+      }).catch(function(e){ showErr(msg, "导入失败：" + fmtErr(e)); toast("导入失败：" + fmtErr(e), "i-x"); })
+        .then(function(){ btn.disabled = false; btn.classList.remove("disabled"); });
+    };
+    loadSchemas();
+    return p;
+  }
+
+  /* ---------- 数据库用户（真实创建 / 列表 / 删除） ---------- */
+  function renderRealDbUsers(t){
+    var p = paneWrap('<div id="uvduHost"><div class="muted">加载中…</div></div>');
+    var host = p.querySelector("#uvduHost");
+    var list = sqlConns();
+    if(!list.length){ host.innerHTML = '<div class="card"><div class="card-b">当前没有已接入后台的 SQL 连接。</div></div>'; return p; }
+    var cur = curConn(); if(!list.some(function(c){ return cur && c.id === cur.id; })) cur = list[0];
+    host.innerHTML =
+      '<div class="card"><div class="card-h">' + ico("i-key") + '数据库用户 <span class="muted">真实 /api/meta/users · /api/create/user</span></div><div class="card-b">' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+          '<label class="field">连接<select class="inp" id="duConn">' + connOptions(list, cur) + '</select></label>' +
+          '<button class="btn ghost" id="duRefresh">' + ico("i-refresh") + '刷新用户</button>' +
+        '</div>' +
+        '<div id="duList" style="margin-top:10px"></div>' +
+      '</div></div>' +
+      '<div class="card"><div class="card-h">' + ico("i-plus-tab") + '新建用户 / 账号 <span class="muted" id="duHint"></span></div><div class="card-b">' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+          '<label class="field">用户名<input class="inp" id="duName" placeholder="例如 app_reader"></label>' +
+          '<label class="field" id="duHostWrap">主机<input class="inp" id="duHost" value="%" placeholder="%"></label>' +
+          '<label class="field">口令<input class="inp" id="duPwd" type="password" placeholder="至少 4 位"></label>' +
+          '<button class="btn run" id="duAdd">' + ico("i-plus-tab") + '创建用户</button>' +
+        '</div>' +
+        '<div class="muted" style="font-size:12px;margin-top:8px">MySQL → CREATE USER；PostgreSQL → CREATE ROLE LOGIN；SQL Server → CREATE LOGIN；Oracle → CREATE USER + GRANT CONNECT；SQLite 无账号体系。</div>' +
+        '<div id="duMsg" class="mono" style="font-size:12px;margin-top:10px"></div>' +
+      '</div></div>';
+    var sel = host.querySelector("#duConn"), listBox = host.querySelector("#duList"), msg = host.querySelector("#duMsg"), hint = host.querySelector("#duHint"), hostWrap = host.querySelector("#duHostWrap");
+    function updateHint(){
+      var c = findConn(sel.value), k = String(c && c.db || "").toLowerCase();
+      hostWrap.style.display = (k === "mysql" || k === "mariadb") ? "" : "none";
+      hint.textContent = (k === "sqlite") ? "SQLite 不需要用户账号" : ("目标引擎：" + k);
+      if(k === "oracle"){ host.querySelector("#duAdd").innerHTML = ico("i-plus-tab") + "创建 Oracle 用户/模式"; }
+    }
+    function loadUsers(){
+      var c = findConn(sel.value);
+      if(!c) return;
+      listBox.innerHTML = '<span class="muted">读取用户中…</span>';
+      cid(c).then(function(cidv){
+        return API("/api/meta/users?" + enc({ connection_id:cidv }));
+      }).then(function(j){
+        if(!j || j.ok === false || j.error) throw new Error((j && j.error) || "读取用户失败");
+        var users = j.users || j.items || [];
+        if(!users.length){ listBox.innerHTML = '<span class="muted">当前没有可列出的用户</span>'; return; }
+        var names = users.map(function(u){ return typeof u === "string" ? u : (u.user || u.username || u.name || u.login || JSON.stringify(u)); });
+        listBox.innerHTML = '<table class="mini"><thead><tr><th>用户</th><th>主机/角色</th><th></th></tr></thead><tbody>' + users.map(function(u, i){
+          var nm = typeof u === "string" ? u : (u.user || u.username || u.name || u.login || "");
+          var ho = typeof u === "string" ? "" : (u.host || u.address || "");
+          return '<tr><td class="mono">' + esc(nm) + '</td><td class="mono">' + esc(ho) + '</td><td class="right"><button class="btn ghost duDel" data-i="' + i + '">' + ico("i-tr") + '删除</button></td></tr>';
+        }).join("") + '</tbody></table>';
+        listBox.querySelectorAll(".duDel").forEach(function(b){
+          b.onclick = function(){
+            var u = users[+b.dataset.i]; var nm2 = typeof u === "string" ? u : (u.user || u.username || u.name || u.login || ""); var ho2 = typeof u === "string" ? "%" : (u.host || "%");
+            b.disabled = true;
+            cid(c).then(function(cidv){
+              return API("/api/user/alter", { method:"POST", body:{ connection_id:cidv, user:nm2, host:ho2, drop:true } });
+            }).then(function(j2){
+              if(!j2 || !j2.ok) throw new Error((j2 && j2.error) || "删除用户失败");
+              toast("已删除用户 " + nm2, "i-x"); loadUsers();
+            }).catch(function(e){ toast("删除失败：" + fmtErr(e), "i-x"); b.disabled = false; });
+          };
+        });
+      }).catch(function(e){
+        if(String(c.db||"").toLowerCase() === "sqlite"){ listBox.innerHTML = '<span class="muted">SQLite 没有数据库用户账号</span>'; }
+        else { showErr(listBox, "读取用户失败：" + fmtErr(e)); }
+      });
+    }
+    sel.onchange = function(){ updateHint(); loadUsers(); };
+    host.querySelector("#duRefresh").onclick = loadUsers;
+    host.querySelector("#duAdd").onclick = function(){
+      var btn = this, c = findConn(sel.value), k = String(c && c.db || "").toLowerCase();
+      var name = (host.querySelector("#duName").value || "").trim();
+      var pwd = host.querySelector("#duPwd").value || "";
+      var hst = (host.querySelector("#duHost").value || "%").trim() || "%";
+      if(!c) return;
+      if(k === "sqlite"){ toast("SQLite 无账号体系，无需创建用户", "i-x"); return; }
+      if(!name){ showErr(msg, "请输入用户名"); return; }
+      if(!pwd || pwd.length < 4){ showErr(msg, "口令至少 4 位"); return; }
+      if(!/^[A-Za-z][A-Za-z0-9_$#.-]{0,63}$/.test(name)){ showErr(msg, "用户名仅支持字母开头，包含字母/数字/_$#.- 等"); return; }
+      btn.disabled = true; btn.classList.add("disabled");
+      msg.innerHTML = '<span class="muted">正在创建 ' + esc(name) + ' …</span>';
+      cid(c).then(function(cidv){
+        if(k === "oracle"){
+          var u = name.toUpperCase().replace(/"/g, '""'), p = pwd.replace(/"/g, '""');
+          return API("/api/query", { method:"POST", body:{ connection_id:cidv, sql:'CREATE USER "' + u + '" IDENTIFIED BY "' + p + '"' } }).then(function(r){
+            if(!r || !r.ok) throw new Error((r && r.error) || "创建 Oracle 用户失败");
+            return API("/api/query", { method:"POST", body:{ connection_id:cidv, sql:'GRANT CONNECT, RESOURCE TO "' + u + '"' } }).then(function(r2){
+              if(!r2 || !r2.ok) throw new Error((r2 && r2.error) || "授权失败");
+              return { ok:true };
+            });
+          });
+        }
+        var b = { connection_id:cidv, name:name, password:pwd };
+        if(k === "mysql" || k === "mariadb") b.host = hst;
+        return API("/api/create/user", { method:"POST", body:b });
+      }).then(function(j){
+        if(!j || !j.ok) throw new Error((j && j.error) || "创建用户失败");
+        msg.innerHTML = '<span style="color:var(--good)">创建成功</span>' + (j.sql ? ' <span class="mono">' + esc(j.sql) + '</span>' : '');
+        toast("已创建数据库用户：" + name);
+        loadUsers();
+      }).catch(function(e){ showErr(msg, "创建失败：" + fmtErr(e)); toast("创建用户失败：" + fmtErr(e), "i-x"); })
+        .then(function(){ btn.disabled = false; btn.classList.remove("disabled"); });
+    };
+    updateHint(); loadUsers();
+    return p;
+  }
+
+  /* ---------- 系统登录用户（真实 /api/security/users） ---------- */
+  function renderRealUserRoles(t){
+    var p = paneWrap('<div id="uvurHost"><div class="muted">加载中…</div></div>');
+    var host = p.querySelector("#uvurHost");
+    var roles = [], users = [];
+    host.innerHTML =
+      '<div class="card"><div class="card-h">' + ico("i-key") + '登录用户 <span class="muted">GET/POST /api/security/users</span></div><div class="card-b" id="urList">加载中…</div></div>' +
+      '<div class="card"><div class="card-h">' + ico("i-plus-tab") + '新建用户 <span class="muted">角色由 /api/security/roles 提供</span></div><div class="card-b">' +
+        '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+          '<label class="field">用户名<input class="inp" id="urNewName" placeholder="例如 alice"></label>' +
+          '<label class="field">角色<select class="inp" id="urNewRole"></select></label>' +
+          '<label class="field">初始口令<input class="inp" id="urNewPwd" type="password" placeholder="至少 4 位"></label>' +
+          '<button class="btn run" id="urAdd">' + ico("i-plus-tab") + '创建用户</button>' +
+        '</div>' +
+        '<div class="muted" style="font-size:12px;margin-top:8px">写入服务端 RBAC 存储（security store），不再仅保存在浏览器 localStorage。</div>' +
+        '<div id="urMsg" class="mono" style="font-size:12px;margin-top:10px"></div>' +
+      '</div></div>';
+    var listBox = host.querySelector("#urList"), roleSel = host.querySelector("#urNewRole"), msg = host.querySelector("#urMsg");
+    function load(){
+      listBox.innerHTML = '<span class="muted">加载中…</span>';
+      Promise.all([ API("/api/security/users"), API("/api/security/roles") ]).then(function(res){
+        var uj = res[0] || {}, rj = res[1] || {};
+        if(uj.ok === false) throw new Error(uj.error || "读取用户失败");
+        if(rj.ok === false) throw new Error(rj.error || "读取角色失败");
+        users = uj.users || []; roles = rj.roles || [];
+        roleSel.innerHTML = roles.map(function(r){ return '<option value="' + esc(r.name) + '">' + esc(r.name) + (r.builtin ? '（内置）' : '') + '</option>'; }).join("");
+        if(!users.length){ listBox.innerHTML = '<span class="muted">还没有用户；在下方新建用户（当前服务未启用登录，启用后即可登录）。</span>'; return; }
+        listBox.innerHTML = '<table class="mini"><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>口令</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
+          users.map(function(u, i){
+            return '<tr><td><b>' + esc(u.username) + '</b></td>' +
+              '<td><select class="inp urRoleSel" data-i="' + i + '">' + roles.map(function(r){ return '<option' + (r.name === u.role ? ' selected' : '') + '>' + esc(r.name) + '</option>'; }).join("") + '</select></td>' +
+              '<td>' + (u.enabled ? '<span class="badge g">启用</span>' : '<span class="badge n">禁用</span>') + '</td>' +
+              '<td>' + (u.has_password ? '<span class="badge g">已设置</span>' : '<span class="badge n">未设置</span>') + '</td>' +
+              '<td class="right" style="white-space:nowrap"><button class="btn ghost urPwd" data-i="' + i + '">' + ico("i-refresh") + '重置口令</button>' +
+              '<button class="btn ghost urToggle" data-i="' + i + '">' + ico("i-check") + (u.enabled ? '禁用' : '启用') + '</button>' +
+              '<button class="btn ghost urDel" data-i="' + i + '">' + ico("i-tr") + '删除</button></td></tr>';
+          }).join("") + '</tbody></table>';
+        listBox.querySelectorAll(".urRoleSel").forEach(function(s){
+          s.onchange = function(){
+            var un = users[+s.dataset.i].username;
+            API("/api/security/users", { method:"POST", body:{ username:un, role:s.value } }).then(function(j){
+              if(!j || !j.ok) throw new Error((j && j.error) || "修改角色失败");
+              toast("已变更 " + un + " 的角色 → " + s.value); load();
+            }).catch(function(e){ toast("修改角色失败：" + fmtErr(e), "i-x"); load(); });
+          };
+        });
+        listBox.querySelectorAll(".urPwd").forEach(function(b){
+          b.onclick = function(){
+            var un = users[+b.dataset.i].username;
+            var mm = openModal("重置口令 · " + un, "i-key", 460);
+            mm.body.innerHTML = '<label class="field">新口令<input class="inp" id="urPwdNew" type="password" placeholder="至少 4 位"></label><div id="urPwdMsg" class="mono" style="font-size:12px;margin-top:8px"></div>';
+            mm.foot.innerHTML = '<span class="spacer"></span><button class="btn ghost" id="urPwdCancel">取消</button><button class="btn run" id="urPwdGo">' + ico("i-check") + '保存</button>';
+            mm.foot.querySelector("#urPwdCancel").onclick = mm.close;
+            mm.foot.querySelector("#urPwdGo").onclick = function(){
+              var pwd = mm.body.querySelector("#urPwdNew").value || "";
+              if(pwd.length < 4){ showErr(mm.body.querySelector("#urPwdMsg"), "口令至少 4 位"); return; }
+              API("/api/security/users", { method:"POST", body:{ username:un, password:pwd } }).then(function(j){
+                if(!j || !j.ok) throw new Error((j && j.error) || "重置失败");
+                toast("已重置 " + un + " 的口令"); mm.close(); load();
+              }).catch(function(e){ showErr(mm.body.querySelector("#urPwdMsg"), "重置失败：" + fmtErr(e)); });
+            };
+          };
+        });
+        listBox.querySelectorAll(".urToggle").forEach(function(b){
+          b.onclick = function(){
+            var u = users[+b.dataset.i];
+            API("/api/security/users", { method:"POST", body:{ username:u.username, enabled:!u.enabled } }).then(function(j){
+              if(!j || !j.ok) throw new Error((j && j.error) || "更新状态失败");
+              toast("已" + (u.enabled ? "禁用" : "启用") + "用户 " + u.username); load();
+            }).catch(function(e){ toast("更新状态失败：" + fmtErr(e), "i-x"); });
+          };
+        });
+        listBox.querySelectorAll(".urDel").forEach(function(b){
+          b.onclick = function(){
+            var un = users[+b.dataset.i].username;
+            API("/api/security/users/delete", { method:"POST", body:{ username:un } }).then(function(j){
+              if(!j || !j.ok) throw new Error((j && j.error) || "删除用户失败");
+              toast("已删除用户 " + un, "i-x"); load();
+            }).catch(function(e){ toast("删除用户失败：" + fmtErr(e), "i-x"); });
+          };
+        });
+      }).catch(function(e){ showErr(listBox, "加载失败：" + fmtErr(e)); });
+    }
+    host.querySelector("#urAdd").onclick = function(){
+      var btn = this;
+      var name = (host.querySelector("#urNewName").value || "").trim();
+      var role = roleSel.value || "real";
+      var pwd = host.querySelector("#urNewPwd").value || "";
+      if(!name){ showErr(msg, "请输入用户名"); return; }
+      if(pwd.length < 4){ showErr(msg, "口令至少 4 位（登录需要初始口令）"); return; }
+      btn.disabled = true; btn.classList.add("disabled");
+      API("/api/security/users", { method:"POST", body:{ username:name, role:role, password:pwd, enabled:true } }).then(function(j){
+        if(!j || !j.ok) throw new Error((j && j.error) || "创建失败");
+        msg.innerHTML = '<span style="color:var(--good)">已创建用户 ' + esc(name) + '（角色 ' + esc(role) + '）</span>';
+        host.querySelector("#urNewName").value = ""; host.querySelector("#urNewPwd").value = "";
+        toast("已创建登录用户：" + name + "（角色 " + role + "）");
+        load();
+      }).catch(function(e){ showErr(msg, "创建失败：" + fmtErr(e)); toast("创建用户失败：" + fmtErr(e), "i-x"); })
+        .then(function(){ btn.disabled = false; btn.classList.remove("disabled"); });
+    };
+    load();
+    return p;
+  }
+
+  /* ---------- 顶栏「用户角色」抽屉：真实 /api/security/users ---------- */
+  function ownUserMgr(){
+    var old = document.getElementById("umOverlay"); if(old) old.remove();
+    var overlay = document.createElement("div"); overlay.id = "umOverlay";
+    overlay.innerHTML = '<div id="umDrawer" role="dialog" aria-modal="true" aria-label="用户与角色管理">' +
+      '<div class="um-h">' + ico("i-key") + '用户与角色管理 <span class="muted" style="font-weight:400;font-size:11.5px">真实 /api/security/users · /api/security/roles</span><span class="spacer"></span><button class="icon-btn" id="umRealClose" title="关闭">' + ico("i-x") + '</button></div>' +
+      '<div class="um-b" id="umRealBody"><div class="muted">加载中…</div></div></div>';
+    document.body.appendChild(overlay);
+    function close(){ overlay.remove(); }
+    overlay.addEventListener("click", function(e){ if(e.target === overlay) close(); });
+    overlay.querySelector("#umRealClose").onclick = close;
+    var body = overlay.querySelector("#umRealBody"), users = [], roles = [];
+    function paint(){
+      body.innerHTML =
+        '<div class="card"><div class="card-h">' + ico("i-key") + '账号列表 <span class="muted">' + esc(users.length) + ' 个用户</span></div><div class="card-b" style="overflow-x:auto">' +
+          (users.length ? '<table class="mini"><thead><tr><th>用户</th><th>角色</th><th>状态</th><th>口令</th><th>上次登录</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
+          users.map(function(u, i){
+            return '<tr><td><b>' + esc(u.username) + '</b></td><td><select class="inp rumRole" data-i="' + i + '">' + roles.map(function(r){ return '<option' + (r.name === u.role ? ' selected' : '') + '>' + esc(r.name) + '</option>'; }).join("") + '</select></td>' +
+              '<td>' + (u.enabled ? '<span class="badge g">启用</span>' : '<span class="badge n">禁用</span>') + '</td>' +
+              '<td>' + (u.has_password ? '<span class="badge g">已设置</span>' : '<span class="badge n">未设置</span>') + '</td>' +
+              '<td class="mono dim">' + (u.created_at_ms ? new Date(u.created_at_ms).toLocaleString() : "—") + '</td>' +
+              '<td style="text-align:right;white-space:nowrap"><button class="btn ghost rumPwd" data-i="' + i + '">' + ico("i-refresh") + '重置口令</button>' +
+              '<button class="btn ghost rumToggle" data-i="' + i + '">' + ico("i-check") + (u.enabled ? '禁用' : '启用') + '</button>' +
+              '<button class="btn ghost rumDel" data-i="' + i + '">' + ico("i-tr") + '删除</button></td></tr>';
+          }).join("") + '</tbody></table>' : '<span class="muted">还没有服务端用户；在下方创建。</span>') +
+        '</div></div>' +
+        '<div class="card" style="margin-top:10px"><div class="card-h">' + ico("i-plus-tab") + '新建用户 <span class="muted">写入服务端 security store</span></div><div class="card-b">' +
+          '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">' +
+            '<label class="field">用户名<input class="inp" id="rumName" placeholder="例如 alice"></label>' +
+            '<label class="field">角色<select class="inp" id="rumRoleNew">' + roles.map(function(r){ return '<option value="' + esc(r.name) + '">' + esc(r.name) + (r.builtin ? '（内置）' : '') + '</option>'; }).join("") + '</select></label>' +
+            '<label class="field">初始口令<input class="inp" id="rumPwd" type="password" placeholder="至少 4 位"></label>' +
+            '<button class="btn run" id="rumAdd">' + ico("i-plus-tab") + '创建用户</button>' +
+          '</div>' +
+          '<div class="muted" style="font-size:12px;margin-top:8px">创建后该用户可凭用户名 + 口令登录（需在服务端启用登录认证）。</div>' +
+          '<div id="rumMsg" class="mono" style="font-size:12px;margin-top:8px"></div>' +
+        '</div></div>' +
+        '<div class="card" style="margin-top:10px"><div class="card-h">' + ico("i-key") + '内置角色 <span class="muted">' + esc(roles.length) + ' 个</span></div><div class="card-b">' +
+          roles.map(function(r){ return '<div style="padding:5px 0;border-bottom:1px solid var(--border)"><b class="mono">' + esc(r.name) + '</b> <span class="muted">' + esc(r.description || '') + '</span><div class="mono dim" style="font-size:11px;margin-top:2px">' + esc((r.permissions || []).join(", ")) + '</div></div>'; }).join("") +
+        '</div></div>';
+      body.querySelectorAll(".rumRole").forEach(function(sel){
+        sel.onchange = function(){
+          var un = users[+sel.dataset.i].username;
+          API("/api/security/users", { method:"POST", body:{ username:un, role:sel.value } }).then(function(j){
+            if(!j || !j.ok) throw new Error((j && j.error) || "修改角色失败");
+            toast("已变更 " + un + " 的角色 → " + sel.value); load();
+          }).catch(function(e){ toast("修改角色失败：" + fmtErr(e), "i-x"); load(); });
+        };
+      });
+      body.querySelectorAll(".rumPwd").forEach(function(b){
+        b.onclick = function(){
+          var un = users[+b.dataset.i].username;
+          var mm = openModal("重置口令 · " + un, "i-key", 460);
+          mm.body.innerHTML = '<label class="field">新口令<input class="inp" id="rumPwdNew" type="password" placeholder="至少 4 位"></label><div id="rumPwdMsg" class="mono" style="font-size:12px;margin-top:8px"></div>';
+          mm.foot.innerHTML = '<span class="spacer"></span><button class="btn ghost" id="rumPwdCancel">取消</button><button class="btn run" id="rumPwdGo">' + ico("i-check") + '保存</button>';
+          mm.foot.querySelector("#rumPwdCancel").onclick = mm.close;
+          mm.foot.querySelector("#rumPwdGo").onclick = function(){
+            var pwd = mm.body.querySelector("#rumPwdNew").value || "";
+            if(pwd.length < 4){ showErr(mm.body.querySelector("#rumPwdMsg"), "口令至少 4 位"); return; }
+            API("/api/security/users", { method:"POST", body:{ username:un, password:pwd } }).then(function(j){
+              if(!j || !j.ok) throw new Error((j && j.error) || "重置失败");
+              toast("已重置 " + un + " 的口令"); mm.close(); load();
+            }).catch(function(e){ showErr(mm.body.querySelector("#rumPwdMsg"), "重置失败：" + fmtErr(e)); });
+          };
+        };
+      });
+      body.querySelectorAll(".rumToggle").forEach(function(b){
+        b.onclick = function(){
+          var u = users[+b.dataset.i];
+          API("/api/security/users", { method:"POST", body:{ username:u.username, enabled:!u.enabled } }).then(function(j){
+            if(!j || !j.ok) throw new Error((j && j.error) || "更新状态失败");
+            toast("已" + (u.enabled ? "禁用" : "启用") + "用户 " + u.username); load();
+          }).catch(function(e){ toast("更新状态失败：" + fmtErr(e), "i-x"); });
+        };
+      });
+      body.querySelectorAll(".rumDel").forEach(function(b){
+        b.onclick = function(){
+          var un = users[+b.dataset.i].username;
+          API("/api/security/users/delete", { method:"POST", body:{ username:un } }).then(function(j){
+            if(!j || !j.ok) throw new Error((j && j.error) || "删除用户失败");
+            toast("已删除用户 " + un, "i-x"); load();
+          }).catch(function(e){ toast("删除用户失败：" + fmtErr(e), "i-x"); });
+        };
+      });
+      var add = body.querySelector("#rumAdd");
+      if(add) add.onclick = function(){
+        var btn = this, n = (body.querySelector("#rumName").value || "").trim(), role = body.querySelector("#rumRoleNew").value, pwd = body.querySelector("#rumPwd").value || "", msg = body.querySelector("#rumMsg");
+        if(!n){ showErr(msg, "请输入用户名"); return; }
+        if(pwd.length < 4){ showErr(msg, "口令至少 4 位"); return; }
+        btn.disabled = true; btn.classList.add("disabled");
+        API("/api/security/users", { method:"POST", body:{ username:n, role:role, password:pwd, enabled:true } }).then(function(j){
+          if(!j || !j.ok) throw new Error((j && j.error) || "创建失败");
+          msg.innerHTML = '<span style="color:var(--good)">已创建用户 ' + esc(n) + '（角色 ' + esc(role) + '）</span>';
+          toast("已创建用户：" + n); load();
+        }).catch(function(e){ showErr(msg, "创建失败：" + fmtErr(e)); toast("创建用户失败：" + fmtErr(e), "i-x"); })
+          .then(function(){ btn.disabled = false; btn.classList.remove("disabled"); });
+      };
+    }
+    function load(){
+      Promise.all([ API("/api/security/users"), API("/api/security/roles") ]).then(function(res){
+        var uj = res[0] || {}, rj = res[1] || {};
+        if(uj.ok === false) throw new Error(uj.error || "读取用户失败");
+        if(rj.ok === false) throw new Error(rj.error || "读取角色失败");
+        users = uj.users || []; roles = rj.roles || [];
+        paint();
+      }).catch(function(e){ body.innerHTML = '<div style="color:var(--bad)">加载失败：' + esc(fmtErr(e)) + '</div>'; });
+    }
+    load();
+  }
+  window.openUserMgr = ownUserMgr;
+  setTimeout(function(){
+    var b = document.getElementById("btnUserMgr");
+    if(b && !b._uvRealBound){
+      var nb = b.cloneNode(true); b.parentNode.replaceChild(nb, b);
+      nb._uvRealBound = true; nb.addEventListener("click", ownUserMgr);
+    }
+  }, 0);
+
+  /* ---------- 覆盖模块渲染：有真实连接时使用真实面板 ---------- */
+  var orig = {};
+  ["backup","export","import","db-users","user-roles"].forEach(function(k){ orig[k] = MODULE_RENDER[k]; });
+  MODULE_RENDER["backup"] = function(t){
+    var list = sqlConns();
+    if(window.__uvBackend && list.length) return renderRealBackup(t);
+    return orig["backup"] ? orig["backup"].call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+  };
+  MODULE_RENDER["export"] = function(t){
+    var list = sqlConns();
+    if(window.__uvBackend && list.length) return renderRealExport(t);
+    return orig["export"] ? orig["export"].call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+  };
+  MODULE_RENDER["import"] = function(t){
+    var list = sqlConns();
+    if(window.__uvBackend && list.length) return renderRealImport(t);
+    return orig["import"] ? orig["import"].call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+  };
+  MODULE_RENDER["db-users"] = function(t){
+    var list = sqlConns();
+    if(window.__uvBackend && list.length) return renderRealDbUsers(t);
+    return orig["db-users"] ? orig["db-users"].call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+  };
+  MODULE_RENDER["user-roles"] = function(t){
+    if(window.__uvBackend) return renderRealUserRoles(t);
+    return orig["user-roles"] ? orig["user-roles"].call(this, t) : paneWrap('<div class="muted">后台不可用</div>');
+  };
 })();
 
 </script>
