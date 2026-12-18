@@ -21249,5 +21249,896 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   };
 })();
 </script>
+<script>
+/* ===== 服务器监控：真实 /api/admin/monitor|history|processes|variables|status|locks|slow_queries|kill_process|set_variable ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["monitor"];
+  var API = window.__uvApiCall;
+  var TABS = ["overview","proc","vars","status","locks","slow"];
+  var TAB_LABELS = { overview:"概览", proc:"进程列表", vars:"服务器变量", status:"状态", locks:"锁等待", slow:"慢查询 Top-N" };
+  var TAB_CFG = {
+    overview: { err:"#moOvErr", body:"#moOvBody", stat:"#moOvStat" },
+    proc: { err:"#moProcErr", body:"#moProcBody", stat:"#moProcStat" },
+    vars: { err:"#moVarErr", body:"#moVarBody", stat:"#moVarStat" },
+    status: { err:"#moStatErr", body:"#moStatBody", stat:"#moStatStat" },
+    locks: { err:"#moLockErr", body:"#moLockBody", stat:"#moLockStat" },
+    slow: { err:"#moSlowErr", body:"#moSlowBody", stat:"#moSlowStat" }
+  };
+  var lastConnId = null;
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function enc(o){
+    o = o || {};
+    return Object.keys(o).map(function(k){
+      return encodeURIComponent(k) + "=" + encodeURIComponent(o[k] == null ? "" : o[k]);
+    }).join("&");
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function pad2(n){ return (n < 10 ? "0" : "") + n; }
+  function fmtTime(ms){
+    if(ms == null || ms === "") return "—";
+    var n = Number(ms);
+    if(!isFinite(n)) return "—";
+    var d = new Date(n);
+    if(isNaN(d.getTime())) return "—";
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+      pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+  function fmtHms(ms){
+    if(ms == null || ms === "") return "—";
+    var n = Number(ms);
+    if(!isFinite(n)) return "—";
+    var d = new Date(n);
+    if(isNaN(d.getTime())) return "—";
+    return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+  function fmtErr(e){
+    if(e && e.message) return e.message;
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function rawErr(j, fallback){
+    var status = (j && j.__status) ? j.__status : 0;
+    if(j && j.error != null && j.error !== ""){
+      var e = String(j.error);
+      if(status >= 400 && e.indexOf("HTTP " + status) < 0) e += "（HTTP " + status + "）";
+      return e;
+    }
+    if(status) return fallback + "（HTTP " + status + "）";
+    return fallback;
+  }
+  function allConns(){
+    try{
+      return (TREE.connections || []).filter(function(c){ return !!(c && c._real); });
+    }catch(e){ return []; }
+  }
+  function findConnById(list, id){
+    list = list || [];
+    for(var i = 0; i < list.length; i++){
+      if(list[i] && list[i].id === id) return list[i];
+    }
+    return null;
+  }
+  function cid(conn){
+    if(typeof window.__uvRealConnId !== "function") return Promise.reject(new Error("后台连接未就绪"));
+    return Promise.resolve(window.__uvRealConnId(conn));
+  }
+  function setErr(el, msg){
+    if(!el) return;
+    if(msg){
+      el.textContent = String(msg);
+      el.style.display = "block";
+    } else {
+      el.textContent = "";
+      el.style.display = "none";
+    }
+  }
+  function dash(v){ return (v == null || v === "") ? "—" : String(v); }
+  function metricLabel(name){
+    var s = txt(name);
+    return s ? s.replace(/_/g, " ") : "—";
+  }
+  function kpiCard(v, l, cls){
+    try{
+      if(typeof kpi === "function") return kpi(escH(v), escH(l), cls || "");
+    }catch(e){}
+    return '<div class="kpi' + (cls ? " " + cls : "") + '"><div class="v">' + escH(v) + '</div><div class="l">' + escH(l) + '</div></div>';
+  }
+  function readLimit(input, def, min, max){
+    var n = input ? parseInt(input.value, 10) : def;
+    if(!isFinite(n)) n = def;
+    if(n < min) n = min;
+    if(n > max) n = max;
+    if(input) input.value = String(n);
+    return n;
+  }
+  function copyPlain(text){
+    try{
+      if(typeof window.copyText === "function"){
+        window.copyText(text);
+        return;
+      }
+    }catch(e){}
+    try{
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      var ok = document.execCommand("copy");
+      ta.remove();
+      toast(ok ? "已复制到剪贴板" : "已复制", "i-check");
+    }catch(e2){
+      toast("复制失败", "i-x");
+    }
+  }
+  function askKill(id, user, host, cb){
+    if(typeof window.uvConfirm === "function"){
+      try{
+        var pr = window.uvConfirm({
+          action: "结束会话",
+          title: "结束会话",
+          target: "id=" + id + " · " + (user || "—") + "@" + (host || "—"),
+          message: "将向服务器发送 KILL 请求结束会话 " + id + "（" + (user || "—") + "@" + (host || "—") + "），该会话上正在执行的语句会被中断。",
+          okText: "确认结束",
+          danger: true
+        });
+        Promise.resolve(pr).then(function(yes){ if(yes) cb(); }).catch(function(e){
+          try{ toast(fmtErr(e), "i-x"); }catch(_){}
+        });
+      }catch(e){
+        toast(fmtErr(e), "i-x");
+      }
+      return;
+    }
+    cb();
+  }
+  function historyHtml(hj, samples){
+    if(!samples.length){
+      return '<div class="empty" style="padding:16px">暂无历史采样，点击「刷新」采集一次</div>';
+    }
+    var recent = samples.slice(-20);
+    var rows = recent.map(function(s){
+      s = s || {};
+      var mets = Array.isArray(s.metrics) ? s.metrics : [];
+      var parts = mets.slice(0, 3).map(function(m){
+        m = m || {};
+        return txt(m.name) + "=" + txt(m.value);
+      });
+      var summary = parts.join(" ");
+      if(mets.length > 3) summary += " …";
+      return '<tr><td class="mono" title="' + escH(fmtTime(s.ts_ms)) + '">' + escH(fmtHms(s.ts_ms)) + '</td>' +
+        '<td class="mono" style="max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escH(summary) + '">' + escH(summary || "—") + '</td></tr>';
+    }).join("");
+    return '<div class="muted" style="font-size:12px;margin-bottom:6px">共 ' + samples.length + ' 条采样' +
+      (samples.length > recent.length ? ' · 显示最近 ' + recent.length + ' 条' : '') +
+      ' · 后端 ' + escH(txt(hj.backend || "—")) + '</div>' +
+      '<table class="mini"><thead><tr><th>时间</th><th>指标摘要</th></tr></thead><tbody>' + rows + '</tbody></table>';
+  }
+
+  function renderRealMonitor(t){
+    var conns = allConns();
+    if(!conns.length) return paneWrap('<div class="muted">没有可用连接</div>');
+    var chosen = lastConnId ? findConnById(conns, lastConnId) : null;
+    if(!chosen){
+      try{
+        if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN._real){
+          chosen = findConnById(conns, CUUR_CONN.id);
+        }
+      }catch(e){}
+    }
+    if(!chosen) chosen = conns[0];
+    lastConnId = chosen.id;
+
+    var connOptions = conns.map(function(c){
+      return '<option value="' + escH(c.id) + '"' + (c.id === lastConnId ? " selected" : "") + '>' +
+        escH(txt(c.name) + " · " + txt(c.db)) + '</option>';
+    }).join("");
+    var tabBtnsHtml = TABS.map(function(tab){
+      return '<button type="button" class="tb-btn' + (tab === "overview" ? " on" : "") + '" data-mo-tab="' + tab + '">' + escH(TAB_LABELS[tab]) + '</button>';
+    }).join("");
+    var errStyle = 'display:none;color:var(--bad);font-size:12px;white-space:pre-wrap;margin-bottom:8px';
+
+    var html =
+      '<div class="card">' +
+        '<div class="card-h">' + ico("i-flask") + '服务器监控 <span class="muted">GET /api/admin/monitor|history|processes|variables|status|locks|slow_queries · POST /api/admin/kill_process|set_variable</span><span class="spacer"></span>' +
+          '<select id="moRealConn" class="inp" style="min-width:200px;max-width:280px">' + connOptions + '</select>' +
+          '<button type="button" class="btn ghost" id="moRealRefresh">' + ico("i-refresh") + '刷新</button>' +
+        '</div>' +
+        '<div class="card-b" style="padding-top:8px;padding-bottom:8px">' +
+          '<div class="muted" style="font-size:12px">真实数据来自后端 /api/admin/* · 不支持的后端如实显示后端错误</div>' +
+        '</div>' +
+      '</div>' +
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;margin:12px 0 10px">' + tabBtnsHtml + '</div>' +
+
+      /* 概览 */
+      '<div class="mo-real-sec" data-mo-sec="overview">' +
+        '<div id="moOvErr" class="mono" style="' + errStyle + '"></div>' +
+        '<div id="moOvStat" class="muted" style="font-size:12px;margin-bottom:8px"></div>' +
+        '<div id="moOvBody"></div>' +
+      '</div>' +
+
+      /* 进程列表 */
+      '<div class="mo-real-sec" data-mo-sec="proc" style="display:none">' +
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-proc") + '进程列表 <span class="muted">GET /api/admin/processes · POST /api/admin/kill_process</span></div>' +
+          '<div class="card-b">' +
+            '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
+              '<label class="field" style="flex-direction:row;align-items:center;gap:6px">limit <input class="inp" id="moProcLimit" type="number" min="1" max="2000" value="200" style="width:96px"></label>' +
+              '<button type="button" class="btn ghost" id="moProcLoad">' + ico("i-play") + '查询</button>' +
+              '<span id="moProcStat" class="muted" style="font-size:12px"></span>' +
+            '</div>' +
+            '<div id="moProcErr" class="mono" style="' + errStyle + '"></div>' +
+            '<div id="moProcBody"></div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+
+      /* 服务器变量 */
+      '<div class="mo-real-sec" data-mo-sec="vars" style="display:none">' +
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-edit") + '服务器变量 <span class="muted">GET /api/admin/variables · POST /api/admin/set_variable</span></div>' +
+          '<div class="card-b">' +
+            '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
+              '<input class="inp" id="moVarQ" placeholder="过滤变量名（输入 220ms 后查询后端）" style="flex:1;min-width:220px;max-width:360px">' +
+              '<span id="moVarStat" class="muted" style="font-size:12px"></span>' +
+            '</div>' +
+            '<div id="moVarErr" class="mono" style="' + errStyle + '"></div>' +
+            '<div id="moVarBody"></div>' +
+            '<div id="moVarNote" class="muted mono" style="font-size:11px;margin-top:6px"></div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+
+      /* 状态 */
+      '<div class="mo-real-sec" data-mo-sec="status" style="display:none">' +
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-proc") + '服务器状态 <span class="muted">GET /api/admin/status</span></div>' +
+          '<div class="card-b">' +
+            '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
+              '<input class="inp" id="moStatQ" placeholder="过滤状态名（输入 220ms 后查询后端）" style="flex:1;min-width:220px;max-width:360px">' +
+              '<span id="moStatStat" class="muted" style="font-size:12px"></span>' +
+            '</div>' +
+            '<div id="moStatErr" class="mono" style="' + errStyle + '"></div>' +
+            '<div id="moStatBody"></div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+
+      /* 锁等待 */
+      '<div class="mo-real-sec" data-mo-sec="locks" style="display:none">' +
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-key") + '锁等待 <span class="muted">GET /api/admin/locks</span></div>' +
+          '<div class="card-b">' +
+            '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
+              '<label class="field" style="flex-direction:row;align-items:center;gap:6px">limit <input class="inp" id="moLockLimit" type="number" min="1" max="2000" value="200" style="width:96px"></label>' +
+              '<button type="button" class="btn ghost" id="moLockLoad">' + ico("i-play") + '查询</button>' +
+              '<span id="moLockStat" class="muted" style="font-size:12px"></span>' +
+            '</div>' +
+            '<div id="moLockErr" class="mono" style="' + errStyle + '"></div>' +
+            '<div id="moLockBody"></div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+
+      /* 慢查询 */
+      '<div class="mo-real-sec" data-mo-sec="slow" style="display:none">' +
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-hist") + '慢查询 Top-N <span class="muted">GET /api/admin/slow_queries</span></div>' +
+          '<div class="card-b">' +
+            '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
+              '<label class="field" style="flex-direction:row;align-items:center;gap:6px">limit <input class="inp" id="moSlowLimit" type="number" min="1" max="200" value="20" style="width:96px"></label>' +
+              '<button type="button" class="btn ghost" id="moSlowLoad">' + ico("i-play") + '查询</button>' +
+              '<span id="moSlowStat" class="muted" style="font-size:12px"></span>' +
+            '</div>' +
+            '<div id="moSlowErr" class="mono" style="' + errStyle + '"></div>' +
+            '<div id="moSlowBody"></div>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+    var p = paneWrap(html);
+    var connSel = p.querySelector("#moRealConn");
+    var refreshBtn = p.querySelector("#moRealRefresh");
+    var tabBtns = p.querySelectorAll("[data-mo-tab]");
+    var secs = p.querySelectorAll(".mo-real-sec");
+    var activeTab = "overview";
+    var state = {};
+    TABS.forEach(function(tab){
+      state[tab] = { loaded:false, loading:false, seq:0, connId:null };
+    });
+    var pending = 0;
+    var varItems = [];
+    var varEditing = -1;
+    var varRowErr = "";
+    var varEditingDraft = null;
+    var procItems = [];
+    var varTimer = null;
+    var statTimer = null;
+
+    function beginBusy(){
+      pending++;
+      if(refreshBtn) refreshBtn.disabled = true;
+    }
+    function endBusy(){
+      pending--;
+      if(pending < 0) pending = 0;
+      if(pending === 0 && refreshBtn) refreshBtn.disabled = false;
+    }
+    function elFor(tab, key){
+      var sel = TAB_CFG[tab] && TAB_CFG[tab][key];
+      return sel ? p.querySelector(sel) : null;
+    }
+
+    function runTabLoad(tab, force, worker){
+      var st = state[tab];
+      if(!st || !worker) return;
+      if(st.loading && !force) return;
+      var mySeq = ++st.seq;
+      var myConnId = lastConnId;
+      st.loading = true;
+      st.loaded = false;
+      var conn = findConnById(allConns(), myConnId);
+      var errEl = elFor(tab, "err");
+      var bodyEl = elFor(tab, "body");
+      var statEl = elFor(tab, "stat");
+      function stale(){ return mySeq !== st.seq || myConnId !== lastConnId; }
+      function finishOk(){
+        if(stale()) return;
+        st.loading = false;
+        st.loaded = true;
+        st.connId = myConnId;
+      }
+      function fail(msg){
+        if(stale()) return;
+        setErr(errEl, msg);
+        if(bodyEl) bodyEl.innerHTML = "";
+        if(statEl) statEl.textContent = "";
+        if(tab === "vars"){
+          var note = p.querySelector("#moVarNote");
+          if(note) note.textContent = "";
+          varEditing = -1; varRowErr = ""; varEditingDraft = null; varItems = [];
+        }
+        if(tab === "proc") procItems = [];
+        st.loading = false;
+        st.loaded = true;
+        st.connId = myConnId;
+      }
+      if(!conn){
+        setErr(errEl, "连接不存在或已断开");
+        if(bodyEl) bodyEl.innerHTML = "";
+        if(statEl) statEl.textContent = "";
+        st.loading = false;
+        st.loaded = true;
+        st.connId = myConnId;
+        return;
+      }
+      beginBusy();
+      var pr;
+      try{
+        if(!API) throw new Error("后端 API 未就绪");
+        pr = Promise.resolve(worker(conn, stale, { err:errEl, body:bodyEl, stat:statEl }));
+      }catch(e){
+        pr = Promise.reject(e);
+      }
+      Promise.resolve(pr).then(function(){
+        endBusy();
+        finishOk();
+      }, function(e){
+        endBusy();
+        fail(fmtErr(e));
+      });
+    }
+
+    /* ---------- 概览 ---------- */
+    function workOverview(conn, stale, els){
+      els.body.innerHTML = '<div class="muted" style="font-size:12px">加载中…</div>';
+      els.stat.textContent = "加载中…";
+      setErr(els.err, "");
+      return cid(conn).then(function(c){
+        if(stale()) return;
+        return API("/api/admin/monitor?" + enc({ connection_id:c })).then(function(j){
+          if(stale()) return;
+          if(!(j && j.ok === true)) throw new Error(rawErr(j, "读取服务器监控指标失败"));
+          var metrics = Array.isArray(j.metrics) ? j.metrics : [];
+          var shown = metrics.slice(0, 6);
+          var kpiRow = shown.length
+            ? '<div class="kpis">' + shown.map(function(m){
+                m = m || {};
+                return kpiCard(txt(m.value) === "" ? "—" : txt(m.value), metricLabel(m.name));
+              }).join("") + '</div>'
+            : '';
+          var metricRows = metrics.slice(0, 200);
+          var metricsCard = '<div class="card" style="margin-top:12px">' +
+            '<div class="card-h">' + ico("i-tb") + '全部指标 <span class="muted">' + metrics.length + ' 项 · 后端 ' + escH(txt(j.backend || "—")) + '</span></div>' +
+            '<div class="card-b">' +
+              (metricRows.length
+                ? '<table class="mini"><thead><tr><th>指标名</th><th>值</th></tr></thead><tbody>' +
+                    metricRows.map(function(m){
+                      m = m || {};
+                      return '<tr><td class="mono">' + escH(txt(m.name)) + '</td><td class="mono">' + escH(txt(m.value)) + '</td></tr>';
+                    }).join("") +
+                  '</tbody></table>' +
+                  (metrics.length > metricRows.length ? '<div class="muted" style="font-size:11px;margin-top:6px">仅显示前 200 项（共 ' + metrics.length + ' 项）</div>' : '')
+                : '<div class="empty" style="padding:16px">无监控指标</div>') +
+            '</div>' +
+          '</div>';
+          var historyCard = '<div class="card" style="margin-top:12px">' +
+            '<div class="card-h">' + ico("i-hist") + 'QPS 历史采样 <span class="muted">GET /api/admin/monitor/history</span></div>' +
+            '<div class="card-b"><div id="moOvHistOut"><div class="muted" style="font-size:12px">加载中…</div></div></div>' +
+          '</div>';
+          els.body.innerHTML = kpiRow + metricsCard + historyCard;
+          els.stat.textContent = "后端：" + txt(j.backend || "—") + (j.ts_ms ? " · 采集时间 " + fmtTime(j.ts_ms) : "");
+          var histOut = els.body.querySelector("#moOvHistOut");
+          return API("/api/admin/monitor/history?" + enc({ connection_id:c, limit:60 })).then(function(hj){
+            if(stale()) return;
+            if(!(hj && hj.ok === true)){
+              var msg = rawErr(hj, "读取历史采样失败");
+              setErr(els.err, msg);
+              if(histOut) histOut.innerHTML = '<div class="mono" style="color:var(--bad);font-size:12px;white-space:pre-wrap">' + escH(msg) + '</div>';
+              return;
+            }
+            var samples = Array.isArray(hj.samples) ? hj.samples : [];
+            if(histOut) histOut.innerHTML = historyHtml(hj, samples);
+          }, function(e){
+            if(stale()) return;
+            var msg = fmtErr(e);
+            setErr(els.err, msg);
+            if(histOut) histOut.innerHTML = '<div class="mono" style="color:var(--bad);font-size:12px;white-space:pre-wrap">' + escH(msg) + '</div>';
+          });
+        });
+      });
+    }
+
+    /* ---------- 进程列表 ---------- */
+    function workProc(conn, stale, els){
+      els.body.innerHTML = '<div class="muted" style="font-size:12px">加载中…</div>';
+      els.stat.textContent = "加载中…";
+      setErr(els.err, "");
+      var limit = readLimit(p.querySelector("#moProcLimit"), 200, 1, 2000);
+      return cid(conn).then(function(c){
+        if(stale()) return;
+        return API("/api/admin/processes?" + enc({ connection_id:c, limit:limit })).then(function(j){
+          if(stale()) return;
+          if(!(j && j.ok === true)) throw new Error(rawErr(j, "读取进程列表失败"));
+          paintProcs(els, j);
+        });
+      });
+    }
+    function paintProcs(els, j){
+      var list = Array.isArray(j.processes) ? j.processes : [];
+      procItems = list;
+      var count = j.count != null ? j.count : list.length;
+      els.stat.textContent = "count " + count + (j.truncated ? " · truncated 完整列表更长" : "");
+      if(!list.length){
+        els.body.innerHTML = '<div class="empty" style="padding:18px">当前没有会话</div>';
+        return;
+      }
+      var shown = list.slice(0, 200);
+      els.body.innerHTML = '<table class="mini"><thead><tr><th>id</th><th>user</th><th>host</th><th>database</th><th>command</th><th>time(s)</th><th>sql</th><th></th></tr></thead><tbody>' +
+        shown.map(function(pr){
+          pr = pr || {};
+          var id = txt(pr.id), user = txt(pr.user), host = txt(pr.host), db = txt(pr.database), cmd = txt(pr.command), tsec = txt(pr.time_sec), sql = txt(pr.sql);
+          var op = pr.is_self
+            ? '<span class="muted" style="font-size:11px">自己的连接</span>'
+            : '<button type="button" class="btn ghost" data-mo-kill="' + escH(id) + '">结束进程</button>';
+          return '<tr>' +
+            '<td class="mono">' + escH(id || "—") + '</td>' +
+            '<td class="mono">' + escH(user || "—") + '</td>' +
+            '<td class="mono dim">' + escH(host || "—") + '</td>' +
+            '<td class="mono">' + escH(db || "—") + '</td>' +
+            '<td>' + (cmd ? bdg(cmd, /^query$/i.test(cmd) ? "y" : "n") : "—") + '</td>' +
+            '<td class="mono">' + escH(tsec === "" ? "—" : tsec) + '</td>' +
+            '<td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escH(sql) + '">' + escH(sql || "—") + '</td>' +
+            '<td class="right">' + op + '</td>' +
+          '</tr>';
+        }).join("") + '</tbody></table>';
+      els.body.querySelectorAll("[data-mo-kill]").forEach(function(btn){
+        btn.onclick = function(){
+          var id = btn.getAttribute("data-mo-kill");
+          var rec = null;
+          for(var i = 0; i < procItems.length; i++){
+            if(procItems[i] && String(procItems[i].id) === String(id)){ rec = procItems[i]; break; }
+          }
+          var user = rec ? txt(rec.user) : "";
+          var host = rec ? txt(rec.host) : "";
+          askKill(id, user, host, function(){ execKill(id, btn, els); });
+        };
+      });
+    }
+    function execKill(id, btn, els){
+      var conn = findConnById(allConns(), lastConnId);
+      if(!conn){ toast("连接不存在", "i-x"); return; }
+      var myConnId = lastConnId;
+      var oldText = btn ? btn.textContent : "结束进程";
+      if(btn){ btn.disabled = true; btn.textContent = "结束中…"; }
+      setErr(els.err, "");
+      beginBusy();
+      cid(conn).then(function(c){
+        return API("/api/admin/kill_process", { method:"POST", body:{ connection_id:c, id:String(id) } });
+      }).then(function(j){
+        endBusy();
+        if(myConnId !== lastConnId) return;
+        if(!(j && j.ok === true)){
+          var msg = rawErr(j, "结束进程失败");
+          toast(msg, "i-x");
+          setErr(els.err, msg);
+          if(btn && btn.isConnected){ btn.disabled = false; btn.textContent = oldText; }
+          return;
+        }
+        toast("已结束会话 " + id);
+        if(btn && btn.isConnected){
+          var tr = btn.closest ? btn.closest("tr") : null;
+          if(tr && tr.lastElementChild){
+            tr.lastElementChild.innerHTML = '<span class="muted" style="font-size:11px">已结束</span>';
+          }
+          if(tr) tr.style.opacity = "0.55";
+        }
+      }, function(e){
+        endBusy();
+        if(myConnId !== lastConnId) return;
+        var msg = fmtErr(e);
+        toast(msg, "i-x");
+        setErr(els.err, msg);
+        if(btn && btn.isConnected){ btn.disabled = false; btn.textContent = oldText; }
+      }).catch(function(e){
+        try{ toast(fmtErr(e), "i-x"); }catch(_){}
+      });
+    }
+
+    /* ---------- 服务器变量 ---------- */
+    function workVars(conn, stale, els){
+      els.body.innerHTML = '<div class="muted" style="font-size:12px">加载中…</div>';
+      els.stat.textContent = "加载中…";
+      setErr(els.err, "");
+      var note = p.querySelector("#moVarNote");
+      if(note) note.textContent = "";
+      varEditing = -1; varRowErr = ""; varEditingDraft = null;
+      var qInput = p.querySelector("#moVarQ");
+      var q = qInput ? qInput.value.trim() : "";
+      return cid(conn).then(function(c){
+        if(stale()) return;
+        var t0 = Date.now();
+        return API("/api/admin/variables?" + enc({ connection_id:c, q:q, limit:200 })).then(function(j){
+          var ms = Date.now() - t0;
+          if(stale()) return;
+          if(!(j && j.ok === true)) throw new Error(rawErr(j, "读取服务器变量失败"));
+          var items = Array.isArray(j.items) ? j.items : [];
+          varItems = items;
+          var count = j.count != null ? j.count : items.length;
+          var total = j.total != null ? j.total : count;
+          els.stat.textContent = "共 " + total + " 个变量 · 显示 " + count + " 个 · 后端耗时 " + ms + "ms" +
+            (j.truncated ? " · 仅显示前 200 个，缩小 q 过滤" : "");
+          paintVars(els);
+        });
+      });
+    }
+    function paintVars(els){
+      if(!varItems.length){
+        els.body.innerHTML = '<div class="empty" style="padding:18px">没有匹配的变量</div>';
+        return;
+      }
+      var shown = varItems.slice(0, 200);
+      var rows = shown.map(function(it, i){
+        it = it || {};
+        var name = txt(it.name), val = txt(it.value), scope = txt(it.scope);
+        if(i === varEditing){
+          var draft = (varEditingDraft !== null && varEditingDraft !== undefined) ? varEditingDraft : val;
+          var html = '<tr data-var-idx="' + i + '"><td class="mono">' + escH(name) + '</td>' +
+            '<td><input class="inp mono" id="moVarEditInput" value="' + escH(draft) + '" style="width:100%;min-width:160px"></td>' +
+            '<td class="mono dim">' + escH(scope || "—") + '</td>' +
+            '<td class="right" style="white-space:nowrap"><button type="button" class="btn ghost" data-var-save="' + i + '">保存</button> <button type="button" class="btn ghost" data-var-cancel="' + i + '">取消</button></td></tr>';
+          if(varRowErr) html += '<tr><td colspan="4" class="mono" style="color:var(--bad);font-size:11px;white-space:pre-wrap">' + escH(varRowErr) + '</td></tr>';
+          return html;
+        }
+        return '<tr><td class="mono">' + escH(name) + '</td>' +
+          '<td class="mono" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escH(val) + '">' + escH(val) + '</td>' +
+          '<td class="mono dim">' + escH(scope || "—") + '</td>' +
+          '<td class="right"><button type="button" class="btn ghost" data-var-edit="' + i + '">修改</button></td></tr>';
+      }).join("");
+      els.body.innerHTML = '<table class="mini"><thead><tr><th>变量名</th><th>值</th><th>作用域</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>';
+      els.body.querySelectorAll("[data-var-edit]").forEach(function(btn){
+        btn.onclick = function(){
+          var idx = parseInt(btn.getAttribute("data-var-edit"), 10);
+          if(!varItems[idx]) return;
+          varEditing = idx;
+          varRowErr = "";
+          varEditingDraft = null;
+          setErr(els.err, "");
+          paintVars(els);
+        };
+      });
+      els.body.querySelectorAll("[data-var-cancel]").forEach(function(btn){
+        btn.onclick = function(){
+          varEditing = -1;
+          varRowErr = "";
+          varEditingDraft = null;
+          setErr(els.err, "");
+          paintVars(els);
+        };
+      });
+      els.body.querySelectorAll("[data-var-save]").forEach(function(btn){
+        btn.onclick = function(){
+          var idx = parseInt(btn.getAttribute("data-var-save"), 10);
+          saveVar(els, idx, btn);
+        };
+      });
+      if(varEditing >= 0){
+        var inp = els.body.querySelector("#moVarEditInput");
+        if(inp){ try{ inp.focus(); inp.select(); }catch(e){} }
+      }
+    }
+    function saveVar(els, idx, btn){
+      var it = varItems[idx];
+      if(!it) return;
+      var input = els.body.querySelector("#moVarEditInput");
+      var newVal = input ? input.value : "";
+      var name = txt(it.name);
+      var conn = findConnById(allConns(), lastConnId);
+      if(!conn){ setErr(els.err, "连接不存在"); toast("连接不存在", "i-x"); return; }
+      var myConnId = lastConnId;
+      if(btn){ btn.disabled = true; btn.textContent = "保存中…"; }
+      setErr(els.err, "");
+      varRowErr = "";
+      beginBusy();
+      cid(conn).then(function(c){
+        return API("/api/admin/set_variable", { method:"POST", body:{ connection_id:c, name:name, value:newVal } });
+      }).then(function(j){
+        endBusy();
+        if(myConnId !== lastConnId) return;
+        if(!(j && j.ok === true)){
+          var msg = rawErr(j, "修改变量失败");
+          varRowErr = msg;
+          varEditingDraft = newVal;
+          setErr(els.err, msg);
+          if(p.isConnected) paintVars(els);
+          return;
+        }
+        var saved = (j.value != null ? txt(j.value) : newVal);
+        it.value = saved;
+        if(j.name != null && txt(j.name) !== "") it.name = txt(j.name);
+        varEditing = -1; varRowErr = ""; varEditingDraft = null;
+        var note = p.querySelector("#moVarNote");
+        if(note) note.textContent = j.sql ? ("SQL: " + txt(j.sql)) : "";
+        toast("已修改 " + name + " = " + saved);
+        if(p.isConnected) paintVars(els);
+      }, function(e){
+        endBusy();
+        if(myConnId !== lastConnId) return;
+        var msg = fmtErr(e);
+        varRowErr = msg;
+        varEditingDraft = newVal;
+        setErr(els.err, msg);
+        if(p.isConnected) paintVars(els);
+      }).catch(function(e){
+        try{ toast(fmtErr(e), "i-x"); }catch(_){}
+      });
+    }
+
+    /* ---------- 状态 ---------- */
+    function workStatus(conn, stale, els){
+      els.body.innerHTML = '<div class="muted" style="font-size:12px">加载中…</div>';
+      els.stat.textContent = "加载中…";
+      setErr(els.err, "");
+      var qInput = p.querySelector("#moStatQ");
+      var q = qInput ? qInput.value.trim() : "";
+      return cid(conn).then(function(c){
+        if(stale()) return;
+        var t0 = Date.now();
+        return API("/api/admin/status?" + enc({ connection_id:c, q:q, limit:200 })).then(function(j){
+          var ms = Date.now() - t0;
+          if(stale()) return;
+          if(!(j && j.ok === true)) throw new Error(rawErr(j, "读取服务器状态失败"));
+          var items = Array.isArray(j.items) ? j.items : [];
+          var count = j.count != null ? j.count : items.length;
+          var total = j.total != null ? j.total : count;
+          els.stat.textContent = "共 " + total + " 个状态 · 显示 " + count + " 个 · 后端耗时 " + ms + "ms" +
+            (j.truncated ? " · 仅显示前 200 个，缩小 q 过滤" : "");
+          if(!items.length){
+            els.body.innerHTML = '<div class="empty" style="padding:18px">没有匹配的状态</div>';
+            return;
+          }
+          var shown = items.slice(0, 200);
+          els.body.innerHTML = '<table class="mini"><thead><tr><th>状态名</th><th>值</th><th></th></tr></thead><tbody>' +
+            shown.map(function(it, i){
+              it = it || {};
+              var n = txt(it.name), v = txt(it.value);
+              return '<tr><td class="mono">' + escH(n) + '</td>' +
+                '<td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escH(v) + '">' + escH(v) + '</td>' +
+                '<td class="right"><button type="button" class="btn ghost" data-stat-copy="' + i + '">复制</button></td></tr>';
+            }).join("") + '</tbody></table>';
+          els.body.querySelectorAll("[data-stat-copy]").forEach(function(b){
+            b.onclick = function(){
+              var idx = parseInt(b.getAttribute("data-stat-copy"), 10);
+              var it = items[idx];
+              if(!it) return;
+              copyPlain(txt(it.name) + " = " + txt(it.value));
+            };
+          });
+        });
+      });
+    }
+
+    /* ---------- 锁等待 ---------- */
+    function workLocks(conn, stale, els){
+      els.body.innerHTML = '<div class="muted" style="font-size:12px">加载中…</div>';
+      els.stat.textContent = "加载中…";
+      setErr(els.err, "");
+      var limit = readLimit(p.querySelector("#moLockLimit"), 200, 1, 2000);
+      return cid(conn).then(function(c){
+        if(stale()) return;
+        return API("/api/admin/locks?" + enc({ connection_id:c, limit:limit })).then(function(j){
+          if(stale()) return;
+          if(!(j && j.ok === true)) throw new Error(rawErr(j, "读取锁等待失败"));
+          var locks = Array.isArray(j.locks) ? j.locks : [];
+          var count = j.count != null ? j.count : locks.length;
+          els.stat.textContent = "锁/等待 " + count + " 条" + (j.truncated ? " · 列表更长（truncated）" : "");
+          if(!locks.length){
+            els.body.innerHTML = '<div class="empty" style="padding:18px">当前没有锁 / 等待记录（' + escH(txt(j.backend || "—")) + '）</div>';
+            return;
+          }
+          var shown = locks.slice(0, 200);
+          els.body.innerHTML = '<table class="mini"><thead><tr><th>pid</th><th>user</th><th>database</th><th>relation</th><th>lock_type</th><th>mode</th><th>status</th><th>granted</th><th>blocking_pid</th><th>duration_ms</th><th>query</th></tr></thead><tbody>' +
+            shown.map(function(l){
+              l = l || {};
+              var q = txt(l.query);
+              return '<tr>' +
+                '<td class="mono">' + escH(dash(l.pid)) + '</td>' +
+                '<td class="mono">' + escH(dash(l.user)) + '</td>' +
+                '<td class="mono">' + escH(dash(l.database)) + '</td>' +
+                '<td class="mono">' + escH(dash(l.relation)) + '</td>' +
+                '<td class="mono">' + escH(dash(l.lock_type)) + '</td>' +
+                '<td class="mono">' + escH(dash(l.mode)) + '</td>' +
+                '<td>' + escH(dash(l.status)) + '</td>' +
+                '<td>' + (l.granted ? bdg("已授予", "g") : bdg("等待中", "r")) + '</td>' +
+                '<td class="mono">' + escH(dash(l.blocking_pid)) + '</td>' +
+                '<td class="mono">' + escH(dash(l.duration_ms)) + '</td>' +
+                '<td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escH(q) + '">' + escH(q || "—") + '</td>' +
+              '</tr>';
+            }).join("") + '</tbody></table>';
+        });
+      });
+    }
+
+    /* ---------- 慢查询 ---------- */
+    function workSlow(conn, stale, els){
+      els.body.innerHTML = '<div class="muted" style="font-size:12px">加载中…</div>';
+      els.stat.textContent = "加载中…";
+      setErr(els.err, "");
+      var limit = readLimit(p.querySelector("#moSlowLimit"), 20, 1, 200);
+      return cid(conn).then(function(c){
+        if(stale()) return;
+        var t0 = Date.now();
+        return API("/api/admin/slow_queries?" + enc({ connection_id:c, limit:limit })).then(function(j){
+          var ms = Date.now() - t0;
+          if(stale()) return;
+          if(!(j && j.ok === true)) throw new Error(rawErr(j, "读取慢查询失败"));
+          var arr = Array.isArray(j.statements) ? j.statements : [];
+          els.stat.textContent = "Top " + arr.length + " 条 · 后端 " + ms + "ms";
+          if(!arr.length){
+            els.body.innerHTML = '<div class="empty" style="padding:18px">暂无慢查询数据</div>';
+            return;
+          }
+          var shown = arr.slice(0, 200);
+          var hasMax = shown.some(function(s){ return s && s.max_ms != null; });
+          var hasRows = shown.some(function(s){ return s && s.rows_sent != null; });
+          els.body.innerHTML = '<table class="mini"><thead><tr><th>#</th><th>calls</th><th>mean_ms</th><th>total_ms</th>' +
+            (hasMax ? '<th>max_ms</th>' : '') + (hasRows ? '<th>rows_sent</th>' : '') +
+            '<th>query_sample</th><th>digest</th></tr></thead><tbody>' +
+            shown.map(function(s, i){
+              s = s || {};
+              var qs = txt(s.query_sample);
+              var dg = txt(s.digest);
+              var dgShort = dg ? (dg.length > 12 ? dg.slice(0, 12) : dg) : "—";
+              return '<tr>' +
+                '<td class="mono">' + (i + 1) + '</td>' +
+                '<td class="mono">' + escH(dash(s.calls)) + '</td>' +
+                '<td class="mono">' + escH(dash(s.mean_ms)) + '</td>' +
+                '<td class="mono">' + escH(dash(s.total_ms)) + '</td>' +
+                (hasMax ? '<td class="mono">' + escH(dash(s.max_ms)) + '</td>' : '') +
+                (hasRows ? '<td class="mono">' + escH(dash(s.rows_sent)) + '</td>' : '') +
+                '<td class="mono" style="max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escH(qs) + '">' + escH(qs || "—") + '</td>' +
+                '<td class="mono" title="' + escH(dg) + '">' + escH(dgShort) + '</td>' +
+              '</tr>';
+            }).join("") + '</tbody></table>';
+        });
+      });
+    }
+
+    var WORKERS = {
+      overview: workOverview,
+      proc: workProc,
+      vars: workVars,
+      status: workStatus,
+      locks: workLocks,
+      slow: workSlow
+    };
+
+    function activateTab(tab, force){
+      if(!TAB_CFG[tab]) return;
+      activeTab = tab;
+      tabBtns.forEach(function(b){ b.classList.toggle("on", b.getAttribute("data-mo-tab") === tab); });
+      secs.forEach(function(sec){ sec.style.display = sec.getAttribute("data-mo-sec") === tab ? "" : "none"; });
+      var st = state[tab];
+      if(force || !st.loaded || st.connId !== lastConnId){
+        runTabLoad(tab, !!force, WORKERS[tab]);
+      }
+    }
+
+    tabBtns.forEach(function(btn){
+      btn.onclick = function(){ activateTab(btn.getAttribute("data-mo-tab"), false); };
+    });
+    if(refreshBtn){
+      refreshBtn.onclick = function(){
+        var tab = activeTab;
+        runTabLoad(tab, true, WORKERS[tab]);
+      };
+    }
+    if(connSel){
+      connSel.onchange = function(){
+        var id = connSel.value;
+        if(!findConnById(allConns(), id)) return;
+        lastConnId = id;
+        clearTimeout(varTimer);
+        clearTimeout(statTimer);
+        TABS.forEach(function(tab){
+          var st = state[tab];
+          st.seq++;
+          st.loading = false;
+          st.loaded = false;
+          st.connId = null;
+        });
+        runTabLoad(activeTab, true, WORKERS[activeTab]);
+      };
+    }
+    var procLoad = p.querySelector("#moProcLoad");
+    if(procLoad) procLoad.onclick = function(){ runTabLoad("proc", true, workProc); };
+    var lockLoad = p.querySelector("#moLockLoad");
+    if(lockLoad) lockLoad.onclick = function(){ runTabLoad("locks", true, workLocks); };
+    var slowLoad = p.querySelector("#moSlowLoad");
+    if(slowLoad) slowLoad.onclick = function(){ runTabLoad("slow", true, workSlow); };
+
+    var varQ = p.querySelector("#moVarQ");
+    if(varQ){
+      varQ.oninput = function(){
+        clearTimeout(varTimer);
+        state.vars.loaded = false;
+        varTimer = setTimeout(function(){
+          if(!p.isConnected) return;
+          if(activeTab !== "vars") return;
+          runTabLoad("vars", true, workVars);
+        }, 220);
+      };
+    }
+    var statQ = p.querySelector("#moStatQ");
+    if(statQ){
+      statQ.oninput = function(){
+        clearTimeout(statTimer);
+        state.status.loaded = false;
+        statTimer = setTimeout(function(){
+          if(!p.isConnected) return;
+          if(activeTab !== "status") return;
+          runTabLoad("status", true, workStatus);
+        }, 220);
+      };
+    }
+
+    runTabLoad("overview", false, workOverview);
+    return p;
+  }
+
+  MODULE_RENDER["monitor"] = function(t){
+    if(!window.__uvBackend) return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
+    return renderRealMonitor(t);
+  };
+})();
+</script>
 </body>
 </html>
