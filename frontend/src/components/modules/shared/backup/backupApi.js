@@ -1,0 +1,61 @@
+/** 通用「备份与还原」模块的后端接口封装（按 src/server.cpp 真实契约） */
+import { api, enc, rawFetch } from '../../../../api'
+
+export function fetchBackupList() {
+  return api('/api/backup/list')
+}
+
+export function fetchBackupTools(checkPaths) {
+  let path = '/api/backup/tools'
+  const list = Array.isArray(checkPaths) ? checkPaths.filter(Boolean) : []
+  if (list.length) path += '?check=' + encodeURIComponent(list.join(','))
+  return api(path)
+}
+
+export function fetchBackupToolsNoCheck() {
+  return fetchBackupTools()
+}
+
+export function writeUvb(body) {
+  return api('/api/backup/uvb/write', { method: 'POST', body })
+}
+
+export function writeNative(body) {
+  return api('/api/backup/native', { method: 'POST', body })
+}
+
+export function restoreUvb(body) {
+  return api('/api/backup/uvb/restore', { method: 'POST', body })
+}
+
+export function restoreDir(body) {
+  return api('/api/backup/restore', { method: 'POST', body })
+}
+
+export function importSql(body) {
+  return api('/api/import/sql', { method: 'POST', body })
+}
+
+export function deleteBackup(rel) {
+  return api('/api/backup/delete', { method: 'POST', body: { rel } })
+}
+
+export function downloadBackupFetch(rel) {
+  return rawFetch('/api/backup/download', { method: 'POST', body: { rel } })
+}
+
+export function sqlStreamFetch(body) {
+  return rawFetch('/api/backup/sql_stream', { method: 'POST', body })
+}
+
+export function fetchSchemas(cid) {
+  return api('/api/meta/schemas?' + enc({ connection_id: cid }))
+}
+
+export function fetchTables(cid, schema) {
+  return api('/api/meta/tables?' + enc({ connection_id: cid, schema }))
+}
+
+export function fetchMongoCollections(cid, database) {
+  return api('/api/mongo/collections?' + enc({ connection_id: cid, database }))
+}
