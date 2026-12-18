@@ -57,7 +57,9 @@
 - [x] **P1 PostgreSQL db-users 模块（PR #42）**：CC 提交 `b3a6c8d`，Hermes 审核修复 `4569ba9`（创建成功提示口令脱敏、清空表单后不再显示示例角色 SQL），合并 `46b64fa`，部署到 8730（Vue 构建 `index-C98n2UW7.js` 395,541 B）。实测：PG 角色列表 2 行（dev/uvcpp），UI 创建/删除测试角色成功且口令脱敏，构建成功。
 - [x] **P2 PostgreSQL tablespace/triggers/events-unsupported（PR #43）**：CC 提交 `9a34db2`，Hermes 审核通过并合并 `7c03e4b`，部署到 8730（Vue 构建 `index-BntBVWVR.js` 421.91 kB）。实测：local-postgres 表空间真实列表 `pg_default`（234.3 MB）/`pg_global`（636.6 KB）；触发器模块按 Schema 真实查询并显示空态；事件组件已注册（参考能力面板中 PG 不显示事件入口）；`npm build` 成功。
 - [ ] **P3 PostgreSQL 设计表方言（PR）**。
-- [ ] **P4 通用导入向导与导出共享模块（PR，CC 会话 B）**：进行中（`shared/import.vue`、`shared/export.vue`）。
+- [x] **P4 通用导入向导与导出共享模块（PR #46）**：CC 提交 `84c4174`，Hermes 审核通过并合并 `94f53cd`，部署到 8730（Vue 构建 `index-BnCwmaOj.js`）。实测：导出页真实预览 `/api/export` 返回 `id,v / 901,ui-test`（devdb.dup1）并含多格式/列选/WHERE/LIMIT/输出路径/分批；导入向导真实表单（CSV/SQL/JSON/XML/TXT/DBF、目标库/表、字段映射、编码/分隔符/冲突策略/dry-run/预览/进度/取消）；`npm build` 成功。
+- [ ] **M5 安全与审计 + 用户角色共享模块（PR，CC 会话 A）**：进行中（`shared/security.vue`、`shared/user-roles.vue`）。
+- [ ] **P5 任务调度 + 服务器监控共享模块（PR，CC 会话 B）**：进行中（`shared/schedule.vue`、`shared/monitor.vue`）。
 - [ ] 后续引擎：SQL Server、Oracle、SQLite、MongoDB、Redis 按同样双会话/PR 流程推进。
 - [ ] 全局 Vue3 模块清单继续按 `docs/WEB-VUE3-PLAN.md` 完成 100% 还原。
 
