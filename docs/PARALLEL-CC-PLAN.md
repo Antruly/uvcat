@@ -53,7 +53,7 @@
 - [x] **M1 MySQL db-users 模块（PR #41）**：CC 提交 `6aa4ebe`，Hermes 审核通过并合并 `f0ee585`，部署到 8730（Vue 构建 `index--IaU2Fuy.js` 355,725 B）。实测：真实 MySQL 用户列表 12 行、UI 创建/删除测试用户成功、GRANT/REVOKE/改密 API 成功；`npm build` 成功。已为本地 `dev` 增加 GRANT OPTION 以支持授权操作。
 - [x] **M2 MySQL tablespace/events/triggers（PR #44）**：CC 提交 `24a979d`，Hermes 审核通过并合并 `cdb99a5`，部署到 8730（Vue 构建 `index-CwRKg-yd.js` 500,266 B）。实测：真实 MySQL 表空间列表 457 项（`/api/meta/tablespaces`）、事件调度器运行中 ON、事件/触发器模块按 Schema 真实查询与空态；`npm build` 成功。
 - [ ] **M3 MySQL 设计表方言（PR）**。
-- [ ] **M4 通用备份与还原共享模块（PR，CC 会话 A）**：进行中。共享模块自动注册：`frontend/src/components/modules/shared/<key>.vue`（key 等于 MODS key，如 `backup.vue`），EngineFeatureHost 已支持按 key 自动分发；不同分支新增各自文件避免注册表冲突。
+- [x] **M4 通用备份与还原共享模块（PR #45）**：CC 提交 `1355d5a`，Hermes 审核通过并合并 `1e7181e`，部署到 8730（Vue 构建 `index-IbcJGlNy.js`）。实测：local-mysql devdb UVB 备份成功 `local-mysql__devdb__uvb__20261218-212936.uvb` · 1.5 MB · 16 对象 · 22 行 · 耗时 10,934 ms，服务器端列表/下载/删除真实可用（测试备份已删除）；`npm build` 成功。共享模块自动注册：`frontend/src/components/modules/shared/<key>.vue`，EngineFeatureHost 按 key 自动分发。
 - [x] **P1 PostgreSQL db-users 模块（PR #42）**：CC 提交 `b3a6c8d`，Hermes 审核修复 `4569ba9`（创建成功提示口令脱敏、清空表单后不再显示示例角色 SQL），合并 `46b64fa`，部署到 8730（Vue 构建 `index-C98n2UW7.js` 395,541 B）。实测：PG 角色列表 2 行（dev/uvcpp），UI 创建/删除测试角色成功且口令脱敏，构建成功。
 - [x] **P2 PostgreSQL tablespace/triggers/events-unsupported（PR #43）**：CC 提交 `9a34db2`，Hermes 审核通过并合并 `7c03e4b`，部署到 8730（Vue 构建 `index-BntBVWVR.js` 421.91 kB）。实测：local-postgres 表空间真实列表 `pg_default`（234.3 MB）/`pg_global`（636.6 KB）；触发器模块按 Schema 真实查询并显示空态；事件组件已注册（参考能力面板中 PG 不显示事件入口）；`npm build` 成功。
 - [ ] **P3 PostgreSQL 设计表方言（PR）**。
