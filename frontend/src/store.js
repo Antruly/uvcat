@@ -2,6 +2,7 @@ import { reactive } from 'vue'
 import { api, enc, rawFetch } from './api'
 import { DB_TYPES, DB_ICONS, TYPE_NAME, dbType } from './dbicons'
 import { fmtElapsed } from './format'
+import * as TB from './table'
 
 export { DB_TYPES, DB_ICONS, TYPE_NAME, dbType }
 
@@ -69,9 +70,10 @@ function sanitizeTab(tab) {
   if (!tab || typeof tab !== 'object') return tab
   const out = {}
   const drop = ['_edits', '_delSet', '_selSet', '_cellMap', '_cellAnchor', '_colSels', '_rows',
-    'result', 'error', 'ran', 'canceled', 'running', '_runToken', '_running', 'lastRun', 'explain', 'explainOpen']
+    'result', 'error', 'ran', 'canceled', 'running', '_runToken', '_running', 'lastRun', 'explain', 'explainOpen',
+    'rows', 'columns', '_drawnRows', '_origOrder', '_cellMap', '_rowAnchor', '_colSel', '_colAnchorCol']
   for (const k of Object.keys(tab)) {
-    if (drop.includes(k)) continue
+    if (drop.includes(k) || (k[0] === '_' && k !== '__owner')) continue
     out[k] = tab[k]
   }
   if (out.pending !== undefined && !Array.isArray(out.pending)) delete out.pending
@@ -81,7 +83,7 @@ function sanitizeTab(tab) {
 function normKind(k) {
   const s = String(k || 'mysql').toLowerCase()
   if (s === 'mongodb') return 'mongo'
-  if (s === 'postgresql') return 'postgres'
+  if (s === 'postgres' || s === 'postgresql') return 'postgres'
   if (s === 'mssql' || s === 'sqlserver') return 'sqlserver'
   if (s === 'mariadb') return 'mariadb'
   if (s === 'sqlite') return 'sqlite'
@@ -576,6 +578,21 @@ export function openQueryTab(conn, sql) {
   return ctx.tabs[ctx.tabs.length - 1]
 }
 
+/** 表 / 集合数据标签的初始状态（字段与参考前端 renderTablePane 的 t.* 对齐） */
+function newTableTab(conn, dbName, name, kind) {
+  return {
+    id: 'tbl-' + Date.now() + '-' + Math.floor(Math.random() * 1000), type: 'table', title: name, name,
+    connId: conn.id, db: dbName || '', engine: conn.db, kind: kind || 'table',
+    rows: null, columns: [], loading: false, error: '', ran: false, elapsed: 0,
+    limit: 1000, filter: { items: [] }, mode: null, sql: '', _sqlStale: true,
+    pending: [], page: 1, total: 0, _paged: false, dataSource: 'table', querySql: '',
+    _editUnlocked: false, _sortJ: null, _sortDir: null, _hasMore: false,
+    _copyDelim: null, tbLastRun: null,
+    _edits: new Map(), _delSet: new Set(), _selSet: new Set(), _cellMap: new Map(),
+    _cellAnchor: null, _rowAnchor: null, _colSels: new Set(), _colSel: null, _colAnchorCol: null
+  }
+}
+
 export function openTableTab(conn, dbName, name, kind) {
   const w = curWs(); if (!w) return
   if (!conn) conn = activeConn()
@@ -583,7 +600,7 @@ export function openTableTab(conn, dbName, name, kind) {
   if (S.connBarHidden) {
     // open in owner's context
     const ctx = ensureCtx(w, conn.id)
-    const tab = { id: 'tbl-' + Date.now() + '-' + Math.floor(Math.random() * 1000), type: 'table', title: name, name, connId: conn.id, db: dbName || '', engine: conn.db, kind: kind || 'table', rows: null, columns: [], loading: false, error: '', ran: false, __owner: conn.id }
+    const tab = newTableTab(conn, dbName, name, kind); tab.__owner = conn.id
     ctx.tabs.push(tab); ctx.activeTab = tab.id
     if (!S.hidden) buildHidden()
     if (!S.hidden.tabs.find(x => x.id === tab.id)) S.hidden.tabs.push(tab)
@@ -591,7 +608,7 @@ export function openTableTab(conn, dbName, name, kind) {
     w.activeConn = conn.id; switchConnection(conn)
     S.tabRev = (S.tabRev || 0) + 1
     wsSave()
-    loadTableTab(tab)
+    loadTableTab(ctx.tabs[ctx.tabs.length - 1])
     return tab
   }
   if (w.activeConn === SYS_ID) {
@@ -600,55 +617,137 @@ export function openTableTab(conn, dbName, name, kind) {
   const ctx = curCtx() || ensureCtx(w, conn.id)
   const exist = ctx.tabs.find(t => t.type === 'table' && t.name === name && t.connId === conn.id && t.db === (dbName || ''))
   if (exist) { ctx.activeTab = exist.id; S.tabRev = (S.tabRev || 0) + 1; return exist }
-  const tab = { id: 'tbl-' + Date.now() + '-' + Math.floor(Math.random() * 1000), type: 'table', title: name, name, connId: conn.id, db: dbName || '', engine: conn.db, kind: kind || 'table', rows: null, columns: [], loading: false, error: '', ran: false }
+  const tab = newTableTab(conn, dbName, name, kind)
   ctx.tabs.push(tab); ctx.activeTab = tab.id
   S.tabRev = (S.tabRev || 0) + 1
   wsSave()
-  loadTableTab(tab)
+  // 传入响应式代理（ctx 是 reactive 代理，ctx.tabs 取到的是代理数组），直接改原始对象不会触发视图更新
+  loadTableTab(ctx.tabs[ctx.tabs.length - 1])
   return tab
 }
 
-function quoteIdent(engine, s) {
-  if (engine === 'mysql' || engine === 'mariadb') return '`' + String(s).replace(/`/g, '``') + '`'
-  if (engine === 'sqlserver') return '[' + String(s).replace(/]/g, ']]') + ']'
-  if (engine === 'oracle') return '"' + String(s).replace(/"/g, '""') + '"'
-  return '"' + String(s).replace(/"/g, '""') + '"'
+function guessMongoType(docs, key) {
+  for (const d of docs) {
+    const v = d ? d[key] : null
+    if (v === null || v === undefined) continue
+    if (typeof v === 'number') return Number.isInteger(v) ? 'Int64' : 'Double'
+    if (typeof v === 'boolean') return 'Boolean'
+    if (typeof v === 'object') return Array.isArray(v) ? 'Array' : 'Object'
+    if (key === '_id') return 'ObjectId'
+    return 'String'
+  }
+  return 'String'
 }
 
-export async function loadTableTab(tab) {
+/**
+ * 载入（或重载）表 / 集合数据。
+ * opts: { page, count, fromSql, keepPage } —— 分页走 /api/query/page（按引擎包 SQL），
+ * SQL 模式执行走 /api/query；每次都会补列元数据（类型 / 主键 / 注释）。
+ */
+export async function loadTableTab(tab, opts = {}) {
+  if (!tab || tab.type !== 'table') return
+  const conn = connById(tab.connId) || activeConn()
+  if (!conn) { tab.error = '连接不存在'; return }
+  const myToken = (tab._loadToken = (tab._loadToken || 0) + 1)
   tab.loading = true; tab.error = ''
+  const started = performance.now()
   try {
-    const conn = connById(tab.connId) || activeConn()
-    if (!conn) throw new Error('连接不存在')
     const cid = await ensureOpen(conn)
-    const started = performance.now()
-    if (conn.db === 'mongo') {
+    const eng = TB.tableEngine(tab, conn)
+    if (eng === 'mongo') {
       const j = await api('/api/mongo/find', { method: 'POST', body: { connection_id: cid, collection: tab.name, limit: 200 } })
       if (!j || j.ok === false) throw new Error((j && j.error) || '查询集合失败')
       const docs = j.documents || j.docs || []
+      if (tab._loadToken !== myToken) return
       const keys = []
       docs.forEach(d => { if (d && typeof d === 'object') Object.keys(d).forEach(k => { if (!keys.includes(k)) keys.push(k) }) })
       if (!keys.length) keys.push('_id')
-      tab.columns = keys.map(k => ({ name: k }))
-      tab.rows = docs.map(d => keys.map(k => {
-        const v = d ? d[k] : null
+      if (!tab.columns || !tab.columns.length) {
+        tab.columns = keys.map(k => ({ name: k, type: guessMongoType(docs, k), pk: k === '_id', comment: '' }))
+      }
+      tab.rows = docs.map(d => tab.columns.map(c => {
+        const v = d ? d[c.name] : null
         if (v === null || v === undefined) return '\\N'
         if (typeof v === 'object') return JSON.stringify(v)
         return String(v)
       }))
+      tab.total = tab.rows.length; tab.page = 1; tab._paged = false; tab.dataSource = 'table'
+      tab.querySql = TB.mongoCommand(tab, conn)
+      tab.ran = true
     } else {
-      const tbl = tab.db ? quoteIdent(conn.db, tab.db) + '.' + quoteIdent(conn.db, tab.name) : quoteIdent(conn.db, tab.name)
-      const sql = 'SELECT * FROM ' + tbl + ' LIMIT 500'
-      const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
-      if (!j || j.ok === false) throw new Error((j && j.error) || '查询失败')
-      tab.columns = (j.columns || []).map(c => typeof c === 'string' ? { name: c } : c)
-      tab.rows = (j.rows || []).slice(0, 500)
+      if (!tab.columns || !tab.columns.length) {
+        const m = await api('/api/meta/columns?' + enc({ connection_id: cid, schema: tab.db || '', table: tab.name }))
+        if (m && m.ok && (m.columns || []).length) {
+          const mapped = m.columns.map(c => ({
+            name: c.name, type: c.column_type || c.data_type || '', pk: c.key === 'PRI' || c.key === 'PK' || c.key === 'pkey',
+            comment: c.comment || '', nullable: !(c.nullable === 'NO' || c.nullable === 'N'),
+            def: c.default || '', extra: c.extra || '', blob: TB.isBlobType(c.column_type || c.data_type)
+          }))
+          tab._metaCols = mapped
+          tab.columns = mapped.map(c => Object.assign({}, c))
+        }
+      }
+      if (opts.fromSql) {
+        const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: opts.sql } })
+        if (tab._loadToken !== myToken) return
+        if (!j || j.ok === false) throw new Error((j && j.error) || '查询失败')
+        if (Array.isArray(j.columns) && j.columns.length) {
+          const old = tab._metaCols || tab.columns || []
+          tab.columns = j.columns.map(c => {
+            const name = typeof c === 'string' ? c : c.name
+            const hit = old.find(o => o.name === name)
+            const type = typeof c === 'string' ? (hit ? hit.type : '') : (c.type_name || c.type || (hit ? hit.type : ''))
+            return hit ? Object.assign({}, hit, { type }) : { name, type, pk: false, comment: '' }
+          })
+        }
+        tab.rows = j.rows || []
+        tab.total = tab.rows.length; tab.page = 1; tab._paged = false; tab.dataSource = 'sql'
+        tab.querySql = opts.sql
+        tab.ran = true
+      } else {
+        const page = Math.max(1, Number(opts.page || (opts.keepPage ? tab.page : 1)) || 1)
+        const base = TB.baseSQL(tab, conn)
+        const wantCount = opts.count !== false && (page === 1 || opts.count === true)
+        const j = await api('/api/query/page', { method: 'POST', body: {
+          connection_id: cid, sql: base, limit: TB.PAGE_SIZE, offset: (page - 1) * TB.PAGE_SIZE, count: wantCount } })
+        if (!j || j.ok === false) throw new Error((j && j.error) || '查询失败')
+        if (tab._loadToken !== myToken) return
+        tab.rows = j.rows || []
+        tab.page = page
+        if (j.total !== undefined && j.total !== null && j.total !== '') tab.total = Number(j.total)
+        else if (wantCount) tab.total = tab.rows.length
+        tab._hasMore = !!j.has_more
+        tab._paged = true
+        tab.dataSource = 'table'
+        tab.querySql = base
+        // SQL 模式可能改过列集合；回到表模式时按结果列重建，元数据类型/注释/PK 从首次元数据合并回来
+        if (Array.isArray(j.columns) && j.columns.length) {
+          const meta = tab._metaCols || []
+          const cur = tab.columns || []
+          const want = j.columns.map(c => typeof c === 'string' ? c : c.name)
+          const have = cur.map(c => c.name)
+          if (want.length !== have.length || want.some((n, i) => n !== have[i])) {
+            tab.columns = j.columns.map(c => {
+              const name = typeof c === 'string' ? c : c.name
+              const hit = meta.find(o => o.name === name) || cur.find(o => o.name === name)
+              const t = (typeof c === 'string' ? '' : (c.type_name || c.type || ''))
+              return hit ? Object.assign({}, hit, { type: hit.type || t })
+                : { name, type: t, pk: false, comment: '', blob: TB.isBlobType(t) }
+            })
+          }
+        } else if (!tab.columns.length) {
+          tab.columns = []
+        }
+        tab.ran = true
+      }
     }
-    tab.elapsed = Math.round(performance.now() - started)
-    tab.ran = true
   } catch (e) {
     tab.error = e.message || String(e)
-  } finally { tab.loading = false }
+  } finally {
+    tab.loading = false
+    tab.elapsed = Math.round(performance.now() - started)
+    S.tabRev = (S.tabRev || 0) + 1
+  }
 }
 
 export async function runQueryTab(tab, opts = {}) {

@@ -17,6 +17,7 @@ import DetailsPanel from './components/DetailsPanel.vue'
 import ConnModal from './components/ConnModal.vue'
 import DbIcon from './components/DbIcon.vue'
 import QueryPane from './components/QueryPane.vue'
+import TablePane from './components/TablePane.vue'
 
 const clock = ref('--:--:--')
 let clockTimer = null
@@ -348,33 +349,7 @@ onBeforeUnmount(() => {
             <QueryPane v-if="active.type === 'query'" :key="active.id" :tab="active" />
 
             <!-- table data tab -->
-            <div v-else-if="active.type === 'table'" class="pane active" :data-tab="active.id">
-              <div class="toolbar">
-                <button class="btn ghost" @click="loadTableTab(active)"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
-                <span class="muted" style="font-family:var(--font-mono)">{{ active.db ? active.db + '.' : '' }}{{ active.name }}</span>
-                <span class="muted" v-if="active.loading">加载中…</span>
-                <span class="muted" v-else-if="active.rows">共 {{ active.rows.length }} 行 · {{ active.elapsed }} ms</span>
-                <span class="spacer"></span>
-                <button class="btn ghost" @click="openQueryTab(connById(active.connId), 'SELECT * FROM ' + active.name + ' LIMIT 100;')"><svg class="ic"><use href="#i-play"/></svg>在查询页打开</button>
-              </div>
-              <div v-if="active.error" class="err-box" style="padding:10px;color:var(--bad)">{{ active.error }}</div>
-              <div v-if="active.rows" class="tb-grid-wrap" style="overflow:auto;flex:1;min-height:0">
-                <table class="grid editable-grid">
-                  <thead>
-                    <tr>
-                      <th class="rowno">#</th>
-                      <th v-for="col in active.columns" :key="col.name">{{ col.name }}<span class="tname" v-if="col.type">{{ col.type }}</span></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="(row, ri) in active.rows.slice(0, 500)" :key="ri">
-                      <td class="rowno">{{ ri + 1 }}</td>
-                      <td v-for="(v, ci) in row" :key="ci" :class="{ dim: isNull(v) }">{{ fmtCell(v) }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
+            <TablePane v-else-if="active.type === 'table'" :key="active.id" :tab="active" />
 
             <!-- module tab placeholder (modules are migrated one by one in later plan items) -->
             <div v-else class="pane active" :data-tab="active.id">
