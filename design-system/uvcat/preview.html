@@ -9506,7 +9506,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var btn = e.target.closest && e.target.closest("button");
     if(!btn || btn.disabled) return;
     if(btn.closest("#confirmModal")) return;
-    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody")) return;
+    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody")) return;
     if(btn.dataset.confirmed === "1"){ delete btn.dataset.confirmed; return; }
     var label = (btn.textContent || "").replace(/无权限/g, "").replace(/\s+/g, " ").trim();
     if(!label || !SENS.test(label)) return;
@@ -25702,6 +25702,1132 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   MODULE_RENDER["sync-data"] = function(t){
     if(!window.__uvBackend) return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
     return renderRealSyncData(t);
+  };
+})();
+</script>
+
+<script>
+/* ===== 数据脱敏：真实后端 /api/mask/* 与 /api/privacy（表脱敏 / 模板扫描 / 隐私模式） ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["masking"];
+  var MK_LIVE = {};
+  var SQL_KINDS = ["mysql","mariadb","postgres","oracle","sqlserver","sqlite"];
+  var TYPE_NAME = {mysql:"MySQL",mariadb:"MariaDB",postgres:"PostgreSQL",oracle:"Oracle",sqlserver:"SQL Server",sqlite:"SQLite",redis:"Redis",mongo:"MongoDB"};
+  var TECHS = [
+    ["substitution","替换 substitution"],
+    ["variance","扰动 variance"],
+    ["hashing","哈希 hashing"],
+    ["nulling","置空 nulling"],
+    ["shuffling","重排 shuffling"],
+    ["lookup","查表 lookup"]
+  ];
+  var DEFAULT_PARAMS = {
+    substitution: '{"category":"string","preserve_first_chars":1,"mask_char":"*"}',
+    variance: '{"percent":10}',
+    hashing: '{"algorithm":"sha256","length":8}',
+    nulling: '{"as_empty":false}',
+    shuffling: '{}',
+    lookup: '{"exact":true,"case_sensitive":false,"mapping":[{"from":"","to":""}]}'
+  };
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function enc(o){
+    var parts = [];
+    Object.keys(o || {}).forEach(function(k){
+      if(o[k] === undefined || o[k] === null) return;
+      parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(o[k]));
+    });
+    return parts.join("&");
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function pad2(n){ n = Number(n) || 0; return (n < 10 ? "0" : "") + n; }
+  function fmtTime(ms){
+    var n = Number(ms);
+    if(!isFinite(n) || n <= 0) return "—";
+    var d = new Date(n);
+    if(isNaN(d.getTime())) return "—";
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+      pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  }
+  function fmtVal(v){
+    if(v === null || v === undefined) return "NULL";
+    if(typeof v === "object"){ try{ return JSON.stringify(v); }catch(e){ return String(v); } }
+    return String(v);
+  }
+  function rawErr(j, fallback){
+    var status = (j && j.__status) ? j.__status : 0;
+    if(j && j.error != null && j.error !== ""){
+      var e = String(j.error);
+      if(status >= 400 && e.indexOf("HTTP") < 0) e += "（HTTP " + status + "）";
+      return e;
+    }
+    if(status) return fallback + "（HTTP " + status + "）";
+    return fallback;
+  }
+  function fmtErr(e){
+    if(e && e.message) return e.message;
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function apiCall(path, opts){
+    var fn = window.__uvApiCall;
+    if(typeof fn !== "function") return Promise.reject(new Error("后台接口未就绪"));
+    try{ return Promise.resolve(fn(path, opts)); }catch(e){ return Promise.reject(e); }
+  }
+  function cidOf(conn){
+    if(!conn) return Promise.reject(new Error("缺少连接"));
+    if(typeof window.__uvRealConnId !== "function") return Promise.reject(new Error("后台连接未就绪"));
+    try{ return Promise.resolve(window.__uvRealConnId(conn)); }catch(e){ return Promise.reject(e); }
+  }
+  function engineOf(c){ return String((c && c.db) || "").toLowerCase(); }
+  function allConns(){
+    try{ return (typeof TREE !== "undefined" && TREE && TREE.connections) ? TREE.connections : []; }
+    catch(e){ return []; }
+  }
+  function sqlConns(){
+    return allConns().filter(function(c){ return c && c._real && SQL_KINDS.indexOf(engineOf(c)) >= 0; });
+  }
+  function findConn(id, list){
+    list = list || sqlConns();
+    for(var i = 0; i < list.length; i++){ if(list[i] && list[i].id === id) return list[i]; }
+    return null;
+  }
+  function schemaNames(list){
+    var out = [];
+    (list || []).forEach(function(s){
+      var n = (s && typeof s === "object") ? txt(s.name) : txt(s);
+      if(n) out.push(n);
+    });
+    return out;
+  }
+  function tableNames(list){
+    var out = [];
+    (list || []).forEach(function(s){
+      var n = (s && typeof s === "object") ? txt(s.name) : txt(s);
+      if(n) out.push(n);
+    });
+    return out;
+  }
+  function defaultSchema(conn, schemas){
+    var names = schemaNames(schemas);
+    if(!names.length) return "";
+    try{
+      if(window.__treeCurDb && window.__treeCurDb.connId === conn.id && window.__treeCurDb.name &&
+         names.indexOf(window.__treeCurDb.name) >= 0) return window.__treeCurDb.name;
+    }catch(e){}
+    var def = txt(conn.dbname || (conn._saved && conn._saved.database));
+    if(def && names.indexOf(def) >= 0) return def;
+    return names[0];
+  }
+  function confirmDlg(opts){
+    if(typeof window.uvConfirm === "function"){
+      try{ return Promise.resolve(window.uvConfirm(opts)).catch(function(e){ return false; }); }catch(e){ return Promise.resolve(false); }
+    }
+    try{ return Promise.resolve(window.confirm(opts.title + "\n\n" + (opts.target || "") + "\n\n" + (opts.message || ""))); }
+    catch(e){ return Promise.resolve(false); }
+  }
+  function defaultTechFor(col){
+    var dt = String((col && (col.data_type || col.type)) || "").toLowerCase();
+    if(/int|dec|num|float|double|real|money|serial/.test(dt)) return "variance";
+    if(/date|time/.test(dt)) return "substitution";
+    return "substitution";
+  }
+
+  function renderRealMasking(t){
+    var conns = sqlConns();
+    if(!conns.length) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    var S = t._mkReal;
+    if(!S || S._live !== MK_LIVE){
+      S = t._mkReal = {
+        _live: MK_LIVE,
+        tab: "table",
+        connId: "", schema: "", table: "",
+        schemas: [], tables: [],
+        tableCols: [],
+        seqC: 0, seqS: 0, seqT: 0, seqCol: 0, seqRun: 0,
+        busyTable: false,
+        // templates
+        tpls: [], tplsBusy: false, tplsErr: "", activeTpl: "", tplsLoaded: false,
+        tplActBusy: false,
+        // scan
+        scanConnId: "", scanSchema: "", scanSchemas: [], scanTables: [],
+        scanSel: {}, scanTblQ: "", scanTblShown: 100,
+        scanBusy: false, scanErr: "", scanRes: null, scanRules: [], scanSaveBusy: false,
+        scanSeqC: 0, scanSeqS: 0, scanSeqT: 0,
+        // privacy
+        priv: null, privLoaded: false, privBusy: false, privErr: "", privMsg: ""
+      };
+    }
+    // pick default conn (prefer current tree connection)
+    var chosen = null;
+    try{
+      if(typeof CUUR_CONN !== "undefined" && CUUR_CONN && CUUR_CONN._real){
+        for(var i=0;i<conns.length;i++){ if(conns[i].id === CUUR_CONN.id){ chosen = conns[i]; break; } }
+      }
+    }catch(e){}
+    if(!chosen) chosen = conns[0];
+    if(!S.connId){ S.connId = chosen.id; }
+    if(!S.scanConnId){ S.scanConnId = chosen.id; }
+
+    var styleHtml =
+      '<style>' +
+        '.mk-colwrap{overflow:auto;max-width:100%}' +
+        '.mk-cols{min-width:640px}' +
+        '.mk-cols .mk-params{width:100%;min-width:170px;font-family:var(--font-mono);font-size:11px}' +
+        '.mk-opts{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:10px}' +
+        '.mk-opts .field{min-width:100px}' +
+        '.mk-err{color:var(--bad);font-size:12px;white-space:pre-wrap;display:none;margin:8px 0}' +
+        '.mk-err.on{display:block}' +
+        '.mk-out{margin-top:10px}' +
+        '.mk-summary{font-size:12px;color:var(--fg-muted);margin:6px 0}' +
+        '.mk-tblwrap{overflow:auto;max-width:100%}' +
+        '.mk-scan-tables{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:2px 10px;max-height:190px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px;margin:6px 0;background:var(--bg)}' +
+        '.mk-scan-tables label{display:flex;gap:6px;align-items:center;font-size:12px;padding:2px 4px;border-radius:6px;cursor:pointer;min-width:0}' +
+        '.mk-scan-tables label span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}' +
+        '@media(max-width:640px){.mk-scan-tables{grid-template-columns:1fr 1fr}}' +
+      '</style>';
+
+    var html = styleHtml +
+      '<div class="muted" style="font-size:12px;margin-bottom:8px">真实接口 /api/mask/* · /api/privacy · 仅 SQL 连接（Redis / MongoDB 不支持脱敏模板扫描与表脱敏）</div>' +
+      '<div class="mod-tabs mk-tabs" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px">' +
+        '<button type="button" class="btn ghost mk-tab on" data-k="table">' + ico("i-key") + '表脱敏</button>' +
+        '<button type="button" class="btn ghost mk-tab" data-k="tpl">' + ico("i-copy") + '脱敏模板 <span id="mkTplCount" class="dim"></span></button>' +
+        '<button type="button" class="btn ghost mk-tab" data-k="privacy">' + ico("i-shield") + '隐私模式</button>' +
+      '</div>' +
+      '<div id="mkTab-table">' +
+        '<div class="card"><div class="card-h">' + ico("i-key") + '脱敏现有表 <span class="muted">POST /api/mask/table</span><span class="spacer"></span><span class="muted">dry_run 只回样本与计数</span></div>' +
+        '<div class="card-b">' +
+          '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+            '<label class="field">连接<select id="mkConn" class="inp" style="min-width:190px;max-width:100%">' +
+              conns.map(function(c){ return '<option value="' + escH(c.id) + '"' + (c.id === S.connId ? ' selected' : '') + '>' + escH(c.name) + ' · ' + escH(TYPE_NAME[engineOf(c)] || engineOf(c)) + '</option>'; }).join("") +
+            '</select></label>' +
+            '<label class="field">数据库 / 模式<select id="mkSchema" class="inp" style="min-width:150px;max-width:100%"><option value="">加载中…</option></select></label>' +
+            '<label class="field">表<select id="mkTable" class="inp" style="min-width:170px;max-width:100%"><option value="">请先选择数据库</option></select></label>' +
+            '<button type="button" class="btn ghost" id="mkReload">' + ico("i-refresh") + '刷新元数据</button>' +
+          '</div>' +
+          '<div id="mkMetaErr" class="mk-err"></div>' +
+          '<div class="mk-colwrap" style="margin-top:10px"><table class="mini mk-cols"><thead><tr><th style="width:44px">启用</th><th>列</th><th>类型</th><th style="width:200px">脱敏策略</th><th>参数（JSON）</th></tr></thead><tbody id="mkColsBody"><tr><td colspan="5" class="muted">请选择表</td></tr></tbody></table></div>' +
+          '<div class="muted" style="font-size:11px">参数示例：substitution 字符串 {"category":"string","preserve_first_chars":1,"mask_char":"*"}；variance {"percent":10}；hashing {"algorithm":"sha256","length":8}；nulling {"as_empty":false}；shuffling {}；lookup {"exact":true,"case_sensitive":false,"mapping":[{"from":"a","to":"b"}]}</div>' +
+          '<div class="mk-opts">' +
+            '<label class="sw"><input type="checkbox" id="mkDry" checked> dry_run（只回样本与计数，不写库）</label>' +
+            '<label class="sw"><input type="checkbox" id="mkTx" checked> use_transaction</label>' +
+            '<label class="sw"><input type="checkbox" id="mkCoe"> continue_on_error</label>' +
+            '<label class="field">where<input class="inp" id="mkWhere" placeholder="可选，如 id &gt; 10" style="width:170px"></label>' +
+            '<label class="field">max_rows<input class="inp" id="mkMaxRows" type="number" min="1" max="1000000" value="5000" style="width:96px"></label>' +
+            '<label class="field">sample_limit<input class="inp" id="mkSampleLim" type="number" min="0" max="100" value="5" style="width:80px"></label>' +
+          '</div>' +
+          '<div id="mkTableErr" class="mk-err"></div>' +
+          '<div class="preview-actions">' +
+            '<button type="button" class="btn ghost" id="mkPreview">' + ico("i-play") + '预览样本（dry_run）</button>' +
+            '<button type="button" class="btn run" id="mkRun">' + ico("i-key") + '执行脱敏（写库）</button>' +
+            '<button type="button" class="btn ghost" id="mkReset">' + ico("i-refresh") + '重置选项</button>' +
+          '</div>' +
+          '<div id="mkOut" class="mk-out"><div class="muted" style="font-size:12px">请选择表并点击「预览样本」。</div></div>' +
+        '</div></div>' +
+      '</div>' +
+      '<div id="mkTab-tpl" style="display:none">' +
+        '<div class="card"><div class="card-h">' + ico("i-copy") + '脱敏模板 <span class="muted">GET/POST /api/mask/templates · activate · delete</span><span class="spacer"></span><span id="mkTplKpi" class="muted">加载中…</span></div>' +
+        '<div class="card-b">' +
+          '<div id="mkTplErr" class="mk-err"></div>' +
+          '<div class="mk-tblwrap"><table class="mini"><thead><tr><th>模板</th><th>描述</th><th>连接</th><th>库</th><th>表 / 规则</th><th>更新时间</th><th>状态</th><th></th></tr></thead><tbody id="mkTplsBody"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody></table></div>' +
+          '<div class="preview-actions"><button type="button" class="btn ghost" id="mkTplRefresh">' + ico("i-refresh") + '刷新模板</button></div>' +
+        '</div></div>' +
+        '<div class="card" style="margin-top:12px"><div class="card-h">' + ico("i-search") + '一键扫描生成模板 <span class="muted">POST /api/mask/templates/scan</span><span class="spacer"></span><span class="muted">按表/列名/注释/类型识别敏感列</span></div>' +
+        '<div class="card-b">' +
+          '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">' +
+            '<label class="field">连接<select id="mkScanConn" class="inp" style="min-width:190px;max-width:100%">' +
+              conns.map(function(c){ return '<option value="' + escH(c.id) + '"' + (c.id === S.scanConnId ? ' selected' : '') + '>' + escH(c.name) + ' · ' + escH(TYPE_NAME[engineOf(c)] || engineOf(c)) + '</option>'; }).join("") +
+            '</select></label>' +
+            '<label class="field">数据库 / 模式<select id="mkScanSchema" class="inp" style="min-width:150px;max-width:100%"><option value="">加载中…</option></select></label>' +
+            '<label class="field">筛选表名<input class="inp" id="mkScanTblQ" placeholder="输入过滤…" autocomplete="off" style="width:170px"></label>' +
+            '<button type="button" class="btn ghost" id="mkScanTblAll">全选当前</button>' +
+            '<button type="button" class="btn ghost" id="mkScanTblNone">清空选择</button>' +
+          '</div>' +
+          '<div id="mkScanTables" class="mk-scan-tables"><div class="muted">请先选择连接与库</div></div>' +
+          '<div class="muted" style="font-size:11px">不勾选 = 扫描整库全部表；勾选后仅扫描所选表</div>' +
+          '<div class="mk-opts">' +
+            '<label class="field">全局关键词（逗号分隔）<input class="inp" id="mkScanKw" placeholder="如 phone, 身份证" style="width:190px"></label>' +
+            '<label class="field">模板名<input class="inp" id="mkScanName" placeholder="如 web_test_pii" style="width:170px"></label>' +
+            '<label class="field">描述<input class="inp" id="mkScanDesc" placeholder="可选" style="width:180px"></label>' +
+            '<label class="sw"><input type="checkbox" id="mkScanSave"> 保存模板</label>' +
+            '<label class="sw"><input type="checkbox" id="mkScanActivate"> 保存后激活</label>' +
+          '</div>' +
+          '<div id="mkScanErr" class="mk-err"></div>' +
+          '<div class="preview-actions"><button type="button" class="btn run" id="mkScanRun">' + ico("i-search") + '开始扫描</button></div>' +
+          '<div id="mkScanOut" class="mk-out"></div>' +
+        '</div></div>' +
+      '</div>' +
+      '<div id="mkTab-privacy" style="display:none">' +
+        '<div class="card"><div class="card-h">' + ico("i-shield") + '隐私模式 <span class="muted">GET/POST /api/privacy</span><span class="spacer"></span><span id="mkPrivBadge"></span></div>' +
+        '<div class="card-b">' +
+          '<div id="mkPrivErr" class="mk-err"></div>' +
+          '<div id="mkPrivBody"><div class="muted">加载中…</div></div>' +
+        '</div></div>' +
+      '</div>';
+
+    var p = paneWrap(html);
+    var tabs = p.querySelectorAll(".mk-tab");
+    var tabBodies = {
+      table: p.querySelector("#mkTab-table"),
+      tpl: p.querySelector("#mkTab-tpl"),
+      privacy: p.querySelector("#mkTab-privacy")
+    };
+    var q = function(sel){ return p.querySelector(sel); };
+    function showTab(k){
+      S.tab = k;
+      for(var i=0;i<tabs.length;i++){
+        var b = tabs[i];
+        if(b.getAttribute("data-k") === k) b.classList.add("on"); else b.classList.remove("on");
+      }
+      Object.keys(tabBodies).forEach(function(kk){
+        if(tabBodies[kk]) tabBodies[kk].style.display = (kk === k ? "" : "none");
+      });
+      if(k === "tpl" && !S.tplsLoaded) loadTemplates();
+      if(k === "privacy" && !S.privLoaded) loadPrivacy();
+    }
+    for(var ti=0; ti<tabs.length; ti++){
+      (function(b){ b.addEventListener("click", function(){ showTab(b.getAttribute("data-k")); }); })(tabs[ti]);
+    }
+    if(typeof window.__uvEnhanceDbSelects === "function"){ try{ setTimeout(window.__uvEnhanceDbSelects, 0); }catch(e){} }
+
+    /* ================= 表脱敏 ================= */
+    var connSel = q("#mkConn"), schemaSel = q("#mkSchema"), tableSel = q("#mkTable");
+    var metaErr = q("#mkMetaErr"), colsBody = q("#mkColsBody"), tableErr = q("#mkTableErr"), outEl = q("#mkOut");
+    function setMetaErr(m){ metaErr.textContent = m || ""; if(m) metaErr.classList.add("on"); else metaErr.classList.remove("on"); }
+    function setTableErr(m){ tableErr.textContent = m || ""; if(m) tableErr.classList.add("on"); else tableErr.classList.remove("on"); }
+
+    function renderCols(){
+      if(!S.tableCols.length){
+        colsBody.innerHTML = '<tr><td colspan="5" class="muted">' + (S.table ? "该表没有列" : "请选择表") + '</td></tr>';
+        return;
+      }
+      colsBody.innerHTML = S.tableCols.map(function(c, idx){
+        return '<tr data-idx="' + idx + '">' +
+          '<td><input type="checkbox" class="mk-col-on"' + (c.on ? " checked" : "") + '></td>' +
+          '<td class="mono">' + escH(c.name) + (c.pk ? ' <span class="muted" style="font-size:10px">PK</span>' : '') + '</td>' +
+          '<td class="mono dim" style="font-size:11px">' + escH(c.type || c.data_type || "") + '</td>' +
+          '<td><select class="inp mk-tech" style="width:100%">' + TECHS.map(function(x){
+            return '<option value="' + x[0] + '"' + (x[0] === c.technique ? " selected" : "") + '>' + x[1] + '</option>';
+          }).join("") + '</select></td>' +
+          '<td><input class="inp mk-params" value="' + escH(c.params || "{}") + '" spellcheck="false"></td>' +
+        '</tr>';
+      }).join("");
+      var rows = colsBody.querySelectorAll("tr[data-idx]");
+      for(var i=0;i<rows.length;i++){
+        (function(r){
+          var idx = Number(r.getAttribute("data-idx"));
+          var cb = r.querySelector(".mk-col-on"), ts = r.querySelector(".mk-tech"), ps = r.querySelector(".mk-params");
+          if(cb) cb.onchange = function(){ S.tableCols[idx].on = !!cb.checked; };
+          if(ts) ts.onchange = function(){
+            var c = S.tableCols[idx];
+            var oldDef = DEFAULT_PARAMS[c.technique] || "{}";
+            c.technique = ts.value;
+            // 仅在参数仍是旧的默认模板时替换为新策略默认值
+            if(!c.params || c.params === oldDef || c.params === "{}") c.params = DEFAULT_PARAMS[c.technique] || "{}";
+            ps.value = c.params;
+          };
+          if(ps) ps.oninput = function(){ S.tableCols[idx].params = ps.value; };
+        })(rows[i]);
+      }
+    }
+    function loadSchemasFor(connId){
+      var conn = findConn(connId);
+      if(!conn){ setMetaErr("未找到连接"); return; }
+      var seq = ++S.seqS;
+      S.schemas = []; S.tables = []; S.table = ""; S.tableCols = [];
+      schemaSel.innerHTML = '<option value="">加载中…</option>';
+      tableSel.innerHTML = '<option value="">请先选择数据库</option>';
+      renderCols();
+      setMetaErr("");
+      cidOf(conn).then(function(cid){
+        return apiCall("/api/meta/schemas?" + enc({ connection_id: cid }));
+      }).then(function(j){
+        if(seq !== S.seqS) return;
+        if(!j || j.ok !== true){
+          setMetaErr("加载数据库列表失败：" + rawErr(j, "请求失败"));
+          schemaSel.innerHTML = '<option value="">—</option>';
+          return;
+        }
+        S.schemas = schemaNames(j.schemas);
+        if(!S.schemas.length){
+          schemaSel.innerHTML = '<option value="">（无数据库）</option>';
+          return;
+        }
+        var def = defaultSchema(conn, j.schemas);
+        S.schema = def;
+        schemaSel.innerHTML = S.schemas.map(function(n){
+          return '<option value="' + escH(n) + '"' + (n === def ? " selected" : "") + '>' + escH(n) + '</option>';
+        }).join("");
+        loadTablesFor();
+      }, function(e){
+        if(seq !== S.seqS) return;
+        setMetaErr("加载数据库列表失败：" + fmtErr(e));
+        schemaSel.innerHTML = '<option value="">—</option>';
+      });
+    }
+    function loadTablesFor(){
+      var conn = findConn(S.connId);
+      if(!conn || !S.schema) return;
+      var seq = ++S.seqT;
+      S.tables = []; S.table = ""; S.tableCols = [];
+      tableSel.innerHTML = '<option value="">加载中…</option>';
+      renderCols();
+      setMetaErr("");
+      cidOf(conn).then(function(cid){
+        return apiCall("/api/meta/tables?" + enc({ connection_id: cid, schema: S.schema }));
+      }).then(function(j){
+        if(seq !== S.seqT) return;
+        if(!j || j.ok !== true){
+          setMetaErr("加载表列表失败：" + rawErr(j, "请求失败"));
+          tableSel.innerHTML = '<option value="">—</option>';
+          return;
+        }
+        S.tables = tableNames(j.tables);
+        if(!S.tables.length){
+          tableSel.innerHTML = '<option value="">（无表）</option>';
+          return;
+        }
+        S.table = S.tables[0];
+        tableSel.innerHTML = S.tables.map(function(n){
+          return '<option value="' + escH(n) + '"' + (n === S.table ? " selected" : "") + '>' + escH(n) + '</option>';
+        }).join("");
+        loadColsFor();
+      }, function(e){
+        if(seq !== S.seqT) return;
+        setMetaErr("加载表列表失败：" + fmtErr(e));
+        tableSel.innerHTML = '<option value="">—</option>';
+      });
+    }
+    function loadColsFor(){
+      var conn = findConn(S.connId);
+      if(!conn || !S.schema || !S.table) return;
+      var seq = ++S.seqCol;
+      colsBody.innerHTML = '<tr><td colspan="5" class="muted">加载列中…</td></tr>';
+      setTableErr("");
+      cidOf(conn).then(function(cid){
+        return apiCall("/api/meta/columns?" + enc({ connection_id: cid, schema: S.schema, table: S.table }));
+      }).then(function(j){
+        if(seq !== S.seqCol) return;
+        if(!j || j.ok !== true){
+          setTableErr("加载列失败：" + rawErr(j, "请求失败"));
+          colsBody.innerHTML = '<tr><td colspan="5" class="muted">加载失败</td></tr>';
+          return;
+        }
+        var cols = (j.columns || []).map(function(c){
+          var isPk = String(c.key || "").toUpperCase() === "PRI";
+          var tech = defaultTechFor(c);
+          return {
+            name: txt(c.name),
+            type: txt(c.column_type || c.data_type || c.type || ""),
+            data_type: txt(c.data_type || ""),
+            pk: isPk,
+            on: !isPk,
+            technique: tech,
+            params: DEFAULT_PARAMS[tech] || "{}"
+          };
+        });
+        S.tableCols = cols;
+        renderCols();
+      }, function(e){
+        if(seq !== S.seqCol) return;
+        setTableErr("加载列失败：" + fmtErr(e));
+        colsBody.innerHTML = '<tr><td colspan="5" class="muted">加载失败</td></tr>';
+      });
+    }
+    connSel.addEventListener("change", function(){
+      S.connId = connSel.value;
+      loadSchemasFor(S.connId);
+    });
+    schemaSel.addEventListener("change", function(){
+      S.schema = schemaSel.value;
+      loadTablesFor();
+    });
+    tableSel.addEventListener("change", function(){
+      S.table = tableSel.value;
+      loadColsFor();
+    });
+    q("#mkReload").addEventListener("click", function(){
+      var c = findConn(S.connId);
+      if(c) loadSchemasFor(S.connId);
+    });
+
+    function buildColumnsPayload(){
+      var payload = [];
+      var onCount = 0;
+      for(var i=0;i<S.tableCols.length;i++){
+        var c = S.tableCols[i];
+        if(!c.on) continue;
+        onCount++;
+        var raw = txt(c.params || "{}").trim() || "{}";
+        var parsed;
+        try{ parsed = JSON.parse(raw); }
+        catch(e){ throw new Error("列 " + c.name + " 的参数不是合法 JSON：" + fmtErr(e)); }
+        if(!parsed || typeof parsed !== "object" || Array.isArray(parsed)){
+          throw new Error("列 " + c.name + " 的参数必须是 JSON 对象");
+        }
+        parsed.name = c.name;
+        parsed.technique = c.technique;
+        payload.push(parsed);
+      }
+      if(!onCount) throw new Error("请至少勾选一列要脱敏的字段");
+      return payload;
+    }
+    function renderMaskResult(j, dry){
+      var sample = j.sample || [];
+      var cols = j.columns || [];
+      var html = '<div class="mk-summary">' +
+        '<b>' + (dry ? "dry_run（未写库）" : "已写入") + '</b> · ' +
+        escH((j.schema || S.schema) + "." + (j.table || S.table)) + ' · ' +
+        '扫描 ' + txt(j.rows_scanned != null ? j.rows_scanned : 0) + ' 行 · ' +
+        '更新 ' + txt(j.rows_updated != null ? j.rows_updated : 0) + ' 行 · ' +
+        '样本 ' + sample.length + ' 行 · 后端 ' + txt(j.elapsed_ms != null ? j.elapsed_ms : "?") + ' ms' +
+      '</div>';
+      if(sample.length){
+        var keys = Object.keys(sample[0].key || {});
+        html += '<div class="mk-tblwrap"><table class="mini"><thead><tr><th>主键</th>' +
+          cols.map(function(cn){
+            return '<th>' + escH(cn) + '（原值 → 脱敏）</th>';
+          }).join("") + '</tr></thead><tbody>' +
+          sample.map(function(sr){
+            var keyTxt = keys.map(function(k){ return k + "=" + fmtVal((sr.key || {})[k]); }).join(", ") || "—";
+            return '<tr><td class="mono">' + escH(keyTxt) + '</td>' +
+              cols.map(function(cn){
+                var b = (sr.before || {})[cn], a = (sr.after || {})[cn];
+                return '<td><span class="dim">' + escH(fmtVal(b)) + '</span> → <b>' + escH(fmtVal(a)) + '</b></td>';
+              }).join("") + '</tr>';
+          }).join("") + '</tbody></table></div>';
+      } else {
+        html += '<div class="muted" style="font-size:12px">没有匹配到样本行（可能 where 条件过滤了全部数据）。</div>';
+      }
+      if(j.errors && j.errors.length){
+        html += '<div class="mk-summary" style="color:var(--bad)">逐行错误 ' + j.errors.length + ' 条：' + escH(j.errors.slice(0, 5).join("；")) + '</div>';
+      }
+      outEl.innerHTML = html;
+    }
+    function doMask(dry){
+      if(S.busyTable) return;
+      setTableErr("");
+      if(!S.schema || !S.table){ setTableErr("请先选择数据库与表"); return; }
+      var conn = findConn(S.connId);
+      if(!conn){ setTableErr("未找到连接"); return; }
+      var cols;
+      try{ cols = buildColumnsPayload(); }catch(e){ setTableErr(fmtErr(e)); try{ toast(fmtErr(e), "i-x"); }catch(_e){} return; }
+      var maxRows = Number(q("#mkMaxRows").value);
+      if(!isFinite(maxRows) || maxRows < 1 || maxRows > 1000000){ setTableErr("max_rows 必须在 1..1000000 之间"); return; }
+      var sampleLim = Number(q("#mkSampleLim").value);
+      if(!isFinite(sampleLim) || sampleLim < 0 || sampleLim > 100){ setTableErr("sample_limit 必须在 0..100 之间"); return; }
+      var whereVal = q("#mkWhere").value.trim();
+      var btn = dry ? q("#mkPreview") : q("#mkRun");
+      var old = btn.innerHTML;
+      var run = function(){
+        S.busyTable = true;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spin"></span>' + (dry ? "预览中…" : "脱敏中…");
+        outEl.innerHTML = '<div class="muted" style="font-size:12px">请求中…</div>';
+        var body = {
+          connection_id: "",
+          schema: S.schema,
+          table: S.table,
+          columns: cols,
+          dry_run: !!dry,
+          use_transaction: !!q("#mkTx").checked,
+          continue_on_error: !!q("#mkCoe").checked,
+          max_rows: Math.floor(maxRows),
+          sample_limit: Math.floor(sampleLim)
+        };
+        if(whereVal) body.where = whereVal;
+        cidOf(conn).then(function(cid){
+          body.connection_id = txt(cid);
+          return apiCall("/api/mask/table", { method: "POST", body: body });
+        }).then(function(j){
+          S.busyTable = false;
+          btn.disabled = false; btn.innerHTML = old;
+          if(!j || j.ok !== true){
+            var msg = rawErr(j, dry ? "预览脱敏失败" : "执行脱敏失败");
+            setTableErr(msg);
+            outEl.innerHTML = '<div class="muted" style="font-size:12px">操作失败，未生成脱敏结果。</div>';
+            window.__uvLastMaskTable = { ok: false, dry_run: !!dry, error: msg, at: Date.now() };
+            try{ toast("脱敏失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+            return;
+          }
+          renderMaskResult(j, dry);
+          window.__uvLastMaskTable = {
+            ok: true, dry_run: !!dry, schema: j.schema, table: j.table,
+            rows_scanned: j.rows_scanned, rows_updated: j.rows_updated,
+            columns: j.columns || [], sample_count: (j.sample || []).length,
+            elapsed_ms: j.elapsed_ms, at: Date.now()
+          };
+          try{ toast((dry ? "预览完成" : "脱敏完成") + "：扫描 " + txt(j.rows_scanned) + " 行 · 更新 " + txt(j.rows_updated) + " 行", "i-check"); }catch(_e){}
+        }, function(e){
+          S.busyTable = false;
+          btn.disabled = false; btn.innerHTML = old;
+          var msg = fmtErr(e);
+          setTableErr(msg);
+          outEl.innerHTML = '<div class="muted" style="font-size:12px">操作失败，未生成脱敏结果。</div>';
+          try{ toast("脱敏失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+        });
+      };
+      if(dry){ run(); return; }
+      confirmDlg({
+        action: "执行表脱敏",
+        title: "确认对表执行脱敏（写库）？",
+        target: txt(conn.name) + "." + S.schema + "." + S.table,
+        message: "将按当前勾选策略原地更新 " + cols.length + " 列数据（" + (q("#mkWhere").value.trim() ? "where=" + q("#mkWhere").value.trim() : "全部行") + "，max_rows=" + Math.floor(maxRows) + "）。写库操作不可撤销，请确认。",
+        okText: "确认执行脱敏",
+        danger: true
+      }).then(function(yes){ if(yes) run(); });
+    }
+    q("#mkPreview").addEventListener("click", function(){ doMask(true); });
+    q("#mkRun").addEventListener("click", function(){ doMask(false); });
+    q("#mkReset").addEventListener("click", function(){
+      q("#mkDry").checked = true;
+      q("#mkTx").checked = true;
+      q("#mkCoe").checked = false;
+      q("#mkWhere").value = "";
+      q("#mkMaxRows").value = "5000";
+      q("#mkSampleLim").value = "5";
+      setTableErr("");
+      var conn = findConn(S.connId);
+      if(conn && S.schema && S.table) loadColsFor();
+    });
+
+    /* ================= 模板与扫描 ================= */
+    var tplsBody = q("#mkTplsBody"), tplKpi = q("#mkTplKpi"), tplErr = q("#mkTplErr");
+    function setTplErr(m){ tplErr.textContent = m || ""; if(m) tplErr.classList.add("on"); else tplErr.classList.remove("on"); }
+    function loadTemplates(){
+      if(S.tplsBusy) return;
+      S.tplsBusy = true;
+      tplsBody.innerHTML = '<tr><td colspan="8" class="muted">加载中…</td></tr>';
+      setTplErr("");
+      Promise.all([
+        apiCall("/api/mask/templates"),
+        apiCall("/api/privacy").catch(function(){ return null; })
+      ]).then(function(rs){
+        S.tplsBusy = false;
+        var j = rs[0], pv = rs[1];
+        if(!j || j.ok !== true){
+          setTplErr("加载模板失败：" + rawErr(j, "请求失败"));
+          tplsBody.innerHTML = '<tr><td colspan="8" class="muted">加载失败</td></tr>';
+          return;
+        }
+        S.tpls = j.templates || [];
+        S.activeTpl = (pv && pv.ok === true) ? txt(pv.template) : S.activeTpl;
+        S.tplsLoaded = true;
+        S.tplStorage = j.storage || "";
+        renderTemplates();
+        if(pv && pv.ok === true){ S.priv = pv; S.privLoaded = true; renderPrivacy(); }
+      }, function(e){
+        S.tplsBusy = false;
+        setTplErr("加载模板失败：" + fmtErr(e));
+        tplsBody.innerHTML = '<tr><td colspan="8" class="muted">加载失败</td></tr>';
+      });
+    }
+    function renderTemplates(){
+      var countEl = p.querySelector("#mkTplCount");
+      if(countEl) countEl.textContent = S.tplsLoaded ? ("(" + S.tpls.length + ")") : "";
+      tplKpi.textContent = "共 " + S.tpls.length + " 个模板" + (S.activeTpl ? " · 激活模板：" + S.activeTpl : " · 未激活模板");
+      if(!S.tpls.length){
+        tplsBody.innerHTML = '<tr><td colspan="8" class="muted">暂无脱敏模板；可在下方「一键扫描」生成并保存。</td></tr>';
+        return;
+      }
+      tplsBody.innerHTML = S.tpls.map(function(x){
+        var active = S.activeTpl && x.name === S.activeTpl;
+        return '<tr data-name="' + escH(x.name) + '">' +
+          '<td class="mono">' + escH(x.name) + '</td>' +
+          '<td>' + escH(x.description || "") + '</td>' +
+          '<td class="mono" style="font-size:11px">' + escH(x.connection_name || x.connection_id || "") + '</td>' +
+          '<td class="mono" style="font-size:11px">' + escH(x.schema || "") + '</td>' +
+          '<td class="mono">' + txt(x.tables_count != null ? x.tables_count : 0) + ' / ' + txt(x.rules_count != null ? x.rules_count : 0) + '</td>' +
+          '<td class="mono" style="font-size:11px">' + escH(fmtTime(x.updated_at_ms)) + '</td>' +
+          '<td>' + (active ? bdg("已激活", "g") : bdg("未激活", "n")) + '</td>' +
+          '<td class="right" style="white-space:nowrap">' +
+            '<button type="button" class="btn ghost mk-tpl-act" data-name="' + escH(x.name) + '" data-on="' + (active ? "1" : "0") + '">' + (active ? "取消激活" : "激活") + '</button> ' +
+            '<button type="button" class="btn ghost mk-tpl-del" data-name="' + escH(x.name) + '">删除</button>' +
+          '</td></tr>';
+      }).join("");
+    }
+    tplsBody.addEventListener("click", function(e){
+      var b = e.target && e.target.closest ? e.target.closest("button") : null;
+      if(!b) return;
+      var name = b.getAttribute("data-name");
+      if(!name) return;
+      if(b.classList.contains("mk-tpl-act")){
+        if(S.tplActBusy) return;
+        var turningOff = b.getAttribute("data-on") === "1";
+        var go = function(){
+          S.tplActBusy = true;
+          setTplErr("");
+          apiCall("/api/mask/templates/activate", { method: "POST", body: { name: turningOff ? "" : name } }).then(function(j){
+            S.tplActBusy = false;
+            if(!j || j.ok !== true){
+              var msg = rawErr(j, "激活模板失败");
+              setTplErr(msg);
+              try{ toast("激活模板失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+              return;
+            }
+            S.activeTpl = txt(j.active_template);
+            window.__uvLastMaskActivate = { ok: true, active_template: S.activeTpl, privacy_mode: !!j.privacy_mode, at: Date.now() };
+            try{ toast(turningOff ? "已取消激活模板 " + name : "已激活模板：" + name, "i-check"); }catch(_e){}
+            loadTemplates();
+            if(S.privLoaded) loadPrivacy();
+          }, function(e2){
+            S.tplActBusy = false;
+            var msg = fmtErr(e2);
+            setTplErr(msg);
+            try{ toast("激活模板失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+          });
+        };
+        if(turningOff) go();
+        else go();
+      } else if(b.classList.contains("mk-tpl-del")){
+        confirmDlg({
+          action: "删除脱敏模板",
+          title: "确认删除脱敏模板？",
+          target: name,
+          message: "将从本地模板库删除模板 " + name + (S.activeTpl === name ? "（当前处于激活状态，删除后会自动取消激活）" : "") + "，不可撤销。",
+          okText: "确认删除",
+          danger: true
+        }).then(function(yes){
+          if(!yes) return;
+          setTplErr("");
+          apiCall("/api/mask/templates/delete", { method: "POST", body: { name: name } }).then(function(j){
+            if(!j || j.ok !== true){
+              var msg = rawErr(j, "删除模板失败");
+              setTplErr(msg);
+              try{ toast("删除模板失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+              return;
+            }
+            window.__uvLastMaskDelete = { ok: true, name: name, removed: !!j.removed, at: Date.now() };
+            try{ toast("已删除模板 " + name, "i-check"); }catch(_e){}
+            if(S.activeTpl === name) S.activeTpl = "";
+            loadTemplates();
+            if(S.privLoaded) loadPrivacy();
+          }, function(e2){
+            var msg = fmtErr(e2);
+            setTplErr(msg);
+            try{ toast("删除模板失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+          });
+        });
+      }
+    });
+    q("#mkTplRefresh").addEventListener("click", function(){ loadTemplates(); });
+
+    // ---- scan panel ----
+    var scanConnSel = q("#mkScanConn"), scanSchemaSel = q("#mkScanSchema");
+    var scanTablesEl = q("#mkScanTables"), scanErrEl = q("#mkScanErr"), scanOutEl = q("#mkScanOut");
+    function setScanErr(m){ scanErrEl.textContent = m || ""; if(m) scanErrEl.classList.add("on"); else scanErrEl.classList.remove("on"); }
+    function renderScanTables(){
+      var names = S.scanTables.filter(function(n){
+        return !S.scanTblQ || n.toLowerCase().indexOf(S.scanTblQ.toLowerCase()) >= 0;
+      });
+      if(!S.scanTables.length){
+        scanTablesEl.innerHTML = '<div class="muted">该库没有表</div>';
+        return;
+      }
+      if(!names.length){
+        scanTablesEl.innerHTML = '<div class="muted">没有匹配的表名</div>';
+        return;
+      }
+      var shown = names.slice(0, S.scanTblShown);
+      var html = shown.map(function(n){
+        return '<label><input type="checkbox" class="mk-scan-tbl" data-name="' + escH(n) + '"' + (S.scanSel[n] ? " checked" : "") + '><span title="' + escH(n) + '">' + escH(n) + '</span></label>';
+      }).join("");
+      if(names.length > shown.length){
+        html += '<button type="button" class="btn ghost mk-scan-more" style="grid-column:1/-1">显示更多（剩余 ' + (names.length - shown.length) + ' 个，共 ' + names.length + ' 个）</button>';
+      }
+      scanTablesEl.innerHTML = html;
+      scanTablesEl.querySelectorAll(".mk-scan-tbl").forEach(function(cb){
+        cb.onchange = function(){ S.scanSel[cb.getAttribute("data-name")] = !!cb.checked; };
+      });
+      var more = scanTablesEl.querySelector(".mk-scan-more");
+      if(more) more.onclick = function(){ S.scanTblShown += 100; renderScanTables(); };
+    }
+    function loadScanSchemas(){
+      var conn = findConn(S.scanConnId);
+      if(!conn) return;
+      var seq = ++S.scanSeqS;
+      S.scanSchemas = []; S.scanTables = []; S.scanSchema = ""; S.scanSel = {}; S.scanTblShown = 100;
+      scanSchemaSel.innerHTML = '<option value="">加载中…</option>';
+      scanTablesEl.innerHTML = '<div class="muted">加载中…</div>';
+      setScanErr("");
+      cidOf(conn).then(function(cid){
+        return apiCall("/api/meta/schemas?" + enc({ connection_id: cid }));
+      }).then(function(j){
+        if(seq !== S.scanSeqS) return;
+        if(!j || j.ok !== true){
+          setScanErr("加载数据库列表失败：" + rawErr(j, "请求失败"));
+          scanSchemaSel.innerHTML = '<option value="">—</option>';
+          scanTablesEl.innerHTML = '<div class="muted">加载失败</div>';
+          return;
+        }
+        S.scanSchemas = schemaNames(j.schemas);
+        if(!S.scanSchemas.length){
+          scanSchemaSel.innerHTML = '<option value="">（无数据库）</option>';
+          return;
+        }
+        var def = defaultSchema(conn, j.schemas);
+        S.scanSchema = def;
+        scanSchemaSel.innerHTML = S.scanSchemas.map(function(n){
+          return '<option value="' + escH(n) + '"' + (n === def ? " selected" : "") + '>' + escH(n) + '</option>';
+        }).join("");
+        loadScanTables();
+      }, function(e){
+        if(seq !== S.scanSeqS) return;
+        setScanErr("加载数据库列表失败：" + fmtErr(e));
+        scanSchemaSel.innerHTML = '<option value="">—</option>';
+      });
+    }
+    function loadScanTables(){
+      var conn = findConn(S.scanConnId);
+      if(!conn || !S.scanSchema) return;
+      var seq = ++S.scanSeqT;
+      S.scanTables = []; S.scanSel = {}; S.scanTblShown = 100;
+      scanTablesEl.innerHTML = '<div class="muted">加载中…</div>';
+      cidOf(conn).then(function(cid){
+        return apiCall("/api/meta/tables?" + enc({ connection_id: cid, schema: S.scanSchema }));
+      }).then(function(j){
+        if(seq !== S.scanSeqT) return;
+        if(!j || j.ok !== true){
+          setScanErr("加载表列表失败：" + rawErr(j, "请求失败"));
+          scanTablesEl.innerHTML = '<div class="muted">加载失败</div>';
+          return;
+        }
+        S.scanTables = tableNames(j.tables);
+        renderScanTables();
+      }, function(e){
+        if(seq !== S.scanSeqT) return;
+        setScanErr("加载表列表失败：" + fmtErr(e));
+        scanTablesEl.innerHTML = '<div class="muted">加载失败</div>';
+      });
+    }
+    var scanQTimer = null;
+    q("#mkScanTblQ").addEventListener("input", function(){
+      if(scanQTimer) clearTimeout(scanQTimer);
+      scanQTimer = setTimeout(function(){
+        scanQTimer = null;
+        S.scanTblQ = q("#mkScanTblQ").value.trim();
+        S.scanTblShown = 100;
+        renderScanTables();
+      }, 200);
+    });
+    q("#mkScanTblAll").addEventListener("click", function(){
+      var names = S.scanTables.filter(function(n){
+        return !S.scanTblQ || n.toLowerCase().indexOf(S.scanTblQ.toLowerCase()) >= 0;
+      });
+      names.forEach(function(n){ S.scanSel[n] = true; });
+      renderScanTables();
+    });
+    q("#mkScanTblNone").addEventListener("click", function(){
+      S.scanSel = {};
+      renderScanTables();
+    });
+    scanConnSel.addEventListener("change", function(){
+      S.scanConnId = scanConnSel.value;
+      loadScanSchemas();
+    });
+    scanSchemaSel.addEventListener("change", function(){
+      S.scanSchema = scanSchemaSel.value;
+      loadScanTables();
+    });
+    function renderScanResult(){
+      var res = S.scanRes;
+      if(!res){
+        scanOutEl.innerHTML = "";
+        return;
+      }
+      var html = '<div class="mk-summary">扫描 ' + txt(res.tables_scanned) + ' 表 · 命中 ' + txt(res.tables_matched) + ' 表 · 识别敏感列 ' + txt(res.columns_matched) + ' 列' +
+        (res.saved ? ' · 已保存模板 ' + escH(txt(res.name)) : '') + '</div>';
+      if(!S.scanRules.length){
+        html += '<div class="muted" style="font-size:12px">未识别到敏感列（可尝试填写全局关键词后重新扫描）。</div>';
+      } else {
+        html += '<div class="mk-tblwrap"><table class="mini"><thead><tr><th style="width:44px">启用</th><th>表.列</th><th>类别</th><th>数据类型</th><th>识别依据</th><th>策略</th></tr></thead><tbody>' +
+          S.scanRules.map(function(rule, idx){
+            return '<tr data-idx="' + idx + '"><td><input type="checkbox" class="mk-rule-on"' + (rule.enabled ? " checked" : "") + '></td>' +
+              '<td class="mono">' + escH((rule.table || "") + "." + (rule.column || "")) + '</td>' +
+              '<td>' + bdg(txt(rule.category || "—"), "y") + '</td>' +
+              '<td class="mono dim" style="font-size:11px">' + escH(txt(rule.data_type || rule.data_class || "")) + '</td>' +
+              '<td style="font-size:11px">' + escH(txt(rule.source || "")) + '</td>' +
+              '<td class="mono" style="font-size:11px">' + escH(txt(rule.technique || "")) + '</td></tr>';
+          }).join("") + '</tbody></table></div>' +
+          '<div class="preview-actions"><button type="button" class="btn run" id="mkScanSaveBtn">' + ico("i-check") + '保存为模板</button>' +
+          '<span class="muted" style="font-size:11.5px">勾选决定写入模板的规则；未勾选规则不生效。模板名用上方输入框。</span></div>';
+      }
+      scanOutEl.innerHTML = html;
+      scanOutEl.querySelectorAll(".mk-rule-on").forEach(function(cb){
+        cb.onchange = function(){
+          var tr = cb.closest ? cb.closest("tr") : null;
+          if(!tr) return;
+          var idx = Number(tr.getAttribute("data-idx"));
+          if(S.scanRules[idx]) S.scanRules[idx].enabled = !!cb.checked;
+        };
+      });
+      var sb = scanOutEl.querySelector("#mkScanSaveBtn");
+      if(sb) sb.onclick = saveScannedTemplate;
+    }
+    function saveScannedTemplate(){
+      if(S.scanSaveBusy || !S.scanRes || !S.scanRes.template) return;
+      var name = q("#mkScanName").value.trim();
+      if(!name){ setScanErr("保存模板需要填写模板名"); try{ toast("请填写模板名", "i-x"); }catch(e){} return; }
+      var desc = q("#mkScanDesc").value.trim();
+      var spec = JSON.parse(JSON.stringify(S.scanRes.template || {}));
+      spec.name = name;
+      spec.description = desc;
+      spec.rules = (S.scanRules || []).map(function(r){
+        var rr = JSON.parse(JSON.stringify(r));
+        rr.enabled = !!rr.enabled;
+        return rr;
+      });
+      // 同步 tables[].columns 的 enabled/category 以保持一致
+      if(spec.tables && spec.tables.length){
+        var map = {};
+        spec.rules.forEach(function(r){
+          map[(String(r.table || "") + "\u001f" + String(r.column || "")).toLowerCase()] = r;
+        });
+        spec.tables.forEach(function(tb){
+          (tb.columns || []).forEach(function(col){
+            var r = map[(String(tb.table || "") + "\u001f" + String(col.name || "")).toLowerCase()];
+            if(r){
+              col.enabled = !!r.enabled;
+              if(r.category) col.category = r.category;
+              if(r.technique) col.technique = r.technique;
+            }
+          });
+        });
+      }
+      var btn = scanOutEl.querySelector("#mkScanSaveBtn");
+      var old = btn ? btn.innerHTML : "";
+      if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span>保存中…'; }
+      S.scanSaveBusy = true;
+      setScanErr("");
+      var activate = !!q("#mkScanActivate").checked;
+      apiCall("/api/mask/templates", { method: "POST", body: { name: name, description: desc, spec: spec } }).then(function(j){
+        if(!j || j.ok !== true){
+          S.scanSaveBusy = false;
+          if(btn){ btn.disabled = false; btn.innerHTML = old; }
+          var msg = rawErr(j, "保存模板失败");
+          setScanErr(msg);
+          try{ toast("保存模板失败：" + msg.slice(0, 120), "i-x"); }catch(e){}
+          return Promise.reject(new Error("__handled__"));
+        }
+        S.scanRes.saved = true;
+        S.scanRes.name = j.name;
+        window.__uvLastMaskTplSave = { ok: true, name: j.name, updated_at_ms: j.updated_at_ms, rules: (S.scanRules || []).length, at: Date.now() };
+        if(activate){
+          return apiCall("/api/mask/templates/activate", { method: "POST", body: { name: j.name } }).then(function(a){
+            if(!a || a.ok !== true){
+              S.scanSaveBusy = false;
+              if(btn){ btn.disabled = false; btn.innerHTML = old; }
+              var msg2 = rawErr(a, "保存成功但激活失败");
+              setScanErr(msg2);
+              try{ toast("激活失败：" + msg2.slice(0, 120), "i-x"); }catch(e){}
+              loadTemplates();
+              return;
+            }
+            S.scanSaveBusy = false;
+            if(btn){ btn.disabled = false; btn.innerHTML = old; }
+            S.activeTpl = txt(a.active_template);
+            renderScanResult();
+            try{ toast("已保存并激活模板 " + j.name, "i-check"); }catch(e){}
+            loadTemplates();
+          });
+        }
+        S.scanSaveBusy = false;
+        if(btn){ btn.disabled = false; btn.innerHTML = old; }
+        renderScanResult();
+        try{ toast("已保存模板 " + j.name, "i-check"); }catch(e){}
+        loadTemplates();
+      }, function(e){
+        if(e && e.message === "__handled__") return;
+        S.scanSaveBusy = false;
+        if(btn){ btn.disabled = false; btn.innerHTML = old; }
+        var msg = fmtErr(e);
+        setScanErr(msg);
+        try{ toast("保存模板失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+      });
+    }
+    q("#mkScanRun").addEventListener("click", function(){
+      if(S.scanBusy) return;
+      var conn = findConn(S.scanConnId);
+      if(!conn){ setScanErr("请先选择连接"); return; }
+      if(!S.scanSchema){ setScanErr("请先选择数据库/模式"); return; }
+      var save = !!q("#mkScanSave").checked;
+      var activate = !!q("#mkScanActivate").checked;
+      var name = q("#mkScanName").value.trim();
+      if(save && !name){ setScanErr("勾选保存模板时必须填写模板名"); try{ toast("请填写模板名", "i-x"); }catch(e){} return; }
+      var tables = Object.keys(S.scanSel).filter(function(k){ return S.scanSel[k]; });
+      var kws = q("#mkScanKw").value.split(/[,，\s]+/).map(function(x){ return x.trim(); }).filter(function(x){ return !!x; });
+      var body = {
+        connection_id: "",
+        schema: S.scanSchema,
+        global_keywords: kws,
+        save: save,
+        activate: activate
+      };
+      if(tables.length) body.tables = tables;
+      if(name) body.name = name;
+      var desc = q("#mkScanDesc").value.trim();
+      if(desc) body.description = desc;
+      var btn = q("#mkScanRun");
+      var old = btn.innerHTML;
+      S.scanBusy = true;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spin"></span>扫描中…';
+      setScanErr("");
+      scanOutEl.innerHTML = '<div class="muted" style="font-size:12px">扫描中…</div>';
+      cidOf(conn).then(function(cid){
+        body.connection_id = txt(cid);
+        return apiCall("/api/mask/templates/scan", { method: "POST", body: body });
+      }).then(function(j){
+        S.scanBusy = false;
+        btn.disabled = false; btn.innerHTML = old;
+        if(!j || j.ok !== true){
+          var msg = rawErr(j, "扫描失败");
+          setScanErr(msg);
+          scanOutEl.innerHTML = '<div class="muted" style="font-size:12px">扫描失败，未生成模板。</div>';
+          try{ toast("扫描失败：" + msg.slice(0, 120), "i-x"); }catch(e){}
+          return;
+        }
+        S.scanRes = j;
+        var rules = (j.template && j.template.rules) ? j.template.rules : [];
+        S.scanRules = rules.map(function(r){
+          var rr = JSON.parse(JSON.stringify(r));
+          if(rr.enabled === undefined) rr.enabled = true;
+          return rr;
+        });
+        renderScanResult();
+        window.__uvLastMaskScan = {
+          ok: true, tables_scanned: j.tables_scanned, tables_matched: j.tables_matched,
+          columns_matched: j.columns_matched, saved: !!j.saved, name: txt(j.name), rules: S.scanRules.length,
+          at: Date.now()
+        };
+        try{ toast("扫描完成：命中 " + txt(j.tables_matched) + " 表 · " + txt(j.columns_matched) + " 列", "i-check"); }catch(e){}
+        if(j.saved){ S.tplsLoaded = false; if(S.tab === "tpl") loadTemplates(); }
+        if(j.saved && activate){ if(S.privLoaded) loadPrivacy(); }
+      }, function(e){
+        S.scanBusy = false;
+        btn.disabled = false; btn.innerHTML = old;
+        var msg = fmtErr(e);
+        setScanErr(msg);
+        scanOutEl.innerHTML = '<div class="muted" style="font-size:12px">扫描失败，未生成模板。</div>';
+        try{ toast("扫描失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+      });
+    });
+
+    /* ================= 隐私模式 ================= */
+    var privBody = q("#mkPrivBody"), privErr = q("#mkPrivErr"), privBadge = q("#mkPrivBadge");
+    function setPrivErr(m){ privErr.textContent = m || ""; if(m) privErr.classList.add("on"); else privErr.classList.remove("on"); }
+    function loadPrivacy(){
+      if(S.privBusy) return;
+      S.privBusy = true;
+      setPrivErr("");
+      apiCall("/api/privacy").then(function(j){
+        S.privBusy = false;
+        if(!j || j.ok !== true){
+          setPrivErr("加载隐私模式失败：" + rawErr(j, "请求失败"));
+          privBody.innerHTML = '<div class="muted">加载失败</div>';
+          return;
+        }
+        S.priv = j;
+        S.privLoaded = true;
+        if(j.template) S.activeTpl = txt(j.template);
+        renderPrivacy();
+      }, function(e){
+        S.privBusy = false;
+        setPrivErr("加载隐私模式失败：" + fmtErr(e));
+        privBody.innerHTML = '<div class="muted">加载失败</div>';
+      });
+    }
+    function renderPrivacy(){
+      var pv = S.priv;
+      if(!pv){ privBody.innerHTML = '<div class="muted">暂无数据</div>'; return; }
+      var enabled = !!pv.enabled;
+      privBadge.innerHTML = enabled ? bdg("已开启", "g") : bdg("关闭", "n");
+      var tplOpts = '<option value="">— 未指定模板 —</option>' + S.tpls.map(function(x){
+        return '<option value="' + escH(x.name) + '"' + (x.name === pv.template ? " selected" : "") + '>' + escH(x.name) + '</option>';
+      }).join("");
+      var userLine = "";
+      if(pv.user){
+        userLine = '<tr><th>当前身份</th><td class="mono">' + escH(txt(pv.user.username) + " · " + txt(pv.user.role)) + '</td></tr>';
+      }
+      privBody.innerHTML =
+        '<div style="display:flex;align-items:center;gap:12px;padding:4px 0;flex-wrap:wrap">' +
+          '<label class="sw"><input type="checkbox" id="mkPrivOn"' + (enabled ? " checked" : "") + '> 隐私模式（隐藏真实数据，查询按脱敏模板只读返回）</label>' +
+          '<span class="spacer"></span>' + (enabled ? bdg("已开启", "g") : bdg("关闭", "n")) +
+        '</div>' +
+        '<div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-top:8px">' +
+          '<label class="field">激活模板<select id="mkPrivTpl" class="inp" style="min-width:220px;max-width:100%">' + tplOpts + '</select></label>' +
+          '<button type="button" class="btn run" id="mkPrivSave">' + ico("i-check") + '保存隐私模式设置</button>' +
+          '<button type="button" class="btn ghost" id="mkPrivRefresh">' + ico("i-refresh") + '刷新</button>' +
+        '</div>' +
+        '<div class="muted" style="font-size:11.5px;margin-top:6px">开启隐私模式前必须先指定存在的脱敏模板（模板不存在时后端会返回原文错误）。</div>' +
+        '<div id="mkPrivMsg" class="muted" style="font-size:12px;margin-top:6px;white-space:pre-wrap">' + escH(S.privMsg || "") + '</div>' +
+        '<table class="mini" style="margin-top:10px"><tbody>' +
+          '<tr><th style="width:160px">隐私模式</th><td>' + (enabled ? "已开启（enabled=true）" : "已关闭（enabled=false）") + '</td></tr>' +
+          '<tr><th>当前激活模板</th><td class="mono">' + escH(txt(pv.template) || "（无）") + '</td></tr>' +
+          '<tr><th>登录认证（auth_enabled）</th><td class="mono">' + (pv.auth_enabled ? "true" : "false") + '</td></tr>' +
+          userLine +
+        '</tbody></table>';
+      q("#mkPrivSave").addEventListener("click", function(){
+        var wantOn = !!q("#mkPrivOn").checked;
+        var wantTpl = q("#mkPrivTpl").value;
+        setPrivErr("");
+        var btn = q("#mkPrivSave");
+        var old = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spin"></span>保存中…';
+        apiCall("/api/privacy", { method: "POST", body: { enabled: wantOn, template: wantTpl } }).then(function(j){
+          btn.disabled = false; btn.innerHTML = old;
+          if(!j || j.ok !== true){
+            var msg = rawErr(j, "保存隐私模式失败");
+            setPrivErr(msg);
+            S.privMsg = "";
+            window.__uvLastPrivacy = { ok: false, error: msg, at: Date.now() };
+            try{ toast("保存失败：" + msg.slice(0, 120), "i-x"); }catch(e){}
+            return;
+          }
+          S.priv = { ok: true, enabled: !!j.enabled, template: txt(j.template), auth_enabled: !!(j.profile && j.profile.auth_enabled), user: S.priv ? S.priv.user : null };
+          S.activeTpl = txt(j.template);
+          S.privMsg = "已保存：隐私模式 " + (j.enabled ? "已开启" : "关闭") + (j.template ? " · 模板 " + j.template : " · 未指定模板");
+          window.__uvLastPrivacy = { ok: true, enabled: !!j.enabled, template: txt(j.template), at: Date.now() };
+          renderPrivacy();
+          renderTemplates();
+          try{ toast("已保存隐私模式设置", "i-check"); }catch(e){}
+        }, function(e){
+          btn.disabled = false; btn.innerHTML = old;
+          var msg = fmtErr(e);
+          setPrivErr(msg);
+          try{ toast("保存失败：" + msg.slice(0, 120), "i-x"); }catch(_e){}
+        });
+      });
+      q("#mkPrivRefresh").addEventListener("click", function(){ loadPrivacy(); loadTemplates(); });
+    }
+
+    /* ---------- 清理 ---------- */
+    p.addEventListener("uvcat:dispose", function(){
+      if(scanQTimer){ clearTimeout(scanQTimer); scanQTimer = null; }
+    });
+
+    /* ---------- 启动 ---------- */
+    loadSchemasFor(S.connId);
+    loadScanSchemas();
+    // 预取模板计数与隐私状态（不阻塞表脱敏）
+    apiCall("/api/mask/templates").then(function(j){
+      if(j && j.ok === true){
+        S.tpls = j.templates || [];
+        var c = p.querySelector("#mkTplCount"); if(c) c.textContent = "(" + S.tpls.length + ")";
+      }
+    }).catch(function(){});
+    return p;
+  }
+
+  MODULE_RENDER["masking"] = function(t){
+    if(window.__uvBackend && sqlConns().length) return renderRealMasking(t);
+    if(window.__uvBackend) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
   };
 })();
 </script>
