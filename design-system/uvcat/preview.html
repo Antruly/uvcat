@@ -9506,7 +9506,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     var btn = e.target.closest && e.target.closest("button");
     if(!btn || btn.disabled) return;
     if(btn.closest("#confirmModal")) return;
-    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody, #gnProfDel, #mdList, #mdDetail, #secBody, #akRealWrap, #msRealWrap")) return;
+    if(btn.closest("#tbDel, #tbAdd, #tbCommit, #tbRollback, #tbEditLock, .row-menu, #dsgIdxBody, #schTaskBody, #schRunClear, #sdTables, #sdLoadedTpl, #sdTplsBody, #mkTplsBody, #gnProfDel, #mdList, #mdDetail, #secBody, #akRealWrap, #msRealWrap, #evRealWrap")) return;
     if(btn.dataset.confirmed === "1"){ delete btn.dataset.confirmed; return; }
     var label = (btn.textContent || "").replace(/无权限/g, "").replace(/\s+/g, " ").trim();
     if(!label || !SENS.test(label)) return;
@@ -34218,6 +34218,1022 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
 
   MODULE_RENDER["tablespace"] = function(t){
     if(window.__uvBackend) return renderRealTablespace(t);
+    return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
+  };
+})();
+</script>
+
+<script>
+/* ===== 事件（events）：真实 /api/meta/events · /api/alter/event ===== */
+(function(){
+  if(typeof MODULE_RENDER === "undefined") return;
+  var orig = MODULE_RENDER["events"];
+  var EV_REAL_LIVE = {};
+  var SQL_KINDS = ["mysql","mariadb","postgres","oracle","sqlserver","sqlite"];
+  var ENG_NAME = { mysql:"MySQL", mariadb:"MariaDB", postgres:"PostgreSQL", oracle:"Oracle", sqlserver:"SQL Server", sqlite:"SQLite" };
+  var LAST_S = null;
+
+  function escH(v){
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function(c){
+      return ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];
+    });
+  }
+  function txt(v){ return v == null ? "" : String(v); }
+  function enc(o){
+    return Object.keys(o).map(function(k){
+      return encodeURIComponent(k) + "=" + encodeURIComponent(o[k]);
+    }).join("&");
+  }
+  function nowMs(){
+    try{ if(window.performance && performance.now) return performance.now(); }catch(e){}
+    return Date.now();
+  }
+  function byteLen(s){
+    try{
+      if(typeof TextEncoder !== "undefined") return new TextEncoder().encode(s).length;
+    }catch(e){}
+    return String(s == null ? "" : s).length;
+  }
+  function engName(k){
+    k = String(k || "").toLowerCase();
+    return ENG_NAME[k] || k || "—";
+  }
+  function fmtErr(e){
+    if(e && e.message) return String(e.message);
+    if(typeof e === "string") return e;
+    return String(e || "操作失败");
+  }
+  function rawErrText(j, fallback){
+    var msg = fallback || "请求失败";
+    if(j && j.error != null && j.error !== ""){
+      if(typeof j.error === "string") msg = j.error;
+      else if(j.error.message) msg = String(j.error.message);
+      else { try{ msg = JSON.stringify(j.error); }catch(e){ msg = String(j.error); } }
+    } else if(j && j.message != null && j.message !== ""){
+      msg = String(j.message);
+    }
+    return msg;
+  }
+  function mutErrMsg(j, fallback){
+    var msg = rawErrText(j, fallback);
+    if(j && typeof j.__status === "number" && j.__status >= 400 && String(msg).indexOf("（HTTP " + j.__status + "）") < 0){
+      msg += "（HTTP " + j.__status + "）";
+    }
+    return msg;
+  }
+  function sqlConns(){
+    try{
+      var list = (typeof TREE !== "undefined" && TREE && TREE.connections) || [];
+      return list.filter(function(c){
+        return c && c._real && SQL_KINDS.indexOf(String(c.db || "").toLowerCase()) >= 0;
+      });
+    }catch(e){ return []; }
+  }
+  function isMyLike(c){
+    var d = String((c && c.db) || "").toLowerCase();
+    return d === "mysql" || d === "mariadb";
+  }
+  function defaultConn(conns){
+    try{
+      if(typeof CUUR_CONN !== "undefined" && CUUR_CONN){
+        for(var i = 0; i < conns.length; i++){
+          if(conns[i].id === CUUR_CONN.id && isMyLike(conns[i])) return conns[i];
+        }
+      }
+    }catch(e){}
+    for(var j = 0; j < conns.length; j++){ if(isMyLike(conns[j])) return conns[j]; }
+    return conns[0] || null;
+  }
+  function getCid(conn){
+    if(typeof window.__uvRealConnId !== "function") return Promise.reject(new Error("后台连接未就绪"));
+    try{ return Promise.resolve(window.__uvRealConnId(conn)); }
+    catch(e){ return Promise.reject(e); }
+  }
+  function api(path, opts){ return window.__uvApiCall(path, opts); }
+  function defaultForm(){
+    return { name:"", schedule:"EVERY 1 DAY", body:"SELECT 1", comment:"", enabled:true };
+  }
+  function extractSchedule(row){
+    row = row || {};
+    if(row.ddl){
+      var m = String(row.ddl).match(/ON SCHEDULE\s+([\s\S]*?)\s+ON COMPLETION\b/i);
+      if(m && m[1]) return m[1].trim();
+    }
+    var s = "";
+    if(row.interval_value && row.interval_field) s = "EVERY " + row.interval_value + " " + row.interval_field;
+    else if(row.execute_at) s = "AT " + row.execute_at;
+    if(row.starts) s += " STARTS '" + row.starts + "'";
+    return s;
+  }
+  function extractBody(row){
+    row = row || {};
+    if(row.body) return String(row.body);
+    var ddl = String(row.ddl || "");
+    var m = ddl.match(/\sDO\s+([\s\S]*)$/i);
+    return m && m[1] ? m[1].trim() : "";
+  }
+  function scheduleText(row){
+    row = row || {};
+    var s = "";
+    if(row.interval_value && row.interval_field) s = "EVERY " + row.interval_value + " " + row.interval_field;
+    else if(row.execute_at) s = "AT " + row.execute_at;
+    if(row.starts) s += " STARTS " + row.starts;
+    return s;
+  }
+
+  function renderRealEvents(t){
+    var conns = sqlConns();
+    if(!conns.length) return paneWrap('<div class="muted">没有可用的 SQL 连接</div>');
+    var chosen = defaultConn(conns);
+
+    var S = t._evReal;
+    if(!S || S._live !== EV_REAL_LIVE){
+      S = t._evReal = {
+        _live: EV_REAL_LIVE,
+        connId: chosen.id,
+        schemas: [],
+        schemasLoaded: false,
+        schemasLoading: false,
+        schemasErr: "",
+        schema: "",
+        schemasSeq: 0,
+        listSeq: 0,
+        listLoading: false,
+        listLoaded: false,
+        listErr: "",
+        listErrCode: "",
+        rows: [],
+        elapsedMs: 0,
+        bytes: 0,
+        limit: 200,
+        ddlName: "",
+        actionErr: "",
+        actionSeq: 0,
+        formSeq: 0,
+        formBusy: "",
+        formErr: "",
+        previewSql: "",
+        editing: null,
+        form: defaultForm(),
+        mount: null
+      };
+    } else {
+      var still = false;
+      for(var ci = 0; ci < conns.length; ci++){ if(conns[ci].id === S.connId){ still = true; break; } }
+      if(!still){
+        S.connId = chosen.id;
+        S.schemas = []; S.schemasLoaded = false; S.schemasLoading = false; S.schemasErr = "";
+        S.schema = "";
+        S.listLoading = false; S.listLoaded = false; S.listErr = ""; S.listErrCode = "";
+        S.rows = []; S.elapsedMs = 0; S.bytes = 0; S.limit = 200; S.ddlName = ""; S.actionErr = "";
+        S.editing = null; S.form = defaultForm(); S.formErr = ""; S.previewSql = ""; S.formBusy = "";
+      }
+    }
+    if(!S.form) S.form = defaultForm();
+    LAST_S = S;
+
+    var styleHtml =
+      '<style>' +
+        '.ev-wrap{min-width:0;max-width:100%}' +
+        '.ev-wrap *{box-sizing:border-box}' +
+        '.ev-wrap .card{min-width:0;max-width:100%}' +
+        '.ev-wrap .card-h{flex-wrap:wrap;gap:6px}' +
+        '.ev-wrap .ev-err{color:var(--danger);font-size:12px;white-space:pre-wrap;word-break:break-word;margin:6px 0;font-family:inherit}' +
+        '.ev-wrap .ev-err:empty{display:none}' +
+        '.ev-wrap .ev-sum{font-size:12px;margin-bottom:8px}' +
+        '.ev-wrap .ev-table-wrap{overflow-x:auto;max-width:100%;-webkit-overflow-scrolling:touch}' +
+        '.ev-wrap table.mini{min-width:760px;width:100%}' +
+        '.ev-wrap .ev-acts{display:flex;gap:4px;flex-wrap:nowrap;justify-content:flex-end}' +
+        '.ev-wrap .ev-acts .btn{padding:2px 7px;font-size:11.5px;white-space:nowrap}' +
+        '.ev-wrap .ev-badge{white-space:nowrap}' +
+        '.ev-wrap .ev-sql{margin:8px 0 0;white-space:pre-wrap;word-break:break-word;font-size:11.5px;background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px;font-family:var(--font-mono);max-height:360px;overflow:auto;max-width:100%}' +
+        '.ev-wrap .ev-sql[hidden]{display:none}' +
+        '.ev-wrap .ev-ddl{margin:0 0 10px;white-space:pre-wrap;word-break:break-word;font-size:11.5px;background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px;font-family:var(--font-mono);max-height:360px;overflow:auto;max-width:100%}' +
+        '.ev-wrap .ev-grid{display:flex;flex-wrap:wrap;gap:10px}' +
+        '.ev-wrap .ev-field{display:flex;flex-direction:column;gap:4px;font-size:12px;min-width:0;flex:1 1 200px;max-width:100%}' +
+        '.ev-wrap .ev-field.full{flex:1 1 100%}' +
+        '.ev-wrap .ev-field .inp{width:100%;min-width:0;max-width:100%}' +
+        '.ev-wrap .ev-check{display:flex;align-items:center;gap:6px;font-size:12px;flex:0 0 auto;padding-top:14px}' +
+        '.ev-wrap .ev-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}' +
+        '.ev-wrap select.inp{max-width:100%;min-width:0}' +
+        '.ev-wrap .ev-topbtn{white-space:nowrap}' +
+      '</style>';
+
+    var connOptions = conns.map(function(c){
+      return '<option value="' + escH(c.id) + '"' + (c.id === S.connId ? ' selected' : '') + '>' + escH(txt(c.name) || txt(c.id)) + ' · ' + escH(engName(c.db)) + '</option>';
+    }).join("");
+
+    var p = paneWrap(
+      '<div id="evRealWrap" class="ev-wrap">' + styleHtml +
+        '<div class="card">' +
+          '<div class="card-h" style="flex-wrap:wrap;gap:8px">' +
+            ico("i-ev") + '<span class="bk-ttl">事件</span>' +
+            '<span class="muted">/api/meta/events · /api/alter/event</span>' +
+            '<span class="spacer"></span>' +
+            '<label class="field" style="flex-direction:row;align-items:center;gap:6px;margin:0;min-width:0;max-width:100%">' +
+              '<span class="muted" style="font-size:11.5px">连接</span>' +
+              '<select id="evRealConn" class="inp" style="min-width:180px;max-width:100%">' + connOptions + '</select>' +
+            '</label>' +
+            '<label class="field" style="flex-direction:row;align-items:center;gap:6px;margin:0;min-width:0;max-width:100%">' +
+              '<span class="muted" style="font-size:11.5px">库</span>' +
+              '<select id="evRealSchema" class="inp" style="min-width:120px;max-width:100%"><option value="">—</option></select>' +
+            '</label>' +
+            '<button type="button" class="btn ghost ev-topbtn" id="evRealRefresh">' + ico("i-refresh") + '<span>刷新</span></button>' +
+          '</div>' +
+          '<div class="card-b" id="evRealBody" style="min-width:0">' +
+            '<div id="evListArea" style="min-width:0;margin-bottom:12px"></div>' +
+            '<div id="evFormArea" style="min-width:0"></div>' +
+          '</div>' +
+        '</div>' +
+      '</div>'
+    );
+    var wrap = p.querySelector("#evRealWrap");
+    if(!wrap) wrap = p;
+    var listArea = wrap.querySelector("#evListArea");
+    var formArea = wrap.querySelector("#evFormArea");
+
+    if(S.mount && S.mount.p !== p){
+      S.schemasSeq++;
+      S.listSeq++;
+      S.formSeq++;
+      S.actionSeq++;
+      S.schemasLoading = false;
+      S.listLoading = false;
+      S.formBusy = "";
+    }
+    S.mount = { p: p };
+    function active(){ return !!(S.mount && S.mount.p === p); }
+    function cleanup(){
+      if(!S.mount || S.mount.p !== p) return;
+      S.mount = null;
+      S.schemasSeq++;
+      S.listSeq++;
+      S.formSeq++;
+      S.actionSeq++;
+      S.schemasLoading = false;
+      S.listLoading = false;
+      S.formBusy = "";
+    }
+    p.addEventListener("uvcat:dispose", cleanup);
+    var _origRemove = p.remove;
+    p.remove = function(){
+      cleanup();
+      return _origRemove.call(this);
+    };
+
+    function currentConn(){
+      for(var i = 0; i < conns.length; i++){
+        if(conns[i].id === S.connId) return conns[i];
+      }
+      return conns[0] || null;
+    }
+    function findRow(name){
+      for(var i = 0; i < S.rows.length; i++){
+        if(S.rows[i] && txt(S.rows[i].name) === name) return S.rows[i];
+      }
+      return null;
+    }
+    function chooseSchema(conn, names){
+      if(!names.length) return "";
+      try{
+        if(window.__treeCurDb && window.__treeCurDb.connId === conn.id && window.__treeCurDb.name &&
+           names.indexOf(window.__treeCurDb.name) >= 0){
+          return window.__treeCurDb.name;
+        }
+      }catch(e){}
+      var def = txt(conn.dbname || (conn._saved && conn._saved.database));
+      if(def && names.indexOf(def) >= 0) return def;
+      return names[0];
+    }
+
+    function syncHeader(){
+      var cs = wrap.querySelector("#evRealConn");
+      if(cs && cs.value !== S.connId){
+        try{ cs.value = S.connId; }catch(e){}
+      }
+      var ss = wrap.querySelector("#evRealSchema");
+      if(ss){
+        var sig = S.schemas.join("\u0001") + "|" + (S.schemasLoading ? "1" : "0");
+        if(ss.getAttribute("data-sig") !== sig){
+          var opts = "";
+          if(S.schemas.length){
+            opts = S.schemas.map(function(n){
+              return '<option value="' + escH(n) + '"' + (n === S.schema ? " selected" : "") + '>' + escH(n) + '</option>';
+            }).join("");
+          } else {
+            opts = '<option value="">' + (S.schemasLoading ? "加载中…" : "—") + '</option>';
+          }
+          ss.innerHTML = opts;
+          ss.setAttribute("data-sig", sig);
+        }
+        try{ ss.value = S.schema || ""; }catch(e){}
+        ss.disabled = !!S.schemasLoading || !S.schemas.length;
+      }
+      var rb = wrap.querySelector("#evRealRefresh");
+      if(rb) rb.disabled = !!(S.schemasLoading || S.listLoading);
+    }
+
+    function paintList(){
+      if(!active() || !listArea) return;
+      if(S.listLoading || S.schemasLoading || (!S.schemasLoaded && !S.schemasErr)){
+        listArea.innerHTML = '<div class="card"><div class="card-b"><div class="muted" id="evListLoading" style="padding:10px 4px">加载中…</div></div></div>';
+        syncHeader();
+        return;
+      }
+      if(S.listErr){
+        listArea.innerHTML =
+          '<div class="card"><div class="card-h">' + ico("i-ev") + '事件列表<span class="spacer"></span><span class="badge n">0 个</span></div>' +
+          '<div class="card-b" style="min-width:0">' +
+            '<div class="ev-err" id="evListErr">' + escH(S.listErr) + '</div>' +
+          '</div></div>';
+        syncHeader();
+        return;
+      }
+      if(!S.schema){
+        listArea.innerHTML = '<div class="card"><div class="card-b"><div class="muted" style="padding:10px 4px">该连接没有可用的数据库</div></div></div>';
+        syncHeader();
+        return;
+      }
+      if(!S.listLoaded){
+        listArea.innerHTML = '<div class="card"><div class="card-b"><div class="muted" id="evListLoading" style="padding:10px 4px">加载中…</div></div></div>';
+        syncHeader();
+        return;
+      }
+      var rows = S.rows || [];
+      var summary = "共 " + rows.length + " 个事件 · 前端 " + S.elapsedMs + " ms · schema " + (S.schema || "") + " · 响应 " + S.bytes + " 字节";
+      listArea.innerHTML =
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-ev") + '事件列表<span class="spacer"></span><span class="badge ' + (rows.length ? "g" : "n") + ' ev-badge">' + rows.length + ' 个</span></div>' +
+          '<div class="card-b" style="min-width:0">' +
+            '<div class="muted ev-sum" id="evListSum">' + escH(summary) + '</div>' +
+            '<div class="ev-err" id="evListActionErr">' + escH(S.actionErr || "") + '</div>' +
+            '<div id="evDdlHost"></div>' +
+            '<div id="evTableHost"></div>' +
+          '</div>' +
+        '</div>';
+      paintTableRows();
+      paintDdlHost();
+      syncHeader();
+    }
+
+    function paintTableRows(){
+      if(!active() || !listArea) return;
+      var host = listArea.querySelector("#evTableHost");
+      if(!host) return;
+      var rows = S.rows || [];
+      var limit = S.limit || 200;
+      var shown = Math.min(limit, rows.length);
+      var bodyRows = rows.slice(0, shown).map(function(row){
+        row = row || {};
+        var name = txt(row.name);
+        var status = txt(row.status);
+        var enabled = status === "ENABLED";
+        var statusCls = enabled ? "g" : "n";
+        var sch = scheduleText(row);
+        var acts =
+          '<button type="button" class="btn ghost" data-ev-act="' + (enabled ? "disable" : "enable") + '" data-ev-name="' + escH(name) + '">' + (enabled ? "禁用" : "启用") + '</button>' +
+          '<button type="button" class="btn ghost" data-ev-act="edit" data-ev-name="' + escH(name) + '">编辑</button>' +
+          '<button type="button" class="btn ghost" data-ev-act="ddl" data-ev-name="' + escH(name) + '">查看定义</button>' +
+          '<button type="button" class="btn ghost" data-ev-act="del" data-ev-name="' + escH(name) + '">删除</button>';
+        return '<tr data-ev-row="1" data-ev-name="' + escH(name) + '">' +
+          '<td class="mono" data-ev-name="' + escH(name) + '"><strong>' + escH(name) + '</strong></td>' +
+          '<td><span class="badge ' + statusCls + ' ev-badge">' + escH(status || "—") + '</span></td>' +
+          '<td class="mono">' + escH(sch || "—") + '</td>' +
+          '<td class="mono">' + escH(txt(row.last_executed) || "—") + '</td>' +
+          '<td>' + escH(txt(row.comment) || "—") + '</td>' +
+          '<td class="right"><div class="ev-acts">' + acts + '</div></td>' +
+        '</tr>';
+      }).join("");
+      if(!bodyRows){
+        bodyRows = '<tr><td colspan="6" class="dim" style="text-align:center;padding:14px">暂无事件</td></tr>';
+      }
+      var more = "";
+      if(rows.length > shown){
+        more = '<div style="margin-top:8px"><button type="button" class="btn ghost" id="evMoreBtn">显示更多（剩余 ' + (rows.length - shown) + ' 个）</button></div>';
+      }
+      host.innerHTML =
+        '<div class="ev-table-wrap">' +
+          '<table class="mini"><thead><tr><th>事件名</th><th>状态</th><th>调度</th><th>上次执行</th><th>注释</th><th class="right">操作</th></tr></thead>' +
+          '<tbody>' + bodyRows + '</tbody></table>' +
+        '</div>' + more;
+    }
+
+    function paintDdlHost(){
+      if(!active() || !listArea) return;
+      var host = listArea.querySelector("#evDdlHost");
+      if(!host) return;
+      if(!S.ddlName){ host.innerHTML = ""; return; }
+      var row = findRow(S.ddlName);
+      if(!row){ S.ddlName = ""; host.innerHTML = ""; return; }
+      host.innerHTML = '<pre id="evDdlPanel" class="mono ev-ddl">' + escH(txt(row.ddl)) + '</pre>';
+    }
+
+    function schemaLoadErrMsg(j){
+      var code = (j && j.code != null) ? String(j.code) : "";
+      var base = rawErrText(j, "读取数据库列表失败");
+      if(code === "unsupported") return "该后端不支持（unsupported）：" + ((j && j.error) || "");
+      if(j && typeof j.__status === "number" && j.__status >= 400) return base + "（HTTP " + j.__status + "）";
+      return base;
+    }
+
+    function loadSchemas(opts){
+      opts = opts || {};
+      if(!active()) return;
+      var conn = currentConn();
+      if(!conn) return;
+      var seq = ++S.schemasSeq;
+      S.schemasLoading = true;
+      S.schemasErr = "";
+      if(!opts.keepSchema){ S.schema = ""; }
+      syncHeader();
+      paintList();
+      var schemaBefore = S.schema;
+      getCid(conn).then(function(cid){
+        if(seq !== S.schemasSeq || !active()) return;
+        return api("/api/meta/schemas?" + enc({ connection_id: cid })).then(function(j){
+          if(seq !== S.schemasSeq || !active()) return;
+          S.schemasLoading = false;
+          if(j && j.ok === true){
+            var names = [];
+            var raw = Array.isArray(j.schemas) ? j.schemas : [];
+            raw.forEach(function(x){
+              var n = (x && typeof x === "object") ? txt(x.name) : txt(x);
+              if(n && names.indexOf(n) < 0) names.push(n);
+            });
+            S.schemas = names;
+            S.schemasLoaded = true;
+            S.schemasErr = "";
+            var selected = "";
+            if(opts.keepSchema && schemaBefore && names.indexOf(schemaBefore) >= 0) selected = schemaBefore;
+            else selected = chooseSchema(conn, names);
+            S.schema = selected;
+            S.ddlName = "";
+            S.limit = 200;
+            syncHeader();
+            if(selected){
+              loadList();
+            } else {
+              S.listLoading = false;
+              S.listLoaded = true;
+              S.listErr = "";
+              S.rows = [];
+              S.elapsedMs = 0;
+              S.bytes = 0;
+              paintList();
+            }
+          } else {
+            var msg = schemaLoadErrMsg(j);
+            S.schemasLoaded = true;
+            S.schemasErr = msg;
+            S.schemas = [];
+            S.schema = "";
+            S.listLoading = false;
+            S.listLoaded = false;
+            S.listErr = msg;
+            S.rows = [];
+            syncHeader();
+            paintList();
+          }
+        });
+      }).catch(function(e){
+        if(seq !== S.schemasSeq || !active()) return;
+        var msg = fmtErr(e);
+        S.schemasLoading = false;
+        S.schemasLoaded = true;
+        S.schemasErr = msg;
+        S.schemas = [];
+        S.schema = "";
+        S.listLoading = false;
+        S.listLoaded = false;
+        S.listErr = msg;
+        S.rows = [];
+        syncHeader();
+        paintList();
+      });
+    }
+
+    function loadList(){
+      if(!active()) return;
+      var conn = currentConn();
+      if(!conn) return;
+      if(!S.schema){
+        S.listLoaded = true;
+        S.listLoading = false;
+        S.listErr = "";
+        S.rows = [];
+        paintList();
+        return;
+      }
+      var seq = ++S.listSeq;
+      var schemaUsed = S.schema;
+      S.listLoading = true;
+      S.listLoaded = false;
+      S.listErr = "";
+      S.listErrCode = "";
+      S.rows = [];
+      S.limit = 200;
+      S.ddlName = "";
+      S.actionErr = "";
+      syncHeader();
+      paintList();
+      var t0 = nowMs();
+      var cidUsed = "";
+      getCid(conn).then(function(cid){
+        if(seq !== S.listSeq || !active()) return;
+        cidUsed = cid;
+        return api("/api/meta/events?" + enc({ connection_id: cid, schema: schemaUsed })).then(function(j){
+          if(seq !== S.listSeq || !active()) return;
+          var elapsed = Math.max(0, Math.round(nowMs() - t0));
+          var serialized = "";
+          try{ serialized = JSON.stringify(j); }catch(e){ serialized = ""; }
+          var bytes = byteLen(serialized);
+          S.listLoading = false;
+          S.listLoaded = true;
+          S.elapsedMs = elapsed;
+          S.bytes = bytes;
+          if(j && j.ok === true){
+            var arr = Array.isArray(j.events) ? j.events : [];
+            S.rows = arr;
+            S.listErr = "";
+            S.listErrCode = "";
+            S.limit = 200;
+            S.ddlName = "";
+            window.__uvLastEventsList = {
+              connId: cid, schema: schemaUsed, ok: true, count: arr.length,
+              elapsedMs: elapsed, bytes: bytes, error: "", rows: arr
+            };
+          } else {
+            var code = (j && j.code != null) ? String(j.code) : "";
+            var msg;
+            if(code === "unsupported"){
+              msg = "该后端不支持（unsupported）：" + ((j && j.error) || "");
+            } else {
+              msg = rawErrText(j, "读取事件列表失败");
+              if(j && typeof j.__status === "number" && j.__status >= 400) msg += "（HTTP " + j.__status + "）";
+            }
+            S.listErr = msg;
+            S.listErrCode = code;
+            S.rows = [];
+            window.__uvLastEventsList = {
+              connId: cid, schema: schemaUsed, ok: false, count: 0,
+              elapsedMs: elapsed, bytes: bytes, error: msg, rows: []
+            };
+          }
+          syncHeader();
+          paintList();
+        });
+      }).catch(function(e){
+        if(seq !== S.listSeq || !active()) return;
+        var elapsed = Math.max(0, Math.round(nowMs() - t0));
+        var msg = fmtErr(e);
+        S.listLoading = false;
+        S.listLoaded = true;
+        S.elapsedMs = elapsed;
+        S.bytes = 0;
+        S.listErr = msg;
+        S.listErrCode = "";
+        S.rows = [];
+        window.__uvLastEventsList = {
+          connId: cidUsed || (conn ? conn.id : ""), schema: schemaUsed, ok: false, count: 0,
+          elapsedMs: elapsed, bytes: 0, error: msg, rows: []
+        };
+        syncHeader();
+        paintList();
+      });
+    }
+
+    function createBtnLabel(){
+      if(S.formBusy === "create") return "创建中…";
+      if(S.formBusy === "update") return "保存中…";
+      return S.editing ? "保存修改" : "创建事件";
+    }
+    function syncFormBusy(){
+      if(!active() || !formArea) return;
+      var pvb = formArea.querySelector("#evNewPreview");
+      var cb = formArea.querySelector("#evNewCreate");
+      var cn = formArea.querySelector("#evNewCancel");
+      var busy = !!S.formBusy;
+      if(pvb){
+        pvb.disabled = busy;
+        var sp = pvb.querySelector("span");
+        if(sp) sp.textContent = (S.formBusy === "preview") ? "预览中…" : "预览 SQL";
+      }
+      if(cb){
+        cb.disabled = busy;
+        var sc = cb.querySelector("span");
+        if(sc) sc.textContent = createBtnLabel();
+      }
+      if(cn) cn.disabled = busy;
+    }
+    function setFormErr(msg){
+      S.formErr = msg || "";
+      if(!active() || !formArea) return;
+      var elErr = formArea.querySelector("#evFormErr");
+      if(elErr) elErr.textContent = S.formErr;
+    }
+    function setPreviewSql(sql){
+      S.previewSql = sql || "";
+      if(!active() || !formArea) return;
+      var elPre = formArea.querySelector("#evSqlPreview");
+      if(elPre){
+        elPre.textContent = S.previewSql;
+        if(S.previewSql) elPre.removeAttribute("hidden");
+        else elPre.setAttribute("hidden", "hidden");
+      }
+    }
+
+    function paintForm(){
+      if(!active() || !formArea) return;
+      var isEdit = !!S.editing;
+      var f = S.form || defaultForm();
+      var title = isEdit ? ("编辑事件：" + txt(S.editing.name)) : "新建事件";
+      var nameAttr = isEdit ? ' readonly aria-readonly="true"' : '';
+      formArea.innerHTML =
+        '<div class="card">' +
+          '<div class="card-h">' + ico("i-edit") + '<span>' + escH(title) + '</span>' +
+            '<span class="muted">POST /api/alter/event</span></div>' +
+          '<div class="card-b" style="min-width:0">' +
+            '<div class="ev-grid">' +
+              '<label class="ev-field">事件名称' +
+                '<input class="inp mono" id="evNewName" placeholder="ev_daily_cleanup" value="' + escH(txt(f.name)) + '"' + nameAttr + ' autocomplete="off">' +
+              '</label>' +
+              '<label class="ev-field">调度' +
+                '<input class="inp mono" id="evNewSchedule" placeholder="EVERY 1 DAY" value="' + escH(txt(f.schedule)) + '" autocomplete="off">' +
+              '</label>' +
+              '<label class="ev-field">注释（可选）' +
+                '<input class="inp" id="evNewComment" placeholder="事件注释" value="' + escH(txt(f.comment)) + '" autocomplete="off">' +
+              '</label>' +
+              '<label class="ev-check"><input type="checkbox" id="evNewEnabled"' + (f.enabled ? ' checked' : '') + '><span>启用</span></label>' +
+              '<label class="ev-field full">DO 语句' +
+                '<textarea class="inp mono" id="evNewBody" rows="4" placeholder="SELECT 1" spellcheck="false">' + escH(txt(f.body)) + '</textarea>' +
+              '</label>' +
+            '</div>' +
+            '<div class="ev-err" id="evFormErr">' + escH(S.formErr || "") + '</div>' +
+            '<div class="ev-actions">' +
+              '<button type="button" class="btn ghost" id="evNewPreview">' + ico("i-plan") + '<span>' + (S.formBusy === "preview" ? "预览中…" : "预览 SQL") + '</span></button>' +
+              '<button type="button" class="btn run" id="evNewCreate">' + ico("i-check") + '<span>' + escH(createBtnLabel()) + '</span></button>' +
+              (isEdit ? '<button type="button" class="btn ghost" id="evNewCancel">取消编辑</button>' : '') +
+            '</div>' +
+            '<pre id="evSqlPreview" class="mono ev-sql"' + (S.previewSql ? '' : ' hidden') + '>' + escH(txt(S.previewSql)) + '</pre>' +
+          '</div>' +
+        '</div>';
+      syncFormBusy();
+    }
+
+    function readForm(){
+      if(!active() || !formArea) return;
+      var n = formArea.querySelector("#evNewName");
+      if(n && !S.editing) S.form.name = n.value;
+      var s = formArea.querySelector("#evNewSchedule");
+      if(s) S.form.schedule = s.value;
+      var b = formArea.querySelector("#evNewBody");
+      if(b) S.form.body = b.value;
+      var c = formArea.querySelector("#evNewComment");
+      if(c) S.form.comment = c.value;
+      var e = formArea.querySelector("#evNewEnabled");
+      if(e) S.form.enabled = !!e.checked;
+    }
+
+    function startEdit(row){
+      if(!row || S.formBusy) return;
+      S.editing = { name: txt(row.name) };
+      S.form = {
+        name: txt(row.name),
+        schedule: extractSchedule(row),
+        body: extractBody(row),
+        comment: txt(row.comment),
+        enabled: row.status === "ENABLED"
+      };
+      S.formErr = "";
+      S.previewSql = "";
+      S.formBusy = "";
+      S.formSeq++;
+      paintForm();
+    }
+    function cancelEdit(){
+      S.formSeq++;
+      S.formBusy = "";
+      S.editing = null;
+      S.form = defaultForm();
+      S.formErr = "";
+      S.previewSql = "";
+      paintForm();
+    }
+    function toggleDdl(name){
+      if(!active()) return;
+      S.ddlName = (S.ddlName === name) ? "" : name;
+      paintDdlHost();
+    }
+
+    function submitForm(isPreview){
+      if(!active() || S.formBusy) return;
+      readForm();
+      var isEdit = !!S.editing;
+      var name = isEdit ? txt(S.editing.name) : txt(S.form.name).trim();
+      if(!name){ setFormErr("请填写事件名称"); return; }
+      var schedule = txt(S.form.schedule).trim();
+      if(!schedule){ setFormErr("请填写调度表达式（例如 EVERY 1 DAY）"); return; }
+      var bodyRaw = txt(S.form.body);
+      if(!bodyRaw.trim()){ setFormErr("请填写 DO 语句"); return; }
+      var comment = txt(S.form.comment);
+      var enabled = !!S.form.enabled;
+      var conn = currentConn();
+      if(!conn){ setFormErr("没有可用的 SQL 连接"); return; }
+      if(!S.schema){ setFormErr("请选择数据库"); return; }
+      var schemaUsed = S.schema;
+      var seq = ++S.formSeq;
+      S.formBusy = isPreview ? "preview" : (isEdit ? "update" : "create");
+      setFormErr("");
+      if(isPreview) setPreviewSql("");
+      syncFormBusy();
+      var t0 = nowMs();
+      var cidUsed = "";
+      getCid(conn).then(function(cid){
+        if(seq !== S.formSeq || !active()) return;
+        cidUsed = cid;
+        var payload = { connection_id: cid, schema: schemaUsed, name: name };
+        if(!isEdit) payload.action = "create";
+        payload.schedule = schedule;
+        payload.body = bodyRaw;
+        payload.enabled = enabled;
+        if(comment.trim() !== "") payload.comment = comment;
+        payload.preview = !!isPreview;
+        return api("/api/alter/event", { method: "POST", body: payload }).then(function(j){
+          if(seq !== S.formSeq || !active()) return;
+          var elapsed = Math.max(0, Math.round(nowMs() - t0));
+          var actionKind = isPreview ? (isEdit ? "preview-update" : "preview-create") : (isEdit ? "update" : "create");
+          S.formBusy = "";
+          if(j && j.ok === true){
+            var sqlArr = Array.isArray(j.sql) ? j.sql : (j.sql != null ? [j.sql] : []);
+            if(isPreview){
+              S.formErr = "";
+              setFormErr("");
+              setPreviewSql(txt(sqlArr[0]));
+              window.__uvLastEventMutation = {
+                action: actionKind, connId: cid, schema: schemaUsed, name: name,
+                ok: true, sql: sqlArr, error: "", elapsedMs: elapsed
+              };
+              syncFormBusy();
+            } else {
+              S.editing = null;
+              S.form = defaultForm();
+              S.formErr = "";
+              S.previewSql = "";
+              window.__uvLastEventMutation = {
+                action: actionKind, connId: cid, schema: schemaUsed, name: name,
+                ok: true, sql: sqlArr, error: "", elapsedMs: elapsed
+              };
+              paintForm();
+              toast((isEdit ? "已更新事件：" : "已创建事件：") + name);
+              loadList();
+            }
+          } else {
+            var msg = mutErrMsg(j, isPreview ? "预览事件失败" : (isEdit ? "保存事件失败" : "创建事件失败"));
+            var code = (j && j.code != null) ? String(j.code) : "";
+            window.__uvLastEventMutation = {
+              action: actionKind, connId: cid, schema: schemaUsed, name: name,
+              ok: false, sql: [], error: msg, code: code, elapsedMs: elapsed
+            };
+            S.formErr = msg;
+            setPreviewSql("");
+            syncFormBusy();
+            setFormErr(msg);
+          }
+        });
+      }).catch(function(e){
+        if(seq !== S.formSeq || !active()) return;
+        var elapsed = Math.max(0, Math.round(nowMs() - t0));
+        var msg = fmtErr(e);
+        var actionKind = isPreview ? (isEdit ? "preview-update" : "preview-create") : (isEdit ? "update" : "create");
+        S.formBusy = "";
+        S.formErr = msg;
+        window.__uvLastEventMutation = {
+          action: actionKind, connId: cidUsed, schema: schemaUsed, name: name,
+          ok: false, sql: [], error: msg, code: "", elapsedMs: elapsed
+        };
+        setPreviewSql("");
+        syncFormBusy();
+        setFormErr(msg);
+      });
+    }
+
+    function showActionErr(msg){
+      S.actionErr = msg || "";
+      if(!active() || !listArea) return;
+      var elErr = listArea.querySelector("#evListActionErr");
+      if(elErr){ elErr.textContent = S.actionErr; return; }
+      if(S.actionErr) paintList();
+    }
+
+    function runRowAction(action, name, btn){
+      if(!active()) return;
+      var conn = currentConn();
+      if(!conn) return;
+      if(!S.schema) return;
+      var schemaUsed = S.schema;
+      var seq = ++S.actionSeq;
+      if(btn) btn.disabled = true;
+      showActionErr("");
+      var t0 = nowMs();
+      var cidUsed = "";
+      getCid(conn).then(function(cid){
+        if(seq !== S.actionSeq || !active()) return;
+        cidUsed = cid;
+        return api("/api/alter/event", {
+          method: "POST",
+          body: { connection_id: cid, schema: schemaUsed, name: name, action: action }
+        }).then(function(j){
+          if(seq !== S.actionSeq || !active()) return;
+          var elapsed = Math.max(0, Math.round(nowMs() - t0));
+          if(j && j.ok === true){
+            var sqlArr = Array.isArray(j.sql) ? j.sql : (j.sql != null ? [j.sql] : []);
+            window.__uvLastEventMutation = {
+              action: action, connId: cid, schema: schemaUsed, name: name,
+              ok: true, sql: sqlArr, error: "", elapsedMs: elapsed
+            };
+            toast(action === "enable" ? "已启用事件：" + name : (action === "disable" ? "已禁用事件：" + name : "已删除事件：" + name));
+            S.actionErr = "";
+            loadList();
+          } else {
+            var msg = mutErrMsg(j, action === "drop" ? "删除事件失败" : (action === "enable" ? "启用事件失败" : "禁用事件失败"));
+            var code = (j && j.code != null) ? String(j.code) : "";
+            window.__uvLastEventMutation = {
+              action: action, connId: cid, schema: schemaUsed, name: name,
+              ok: false, sql: [], error: msg, code: code, elapsedMs: elapsed
+            };
+            if(btn) btn.disabled = false;
+            showActionErr(msg);
+            toast(msg, "i-x");
+          }
+        });
+      }).catch(function(e){
+        if(seq !== S.actionSeq || !active()) return;
+        var elapsed = Math.max(0, Math.round(nowMs() - t0));
+        var msg = fmtErr(e);
+        window.__uvLastEventMutation = {
+          action: action, connId: cidUsed, schema: schemaUsed, name: name,
+          ok: false, sql: [], error: msg, code: "", elapsedMs: elapsed
+        };
+        if(btn) btn.disabled = false;
+        showActionErr(msg);
+        toast(msg, "i-x");
+      });
+    }
+
+    function confirmDrop(name, btn){
+      if(!active()) return;
+      if(!S.schema) return;
+      var schemaUsed = S.schema;
+      var opts = {
+        action: "删除事件 DROP EVENT",
+        title: "确认删除事件？",
+        target: schemaUsed + " · " + name,
+        message: "DROP EVENT 会删除该事件及其调度计划，不可恢复。",
+        okText: "确认删除",
+        danger: true
+      };
+      var cf;
+      if(typeof window.uvConfirm === "function") cf = window.uvConfirm(opts);
+      else cf = Promise.resolve(window.confirm ? window.confirm(opts.title + "\n" + opts.target + "\n" + opts.message) : true);
+      Promise.resolve(cf).then(function(yes){
+        if(!yes) return;
+        if(!active()) return;
+        if(S.schema !== schemaUsed) return;
+        runRowAction("drop", name, btn);
+      });
+    }
+
+    function invalidateConnState(){
+      S.schemasSeq++;
+      S.listSeq++;
+      S.formSeq++;
+      S.actionSeq++;
+      S.schemas = [];
+      S.schemasLoaded = false;
+      S.schemasLoading = false;
+      S.schemasErr = "";
+      S.schema = "";
+      S.listLoading = false;
+      S.listLoaded = false;
+      S.listErr = "";
+      S.listErrCode = "";
+      S.rows = [];
+      S.elapsedMs = 0;
+      S.bytes = 0;
+      S.limit = 200;
+      S.ddlName = "";
+      S.actionErr = "";
+      S.editing = null;
+      S.form = defaultForm();
+      S.formErr = "";
+      S.formBusy = "";
+      S.previewSql = "";
+    }
+
+    var connSel = wrap.querySelector("#evRealConn");
+    if(connSel) connSel.onchange = function(){
+      var newId = connSel.value;
+      if(!newId || newId === S.connId) return;
+      S.connId = newId;
+      invalidateConnState();
+      syncHeader();
+      paintList();
+      paintForm();
+      loadSchemas();
+    };
+    var schemaSel = wrap.querySelector("#evRealSchema");
+    if(schemaSel) schemaSel.onchange = function(){
+      var val = schemaSel.value;
+      if(!val || val === S.schema) return;
+      S.schema = val;
+      S.ddlName = "";
+      S.limit = 200;
+      S.actionErr = "";
+      loadList();
+    };
+    var refreshBtn = wrap.querySelector("#evRealRefresh");
+    if(refreshBtn) refreshBtn.onclick = function(){
+      if(!active()) return;
+      if(S.schemasLoading || S.listLoading) return;
+      S.actionErr = "";
+      loadSchemas({ keepSchema: true });
+    };
+    if(listArea) listArea.addEventListener("click", function(ev){
+      var tg = ev.target;
+      if(!tg || !tg.closest) return;
+      var more = tg.closest("#evMoreBtn");
+      if(more){
+        if(!active()) return;
+        S.limit = (S.limit || 200) + 200;
+        paintTableRows();
+        return;
+      }
+      var btn = tg.closest("[data-ev-act]");
+      if(!btn || !listArea.contains(btn)) return;
+      var act = btn.getAttribute("data-ev-act") || "";
+      var name = btn.getAttribute("data-ev-name") || "";
+      if(!name) return;
+      if(act === "ddl"){ toggleDdl(name); return; }
+      if(act === "edit"){ var row = findRow(name); if(row) startEdit(row); return; }
+      if(act === "enable" || act === "disable"){ runRowAction(act, name, btn); return; }
+      if(act === "del"){ confirmDrop(name, btn); return; }
+    });
+    if(formArea){
+      formArea.addEventListener("input", function(ev){
+        var tg = ev.target;
+        if(!tg || !tg.id) return;
+        if(tg.id === "evNewName"){ if(!S.editing) S.form.name = tg.value; }
+        else if(tg.id === "evNewSchedule") S.form.schedule = tg.value;
+        else if(tg.id === "evNewBody") S.form.body = tg.value;
+        else if(tg.id === "evNewComment") S.form.comment = tg.value;
+      });
+      formArea.addEventListener("change", function(ev){
+        var tg = ev.target;
+        if(!tg || !tg.id) return;
+        if(tg.id === "evNewEnabled") S.form.enabled = !!tg.checked;
+      });
+      formArea.addEventListener("click", function(ev){
+        var tg = ev.target;
+        if(!tg || !tg.closest) return;
+        var btn = tg.closest("button");
+        if(!btn || !formArea.contains(btn)) return;
+        if(btn.id === "evNewPreview"){ submitForm(true); return; }
+        if(btn.id === "evNewCreate"){ submitForm(false); return; }
+        if(btn.id === "evNewCancel"){ cancelEdit(); return; }
+      });
+    }
+
+    window.__evRealState = function(){
+      var s = LAST_S;
+      if(!s){
+        return { connId:"", schema:"", listLoaded:false, listLoading:false, rowCount:0, shownRows:0, editingName:"", listErr:"" };
+      }
+      var rc = (s.rows || []).length;
+      return {
+        connId: s.connId,
+        schema: s.schema || "",
+        listLoaded: !!s.listLoaded,
+        listLoading: !!s.listLoading,
+        rowCount: rc,
+        shownRows: Math.min(s.limit || 200, rc),
+        editingName: s.editing ? txt(s.editing.name) : "",
+        listErr: s.listErr || ""
+      };
+    };
+
+    syncHeader();
+    paintList();
+    paintForm();
+    if(!S.schemasLoaded && !S.schemasLoading){
+      loadSchemas();
+    } else if(S.schemasLoaded && S.schema && !S.listLoaded && !S.listLoading){
+      loadList();
+    }
+    return p;
+  }
+
+  MODULE_RENDER["events"] = function(t){
+    if(window.__uvBackend) return renderRealEvents(t);
     return orig ? orig.call(this, t) : paneWrap('<div class="muted">未连接后端</div>');
   };
 })();

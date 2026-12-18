@@ -437,7 +437,10 @@ class MysqlMetadata final : public MetadataProvider {
   bool list_events(const std::string& schema,
                    std::vector<EventInfo>* out, std::string* err) override {
     std::string sql =
-        "SELECT EVENT_NAME, STATUS FROM information_schema.EVENTS "
+        "SELECT EVENT_NAME, STATUS, LAST_EXECUTED, STARTS, ENDS, "
+        "       INTERVAL_VALUE, INTERVAL_FIELD, EXECUTE_AT, "
+        "       EVENT_DEFINITION, EVENT_COMMENT "
+        "  FROM information_schema.EVENTS "
         " WHERE EVENT_SCHEMA = " + quote_literal(schema) +
         " ORDER BY EVENT_NAME";
     ResultSet rs = sess_.query(sql);
@@ -447,6 +450,14 @@ class MysqlMetadata final : public MetadataProvider {
       EventInfo ev;
       ev.name = cell(rs, i, 0);
       ev.status = cell(rs, i, 1);
+      ev.last_executed = cell(rs, i, 2);
+      ev.starts = cell(rs, i, 3);
+      ev.ends = cell(rs, i, 4);
+      ev.interval_value = cell(rs, i, 5);
+      ev.interval_field = cell(rs, i, 6);
+      ev.execute_at = cell(rs, i, 7);
+      ev.body = cell(rs, i, 8);
+      ev.comment = cell(rs, i, 9);
       std::string ddl_sql = "SHOW CREATE EVENT " + quote_ident(schema) + "." +
                             quote_ident(ev.name);
       ResultSet d = sess_.query(ddl_sql);

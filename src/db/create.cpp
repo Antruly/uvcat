@@ -1,4 +1,5 @@
 #include "uvcat/db/create.h"
+#include <cctype>
 #include <sstream>
 
 namespace uvcat {
@@ -178,6 +179,12 @@ CreateResult ObjectCreator::create_user(const CreateUserRequest& r) {
 }
 
 CreateResult ObjectCreator::create_event(const CreateEventRequest& r) {
+  std::string bk = sess_.backend();
+  std::string low;
+  for (char c : bk) low.push_back((char)std::tolower((unsigned char)c));
+  if (low.find("mysql") == std::string::npos &&
+      low.find("maria") == std::string::npos)
+    return {false, "", "EVENT 仅支持 MySQL / MariaDB（当前后端: " + bk + "）"};
   if (dialect_ != Dialect::MySQL)
     return {false, "", "EVENT 调度器是 MySQL 专有对象"};
   if (r.name.empty()) return {false, "", "事件名不能为空"};

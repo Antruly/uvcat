@@ -18361,6 +18361,11 @@ class UvcatServer::Impl {
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
       run_async(resp, next, [sess, kind, schema](std::string* out) {
+        if (kind != DbKind::MySQL && kind != DbKind::MariaDB) {
+          *out = "{\"ok\":false,\"code\":\"unsupported\","
+                 "\"error\":\"该后端不支持 EVENT 事件（仅 MySQL / MariaDB）\"}";
+          return true;
+        }
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
         std::vector<EventInfo> v; std::string err;
@@ -18374,7 +18379,16 @@ class UvcatServer::Impl {
           if (i) o << ',';
           o << "{\"name\":\"" << json_escape(v[i].name) << "\""
             << ",\"status\":\"" << json_escape(v[i].status) << "\""
-            << ",\"ddl\":\"" << json_escape(v[i].ddl) << "\"}";
+            << ",\"ddl\":\"" << json_escape(v[i].ddl) << "\""
+            << ",\"last_executed\":\"" << json_escape(v[i].last_executed) << "\""
+            << ",\"starts\":\"" << json_escape(v[i].starts) << "\""
+            << ",\"ends\":\"" << json_escape(v[i].ends) << "\""
+            << ",\"interval_value\":\"" << json_escape(v[i].interval_value) << "\""
+            << ",\"interval_field\":\"" << json_escape(v[i].interval_field) << "\""
+            << ",\"execute_at\":\"" << json_escape(v[i].execute_at) << "\""
+            << ",\"body\":\"" << json_escape(v[i].body) << "\""
+            << ",\"comment\":\"" << json_escape(v[i].comment) << "\""
+            << "}";
         }
         o << "]}";
         *out = o.str();

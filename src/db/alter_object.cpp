@@ -365,6 +365,12 @@ AlterObjectResult ObjectAlterer::alter_event(const AlterEventOptions& opt) {
   if (opt.schema.empty()) return fail(r, "invalid_request", "schema 不能为空");
   if (opt.name.empty()) return fail(r, "invalid_request", "name 不能为空");
 
+  const std::string action = upper_ascii(trim_ws(opt.action));
+  const std::string def = trim_ws(opt.definition);
+  const std::string schedule = trim_ws(opt.schedule);
+  const std::string body = trim_ws(opt.body);
+  const bool has_comment = opt.has_comment || !trim_ws(opt.comment).empty();
+
   std::vector<EventInfo> events;
   std::string err;
   if (!meta_.list_events(opt.schema, &events, &err))
@@ -373,22 +379,61 @@ AlterObjectResult ObjectAlterer::alter_event(const AlterEventOptions& opt) {
   for (const auto& e : events) {
     if (upper_ascii(e.name) == upper_ascii(opt.name)) { cur = &e; break; }
   }
+
+  if (action == "CREATE") {
+    if (!def.empty() && (!schedule.empty() || !body.empty() ||
+                         opt.has_enabled || has_comment))
+      return fail(r, "invalid_request",
+                  "action=create 时 definition 不能与 schedule/body/comment/"
+                  "enabled 同时使用");
+    if (cur) return fail(r, "invalid_request", "事件已存在: " + opt.name);
+    const std::string qn_new = qtable(meta_, opt.schema, opt.name);
+    if (!def.empty()) {
+      if (!starts_ci(upper_ascii(def), "CREATE "))
+        return fail(r, "invalid_request",
+                    "事件 definition 必须以 CREATE 开头");
+      r.sql.push_back(def);
+    } else {
+      if (schedule.empty() || body.empty())
+        return fail(r, "invalid_request",
+                    "创建事件需要 schedule 和 body（或完整 definition）");
+      std::string sql = "CREATE EVENT " + qn_new + " ON SCHEDULE " + schedule;
+      if (opt.has_enabled) sql += opt.enabled ? " ENABLE" : " DISABLE";
+      if (has_comment) sql += " COMMENT " + meta_.quote_literal(opt.comment);
+      sql += " DO " + body;
+      r.sql.push_back(sql);
+    }
+    r.ok = true;
+    r.preview = opt.preview;
+    return run_steps(r, false);
+  }
+
+  if (action == "DROP") {
+    if (!def.empty() || !schedule.empty() || !body.empty() ||
+        opt.has_enabled || has_comment)
+      return fail(r, "invalid_request",
+                  "action=drop 不能与 definition/schedule/body/comment/"
+                  "enabled 同时使用");
+    if (!cur) return fail(r, "not_found", "事件不存在: " + opt.name);
+    r.name = cur->name;
+    r.sql.push_back("DROP EVENT " + qtable(meta_, opt.schema, cur->name));
+    r.ok = true;
+    r.preview = opt.preview;
+    return run_steps(r, false);
+  }
+
   if (!cur) return fail(r, "not_found", "事件不存在: " + opt.name);
   r.name = cur->name;
   const std::string qn = qtable(meta_, opt.schema, cur->name);
 
-  const std::string action = upper_ascii(trim_ws(opt.action));
-  const std::string def = trim_ws(opt.definition);
-  const std::string schedule = trim_ws(opt.schedule);
-  const std::string body = trim_ws(opt.body);
-  const bool has_comment = opt.has_comment || !trim_ws(opt.comment).empty();
   if (!action.empty()) {
     if (!def.empty() || !schedule.empty() || !body.empty() ||
         opt.has_enabled || has_comment)
       return fail(r, "invalid_request",
                   "action 不能与 definition/schedule/body/comment/enabled 同时使用");
     if (action != "ENABLE" && action != "DISABLE")
-      return fail(r, "invalid_request", "action 只支持 enable / disable");
+      return fail(r, "invalid_request",
+                  "action 只支持 enable / disable / create / drop");
     r.sql.push_back("ALTER EVENT " + qn + " " + action);
   } else if (!def.empty()) {
     const std::string up = upper_ascii(def);

@@ -69,7 +69,7 @@ struct AlterTriggerOptions {
 struct AlterEventOptions {
   std::string schema;
   std::string name;
-  std::string action;        ///< enable / disable
+  std::string action;        ///< enable / disable / create / drop
   std::string definition;    ///< 完整 CREATE EVENT
   std::string schedule;      ///< ON SCHEDULE 后面的原文
   std::string body;          ///< DO 后面的语句

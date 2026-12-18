@@ -88,6 +88,14 @@ struct EventInfo {
   std::string name;
   std::string status;      ///< ENABLED / DISABLED
   std::string ddl;         ///< SHOW CREATE EVENT
+  std::string last_executed;   ///< 上次执行时间（无则空）
+  std::string starts;          ///< STARTS 时间
+  std::string ends;            ///< ENDS 时间
+  std::string interval_value;  ///< 间隔数值（EVERY n ...）
+  std::string interval_field;  ///< 间隔单位（DAY / HOUR ...）
+  std::string execute_at;      ///< 单次执行时间（AT ...）
+  std::string body;            ///< EVENT_DEFINITION（DO 后面的语句）
+  std::string comment;         ///< EVENT_COMMENT
 };
 
 struct UserInfo {
