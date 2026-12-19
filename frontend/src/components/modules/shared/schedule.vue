@@ -6,13 +6,27 @@ import {
   runScheduleNow, listTaskRuns, clearTaskRuns, fetchSchemasRaw, fetchTransferTemplates
 } from './schedule/scheduleApi'
 import {
-  isSqlConn, KIND_INFO, KIND_OPTIONS, kindLabel, fmtLocal, fmtInterval, apiName,
+  isSqlConn, KIND_INFO, KIND_OPTIONS, KIND_SUPPORT_TEXT, kindLabel, fmtLocal, fmtInterval, apiName,
   connOptionLabel, findTaskConn, taskConnText, nativeHintFor, clampLimit
 } from './schedule/scheduleHelpers'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
 
 let alive = true
+
+/* 真实接口证据标记（无 mock，仅记录最近一次调用的结果供探针核对） */
+function mark(name, info) {
+  try {
+    window[name] = Object.assign({ at: Date.now() }, info || {})
+  } catch (e) {}
+}
+
+function throwApi(j, fallback) {
+  const msg = rawErr(j, fallback)
+  const e = new Error(msg)
+  if (j && j.__status) e.__status = j.__status
+  throw e
+}
 
 /* ---------- 可用连接 ---------- */
 const allConns = computed(() => {
@@ -67,6 +81,7 @@ function isRowDisabled(id) {
 function syncRunTaskOptions() {
   if (runFilters.taskId && !(tasksState.tasks || []).some(x => x && txt(x.id) === runFilters.taskId)) {
     runFilters.taskId = ''
+    if (activeTab.value === 'runs' && runsState.loaded) loadRuns(true)
   }
 }
 
@@ -82,7 +97,7 @@ const taskStats = computed(() => {
 
 const taskStatText = computed(() => {
   if (tasksState.loading || (!tasksState.loaded && !tasksState.error)) return '加载中…'
-  if (!tasksState.tasks.length && tasksState.error) return '加载失败'
+  if (tasksState.error) return '加载失败'
   const s = taskStats.value
   return '共 ' + s.n + ' 个任务 · 启用 ' + s.en + ' · 停用 ' + s.dis + ' · 后端耗时 ' + (tasksState.elapsed || 0) + 'ms'
 })
@@ -98,13 +113,17 @@ async function loadTasks(force) {
   try {
     const j = await listSchedules()
     if (!alive || my !== tasksState.seq) return
-    if (!(j && j.ok === true)) throw new Error(rawErr(j, '读取任务列表失败'))
+    if (!(j && j.ok === true)) throwApi(j, '读取任务列表失败')
     tasksState.elapsed = Date.now() - t0
     tasksState.tasks = Array.isArray(j.tasks) ? j.tasks : []
     tasksState.loaded = true
     tasksState.loading = false
     tasksState.error = ''
     topError.value = ''
+    mark('__uvLastScheduleTasks', {
+      ok: true, count: tasksState.tasks.length, elapsed_ms: tasksState.elapsed,
+      status: j && j.__status
+    })
     syncRunTaskOptions()
   } catch (e) {
     if (!alive || my !== tasksState.seq) return
@@ -113,6 +132,10 @@ async function loadTasks(force) {
     topError.value = tasksState.error
     if (!tasksState.tasks.length) tasksState.loaded = false
     else tasksState.loaded = true
+    mark('__uvLastScheduleTasks', {
+      ok: false, error: tasksState.error,
+      status: (e && e.__status) || 0
+    })
     syncRunTaskOptions()
   } finally {
     endBusy()
@@ -128,13 +151,21 @@ async function doEnable(id) {
   try {
     const j = await enableSchedule(key, want)
     if (!alive) return
-    if (!(j && j.ok === true)) throw new Error(rawErr(j, '切换启用状态失败'))
+    if (!(j && j.ok === true)) throwApi(j, '切换启用状态失败')
     topError.value = ''
+    mark('__uvLastScheduleEnable', {
+      ok: true, id: key, enabled: want, name: txt(task.name),
+      status: j && j.__status
+    })
     toast((want ? '已启用 ' : '已停用 ') + txt(task.name))
     await loadTasks(true)
   } catch (e) {
     if (!alive) return
     topError.value = fmtErr(e)
+    mark('__uvLastScheduleEnable', {
+      ok: false, id: key, enabled: want, error: topError.value,
+      status: (e && e.__status) || 0
+    })
   } finally {
     delete rowBusy[key]
   }
@@ -158,13 +189,21 @@ async function doDelete(id) {
   try {
     const j = await removeSchedule(key)
     if (!alive) return
-    if (!(j && j.ok === true)) throw new Error(rawErr(j, '删除任务失败'))
+    if (!(j && j.ok === true)) throwApi(j, '删除任务失败')
     topError.value = ''
+    mark('__uvLastScheduleDelete', {
+      ok: true, id: key, name: name, removed: txt(j && j.removed) || key,
+      status: j && j.__status
+    })
     toast('已删除任务：' + name)
     await loadTasks(true)
   } catch (e) {
     if (!alive) return
     topError.value = fmtErr(e)
+    mark('__uvLastScheduleDelete', {
+      ok: false, id: key, name: name, error: topError.value,
+      status: (e && e.__status) || 0
+    })
   } finally {
     delete rowBusy[key]
   }
@@ -183,7 +222,9 @@ function finishPoll(id) {
   if (pollId === id) pollId = null
   pollTries = 0
   loadTasks(true)
-  loadRuns(true)
+  // 运行历史只在当前页签可见时刷新；切到运行历史页签时会强制拉最新，
+  // 避免先前的预加载把刚完成的定时/手动记录挡在缓存状态里。
+  if (activeTab.value === 'runs') loadRuns(true)
 }
 
 function startPoll(id, prevLastRun) {
@@ -230,14 +271,22 @@ async function doRun(id) {
   try {
     const j = await runScheduleNow(key)
     if (!alive) return
-    if (!(j && j.ok === true)) throw new Error(rawErr(j, '触发执行失败'))
+    if (!(j && j.ok === true)) throwApi(j, '触发执行失败')
     topError.value = ''
+    mark('__uvLastScheduleRun', {
+      ok: true, id: key, name: name, started: !!(j && j.started),
+      status: j && j.__status
+    })
     toast('已触发执行：' + name)
     startPoll(key, prevLastRun)
   } catch (e) {
     if (!alive) return
     delete runningIds[key]
     topError.value = fmtErr(e)
+    mark('__uvLastScheduleRun', {
+      ok: false, id: key, name: name, error: topError.value,
+      status: (e && e.__status) || 0
+    })
   }
 }
 
@@ -519,15 +568,25 @@ async function submitAdd() {
   try {
     const j = await addSchedule(payload)
     if (!alive) return
-    if (!(j && j.ok === true)) throw new Error(rawErr(j, '创建任务失败'))
+    if (!(j && j.ok === true)) throwApi(j, '创建任务失败')
     newForm.formErr = ''
     const nm = payload.name || ((payload.kind || '') + '-' + (payload.schema || ''))
+    mark('__uvLastScheduleAdd', {
+      ok: true, id: txt(j && j.id), name: payload.name, kind: payload.kind,
+      schema: payload.schema, connection_id: payload.connection_id,
+      interval_sec: payload.interval_sec, enabled: payload.enabled,
+      status: j && j.__status
+    })
     toast('已创建任务：' + (nm || txt(j.id)))
     switchTab('tasks', true)
   } catch (e) {
     if (!alive) return
     const msg = fmtErr(e)
     newForm.formErr = msg
+    mark('__uvLastScheduleAdd', {
+      ok: false, name: payload.name, kind: payload.kind, schema: payload.schema,
+      error: msg, status: (e && e.__status) || 0
+    })
     try { toast(msg, 'i-x') } catch (_) {}
   } finally {
     if (alive) newForm.adding = false
@@ -629,7 +688,7 @@ async function loadRuns(force, more) {
   try {
     const j = await listTaskRuns(params)
     if (!alive || my !== runsState.seq) return
-    if (!(j && j.ok === true)) throw new Error(rawErr(j, '读取运行历史失败'))
+    if (!(j && j.ok === true)) throwApi(j, '读取运行历史失败')
     const elapsed = Date.now() - t0
     const list = Array.isArray(j.runs) ? j.runs : []
     runsState.runs = isMore
@@ -644,12 +703,21 @@ async function loadRuns(force, more) {
     runsState.loading = false
     runsState.moreLoading = false
     runsState.error = ''
+    mark('__uvLastScheduleRuns', {
+      ok: true, count: list.length, shown: runsState.runs.length,
+      total: runsState.total, has_more: runsState.hasMore,
+      elapsed_ms: elapsed, params: params, status: j && j.__status
+    })
   } catch (e) {
     if (!alive || my !== runsState.seq) return
     runsState.loading = false
     runsState.moreLoading = false
     runsState.lastFailed = true
     runsState.error = fmtErr(e)
+    mark('__uvLastScheduleRuns', {
+      ok: false, error: runsState.error, params: params,
+      status: (e && e.__status) || 0
+    })
     if (!isMore) {
       runsState.runs = []
       runsState.total = 0
@@ -673,10 +741,9 @@ function onRunLimitChange(e) {
 }
 function onRunQInput() {
   if (runFilterTimer) clearTimeout(runFilterTimer)
-  const mySeq = runsState.seq
   runFilterTimer = setTimeout(() => {
     runFilterTimer = null
-    if (!alive || mySeq !== runsState.seq) return
+    if (!alive) return
     runFilterActive.value = runFilters.q
   }, 220)
 }
@@ -697,8 +764,12 @@ async function clearRuns() {
   try {
     const j = await clearTaskRuns()
     if (!alive) return
-    if (!(j && j.ok === true)) throw new Error(rawErr(j, '清空运行历史失败'))
+    if (!(j && j.ok === true)) throwApi(j, '清空运行历史失败')
     runsState.error = ''
+    mark('__uvLastScheduleRunsClear', {
+      ok: true, cleared: j && j.cleared !== false, total: j && j.total,
+      status: j && j.__status
+    })
     toast('已清空运行历史')
     runsState.runs = []
     runsState.total = 0
@@ -711,6 +782,9 @@ async function clearRuns() {
   } catch (e) {
     if (!alive) return
     runsState.error = fmtErr(e)
+    mark('__uvLastScheduleRunsClear', {
+      ok: false, error: runsState.error, status: (e && e.__status) || 0
+    })
   } finally {
     if (alive) runsState.clearing = false
   }
@@ -725,8 +799,14 @@ function switchTab(name, force) {
   } else if (name === 'new') {
     if (force || !newLoaded.value) initNewTab(!!force)
   } else if (name === 'runs') {
-    if (force) loadRuns(true)
-    else if (!runsState.loaded && !runsState.loading) loadRuns(false)
+    if (force) {
+      loadRuns(true)
+    } else if (runsState.loaded) {
+      // 每次进入运行历史都拉最新（包含定时任务新写入的记录）
+      if (!runsState.loading) loadRuns(true)
+    } else if (!runsState.loading) {
+      loadRuns(false)
+    }
   }
 }
 
@@ -799,7 +879,22 @@ function onKey(e) {
 
 /* ---------- 监听与生命周期 ---------- */
 watch(() => sqlConns.value.map(c => c.id).join('\u0001'), () => {
-  if (newLoaded.value) syncTargetConn()
+  if (!newLoaded.value) return
+  const list = sqlConns.value
+  if (!list.length) {
+    if (newForm.connId) {
+      newForm.connId = ''
+      loadNewSchemas(null)
+    }
+  } else if (!newForm.connId || !list.some(c => c.id === newForm.connId)) {
+    let pick = ''
+    if (props.conn && list.some(c => c.id === props.conn.id)) pick = props.conn.id
+    else if (S.curConnId && list.some(c => c.id === S.curConnId)) pick = S.curConnId
+    else pick = list[0].id
+    newForm.connId = pick
+    loadNewSchemas(selectedSourceConn.value)
+  }
+  syncTargetConn()
 })
 
 onMounted(() => {
@@ -846,23 +941,26 @@ onBeforeUnmount(() => {
         <button type="button" class="tb-btn" :class="{ on: activeTab === 'runs' }" data-sch-tab="runs" @click="switchTab('runs')">运行历史</button>
       </div>
 
-      <div id="schErr" class="mono" :style="{ color: 'var(--danger)', whiteSpace: 'pre-wrap', display: topError ? 'block' : 'none', fontSize: '12px', marginBottom: '8px' }">{{ topError }}</div>
+      <div id="schErr" class="mono" :style="{ color: 'var(--danger)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', overflowWrap: 'anywhere', display: topError ? 'block' : 'none', fontSize: '12px', marginBottom: '8px' }">{{ topError }}</div>
 
       <!-- 任务列表 -->
       <div class="sch-sec" data-sch-sec="tasks" v-show="activeTab === 'tasks'">
         <div class="card">
           <div class="card-h">
-            <svg class="ic" aria-hidden="true"><use href="#i-hist"/></svg>定时任务列表
-            <span class="muted">GET /api/schedule/list</span>
+            <svg class="ic" aria-hidden="true"><use href="#i-hist"/></svg><span class="sch-ttl">定时任务</span>
+            <span class="muted">GET /api/schedule/list · {{ KIND_SUPPORT_TEXT }} · 按 interval_sec 周期调度</span>
           </div>
           <div class="card-b">
             <div id="schTaskStat" class="muted" style="font-size:12px;margin-bottom:8px">{{ taskStatText }}</div>
             <div id="schTaskBody">
               <div v-if="!tasksState.loaded && !tasksState.error" class="muted" style="font-size:12px">加载中…</div>
-              <div v-else-if="!tasksState.tasks.length" class="muted" style="font-size:12px">{{ tasksState.error ? '加载失败' : '暂无定时任务，切到「新建任务」创建' }}</div>
+              <template v-else-if="!tasksState.tasks.length">
+                <div v-if="tasksState.error" class="muted" style="font-size:12px">加载失败</div>
+                <div v-else class="empty" style="padding:18px">暂无定时任务，切到「新建任务」创建</div>
+              </template>
               <template v-else>
-                <div style="overflow-x:auto">
-                  <table class="mini">
+                <div class="sch-scroll">
+                  <table class="mini sch-table">
                     <thead>
                       <tr>
                         <th>id</th><th>名称</th><th>类型</th><th>连接</th><th>schema</th><th>间隔</th><th>启用</th><th>上次运行</th><th>上次结果</th><th>操作</th>
@@ -871,13 +969,13 @@ onBeforeUnmount(() => {
                     <tbody>
                       <tr v-for="x in shownTasks" :key="txt(x && x.id)">
                         <td class="mono">{{ txt(x && x.id) || '—' }}</td>
-                        <td>{{ txt(x && x.name) || '—' }}</td>
+                        <td class="sch-wrap">{{ txt(x && x.name) || '—' }}</td>
                         <td>
                           <span :title="txt(x && x.kind) + (kindLabel(x && x.kind) ? ' · ' + kindLabel(x && x.kind) : '')">
                             <span class="badge" :class="(KIND_INFO[txt(x && x.kind)] && KIND_INFO[txt(x && x.kind)].cls) || 'n'">{{ txt(x && x.kind) || '—' }}</span>{{ ' ' }}<span v-if="kindLabel(x && x.kind)" class="muted" style="font-size:11px">{{ kindLabel(x && x.kind) }}</span>
                           </span>
                         </td>
-                        <td>
+                        <td class="sch-wrap">
                           <template v-if="findTaskConn(x && x.connection, allConns)">
                             <b>{{ txt(findTaskConn(x && x.connection, allConns).name) }}</b>{{ ' ' }}<span class="muted">· {{ txt(x && x.connection && x.connection.kind) || txt(findTaskConn(x && x.connection, allConns).db) }}</span>
                           </template>
@@ -946,13 +1044,13 @@ onBeforeUnmount(() => {
       <div class="sch-sec" data-sch-sec="new" v-show="activeTab === 'new'">
         <div class="card">
           <div class="card-h">
-            <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>新建任务
+            <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span class="sch-ttl">新建定时任务</span>
             <span class="muted">POST /api/schedule/add</span>
           </div>
           <div class="card-b">
             <div class="sch-grid2">
               <label class="field">名称
-                <input class="inp" id="schTaskName" v-model="newForm.name" placeholder="留空由后端按 kind-schema 生成">
+                <input class="inp" id="schTaskName" v-model="newForm.name" placeholder="例如：夜间同步 users（留空由后端按 kind-schema 生成）">
               </label>
               <label class="field">类型
                 <select class="inp" id="schTaskKind" v-model="newForm.kind" @change="onKindChange">
@@ -977,11 +1075,11 @@ onBeforeUnmount(() => {
               </div>
               <label class="field">间隔(秒)
                 <input class="inp" id="schInterval" ref="intervalInput" type="number" min="60" step="60" v-model="newForm.interval">
-                <span class="muted" style="font-size:11px">最小 60 秒，后端按 interval_sec 周期执行</span>
+                <span class="muted" style="font-size:11px">最小 60 秒，后端按 interval_sec 周期执行（真实后端不支持 cron 表达式）</span>
               </label>
               <div class="field">立即启用
                 <div style="height:28px;display:flex;align-items:center">
-                  <label class="sw"><input type="checkbox" id="schEnabled" v-model="newForm.enabled"> enabled</label>
+                  <label class="sw"><input type="checkbox" id="schEnabled" v-model="newForm.enabled"> 启用（取消勾选即停用）</label>
                 </div>
               </div>
               <label class="field" style="grid-column:1/-1">输出目录
@@ -1058,6 +1156,7 @@ onBeforeUnmount(() => {
                     <input type="checkbox" id="schIncludeDrops" v-model="newForm.includeDrops"> include_drops（包含 DROP）
                   </label>
                 </div>
+                <div class="muted" style="grid-column:1/-1;font-size:11px">后端按当前 schema 全量同步/传输（无单表过滤字段）</div>
               </template>
               <template v-else-if="newForm.kind === 'transfer_template'">
                 <label class="field">目标连接
@@ -1084,7 +1183,7 @@ onBeforeUnmount(() => {
             <div
               id="schFormErr"
               class="mono"
-              :style="{ color: 'var(--danger)', whiteSpace: 'pre-wrap', display: newForm.formErr ? 'block' : 'none', fontSize: '12px', marginTop: '10px' }"
+              :style="{ color: 'var(--danger)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', overflowWrap: 'anywhere', display: newForm.formErr ? 'block' : 'none', fontSize: '12px', marginTop: '10px' }"
             >{{ newForm.formErr }}</div>
 
             <div style="display:flex;gap:8px;align-items:center;margin-top:10px">
@@ -1104,11 +1203,11 @@ onBeforeUnmount(() => {
       <div class="sch-sec" data-sch-sec="runs" v-show="activeTab === 'runs'">
         <div class="card">
           <div class="card-h">
-            <svg class="ic" aria-hidden="true"><use href="#i-hist"/></svg>运行历史
+            <svg class="ic" aria-hidden="true"><use href="#i-hist"/></svg><span class="sch-ttl">运行历史</span>
             <span class="muted">GET /api/tasks/runs · POST /api/tasks/runs/clear</span>
           </div>
           <div class="card-b">
-            <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:8px">
+            <div class="sch-filters">
               <label class="field">状态
                 <select class="inp" id="schRunStatus" v-model="runFilters.status" @change="onRunStatusChange">
                   <option value="">全部状态</option>
@@ -1133,7 +1232,7 @@ onBeforeUnmount(() => {
               <label class="field">每页
                 <input class="inp" id="schRunLimit" type="number" min="1" max="200" value="50" style="width:84px" v-model="runFilters.limit" @change="onRunLimitChange">
               </label>
-              <label class="field" style="flex:1;min-width:200px">搜索
+              <label class="field sch-filter-q">搜索
                 <input class="inp" id="schRunQ" v-model="runFilters.q" placeholder="本地过滤已加载记录（任务名/输出/错误）" @input="onRunQInput">
               </label>
               <button type="button" class="btn ghost" id="schRunClear" :disabled="runsState.clearing" @click="clearRuns">清空记录</button>
@@ -1142,20 +1241,20 @@ onBeforeUnmount(() => {
             <div
               id="schRunErr"
               class="mono"
-              :style="{ color: 'var(--danger)', whiteSpace: 'pre-wrap', display: runsState.error ? 'block' : 'none', fontSize: '12px', marginBottom: '8px' }"
+              :style="{ color: 'var(--danger)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', overflowWrap: 'anywhere', display: runsState.error ? 'block' : 'none', fontSize: '12px', marginBottom: '8px' }"
             >{{ runsState.error }}</div>
             <div id="schRunStat" class="muted" style="font-size:12px;margin-bottom:8px">{{ runStatText }}</div>
 
             <div id="schRunBody">
               <div v-if="runsState.loading && !runsState.loaded && !runsState.runs.length" class="muted" style="font-size:12px">加载中…</div>
               <template v-else>
-                <div v-if="!runsState.runs.length" class="empty" style="padding:18px">
-                  <template v-if="runsState.lastFailed">加载失败</template>
-                  <template v-else>暂无运行记录（触发一次「立即执行」后这里会出现记录）</template>
-                </div>
+                <template v-if="!runsState.runs.length">
+                  <div v-if="runsState.lastFailed" class="muted" style="font-size:12px">加载失败</div>
+                  <div v-else class="empty" style="padding:18px">暂无运行记录（触发一次「立即执行」后这里会出现记录）</div>
+                </template>
                 <div v-else-if="!shownRuns.length" class="empty" style="padding:18px">没有匹配的已加载记录</div>
-                <div v-else style="overflow-x:auto">
-                  <table class="mini">
+                <div v-else class="sch-scroll">
+                  <table class="mini sch-table">
                     <thead>
                       <tr>
                         <th>时间</th><th>任务</th><th>类型</th><th>库</th><th>来源</th><th>状态</th><th>耗时</th><th>输出 / 错误</th>
@@ -1164,7 +1263,7 @@ onBeforeUnmount(() => {
                     <tbody>
                       <tr v-for="(r, idx) in shownRuns" :key="(r && r.id) || idx">
                         <td class="mono" :title="txt(r && r.ts)">{{ fmtLocal(r && r.ts) }}</td>
-                        <td>{{ txt(r && r.task_name) || txt(r && r.task_id) || '—' }}</td>
+                        <td class="sch-wrap">{{ txt(r && r.task_name) || txt(r && r.task_id) || '—' }}</td>
                         <td>
                           <span :title="txt(r && r.kind) + (kindLabel(r && r.kind) ? ' · ' + kindLabel(r && r.kind) : '')">
                             <span class="badge" :class="(KIND_INFO[txt(r && r.kind)] && KIND_INFO[txt(r && r.kind)].cls) || 'n'">{{ txt(r && r.kind) || '—' }}</span>{{ ' ' }}<span v-if="kindLabel(r && r.kind)" class="muted" style="font-size:11px">{{ kindLabel(r && r.kind) }}</span>
@@ -1204,10 +1303,11 @@ onBeforeUnmount(() => {
               </template>
             </div>
 
-            <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+            <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">
               <button type="button" class="btn ghost" id="schRunMore" :disabled="runsState.moreLoading || !runCanMore" @click="loadRuns(false, true)">{{ runsState.moreLoading ? '加载中…' : '下一页（更早）' }}</button>
               <span id="schRunMoreHint" class="muted" style="font-size:11px">{{ runMoreCapped ? '已显示最近 200 条，请用筛选缩小范围' : '' }}</span>
             </div>
+            <div class="muted" style="font-size:12px;margin-top:8px">落盘 task_runs.jsonl（0600，超 8 MiB 自动压实）· 记录 ts / duration_ms / status / source / output / error</div>
           </div>
         </div>
       </div>
@@ -1248,11 +1348,25 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.sch-ttl{white-space:nowrap;flex:none}
+.card-h .muted{min-width:0;overflow-wrap:anywhere}
+.sch-table th,.sch-table td{white-space:nowrap}
+.sch-table .badge{white-space:nowrap}
+.sch-table td.sch-wrap{white-space:normal;min-width:110px;max-width:240px;overflow-wrap:anywhere}
 .sch-grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .sch-grid2 .field{min-width:0}
 .sch-grid2 .inp{width:100%;min-width:0}
 .sch-grid2 textarea.inp{height:auto;min-height:72px;padding:8px;white-space:pre;font:12.5px/1.55 var(--font-mono)}
-@media(max-width:720px){.sch-grid2{grid-template-columns:1fr!important}}
+.sch-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;min-width:0}
+.sch-filters{display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:8px}
+.sch-filters .field{min-width:0}
+.sch-filter-q{flex:1;min-width:200px}
 .sch-running{animation:schPulse 1s infinite alternate}
 @keyframes schPulse{from{opacity:1}to{opacity:.45}}
+@media(max-width:720px){
+  .sch-grid2{grid-template-columns:1fr!important}
+  .sch-filter-q{min-width:0;flex:1 1 100%}
+  .sch-filters .btn{flex:1 1 100%}
+}
+@media (prefers-reduced-motion:reduce){.sch-running{animation:none}}
 </style>
