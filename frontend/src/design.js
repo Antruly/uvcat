@@ -6,6 +6,7 @@
 import { reactive } from 'vue'
 import { api } from './api'
 import { normalizePgDefault, pgIndexMethodSQL, pgIsAutoIncColumn, pgIsSerialType, pgNeedsUsing } from './components/design/pg'
+import { sqlserverIndexMethodSQL, sqlserverCommentSQL } from './components/design/sqlserver'
 
 export const DESIGN_ENGINE_NAMES = { mysql: 'MySQL', mariadb: 'MariaDB', postgres: 'PostgreSQL', oracle: 'Oracle', sqlserver: 'SQL Server', sqlite: 'SQLite', mongo: 'MongoDB' }
 
@@ -134,7 +135,7 @@ export function indexCreateSQL(eng, schema, table, idx) {
     return 'CREATE ' + u + pre + 'INDEX ' + designQIdent(eng, schema) + '.' + designQIdent(eng, idx.name) + ' ON ' + designQTable(eng, schema, table) + ' (' + colList + ');'
   }
   if (eng === 'sqlserver') {
-    const mm = m ? (m + ' ') : 'NONCLUSTERED '
+    const mm = sqlserverIndexMethodSQL(m)
     return 'CREATE ' + u + mm + 'INDEX ' + designQIdent(eng, idx.name) + ' ON ' + designQTable(eng, schema, table) + ' (' + colList + ');'
   }
   return 'CREATE ' + u + 'INDEX ' + designQIdent(eng, idx.name) + ' ON ' + designQTable(eng, schema, table) + ' (' + colList + ');'
@@ -256,8 +257,8 @@ export function normalizeMyDefault(v) {
 
 export function colTypeFor(eng, t) {
   let s = String(t == null ? '' : t).trim()
-  if (eng === 'oracle') s = s.replace(/^VARCHAR\b/i, 'VARCHAR2')
-  if (eng === 'sqlserver') s = s.replace(/^VARCHAR\b/i, 'NVARCHAR')
+  if (eng === 'oracle') s = s.replace(/^VARCHAR\b/i, 'VARCHAR2').toUpperCase()
+  if (eng === 'sqlserver') s = s.toUpperCase()
   return s
 }
 
@@ -301,6 +302,7 @@ export function colNorm(eng, c) {
       collation: String(c0.collation || '').trim()
     }
   }
+  if (eng === 'oracle' && /^NULL$/i.test(def)) def = ''
   if (/AUTO_INCREMENT/i.test(def) && eng !== 'mysql' && eng !== 'mariadb') autoInc = true
   return {
     name: String(c0.name || '').trim(),
@@ -413,43 +415,67 @@ export function columnDiffSQL(eng, schema, table, oldCols, newCols, opts) {
   }
   if (eng === 'oracle') {
     const out2 = []
-    oldN.forEach(o => { if (!newMap[o.name]) out2.push('ALTER TABLE ' + T + ' DROP COLUMN ' + designQIdent(eng, o.name) + ';') })
+    const qn = n => designQIdent(eng, n)
+    const commentSql = (name, cmt) => 'COMMENT ON COLUMN ' + T + '.' + qn(name) + ' IS ' + designSqlStr(cmt) + ';'
+    oldN.forEach(o => { if (!newMap[o.name]) out2.push('ALTER TABLE ' + T + ' DROP COLUMN ' + qn(o.name) + ';') })
     newN.forEach(n => {
       const o = oldMap[n.name]
-      const defstr = colDefParts(eng, n)
       if (o) {
-        if (JSON.stringify(o) !== JSON.stringify(n)) out2.push('ALTER TABLE ' + T + ' MODIFY (' + designQIdent(eng, n.name) + ' ' + n.type + (defstr ? ' ' + defstr : '') + ' ' + (n.notNull ? 'NOT NULL' : 'NULL') + ');')
-        if (o.comment !== n.comment) out2.push('COMMENT ON COLUMN ' + T + '.' + designQIdent(eng, n.name) + ' IS ' + designSqlStr(n.comment) + ';')
+        const typeChanged = o.type !== n.type
+        const nullChanged = o.notNull !== n.notNull
+        const defChanged = o.def !== n.def
+        if (typeChanged || nullChanged || (defChanged && n.def)) {
+          const parts = [qn(n.name), n.type]
+          if (defChanged && n.def) parts.push('DEFAULT ' + n.def)
+          // Oracle 对「已是 NOT NULL 再写 NOT NULL」报 ORA-01442；只在可空性真的变化时追加
+          if (nullChanged) parts.push(n.notNull ? 'NOT NULL' : 'NULL')
+          out2.push('ALTER TABLE ' + T + ' MODIFY (' + parts.join(' ') + ');')
+        }
+        if (defChanged && !n.def) {
+          out2.push('ALTER TABLE ' + T + ' MODIFY (' + qn(n.name) + ' ' + n.type + ' DEFAULT NULL);')
+        }
+        if (o.comment !== n.comment) out2.push(commentSql(n.name, n.comment))
       } else {
-        out2.push('ALTER TABLE ' + T + ' ADD (' + designQIdent(eng, n.name) + ' ' + n.type + (defstr ? ' ' + defstr : '') + ' ' + (n.notNull ? 'NOT NULL' : 'NULL') + ');')
-        if (n.comment) out2.push('COMMENT ON COLUMN ' + T + '.' + designQIdent(eng, n.name) + ' IS ' + designSqlStr(n.comment) + ';')
+        const parts = [qn(n.name), n.type]
+        if (n.def) parts.push('DEFAULT ' + n.def)
+        if (n.notNull) parts.push('NOT NULL')
+        out2.push('ALTER TABLE ' + T + ' ADD (' + parts.join(' ') + ');')
+        if (n.comment) out2.push(commentSql(n.name, n.comment))
       }
     })
     return out2.join('\n')
   }
   if (eng === 'sqlserver') {
     const out3 = []
-    oldN.forEach(o => { if (!newMap[o.name]) out3.push('ALTER TABLE ' + T + ' DROP COLUMN ' + designQIdent(eng, o.name) + ';') })
+    const qn = n => designQIdent(eng, n)
+    oldN.forEach(o => { if (!newMap[o.name]) out3.push('ALTER TABLE ' + T + ' DROP COLUMN ' + qn(o.name) + ';') })
     newN.forEach(n => {
       const o = oldMap[n.name]
       if (o) {
-        if (o.type !== n.type || o.notNull !== n.notNull) out3.push('ALTER TABLE ' + T + ' ALTER COLUMN ' + designQIdent(eng, n.name) + ' ' + n.type + ' ' + (n.notNull ? 'NOT NULL' : 'NULL') + ';')
-        if (o.def !== n.def) out3.push('-- 默认值变更：' + designQIdent(eng, n.name) + (n.def ? ' DEFAULT ' + n.def : ' DROP DEFAULT'))
+        if (o.type !== n.type || o.notNull !== n.notNull) out3.push('ALTER TABLE ' + T + ' ALTER COLUMN ' + qn(n.name) + ' ' + n.type + ' ' + (n.notNull ? 'NOT NULL' : 'NULL') + ';')
+        if (o.def !== n.def) out3.push('-- 默认值变更：' + qn(n.name) + (n.def ? ' DEFAULT ' + n.def : ' DROP DEFAULT') + '（后端 /api/alter/table 不支持通过 ALTER COLUMN 修改默认值，需要 DROP/ADD CONSTRAINT）')
+        if (o.comment !== n.comment) {
+          const cs = sqlserverCommentSQL(schema, table, n.name, n.comment, !!o.comment)
+          if (cs) out3.push(cs)
+        }
       } else {
-        const parts3 = [n.type]
-        if (n.notNull) parts3.push('NOT NULL')
+        const parts3 = [n.type, n.notNull ? 'NOT NULL' : 'NULL']
         if (n.def) parts3.push('DEFAULT ' + n.def)
-        out3.push('ALTER TABLE ' + T + ' ADD ' + designQIdent(eng, n.name) + ' ' + parts3.join(' ') + ';')
+        out3.push('ALTER TABLE ' + T + ' ADD ' + qn(n.name) + ' ' + parts3.join(' ') + ';')
+        if (n.comment) {
+          const cs = sqlserverCommentSQL(schema, table, n.name, n.comment, false)
+          if (cs) out3.push(cs)
+        }
       }
     })
     return out3.join('\n')
   }
   const out4 = []
-  oldN.forEach(o => { if (!newMap[o.name]) out4.push('ALTER TABLE ' + T + ' DROP COLUMN ' + designQIdent(eng, o.name) + ';') })
+  oldN.forEach(o => { if (!newMap[o.name]) out4.push('-- SQLite 删除字段 ' + designQIdent(eng, o.name) + ' 需要重建表（新建表 → 拷贝数据 → 替换）') })
   newN.forEach(n => {
     const o = oldMap[n.name]
     if (o) {
-      if (o.name === n.name && JSON.stringify(o) !== JSON.stringify(n)) out4.push('-- SQLite 修改字段 ' + n.name + ' 需要重建表（后端 plan 置 rebuild=true 自动处理）')
+      if (JSON.stringify(o) !== JSON.stringify(n)) out4.push('-- SQLite 修改字段 ' + n.name + ' 的类型/可空/默认值/注释需重建表（新建表 → 拷贝数据 → 替换）')
     } else {
       const parts4 = [n.type]
       if (n.notNull) parts4.push('NOT NULL')
@@ -534,6 +560,7 @@ export function buildAlterPlan(eng, schema, table, initCols, curCols, initIdx, c
     add_constraints: [], drop_constraints: [], column_comments: []
   }
   const newComments = []
+  const postSql = []
   const errors = []
 
   // 字段删除 / 修改 / 新增
@@ -563,7 +590,13 @@ export function buildAlterPlan(eng, schema, table, initCols, curCols, initIdx, c
       // 后端 /api/alter/table 的 modify_columns 不支持切换 AUTO_INCREMENT；只在用户改动时报错提示
       errors.push('字段 ' + n.name + ' 的自增属性无法通过 ALTER 接口修改（仅支持新增字段时设置自增）')
     }
-    if (typeChanged || nullChanged || defChanged) {
+    const defClear = defChanged && !n.def
+    if (eng === 'oracle' && defClear) {
+      // Oracle 后端 MODIFY 不会清除默认值（空 default 被忽略）；应用后通过真实查询 MODIFY ... DEFAULT NULL
+      postSql.push('ALTER TABLE ' + designQTable(eng, schema, table) + ' MODIFY (' +
+        designQIdent(eng, n.name) + ' ' + colEffectiveType(eng, n) + ' DEFAULT NULL);')
+    }
+    if (typeChanged || nullChanged || (defChanged && !(eng === 'oracle' && defClear))) {
       if (eng === 'postgres') {
         // PostgreSQL 只下发改动的属性，避免后端生成无意义的 TYPE / SET NOT NULL / DROP NOT NULL
         const item = { name: n.name }
@@ -573,7 +606,7 @@ export function buildAlterPlan(eng, schema, table, initCols, curCols, initIdx, c
         plan.modify_columns.push(item)
       } else {
         const item = { name: n.name, type: colEffectiveType(eng, n), nullable: !n.notNull }
-        if (defChanged) item.default = n.def || ''
+        if (defChanged && !(eng === 'oracle' && defClear)) item.default = n.def || ''
         plan.modify_columns.push(item)
       }
     }
@@ -586,7 +619,7 @@ export function buildAlterPlan(eng, schema, table, initCols, curCols, initIdx, c
   const pkChanged = oldPk.join('\u0001') !== newPk.join('\u0001')
   if (pkChanged) {
     if (oldPk.length) {
-      const dropName = primaryName || (eng === 'postgres' ? (table + '_pkey') : 'PRIMARY')
+      const dropName = primaryName || (eng === 'postgres' ? (table + '_pkey') : (eng === 'oracle' ? (String(table).toUpperCase() + '_PK') : 'PRIMARY'))
       plan.drop_constraints.push(dropName)
     }
     if (newPk.length) {
@@ -596,7 +629,9 @@ export function buildAlterPlan(eng, schema, table, initCols, curCols, initIdx, c
       if (eng === 'mysql' || eng === 'mariadb') {
         addName = oldPk.length ? 'PRIMARY__uvcat_new' : 'PRIMARY'
       } else {
-        const base = primaryName || (table + '_pkey')
+        const base = eng === 'oracle'
+          ? String(primaryName || (String(table).toUpperCase() + '_PK')).toUpperCase()
+          : (primaryName || (table + '_pkey'))
         addName = oldPk.length ? (base + '_uvcat_new') : base
       }
       plan.add_constraints.push({ kind: 'primary_key', name: addName, columns: newPk })
@@ -612,21 +647,25 @@ export function buildAlterPlan(eng, schema, table, initCols, curCols, initIdx, c
   const oldIdxMap = {}, newIdxMap = {}
   oldIdx.forEach(x => { oldIdxMap[x.name] = x })
   newIdx.forEach(x => { newIdxMap[x.name] = x })
+  const indexItem = x => {
+    const item = {
+      name: eng === 'oracle' ? String(x.name).toUpperCase() : x.name,
+      columns: x.cols, unique: !!x.unique
+    }
+    if (eng === 'postgres' || eng === 'oracle' || eng === 'sqlserver') item.method = x.method || ''
+    return item
+  }
   oldIdx.forEach(o => {
     const now = newIdxMap[o.name]
     if (!now) plan.drop_indexes.push(o.name)
     else if (!idxEqual(o, now)) {
       plan.drop_indexes.push(o.name)
-      const item = { name: now.name, columns: now.cols, unique: !!now.unique }
-      if (eng === 'postgres') item.method = now.method || ''
-      plan.add_indexes.push(item)
+      plan.add_indexes.push(indexItem(now))
     }
   })
   newIdx.forEach(n => {
     if (!oldIdxMap[n.name]) {
-      const item = { name: n.name, columns: n.cols, unique: !!n.unique }
-      if (eng === 'postgres') item.method = n.method || ''
-      plan.add_indexes.push(item)
+      plan.add_indexes.push(indexItem(n))
     }
   })
 
@@ -674,14 +713,16 @@ export function buildAlterPlan(eng, schema, table, initCols, curCols, initIdx, c
     const nn = renames[oldName]
     if (!nn || nn === oldName) return
     const T = designQTable(eng, schema, table)
-    if (eng === 'sqlserver') renameSql.push("EXEC sp_rename '" + table + '.' + oldName.replace(/'/g, "''") + "', '" + nn.replace(/'/g, "''") + "', 'COLUMN';")
-    else if (eng === 'mysql' || eng === 'mariadb' || eng === 'postgres' || eng === 'oracle')
+    if (eng === 'sqlserver') {
+      const qual = designQIdent(eng, schema || 'dbo') + '.' + designQIdent(eng, table) + '.' + designQIdent(eng, oldName)
+      renameSql.push('EXEC sp_rename N' + designSqlStr(qual) + ', N' + designSqlStr(nn) + ", N'COLUMN';")
+    } else if (eng === 'mysql' || eng === 'mariadb' || eng === 'postgres' || eng === 'oracle' || eng === 'sqlite') {
       renameSql.push('ALTER TABLE ' + T + ' RENAME COLUMN ' + designQIdent(eng, oldName) + ' TO ' + designQIdent(eng, nn) + ';')
-    else if (eng === 'sqlite') renameSql.push('ALTER TABLE ' + T + ' RENAME COLUMN ' + designQIdent(eng, oldName) + ' TO ' + designQIdent(eng, nn) + ';')
+    }
   })
 
   const planCount = Object.keys(out).reduce((n, k) => n + out[k].length, 0)
-  return { plan: out, renameSql, newComments, errors, count: planCount + renameSql.length + newComments.length }
+  return { plan: out, renameSql, newComments, postSql, errors, count: planCount + renameSql.length + newComments.length + postSql.length }
 }
 
 export function isAutoValue(v) {
