@@ -84,6 +84,12 @@ export function stopBackupJob(id) {
   return api('/api/backup/job/stop', { method: 'POST', body: { id } })
 }
 
+export function deleteBackupJob(id, deleteFile) {
+  const body = { id }
+  if (deleteFile !== undefined) body.delete_file = !!deleteFile
+  return api('/api/backup/job/delete', { method: 'POST', body })
+}
+
 export function compressBackup(body) {
   return api('/api/backup/compress', { method: 'POST', body })
 }

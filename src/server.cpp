@@ -1815,6 +1815,10 @@ class BackupJob {
     output_path_ = path;
     downloadable_ = !path.empty();
   }
+  void set_temp_file(const std::string& path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    temp_file_ = path;
+  }
   std::shared_ptr<JobControl> control_raw() const { return ctl_; }
   void add_log(const std::string& line) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -1988,6 +1992,7 @@ class BackupJob {
     j["error"] = sanitize_error(error_);
     if (!input_path_.empty()) j["input_path"] = input_path_;
     if (!output_path_.empty()) j["output_path"] = output_path_;
+    if (!temp_file_.empty()) j["temp_file"] = temp_file_;
     if (!result_json_.empty()) {
       try {
         j["result"] = nlohmann::json::parse(result_json_);
@@ -2026,6 +2031,7 @@ class BackupJob {
     job->scope_ = tf_str(j, "scope", "");
     job->input_path_ = tf_str(j, "input_path", "");
     job->output_path_ = tf_str(j, "output_path", "");
+    job->temp_file_ = tf_str(j, "temp_file", "");
     job->error_ = tf_str(j, "error", "");
     job->pausable_ = tf_bool(j, "pausable", true);
     job->cancel_requested_ = tf_bool(j, "cancel_requested", false);
@@ -2088,7 +2094,7 @@ class BackupJob {
   std::string state_ = "running";
   std::string connection_id_, connection_name_, schema_, scope_;
   std::string error_;
-  std::string input_path_, output_path_;
+  std::string input_path_, output_path_, temp_file_;
   TaskProgress progress_;
   std::vector<std::string> logs_;
   std::string result_json_;
@@ -2686,7 +2692,7 @@ class UvcatServer::Impl {
       return is_get;
     if (path == "/api/jobs/start" || path == "/api/jobs/upload" ||
         path == "/api/job/pause" || path == "/api/job/resume" ||
-        path == "/api/job/stop")
+        path == "/api/job/stop" || path == "/api/job/delete")
       return true;
     return false;
   }
@@ -2703,7 +2709,8 @@ class UvcatServer::Impl {
         "/api/uploads/",
         "/api/backup/uvb/restore", "/api/backup/job/start",
         "/api/backup/job/pause", "/api/backup/job/resume",
-        "/api/backup/job/stop", "/api/backup/compress",
+        "/api/backup/job/stop", "/api/backup/job/delete",
+        "/api/backup/compress", "/api/job/delete",
         "/api/routine/execute", "/api/redis/publish",
         "/api/schedule/add", "/api/schedule/remove", "/api/schedule/enable",
         "/api/schedule/run_now", nullptr};
@@ -18146,6 +18153,181 @@ class UvcatServer::Impl {
     return arr;
   }
 
+  // ---- 任务记录与关联文件删除辅助 ----
+  static std::string job_path_canonical(const std::string& p) {
+    if (p.empty()) return p;
+    char buf[PATH_MAX];
+    if (!realpath(p.c_str(), buf)) return p;
+    return std::string(buf);
+  }
+
+  /// 校验待删除路径：必须存在（或已不存在）且真实路径严格位于 data_dir 内，
+  /// 并禁止触碰上传库 / 任务记录 / 备份根目录等受保护目录本身。
+  /// strict_export=true 时只允许 data_dir/exports 或 data_dir/backups 下的文件。
+  static bool job_artifact_path_check(const std::string& data_dir,
+                                      const std::string& path,
+                                      bool strict_export,
+                                      bool* exists_out,
+                                      std::string* resolved_out,
+                                      std::string* err) {
+    if (exists_out) *exists_out = false;
+    if (resolved_out) resolved_out->clear();
+    if (path.empty()) {
+      if (err) *err = "路径为空";
+      return false;
+    }
+    if (path.find("..") != std::string::npos) {
+      if (err) *err = "非法路径";
+      return false;
+    }
+    char dbuf[PATH_MAX];
+    if (!realpath(data_dir.c_str(), dbuf)) {
+      if (err) *err = "数据目录不可用";
+      return false;
+    }
+    const std::string rd = dbuf;
+    struct stat lst;
+    if (::lstat(path.c_str(), &lst) != 0) {
+      if (errno == ENOENT) return true;
+      if (err) *err = "无法访问待删除路径";
+      return false;
+    }
+    char pbuf[PATH_MAX];
+    if (!realpath(path.c_str(), pbuf)) {
+      // 悬空符号链接：realpath 失败，拒绝以免误删链接目标
+      if (err) *err = "待删除路径非法";
+      return false;
+    }
+    const std::string rp = pbuf;
+    if (rp == rd || rp.compare(0, rd.size() + 1, rd + "/") != 0) {
+      if (err) *err = "只允许删除服务端数据目录内的任务文件";
+      return false;
+    }
+    const char* protected_roots[] = {"/uploads", "/jobs", "/backup_jobs",
+                                     "/backups", "/exports"};
+    for (size_t i = 0; i < sizeof(protected_roots) / sizeof(protected_roots[0]); ++i) {
+      const std::string pre = rd + protected_roots[i];
+      if (rp == pre) {
+        if (err) *err = "不允许删除受保护的目录";
+        return false;
+      }
+    }
+    const std::string up_pre = rd + "/uploads/";
+    const std::string jobs_pre = rd + "/jobs/";
+    const std::string bkjobs_pre = rd + "/backup_jobs/";
+    if (rp.compare(0, up_pre.size(), up_pre) == 0 ||
+        rp.compare(0, jobs_pre.size(), jobs_pre) == 0 ||
+        rp.compare(0, bkjobs_pre.size(), bkjobs_pre) == 0) {
+      if (err) *err = "不允许删除上传库或任务记录目录中的文件";
+      return false;
+    }
+    if (strict_export) {
+      const std::string ex = rd + "/exports/";
+      const std::string bk = rd + "/backups/";
+      if (rp.compare(0, ex.size(), ex) != 0 &&
+          rp.compare(0, bk.size(), bk) != 0) {
+        if (err) *err = "任务结果文件必须位于 exports 或 backups 目录内";
+        return false;
+      }
+    }
+    if (exists_out) *exists_out = true;
+    if (resolved_out) *resolved_out = rp;
+    return true;
+  }
+
+  /// 删除单个任务产物文件（或目录型产物）；不存在视为成功。
+  static bool job_artifact_delete_one(const std::string& data_dir,
+                                      const std::string& path,
+                                      bool strict_export,
+                                      std::vector<std::string>* deleted,
+                                      std::string* err) {
+    bool exists = false;
+    std::string resolved;
+    if (!job_artifact_path_check(data_dir, path, strict_export, &exists,
+                                 &resolved, err))
+      return false;
+    if (!exists) return true;
+    struct stat lst;
+    if (::lstat(path.c_str(), &lst) != 0) {
+      if (errno == ENOENT) return true;
+      if (err) *err = "无法访问待删除文件";
+      return false;
+    }
+    bool ok = true;
+    if (S_ISLNK(lst.st_mode)) {
+      ok = (::unlink(path.c_str()) == 0 || errno == ENOENT);
+    } else if (S_ISDIR(lst.st_mode)) {
+      bk_remove_path(path);
+      struct stat chk;
+      ok = (::lstat(path.c_str(), &chk) != 0 && errno == ENOENT);
+    } else {
+      ok = (::unlink(path.c_str()) == 0 || errno == ENOENT);
+    }
+    if (!ok) {
+      if (err) *err = "删除任务文件失败";
+      return false;
+    }
+    if (deleted) deleted->push_back(resolved.empty() ? path : resolved);
+    return true;
+  }
+
+  /// 检查路径是否正被运行中/暂停的任务作为输入引用（如还原任务）。
+  bool path_in_use_by_active_job(const std::string& path, std::string* job_id_out) {
+    ensure_backup_jobs_loaded();
+    std::vector<std::shared_ptr<BackupJob>> jobs;
+    {
+      std::lock_guard<std::mutex> lk(backup_jobs_mu_);
+      for (auto it = backup_jobs_.begin(); it != backup_jobs_.end(); ++it)
+        if (it->second) jobs.push_back(it->second);
+    }
+    const std::string target = job_path_canonical(path);
+    for (size_t i = 0; i < jobs.size(); ++i) {
+      if (!jobs[i]) continue;
+      nlohmann::json j = jobs[i]->to_json(false);
+      const std::string st = tf_str(j, "state", "");
+      if (st != "running" && st != "paused") continue;
+      const std::string ip = tf_str(j, "input_path", "");
+      if (ip.empty()) continue;
+      if (ip == path || job_path_canonical(ip) == target) {
+        if (job_id_out) *job_id_out = tf_str(j, "id", "");
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static std::vector<std::string> old_backup_job_artifacts(const nlohmann::json& j) {
+    std::vector<std::string> out;
+    auto add = [&out](const std::string& p) {
+      if (p.empty()) return;
+      for (size_t i = 0; i < out.size(); ++i)
+        if (out[i] == p) return;
+      out.push_back(p);
+    };
+    add(tf_str(j, "output_path", ""));
+    if (j.contains("result") && j["result"].is_object()) {
+      const nlohmann::json& r = j["result"];
+      if (r.contains("zip_path") && r["zip_path"].is_string())
+        add(r["zip_path"].get<std::string>());
+      if (r.contains("items") && r["items"].is_array()) {
+        for (auto it = r["items"].begin(); it != r["items"].end(); ++it) {
+          if (it->is_object() && it->contains("path") && (*it)["path"].is_string())
+            add((*it)["path"].get<std::string>());
+        }
+      }
+    }
+    return out;
+  }
+
+  static void backup_job_erase_memory(
+      std::mutex& mu,
+      std::unordered_map<std::string, std::shared_ptr<BackupJob>>& map,
+      const std::string& id) {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = map.find(id);
+    if (it != map.end()) map.erase(it);
+  }
+
   bool acquire_job_resource(const std::string& key, const std::string& job_id,
                             std::string* conflict_job) {
     if (key.empty()) return true;
@@ -19883,6 +20065,7 @@ class UvcatServer::Impl {
     job->set_meta(cid, conn_name.empty() ? cid : conn_name, job_schema, job_scope);
     job->set_paths(input_path, output_path);
     job->set_file_info(file_name, file_size);
+    if (!uploaded_file.empty()) job->set_temp_file(uploaded_file);
     if (kind == "export" && !output_path.empty()) {
       job->set_downloadable(true);
     }
@@ -20933,19 +21116,57 @@ class UvcatServer::Impl {
     app_.post("/api/backup/delete", [this](uvcpp_web_request& req,
                                            uvcpp_web_response& resp,
                                            uvcpp_web_next) {
+      auto send_err = [&resp](int status, const std::string& code,
+                              const std::string& msg) {
+        nlohmann::json e;
+        e["ok"] = false;
+        if (!code.empty()) e["code"] = code;
+        e["error"] = msg;
+        resp.status(status).json_str(e.dump(
+            -1, ' ', false, nlohmann::json::error_handler_t::replace));
+        resp.end();
+      };
       std::string body(req.body_data(), req.body_size());
       std::string rel = json_get(body, "rel");
       if (rel.empty()) rel = json_get(body, "path");
-      if (rel.empty() || rel.find('/') != std::string::npos ||
+      if (rel.empty() || rel == "." || rel.find('/') != std::string::npos ||
+          rel.find('\\') != std::string::npos ||
           rel.find("..") != std::string::npos) {
-        resp.status(400).json_str("{\"ok\":false,\"error\":\"非法备份文件名\"}");
-        resp.end(); return;
+        send_err(400, "forbidden_path", "非法备份文件名");
+        return;
       }
-      std::string abs = cfg_.data_dir + "/backups/" + rel;
+      const std::string root = cfg_.data_dir + "/backups";
+      std::string abs = root + "/" + rel;
+      char rbuf[PATH_MAX], dbuf[PATH_MAX];
+      if (!realpath(abs.c_str(), rbuf) || !realpath(root.c_str(), dbuf)) {
+        send_err(404, "backup_not_found", "备份文件不存在");
+        return;
+      }
+      const std::string rp = rbuf;
+      const std::string rd = dbuf;
+      if (rp.compare(0, rd.size() + 1, rd + "/") != 0) {
+        send_err(400, "forbidden_path", "只允许删除服务器备份目录内的文件");
+        return;
+      }
       struct stat st;
       if (::stat(abs.c_str(), &st) != 0) {
-        resp.status(404).json_str("{\"ok\":false,\"error\":\"备份文件不存在\"}");
-        resp.end(); return;
+        send_err(404, "backup_not_found", "备份文件不存在");
+        return;
+      }
+      std::string jid;
+      if (path_in_use_by_active_job(rp, &jid)) {
+        nlohmann::json e;
+        e["ok"] = false;
+        e["code"] = "backup_in_use";
+        e["error"] = "该备份文件正在被运行中的还原任务使用" +
+            (jid.empty() ? std::string()
+                         : std::string("（job_id=") + jid + "）") +
+            "，请先等待任务结束或停止任务后再删除";
+        e["in_use_by"] = jid;
+        resp.status(409).json_str(e.dump(
+            -1, ' ', false, nlohmann::json::error_handler_t::replace));
+        resp.end();
+        return;
       }
       bool ok = true;
       if (S_ISDIR(st.st_mode)) {
@@ -21325,7 +21546,8 @@ class UvcatServer::Impl {
 
     // ---- 备份任务：立即返回 job_id，后台线程执行；状态落盘、可暂停/继续/停止 ----
     auto do_compress = [this](const nlohmann::json& doc,
-                              uvcpp_web_response& resp) {
+                              uvcpp_web_response& resp,
+                              const std::string& operator_name) {
       auto doc_str = [&doc](const char* k, const std::string& def) -> std::string {
         auto it = doc.find(k);
         if (it != doc.end() && it->is_string()) return it->get<std::string>();
@@ -21371,6 +21593,7 @@ class UvcatServer::Impl {
       if (cname.empty()) cname = doc_str("connection", "");
       const std::string schema = doc_str("schema", "");
       job->set_meta(cid, cname, schema, "file");
+      job->set_operator(operator_name);
       job->set_paths(resolved, zip_path);
       job->set_pausable(true);
       TaskProgress init;
@@ -21435,7 +21658,10 @@ class UvcatServer::Impl {
       std::string kind = doc_str("kind", "");
       if (kind == "dump_sql" || kind == "sql_stream") kind = "sql";
       if (kind.empty()) kind = "uvb";
-      if (kind == "compress") { do_compress(doc, resp); return; }
+      if (kind == "compress") {
+        do_compress(doc, resp, auth_for(req).username);
+        return;
+      }
       if (kind != "uvb" && kind != "native" && kind != "both" &&
           kind != "sql") {
         resp.status(400).json_str(
@@ -21549,6 +21775,7 @@ class UvcatServer::Impl {
 
       auto job = backup_job_create(kind);
       job->set_meta(id, conn_name, schema, scope);
+      job->set_operator(auth.username);
       std::string primary_out = uvb_path;
       if (kind == "native") primary_out = native_path;
       else if (kind == "sql") primary_out = sql_path;
@@ -21595,10 +21822,15 @@ class UvcatServer::Impl {
       resp.end();
     });
 
-    app_.get("/api/backup/jobs", [this](uvcpp_web_request&,
+    app_.get("/api/backup/jobs", [this](uvcpp_web_request& req,
                                         uvcpp_web_response& resp,
                                         uvcpp_web_next) {
-      nlohmann::json arr = backup_jobs_list_json(false);
+      const AuthInfo auth = auth_for(req);
+      nlohmann::json all = backup_jobs_list_json(false);
+      nlohmann::json arr = nlohmann::json::array();
+      for (auto it = all.begin(); it != all.end(); ++it) {
+        if (it->is_object() && job_visible_to(auth, *it)) arr.push_back(*it);
+      }
       nlohmann::json out;
       out["ok"] = true;
       out["count"] = arr.size();
@@ -21745,6 +21977,143 @@ class UvcatServer::Impl {
       job_action(req, resp, "stop");
     });
 
+    app_.post("/api/backup/job/delete", [this](
+        uvcpp_web_request& req, uvcpp_web_response& resp, uvcpp_web_next) {
+      auto send_err = [&resp](int status, const std::string& code,
+                              const std::string& msg) {
+        nlohmann::json e;
+        e["ok"] = false;
+        if (!code.empty()) e["code"] = code;
+        e["error"] = msg;
+        resp.status(status).json_str(e.dump(
+            -1, ' ', false, nlohmann::json::error_handler_t::replace));
+        resp.end();
+      };
+      const AuthInfo auth = auth_for(req);
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc = nlohmann::json::object();
+      if (!body.empty()) {
+        try { doc = nlohmann::json::parse(body); }
+        catch (...) {
+          send_err(400, "invalid_json", "请求体不是合法 JSON");
+          return;
+        }
+      }
+      if (!doc.is_object()) {
+        send_err(400, "invalid_json", "请求体必须是 JSON 对象");
+        return;
+      }
+      std::string id;
+      if (doc.contains("id") && doc["id"].is_string())
+        id = doc["id"].get<std::string>();
+      else if (doc.contains("job_id") && doc["job_id"].is_string())
+        id = doc["job_id"].get<std::string>();
+      if (id.empty()) id = qparam(req, "id");
+      if (id.empty()) id = qparam(req, "job_id");
+      if (id.empty()) {
+        send_err(400, "missing_id", "缺少 id 或 job_id");
+        return;
+      }
+      bool delete_file = true;
+      if (doc.contains("delete_file")) {
+        if (doc["delete_file"].is_boolean())
+          delete_file = doc["delete_file"].get<bool>();
+        else if (doc["delete_file"].is_string())
+          delete_file = (doc["delete_file"].get<std::string>() != "false" &&
+                         doc["delete_file"].get<std::string>() != "0");
+      }
+      auto job = backup_job_lookup(id);
+      if (!job || is_unified_job_kind(job->kind())) {
+        send_err(404, "job_not_found", "未知的 job_id");
+        return;
+      }
+      nlohmann::json j = job->to_json(false);
+      if (!job_visible_to(auth, j)) {
+        send_err(404, "job_not_found", "未知的 job_id");
+        return;
+      }
+      const std::string state = tf_str(j, "state", "");
+      if (state != "done" && state != "failed" && state != "cancelled") {
+        nlohmann::json e;
+        e["ok"] = false;
+        e["code"] = "job_running";
+        e["error"] = "任务正在运行或已暂停，不能删除；请先等待任务结束或停止任务";
+        e["job_id"] = id;
+        e["state"] = state;
+        resp.status(409).json_str(e.dump(
+            -1, ' ', false, nlohmann::json::error_handler_t::replace));
+        resp.end();
+        return;
+      }
+      std::vector<std::string> deleted;
+      if (delete_file) {
+        std::vector<std::string> arts = old_backup_job_artifacts(j);
+        // 先整体校验路径与占用情况，避免删了一半再报错
+        for (size_t i = 0; i < arts.size(); ++i) {
+          bool exists = false;
+          std::string resolved, err;
+          if (!job_artifact_path_check(cfg_.data_dir, arts[i], false,
+                                       &exists, &resolved, &err)) {
+            nlohmann::json e;
+            e["ok"] = false;
+            e["code"] = "forbidden_path";
+            e["error"] = err;
+            e["path"] = arts[i];
+            resp.status(400).json_str(e.dump(
+                -1, ' ', false, nlohmann::json::error_handler_t::replace));
+            resp.end();
+            return;
+          }
+        }
+        for (size_t i = 0; i < arts.size(); ++i) {
+          std::string jid;
+          if (path_in_use_by_active_job(arts[i], &jid)) {
+            nlohmann::json e;
+            e["ok"] = false;
+            e["code"] = "backup_in_use";
+            e["error"] = "该任务的产物正被运行中的还原任务使用" +
+                (jid.empty() ? std::string()
+                             : std::string("（job_id=") + jid + "）") +
+                "，请先等待任务结束或停止任务后再删除";
+            e["job_id"] = id;
+            e["in_use_by"] = jid;
+            resp.status(409).json_str(e.dump(
+                -1, ' ', false, nlohmann::json::error_handler_t::replace));
+            resp.end();
+            return;
+          }
+        }
+        for (size_t i = 0; i < arts.size(); ++i) {
+          std::string err;
+          if (!job_artifact_delete_one(cfg_.data_dir, arts[i], false,
+                                       &deleted, &err)) {
+            send_err(500, "storage_delete_failed",
+                     err.empty() ? "删除任务产物失败" : err);
+            return;
+          }
+        }
+      }
+      const std::string rec = backup_jobs_path() + "/" + id + ".json";
+      if (::unlink(rec.c_str()) != 0 && errno != ENOENT) {
+        send_err(500, "storage_delete_failed", "删除任务记录失败");
+        return;
+      }
+      backup_job_erase_memory(backup_jobs_mu_, backup_jobs_, id);
+      nlohmann::json out;
+      out["ok"] = true;
+      out["deleted"] = true;
+      out["id"] = id;
+      out["job_id"] = id;
+      out["kind"] = tf_str(j, "kind", "");
+      out["delete_file"] = delete_file;
+      nlohmann::json files = nlohmann::json::array();
+      for (size_t i = 0; i < deleted.size(); ++i) files.push_back(deleted[i]);
+      out["deleted_files"] = files;
+      resp.json_str(out.dump(-1, ' ', false,
+                             nlohmann::json::error_handler_t::replace));
+      resp.end();
+    });
+
     app_.post("/api/backup/compress", [this, do_compress](
         uvcpp_web_request& req, uvcpp_web_response& resp, uvcpp_web_next) {
       std::string body(req.body_data(), req.body_size());
@@ -21762,7 +22131,7 @@ class UvcatServer::Impl {
         resp.end();
         return;
       }
-      do_compress(doc, resp);
+      do_compress(doc, resp, auth_for(req).username);
     });
 
     // ---- 统一持久任务路由：还原 / 导入 / 导出（立即返回 job_id，后台执行） ----
@@ -22051,6 +22420,168 @@ class UvcatServer::Impl {
       out["job"] = j;
       send_unified_json(resp, 200, out);
     };
+    app_.post("/api/job/delete", [this, send_unified_json](
+        uvcpp_web_request& req, uvcpp_web_response& resp, uvcpp_web_next) {
+      auto fail = [&send_unified_json, &resp](int status, const std::string& code,
+                                              const std::string& msg) {
+        nlohmann::json e;
+        e["ok"] = false;
+        if (!code.empty()) e["code"] = code;
+        e["error"] = msg;
+        send_unified_json(resp, status, e);
+      };
+      const AuthInfo auth = auth_for(req);
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc = nlohmann::json::object();
+      if (!body.empty()) {
+        try { doc = nlohmann::json::parse(body); }
+        catch (...) {
+          fail(400, "invalid_json", "请求体不是合法 JSON");
+          return;
+        }
+      }
+      if (!doc.is_object()) {
+        fail(400, "invalid_json", "请求体必须是 JSON 对象");
+        return;
+      }
+      std::string id;
+      if (doc.contains("id") && doc["id"].is_string())
+        id = doc["id"].get<std::string>();
+      else if (doc.contains("job_id") && doc["job_id"].is_string())
+        id = doc["job_id"].get<std::string>();
+      if (id.empty()) id = qparam(req, "id");
+      if (id.empty()) id = qparam(req, "job_id");
+      if (id.empty()) {
+        fail(400, "missing_id", "缺少 id 或 job_id");
+        return;
+      }
+      bool delete_file = true;
+      if (doc.contains("delete_file")) {
+        if (doc["delete_file"].is_boolean())
+          delete_file = doc["delete_file"].get<bool>();
+        else if (doc["delete_file"].is_string())
+          delete_file = (doc["delete_file"].get<std::string>() != "false" &&
+                         doc["delete_file"].get<std::string>() != "0");
+      }
+      auto job = backup_job_lookup(id);
+      if (!job || !is_unified_job_kind(job->kind())) {
+        fail(404, "job_not_found", "未知的 job_id");
+        return;
+      }
+      nlohmann::json j = job->to_json(false);
+      if (!job_visible_to(auth, j)) {
+        fail(404, "job_not_found", "未知的 job_id");
+        return;
+      }
+      const std::string state = tf_str(j, "state", "");
+      if (state != "done" && state != "failed" && state != "cancelled") {
+        nlohmann::json e;
+        e["ok"] = false;
+        e["code"] = "job_running";
+        e["error"] = "任务正在运行或已暂停，不能删除；请先等待任务结束或停止任务";
+        e["job_id"] = id;
+        e["state"] = state;
+        send_unified_json(resp, 409, e);
+        return;
+      }
+      const std::string kind = tf_str(j, "kind", "");
+      std::vector<std::string> deleted;
+      if (delete_file) {
+        // 导出任务的结果文件：默认随记录删除；仅允许 data_dir/exports 或 backups 内
+        const std::string output_path = tf_str(j, "output_path", "");
+        bool export_has_output = false;
+        if (kind == "export" && !output_path.empty()) {
+          bool exists = false;
+          std::string resolved, err;
+          if (!job_artifact_path_check(cfg_.data_dir, output_path, true,
+                                       &exists, &resolved, &err)) {
+            nlohmann::json e;
+            e["ok"] = false;
+            e["code"] = "forbidden_path";
+            e["error"] = err;
+            e["path"] = output_path;
+            send_unified_json(resp, 400, e);
+            return;
+          }
+          if (exists) {
+            std::string jid;
+            if (path_in_use_by_active_job(output_path, &jid)) {
+              nlohmann::json e;
+              e["ok"] = false;
+              e["code"] = "file_in_use";
+              e["error"] = "该导出结果正被运行中的任务使用" +
+                  (jid.empty() ? std::string()
+                               : std::string("（job_id=") + jid + "）") +
+                  "，请先等待任务结束或停止任务后再删除";
+              e["job_id"] = id;
+              send_unified_json(resp, 409, e);
+              return;
+            }
+            export_has_output = true;
+          }
+        }
+        if (export_has_output) {
+          std::string err;
+          if (!job_artifact_delete_one(cfg_.data_dir, output_path, true,
+                                       &deleted, &err)) {
+            fail(500, "storage_delete_failed",
+                 err.empty() ? "删除导出结果文件失败" : err);
+            return;
+          }
+        }
+        // 旧 /api/jobs/upload 的临时上传文件：仅当位于 data_dir 内时尽力清理；
+        // uploads 上传库、backups 备份目录、restore/import 的输入源文件均不删除。
+        const std::string temp_file = tf_str(j, "temp_file", "");
+        if (!temp_file.empty() && temp_file.find("..") == std::string::npos) {
+          char dbuf[PATH_MAX];
+          bool in_data = false;
+          if (realpath(cfg_.data_dir.c_str(), dbuf)) {
+            const std::string rd = dbuf;
+            if (temp_file.compare(0, rd.size() + 1, rd + "/") == 0)
+              in_data = true;
+            else {
+              char pbuf[PATH_MAX];
+              if (realpath(temp_file.c_str(), pbuf)) {
+                const std::string rp = pbuf;
+                if (rp.compare(0, rd.size() + 1, rd + "/") == 0) in_data = true;
+              }
+            }
+          }
+          if (in_data) {
+            bool exists = false;
+            std::string resolved, err;
+            // 受保护目录中的文件不清理（不属于临时上传产物）
+            if (job_artifact_path_check(cfg_.data_dir, temp_file, false,
+                                        &exists, &resolved, &err) && exists) {
+              if (!job_artifact_delete_one(cfg_.data_dir, temp_file, false,
+                                           &deleted, &err)) {
+                fail(500, "storage_delete_failed",
+                     err.empty() ? "清理任务临时文件失败" : err);
+                return;
+              }
+            }
+          }
+        }
+      }
+      const std::string rec = job_records_path() + "/" + id + ".json";
+      if (::unlink(rec.c_str()) != 0 && errno != ENOENT) {
+        fail(500, "storage_delete_failed", "删除任务记录失败");
+        return;
+      }
+      backup_job_erase_memory(backup_jobs_mu_, backup_jobs_, id);
+      nlohmann::json out;
+      out["ok"] = true;
+      out["deleted"] = true;
+      out["id"] = id;
+      out["job_id"] = id;
+      out["kind"] = kind;
+      out["delete_file"] = delete_file;
+      nlohmann::json files = nlohmann::json::array();
+      for (size_t i = 0; i < deleted.size(); ++i) files.push_back(deleted[i]);
+      out["deleted_files"] = files;
+      send_unified_json(resp, 200, out);
+    });
+
     app_.post("/api/job/pause", [unified_job_action](
         uvcpp_web_request& req, uvcpp_web_response& resp, uvcpp_web_next) {
       unified_job_action(req, resp, "pause");

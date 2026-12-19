@@ -15,7 +15,7 @@ import {
   importSql, deleteBackup, downloadBackupFetch, sqlStreamFetch, fetchSchemas,
   fetchTables, fetchMongoCollections, startBackupJob, fetchBackupJobs,
   fetchBackupJob, pauseBackupJob, resumeBackupJob, stopBackupJob, compressBackup,
-  fetchUploads, uploadBackupFile, deleteUpload
+  deleteBackupJob, fetchUploads, uploadBackupFile, deleteUpload
 } from './backup/backupApi'
 import JobPanel from './jobs/JobPanel.vue'
 import { t } from '../../../i18n'
@@ -407,6 +407,7 @@ const jobsLoaded = ref(false)
 const jobsError = ref('')
 const jobsPolling = ref(false)
 const jobActionBusy = ref({})
+const jobDel = reactive({ open: false, item: null, busy: false, error: '' })
 let jobsTimer = null
 let jobsSeq = 0
 let jobsInFlight = false
@@ -606,6 +607,56 @@ async function actOnJob(j, action) {
     const next = { ...jobActionBusy.value }
     delete next[key]
     jobActionBusy.value = next
+  }
+}
+function isJobTerminal(j) {
+  const st = j && j.state
+  return st === 'done' || st === 'failed' || st === 'cancelled'
+}
+function openJobDelete(j) {
+  if (!j || !j.id) return
+  if (!isJobTerminal(j)) {
+    toast(t('运行中或已暂停的任务不能删除，请先停止任务。', 'Running or paused jobs cannot be deleted. Stop the job first.'), 'i-x')
+    return
+  }
+  jobDel.item = j
+  jobDel.busy = false
+  jobDel.error = ''
+  jobDel.open = true
+}
+function closeJobDelete() {
+  if (jobDel.busy) return
+  jobDel.open = false
+  jobDel.item = null
+  jobDel.error = ''
+}
+async function confirmJobDelete() {
+  if (jobDel.busy || !jobDel.item) return
+  const j = jobDel.item
+  const key = j.id + ':delete'
+  if (jobActionBusy.value[key]) return
+  jobActionBusy.value = { ...jobActionBusy.value, [key]: true }
+  jobDel.busy = true
+  jobDel.error = ''
+  try {
+    const r = await deleteBackupJob(j.id, true)
+    if (!r || r.ok === false) throw new Error(apiErr(r, '删除失败'))
+    toast(t('已删除任务', 'Job deleted') + '：' + (j.job_id || j.id))
+    jobDel.open = false
+    jobDel.item = null
+    jobs.value = (jobs.value || []).filter(x => !x || x.id !== j.id)
+    refreshJobsNow()
+    loadList()
+  } catch (e) {
+    if (!alive) return
+    const msg = t('删除失败：', 'Delete failed: ') + errText(e)
+    jobDel.error = msg
+    toast(msg, 'i-x')
+  } finally {
+    const next = { ...jobActionBusy.value }
+    delete next[key]
+    jobActionBusy.value = next
+    if (alive) jobDel.busy = false
   }
 }
 function isCompressible(it) {
@@ -1684,7 +1735,7 @@ onBeforeUnmount(() => {
             <div class="card-b" id="bkJobList">
               <div v-if="jobsError" style="color:var(--danger)">{{ jobsError }}</div>
               <div v-if="!displayJobs.length" class="muted">当前没有备份/压缩任务；点击「开始备份」后任务会显示在这里，刷新页面也不会丢失。</div>
-              <div v-for="j in displayJobs" :key="j.id" class="bk-job">
+              <div v-for="j in displayJobs" :key="j.id" class="bk-job" :data-job-id="j.id" :data-job-state="j.state">
                 <div class="bk-job-head">
                   <span class="badge" :class="j.kind === 'compress' ? 'n' : 'y'">{{ jobKindLabel(j.kind) }}</span>
                   <b>{{ j.connection || j.schema || j.job_id || j.id }}</b>
@@ -1697,6 +1748,14 @@ onBeforeUnmount(() => {
                     <button class="btn ghost" :disabled="!!jobActionBusy[j.id + ':resume'] || j.state !== 'paused'" @click="actOnJob(j, 'resume')">继续</button>
                     <button class="btn ghost" :disabled="!!jobActionBusy[j.id + ':stop']" @click="actOnJob(j, 'stop')">停止</button>
                   </template>
+                  <button
+                    class="btn ghost bk-job-delete"
+                    :disabled="!isJobTerminal(j) || !!jobActionBusy[j.id + ':delete']"
+                    :title="isJobTerminal(j) ? t('删除任务记录并删除其生成的产物文件（压缩包/备份文件）；不会删除原始源文件。', 'Delete the job record and its generated artifact files (zip/backup); the original source file is kept.') : t('运行中或已暂停的任务不能删除，请先停止任务。', 'Running or paused jobs cannot be deleted. Stop the job first.')"
+                    @click="openJobDelete(j)"
+                  >
+                    <svg class="ic"><use href="#i-tr"/></svg>{{ t('删除', 'Delete') }}
+                  </button>
                 </div>
                 <div class="bk-progress" :class="{ indet: jobPercent(j) < 0 && j.state === 'running' }">
                   <div class="bk-progress-bar" :style="jobPercent(j) >= 0 ? { width: jobPercent(j) + '%' } : {}"></div>
@@ -1999,6 +2058,42 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- 删除备份/压缩任务确认 -->
+      <div v-if="jobDel.open" class="modal-backdrop" id="bkJobDelModal" style="z-index:280" @click.self="closeJobDelete">
+        <div class="modal" style="width:480px" role="dialog" aria-modal="true">
+          <div class="modal-h">
+            <span class="cf-ico danger"><svg class="ic"><use href="#i-tr"/></svg></span>
+            <span>{{ t('删除任务记录', 'Delete job record') }}</span>
+            <span class="spacer"></span>
+            <button class="icon-btn" :title="t('关闭', 'Close')" :disabled="jobDel.busy" @click="closeJobDelete">
+              <svg class="ic"><use href="#i-x"/></svg>
+            </button>
+          </div>
+          <div class="modal-b" style="gap:10px">
+            <div>
+              {{ t('确认删除该任务记录？', 'Delete this job record?') }}
+              <b class="mono">{{ (jobDel.item && (jobDel.item.connection || jobDel.item.job_id || jobDel.item.id)) || '' }}</b>
+            </div>
+            <div v-if="jobDel.item && jobDel.item.state === 'done' && jobDel.item.result && (jobDel.item.result.items || []).length" class="muted" style="font-size:12px">
+              <div v-for="(it, idx) in jobDel.item.result.items" :key="idx" class="mono">{{ it.file }}</div>
+            </div>
+            <div class="muted" style="font-size:12px;line-height:1.6">
+              {{ t('删除任务记录并删除其生成的产物文件（压缩包/备份文件）；不会删除原始源文件。', 'Delete the job record and its generated artifact files (zip/backup); the original source file is kept.') }}
+            </div>
+            <div id="bkJobDelMsg" class="mono" style="font-size:12px;min-height:16px">
+              <span v-if="jobDel.error" style="color:var(--danger)">{{ jobDel.error }}</span>
+            </div>
+          </div>
+          <div class="modal-f">
+            <span class="spacer"></span>
+            <button class="btn ghost" id="bkJobDelCancel" :disabled="jobDel.busy" @click="closeJobDelete">{{ t('取消', 'Cancel') }}</button>
+            <button class="btn run" id="bkJobDelGo" :disabled="jobDel.busy" @click="confirmJobDelete">
+              <svg class="ic"><use href="#i-tr"/></svg>{{ jobDel.busy ? t('删除中…', 'Deleting…') : t('确认删除', 'Confirm delete') }}
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- 删除已上传文件确认 -->
       <div v-if="upDel.open" class="modal-backdrop" style="z-index:280" @click.self="closeUploadDelete">
         <div class="modal" style="width:460px" role="dialog" aria-modal="true">
@@ -2069,6 +2164,7 @@ onBeforeUnmount(() => {
   margin-top: 4px;
   word-break: break-word;
 }
+.bk-job-delete .ic { width: 13px; height: 13px; margin-right: 3px; }
 .bk-job-files {
   display: flex;
   gap: 8px;

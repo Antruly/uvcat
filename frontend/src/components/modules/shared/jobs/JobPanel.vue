@@ -4,7 +4,7 @@ import { fmtSize } from '../../../../api'
 import { toast } from '../../../../store'
 import { t } from '../../../../i18n'
 import {
-  fetchJobs, pauseJob, resumeJob, stopJob, downloadJob, errText
+  fetchJobs, pauseJob, resumeJob, stopJob, downloadJob, deleteJob, errText
 } from './jobApi'
 
 const props = defineProps({
@@ -23,6 +23,7 @@ const filterConn = ref('')
 const limit = ref(30)
 const expanded = reactive({})
 const actionBusy = reactive({})
+const del = reactive({ open: false, job: null, busy: false, error: '' })
 
 let alive = true
 let timer = null
@@ -191,6 +192,56 @@ function toggleLogs(j) {
   expanded[j.id] = !expanded[j.id]
 }
 function isExpanded(j) { return !!expanded[j.id] }
+function isTerminal(j) {
+  const st = j && j.state
+  return st === 'done' || st === 'failed' || st === 'cancelled'
+}
+function hasResultFile(j) {
+  return !!(j && j.kind === 'export' && (j.downloadable || resultFile(j)))
+}
+function openDelete(j) {
+  if (!j || !j.id) return
+  if (!isTerminal(j)) {
+    toast(t('运行中或已暂停的任务不能删除，请先停止任务。', 'Running or paused jobs cannot be deleted. Stop the job first.'), 'i-x')
+    return
+  }
+  del.job = j
+  del.busy = false
+  del.error = ''
+  del.open = true
+}
+function closeDelete() {
+  if (del.busy) return
+  del.open = false
+  del.job = null
+  del.error = ''
+}
+async function confirmDelete() {
+  if (del.busy || !del.job) return
+  const j = del.job
+  const key = j.id + ':delete'
+  if (actionBusy[key]) return
+  actionBusy[key] = true
+  del.busy = true
+  del.error = ''
+  try {
+    const r = await deleteJob(j.id, true)
+    if (!r || r.ok === false) throw new Error((r && (r.error || r.code)) || '删除失败')
+    jobs.value = (jobs.value || []).filter(x => !x || x.id !== j.id)
+    if (total.value > 0) total.value -= 1
+    toast(t('已删除任务', 'Job deleted'))
+    del.open = false
+    del.job = null
+    refreshNow()
+  } catch (e) {
+    const msg = t('删除失败：', 'Delete failed: ') + errText(e)
+    del.error = msg
+    toast(msg, 'i-x')
+  } finally {
+    del.busy = false
+    delete actionBusy[key]
+  }
+}
 
 function applyList(list) {
   const arr = Array.isArray(list) ? list : []
@@ -397,7 +448,7 @@ defineExpose({ refreshNow, loadMore })
            (props.kind === 'import' ? t('当前没有导入记录；开始导入后任务会显示在这里，刷新页面也不会丢失。', 'No import records yet. Jobs appear here and survive a page refresh.') :
             t('当前没有导出记录；执行导出后任务会显示在这里，刷新页面也不会丢失。', 'No export records yet. Jobs appear here and survive a page refresh.')) }}
       </div>
-      <div v-for="j in displayJobs" :key="j.id" class="jp-job" :class="{ active: j.state === 'running' || j.state === 'paused' }">
+      <div v-for="j in displayJobs" :key="j.id" class="jp-job" :class="{ active: j.state === 'running' || j.state === 'paused' }" :data-job-id="j.id" :data-job-state="j.state">
         <div class="jp-job-head">
           <span class="badge" :class="j.kind === 'restore' ? 'y' : 'n'">{{ subtypeLabel(j) }}</span>
           <b>{{ j.connection || j.schema || j.file_name || j.id }}</b>
@@ -428,6 +479,15 @@ defineExpose({ refreshNow, loadMore })
             :disabled="!!actionBusy[j.id + ':download']"
             @click="download(j)"
           >{{ t('下载', 'Download') }}</button>
+          <button
+            v-if="isTerminal(j)"
+            class="btn ghost jp-del-btn"
+            :disabled="!!actionBusy[j.id + ':delete']"
+            :title="t('删除任务记录（导出结果会同时删除服务器结果文件）', 'Delete job record (exported result file is also deleted)')"
+            @click="openDelete(j)"
+          >
+            <svg class="ic"><use href="#i-tr"/></svg>{{ t('删除', 'Delete') }}
+          </button>
           <button class="btn ghost" @click="toggleLogs(j)">{{ isExpanded(j) ? '收起' : '详情' }}</button>
         </div>
         <div class="jp-progress" :class="{ indet: percentOf(j) < 0 && j.state === 'running' }">
@@ -459,6 +519,43 @@ defineExpose({ refreshNow, loadMore })
       </div>
     </div>
   </div>
+  <Teleport to="body">
+    <div v-if="del.open" class="modal-backdrop" id="jpDeleteModal" style="z-index:280" @click.self="closeDelete">
+      <div class="modal" style="width:480px" role="dialog" aria-modal="true">
+        <div class="modal-h">
+          <span class="cf-ico danger"><svg class="ic"><use href="#i-tr"/></svg></span>
+          <span>{{ t('删除任务记录', 'Delete job record') }}</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" :title="t('关闭', 'Close')" :disabled="del.busy" @click="closeDelete">
+            <svg class="ic"><use href="#i-x"/></svg>
+          </button>
+        </div>
+        <div class="modal-b" style="gap:10px">
+          <div>
+            {{ t('确认删除该任务记录？', 'Delete this job record?') }}
+            <b class="mono jp-del-name">{{ (del.job && (del.job.file_name || del.job.connection || del.job.id)) || '' }}</b>
+          </div>
+          <div v-if="del.job && hasResultFile(del.job)" class="muted jp-del-file" style="font-size:12px">
+            <span class="mono">{{ resultFile(del.job) || del.job.file_name || del.job.id }}</span>
+          </div>
+          <div class="muted" style="font-size:12px;line-height:1.6">
+            {{ del.job && del.job.kind === 'export'
+              ? t('导出结果文件会一并删除；上传的源文件或服务器备份文件不会随任务删除，请在「已上传文件」或「最近备份」中单独删除。',
+                  'The exported result file will also be deleted; uploaded source files and server backups are not removed with the job — delete them separately under Uploaded files or Recent backups.')
+              : t('仅删除任务记录，不会删除服务器上的文件。', 'Only the job record is removed; files on the server are kept.') }}
+          </div>
+          <div v-if="del.error" id="jpDelMsg" class="jp-error">{{ del.error }}</div>
+        </div>
+        <div class="modal-f">
+          <span class="spacer"></span>
+          <button class="btn ghost" id="jpDelCancel" :disabled="del.busy" @click="closeDelete">{{ t('取消', 'Cancel') }}</button>
+          <button class="btn run" id="jpDelGo" :disabled="del.busy" @click="confirmDelete">
+            <svg class="ic"><use href="#i-tr"/></svg>{{ del.busy ? t('删除中…', 'Deleting…') : t('确认删除', 'Confirm delete') }}
+          </button>
+        </div>
+      </div>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -551,6 +648,8 @@ defineExpose({ refreshNow, loadMore })
   font-size: 11.5px;
 }
 .jp-more { text-align: center; padding-top: 8px; }
+.jp-del-btn .ic { width: 13px; height: 13px; margin-right: 3px; }
+.jp-del-name { word-break: break-all; }
 @media (max-width: 720px) {
   .jp-conn { width: 110px; }
 }

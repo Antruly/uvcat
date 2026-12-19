@@ -132,6 +132,17 @@ const EN = {
   '提交导出任务': 'Submit export job',
   '已提交后台任务': 'Submitted background job',
   '任务已创建': 'Job created',
+  // 任务记录 / 关联文件删除
+  '删除任务记录': 'Delete job record',
+  '删除任务': 'Delete job',
+  '已删除任务': 'Job deleted',
+  '删除任务记录和结果文件': 'Delete job record and result file',
+  '确认删除该任务记录？': 'Delete this job record?',
+  '导出结果文件会一并删除；上传的源文件或服务器备份文件不会随任务删除，请在「已上传文件」或「最近备份」中单独删除。': 'The exported result file will also be deleted; uploaded source files and server backups are not removed with the job — delete them separately under Uploaded files or Recent backups.',
+  '仅删除任务记录，不会删除服务器上的文件。': 'Only the job record is removed; files on the server are kept.',
+  '运行中或已暂停的任务不能删除，请先停止任务。': 'Running or paused jobs cannot be deleted. Stop the job first.',
+  '删除任务记录并删除其生成的产物文件（压缩包/备份文件）；不会删除原始源文件。': 'Delete the job record and its generated artifact files (zip/backup); the original source file is kept.',
+  '该任务产物正被运行中的还原任务使用，暂不能删除。': 'This artifact is in use by a running restore job and cannot be deleted yet.',
   // 登录页
   '登录 uvcat': 'Sign in to uvcat',
   '用户名': 'Username',

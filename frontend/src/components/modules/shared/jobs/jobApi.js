@@ -49,6 +49,12 @@ export function stopJob(id) {
   return api('/api/job/stop', { method: 'POST', body: { id } })
 }
 
+export function deleteJob(id, deleteFile) {
+  const body = { id }
+  if (deleteFile !== undefined) body.delete_file = !!deleteFile
+  return api('/api/job/delete', { method: 'POST', body })
+}
+
 export function downloadJob(id) {
   return rawFetch('/api/job/download?' + enc({ id }))
 }
