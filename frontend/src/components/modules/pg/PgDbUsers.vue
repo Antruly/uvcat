@@ -261,7 +261,7 @@ function maskSqlSecrets(sql) {
 }
 const previewSql = computed(() => {
   const lines = []
-  const role = selected.value || 'app_ro'
+  const role = selected.value
   const schema = schemaSel.value || 'public'
   const db = currentDb.value || (connObj.value && connObj.value.dbname) || 'database'
   const formName = createForm.name.trim()
@@ -272,27 +272,32 @@ const previewSql = computed(() => {
     lines.push("CREATE ROLE " + safeName(formName) + " LOGIN PASSWORD '***' NOSUPERUSER " +
       (cdb ? 'CREATEDB' : 'NOCREATEDB') + ' ' + (cro ? 'CREATEROLE' : 'NOCREATEROLE') + ';')
   }
-  lines.push('ALTER ROLE ' + safeName(role) + ' ' + attrsToSql(roleAttrs.value) + ';')
-  const changes = pendingChanges.value
-  if (changes.length) {
-    changes.forEach(ch => lines.push(changeToSql(ch)))
-  } else if (selected.value) {
-    const sp = savedPriv.value
-    const dbp = DB_PRIVS.filter(p => sp.db && sp.db[p])
-    if (dbp.length) lines.push('GRANT ' + dbp.join(', ') + ' ON DATABASE ' + qident(db) + ' TO ' + qident(role) + ';')
-    const scp = SCHEMA_PRIVS.filter(p => sp.schema && sp.schema[p])
-    if (scp.length) lines.push('GRANT ' + scp.join(', ') + ' ON SCHEMA ' + qident(schema) + ' TO ' + qident(role) + ';')
-    let shown = 0
-    Object.keys(sp.tables || {}).forEach(t => {
-      if (shown >= 3) return
-      const ps = TABLE_PRIVS.filter(p => sp.tables[t] && sp.tables[t][p])
-      if (!ps.length) return
-      lines.push('GRANT ' + ps.join(', ') + ' ON TABLE ' + qident(schema) + '.' + qident(t) + ' TO ' + qident(role) + ';')
-      shown++
-    })
-    if (!dbp.length && !scp.length && !shown) {
-      lines.push('-- 当前角色在该 Schema 下暂无额外授权，勾选权限后将在此预览 GRANT / REVOKE 语句')
+  if (role) {
+    lines.push('ALTER ROLE ' + safeName(role) + ' ' + attrsToSql(roleAttrs.value) + ';')
+    const changes = pendingChanges.value
+    if (changes.length) {
+      changes.forEach(ch => lines.push(changeToSql(ch)))
+    } else {
+      const sp = savedPriv.value
+      const dbp = DB_PRIVS.filter(p => sp.db && sp.db[p])
+      if (dbp.length) lines.push('GRANT ' + dbp.join(', ') + ' ON DATABASE ' + qident(db) + ' TO ' + qident(role) + ';')
+      const scp = SCHEMA_PRIVS.filter(p => sp.schema && sp.schema[p])
+      if (scp.length) lines.push('GRANT ' + scp.join(', ') + ' ON SCHEMA ' + qident(schema) + ' TO ' + qident(role) + ';')
+      let shown = 0
+      Object.keys(sp.tables || {}).forEach(t => {
+        if (shown >= 3) return
+        const ps = TABLE_PRIVS.filter(p => sp.tables[t] && sp.tables[t][p])
+        if (!ps.length) return
+        lines.push('GRANT ' + ps.join(', ') + ' ON TABLE ' + qident(schema) + '.' + qident(t) + ' TO ' + qident(role) + ';')
+        shown++
+      })
+      if (!dbp.length && !scp.length && !shown) {
+        lines.push('-- 当前角色在该 Schema 下暂无额外授权，勾选权限后将在此预览 GRANT / REVOKE 语句')
+      }
     }
+  }
+  if (!lines.length) {
+    lines.push('-- 在左侧选择角色或输入新建角色名后，将在此预览 SQL')
   }
   return lines.join('\n')
 })
@@ -622,6 +627,7 @@ async function executeMember() {
     if (!j || j.ok === false) throw new Error(apiErr(j, '执行成员变更失败'))
     memberMsg.value = '已执行：' + sql
     toast('成员关系已更新')
+    await loadRoleDetail()
   } catch (e) {
     memberErr.value = errText(e)
     toast('成员变更失败：' + memberErr.value, 'i-x')
@@ -659,7 +665,7 @@ async function changePassword() {
   try {
     const j = await alterPgUser(cid, role, { password: a })
     if (!j || j.ok === false) throw new Error(apiErr(j, '修改口令失败'))
-    pwdSql.value = j.sql || ''
+    pwdSql.value = maskSqlSecrets(j.sql || '')
     pwdForm.pwd = ''
     pwdForm.confirm = ''
     pwdModal.open = false

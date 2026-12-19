@@ -1,19 +1,42 @@
 /** PostgreSQL 表空间 / 事件 / 触发器模块：真实后端调用与通用工具（无 mock） */
-import { api, enc, fmtSize } from '../../../api'
+import { rawFetch, enc, fmtSize } from '../../../api'
+
+/** 与参考页 __uvApiCall 一致：解析 JSON 并保留 HTTP 状态供错误原文展示 */
+export async function apiCall(path, opts = {}) {
+  const r = await rawFetch(path, opts)
+  const text = await r.text()
+  let j
+  try {
+    j = text ? JSON.parse(text) : {}
+  } catch (e) {
+    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
+  }
+  if (!r.ok && j && j.ok === undefined) j.ok = false
+  if (j && typeof j === 'object') j.__status = r.status
+  return j
+}
 
 export function errText(e) {
   if (e == null) return '操作失败'
   if (typeof e === 'string') return e
+  if (e.__status && (e.error || e.message)) return apiErr(e)
   if (e.message) return String(e.message)
   if (e.error) return String(e.error)
   return String(e)
 }
 
-/** 从 api() 返回体中提取原始错误（优先后端 error 原文） */
+/** 从 apiCall() 返回体中提取原始错误（优先后端 error 原文，保留 HTTP 状态） */
 export function apiErr(j, fallback) {
-  if (j && j.error) return String(j.error)
-  if (j && j.message) return String(j.message)
-  return fallback || '后端返回失败'
+  const status = (j && j.__status) ? j.__status : 0
+  const withStatus = (msg) => {
+    let e = String(msg)
+    if (status >= 400 && e.indexOf('HTTP') < 0) e += '（HTTP ' + status + '）'
+    return e
+  }
+  if (j && j.error) return withStatus(j.error)
+  if (j && j.message) return withStatus(j.message)
+  const base = fallback || '后端返回失败'
+  return status >= 400 ? withStatus(base) : base
 }
 
 export function qident(s) {
@@ -35,7 +58,7 @@ export function isPgConn(c) {
 
 /** 执行真实 SQL（用于后端没有专用路由的 PostgreSQL 维护语句） */
 export async function runSql(cid, sql) {
-  const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+  const j = await apiCall('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
   if (!j || j.ok === false) throw new Error(apiErr(j, '执行 SQL 失败'))
   return j
 }
@@ -65,11 +88,41 @@ export async function copyText(text) {
 
 /* ---------- 表空间 ---------- */
 export async function fetchTablespaces(cid) {
-  return api('/api/meta/tablespaces?' + enc({ connection_id: cid }))
+  return apiCall('/api/meta/tablespaces?' + enc({ connection_id: cid }))
+}
+
+/**
+ * 补充读取 PostgreSQL 表空间的真实字符串字段（owner / location）。
+ * /api/meta/tablespaces 当前只返回 name/size_bytes/autoextend，这里通过真实
+ * /api/query 读取 pg_tablespace_location / pg_get_userbyid；失败时返回空映射，
+ * 不阻断列表展示。
+ */
+export async function fetchTablespaceMeta(cid) {
+  const sql =
+    "SELECT spcname, pg_tablespace_location(oid) AS location, " +
+    "pg_get_userbyid(spcowner) AS owner FROM pg_tablespace ORDER BY spcname"
+  try {
+    const j = await runSql(cid, sql)
+    const cols = (j.columns || []).map(c => (typeof c === 'string' ? c : (c && c.name) || ''))
+    const map = {}
+    ;(j.rows || []).forEach(r => {
+      const o = {}
+      cols.forEach((c, i) => { if (c) o[c] = r[i] })
+      const nm = String(o.spcname || '')
+      if (!nm) return
+      map[nm] = {
+        location: String(o.location || ''),
+        owner: String(o.owner || '')
+      }
+    })
+    return { map, error: '' }
+  } catch (e) {
+    return { map: {}, error: errText(e) }
+  }
 }
 
 export async function createTablespace(cid, name, path) {
-  return api('/api/create/tablespace', {
+  return apiCall('/api/create/tablespace', {
     method: 'POST',
     body: { connection_id: cid, name, path }
   })
@@ -77,7 +130,7 @@ export async function createTablespace(cid, name, path) {
 
 /* ---------- schema ---------- */
 export async function fetchSchemas(cid) {
-  const j = await api('/api/meta/schemas?' + enc({ connection_id: cid }))
+  const j = await apiCall('/api/meta/schemas?' + enc({ connection_id: cid }))
   if (!j || j.ok === false) throw new Error(apiErr(j, '读取 Schema 列表失败'))
   const arr = Array.isArray(j.schemas) ? j.schemas : []
   return arr.map(x => (typeof x === 'string' ? x : (x && (x.name || x.schema)) || '')).filter(Boolean)
@@ -85,7 +138,7 @@ export async function fetchSchemas(cid) {
 
 /* ---------- 触发器 ---------- */
 export async function fetchTriggers(cid, schema) {
-  return api('/api/meta/triggers?' + enc({ connection_id: cid, schema: schema || '' }))
+  return apiCall('/api/meta/triggers?' + enc({ connection_id: cid, schema: schema || '' }))
 }
 
 /**
@@ -116,7 +169,7 @@ export async function fetchTriggerStates(cid, schema) {
 }
 
 export async function alterTrigger(cid, payload) {
-  return api('/api/alter/trigger', {
+  return apiCall('/api/alter/trigger', {
     method: 'POST',
     body: Object.assign({ connection_id: cid }, payload || {})
   })
@@ -124,11 +177,11 @@ export async function alterTrigger(cid, payload) {
 
 /* ---------- 事件 ---------- */
 export async function fetchEvents(cid, schema) {
-  return api('/api/meta/events?' + enc({ connection_id: cid, schema: schema || '' }))
+  return apiCall('/api/meta/events?' + enc({ connection_id: cid, schema: schema || '' }))
 }
 
 export async function alterEvent(cid, payload) {
-  return api('/api/alter/event', {
+  return apiCall('/api/alter/event', {
     method: 'POST',
     body: Object.assign({ connection_id: cid }, payload || {})
   })
@@ -161,13 +214,16 @@ export function pgTriggerCreateSql(fields) {
   const table = String((fields && fields.table) || '').trim()
   const timing = String((fields && fields.timing) || 'BEFORE').trim() || 'BEFORE'
   const event = String((fields && fields.event) || 'INSERT').trim() || 'INSERT'
-  const fn = String((fields && fields.fn) || '').trim() || 'trigger_function()'
+  let fn = String((fields && fields.fn) || '').trim() || 'trigger_function()'
+  if (fn && fn.indexOf('(') < 0) fn += '()'
   const full = String((fields && fields.definition) || '').trim()
   if (full) return full
   // PostgreSQL 的 CREATE TRIGGER 语法中触发器名不带 schema 限定（由 ON 的表所属 schema 决定）
+  // TRUNCATE 触发器只能是语句级（FOR EACH STATEMENT）
+  const level = event.toUpperCase() === 'TRUNCATE' ? 'STATEMENT' : 'ROW'
   return 'CREATE TRIGGER ' + qident(name) + '\n' +
     '  ' + timing + ' ' + event + ' ON ' + qident(schema) + '.' + qident(table || 'table_name') + '\n' +
-    '  FOR EACH ROW\n' +
+    '  FOR EACH ' + level + '\n' +
     '  EXECUTE FUNCTION ' + fn + ';'
 }
 
