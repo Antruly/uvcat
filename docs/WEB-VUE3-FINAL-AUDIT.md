@@ -130,9 +130,10 @@
    - 主工作区 `/home/zwy/dev/uvcat`：`web/index.html` 与 `build/web/index.html` 逐字节一致，sha256 `4b97f7f80d4103ec5c421583e9b1ea9cb7394722bec21929cd80c1b702d7ae35`，均引用 `assets/index-C9r52Pi7.js` + `index-DT4PFwK_.css`；
    - `curl http://127.0.0.1:8730/` 的 sha256 同值（8730 从 `build/` 起服务，读 `build/web/`），线上为最新构建。
    - 注：终检 worktree 自带的 `build/web/` 是旧副本（`index-CAI-z9it.js`），不属于部署目录，勿用 worktree 内副本判断线上版本。
-2. **参考 vs Vue 全模块截图未全量留档**：
-   - `.cc/fidelity/` 现有 55 个文件，覆盖 help-about、mongo、oracle、sqlite、sqlserver、terminal 等模块的部分桌面/移动/亮暗截图，未覆盖全部 29 个模块。
-   - 建议：按模块补齐参考页 / Vue 页 1440×900 与 375px 截图。
+2. **参考 vs Vue 全模块截图已归档（无缺口）**：
+   - 归档目录 `.cc/fidelity/archive/`：**124 张 PNG**，覆盖 **31 个模块**（`MODS` 29 张卡片与 `SYS_MODS` 10 项的并集 29 + `redis` / `mongo` 两个对象树入口工作台）× 参考页 / Vue 页 × `1440×900` / `375×812` 两个视口；命名 `<module>-<ref|vue>-{1440,375}.png`。
+   - 真实 8730 后端采集（无头 Chrome + CDP，参考页 `/static/reference.html` ↔ Vue 页 `/`）；探针 `.cc/probe_screenshot_archive.py`（本地脚本，不入库）结果 **`PASS 31 FAIL 0`**，全部 PNG > 10 KB 且非空白，**无跳过项**，31 个模块在参考页与 Vue 页均可打开。
+   - 入口与 `.cc/probe_vue3_final_smoke.py` 口径一致：SQL/通用模块用 `local-mysql`，`rediscli` 用 `local-redis`，`mongosh` 用 `local-mongo`，SYS 模块用系统功能页签，`redis` / `mongo` 工作台经对象树连接行打开；清单与文件大小详见 `.cc/fidelity/archive/INDEX.md`。
 3. **性能观察（非 FAIL）**：
    - `sqldump`（导出 SQL 文件）页面在 MySQL 连接打开后约 432ms 已呈现真实内容，但后台全库预览（`正在读取后台导出内容…`）超过 12s 仍未返回；Redis 连接上该模块默认选中 MySQL 连接，同样触发该预览。
    - 该等待不属于「加载中」残留，模块冒烟判 PASS；建议后续优化 `/api/table/export_sql` 预览或改为按需触发。
@@ -147,4 +148,4 @@
 - **覆盖矩阵**：参考页与 Vue3 的 `MODS`（29）/`SYS_MODS`（10）/`DB_CAPS`（8 引擎 119 能力项）逐键 0 差异；所有能力项均有真实组件分发且文件存在；无缺失模块。
 - **真实只读冒烟**：真实 8730 后端、真实 Vue 构建下 **`PASS 175 FAIL 0`**；7 个连接能力卡片 101 次 + 系统功能 10 次模块打开全部有真实内容、无「加载中」残留、非错误页/占位页；JS 异常 0；375px 全部无横向溢出；6 个连接设计表入口通过，Redis/Mongo 对象树工作台入口通过。
 - **门禁**：`scripts/verify_perf.py` `PASS 9 FAIL 0`；`tests/tools/check_routes_docs.py` `OK 53 个路由族`。
-- **待办缺口**：仅为第 4 节列出的全模块截图留档与 `sqldump` 后台预览耗时两项非功能性缺口（`docs/WEB-VUE3-PLAN.md` 全局终检项已标 `[!]` 并记入冲突记录）；模块本体覆盖与运行态冒烟无 FAIL。
+- **待办缺口**：模块本体覆盖与运行态冒烟无 FAIL；参考 vs Vue 全模块截图已归档（124 张 PNG、31 模块、`.cc/fidelity/archive/`、`PASS 31 FAIL 0`，无跳过项）。仅剩第 4 节列出的 `sqldump` 后台预览耗时一项非功能性观察项（`docs/WEB-VUE3-PLAN.md` 全局终检项标 `[!]` 并记入冲突记录）。
