@@ -105,15 +105,40 @@ WINPTHREAD="$MINGW64_ROOT/usr/x86_64-w64-mingw32/lib/libwinpthread-1.dll"
 cp -f "$WINPTHREAD" "$STAGE/libwinpthread-1.dll"
 rmdir "$STAGE/bin" 2>/dev/null || true
 
-# Verify no unexpected non-system DLL imports remain.
-for exe in "$STAGE/uvcat.exe" "$STAGE/uvcat-verify.exe"; do
-  [ -f "$exe" ] || continue
+# Verify the recursive import closure of every bundled PE (exe + DLLs).
+is_system_dll() {
+  case "${1,,}" in
+    kernel32.dll|user32.dll|gdi32.dll|winspool.drv|shell32.dll|ole32.dll|\
+    oleaut32.dll|uuid.dll|comdlg32.dll|advapi32.dll|ws2_32.dll|msvcrt.dll|\
+    ucrtbase.dll|api-ms-win-*.dll|ntdll.dll|bcrypt.dll|iphlpapi.dll|\
+    crypt32.dll|dbghelp.dll|userenv.dll|rpcrt4.dll|setupapi.dll|psapi.dll|\
+    oleacc.dll|winmm.dll|version.dll|shlwapi.dll) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+declare -A seen=()
+queue=("$STAGE"/*.exe "$STAGE"/*.dll)
+while [ "${#queue[@]}" -gt 0 ]; do
+  f="${queue[0]}"; queue=("${queue[@]:1}")
+  [ -f "$f" ] || continue
+  base=$(basename "$f")
+  [ -n "${seen[${base,,}]:-}" ] && continue
+  seen[${base,,}]=1
   while IFS= read -r dll; do
-    case "${dll,,}" in
-      kernel32.dll|user32.dll|gdi32.dll|winspool.drv|shell32.dll|ole32.dll|oleaut32.dll|uuid.dll|comdlg32.dll|advapi32.dll|ws2_32.dll|msvcrt.dll|ucrtbase.dll|api-ms-win-*.dll|ntdll.dll|bcrypt.dll|iphlpapi.dll|crypt32.dll|dbghelp.dll|userenv.dll|rpcrt4.dll|setupapi.dll) ;;
-      *) [ -f "$STAGE/$dll" ] || die "unbundled DLL dependency '$dll' imported by $(basename "$exe")" ;;
-    esac
-  done < <(objdump -p "$exe" | awk '/DLL Name:/ {print $3}')
+    [ -n "$dll" ] || continue
+    is_system_dll "$dll" && continue
+    found=""
+    for cand in "$STAGE"/*; do
+      [ -f "$cand" ] || continue
+      if [ "$(basename "$cand" | tr '[:upper:]' '[:lower:]')" = "${dll,,}" ]; then
+        found="$cand"; break
+      fi
+    done
+    [ -n "$found" ] || die "unbundled DLL dependency '$dll' imported by $base"
+    if [ -z "${seen[${dll,,}]:-}" ]; then
+      queue+=("$found")
+    fi
+  done < <(objdump -p "$f" | awk '/DLL Name:/ {print $3}')
 done
 
 # --- 5. Portable zip --------------------------------------------------------
@@ -155,7 +180,8 @@ wine "$ISCC" \
 
 (
   cd "$DIST_DIR"
-  sha256sum "$(basename "$ZIP")" "$(basename "$SETUP")" > sha256sums-windows.txt
+  files=$(ls uvcat-"$VERSION"-windows-x64*.zip uvcat-"$VERSION"-windows-x64*.exe 2>/dev/null | LC_ALL=C sort)
+  sha256sum $files > sha256sums-windows.txt
 )
 log "done:"
 ls -lh "$ZIP" "$SETUP" "$DIST_DIR/sha256sums-windows.txt"

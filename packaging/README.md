@@ -8,9 +8,12 @@
 - `linux/nfpm.yaml.in`：nfpm 打包配置模板
 - `windows/build_windows.sh`：交叉编译 Windows x64 可执行文件，生成绿色 zip 与 Inno Setup 安装包
 - `windows/toolchain-mingw64.cmake`：MinGW-w64 交叉编译 CMake toolchain 文件
+- `windows/build_windows_win7.sh`：使用 MinGW-w64 GCC 8.1（Wine 包装）+ Windows 7 floor 构建 Windows x64 Win7 变体 zip 与 Inno Setup 6.2.2 安装包
+- `windows/build_libuvcpp_win7.sh`：以 v1.16.0 源码重建启用数据库模块的 libuvcpp Win7 依赖
+- `windows/toolchain-mingw64-win7.cmake` / `windows/wine-mingw-wrapper.py`：GCC 8.1 Windows 原生工具链的 Wine CMake toolchain 与参数转换包装
 - `windows/uvcat-run.bat`：Windows 启动脚本
-- `windows/uvcat.iss`：Inno Setup 安装向导脚本
-- `windows/WINDOWS-NOTES.txt`：Windows 构建的功能范围与限制说明
+- `windows/uvcat.iss`：Inno Setup 安装向导脚本（`MinVersion=6.1sp1`）
+- `windows/WINDOWS-NOTES.txt` / `windows/WINDOWS-NOTES-win7.txt`：Windows 现代版与 Win7 变体的功能范围、DLL 与限制说明
 
 所有构建产物输出到仓库根目录的 `dist/`。
 
@@ -129,11 +132,38 @@ sudo dnf remove uvcat
 ./packaging/windows/build_windows.sh
 ```
 
-产物：
+产物（普通 Windows x64，基于 libuvcpp 1.16.0 mingw-x64，UCRT）：
 
 - `dist/uvcat-0.1.0-windows-x64.zip`（绿色版）
-- `dist/uvcat-0.1.0-windows-x64-setup.exe`（Inno Setup 安装向导）
-- `dist/sha256sums-windows.txt`
+- `dist/uvcat-0.1.0-windows-x64-setup.exe`（Inno Setup 6.7.4 安装向导）
+- 随包附带完整非系统运行时 DLL：`libuvcpp.dll`、`libwinpthread-1.dll`（C++ 运行时与 libgcc 静态链接；脚本递归检查 PE 导入闭包，缺失即报错）
+
+### Windows 7 SP1 x64 变体（GCC 8.1）
+
+Windows 7 变体使用 Windows 原生 MinGW-w64 GCC 8.1（x86_64-posix-seh，通过 Wine 包装调用），编译选项固定 `-D_WIN32_WINNT=0x0601 -DWINVER=0x0601`，并链接以同一 Windows 7 floor 构建、启用数据库模块和静态 zlib/libuv 的 libuvcpp 1.16.0。官方 v1.16.0 的 `uvcpp-win7-x64-mingw64.zip` 资产关闭了 DB 模块（无 `include/db` 与 `uvcpp_db` 导出，且早期资产动态依赖 `zlib1__.dll`），因此 `build_libuvcpp_win7.sh` 从 v1.16.0 tag 源码重建依赖，产物不含 `zlib1__.dll`。
+
+前置条件：GCC 8.1 工具链解压在 `/tmp/win7tool/mingw64`（`WIN7_TOOL_ROOT` 可覆盖），主机有 `7z`（`SEVENZIP` 可覆盖）与 `wine`；首次构建会自动下载 OpenSSL 1.1.1w、MSYS2 头文件包（仅编译期使用）与 SQLite amalgamation。
+
+```bash
+# 可选：单独重建 libuvcpp Win7 依赖到 /tmp/libuvcpp-win7-install
+./packaging/windows/build_libuvcpp_win7.sh
+# 构建 uvcat Win7 产物（缺失或未启用 DB 的 libuvcpp 会自动触发重建）
+./packaging/windows/build_windows_win7.sh
+```
+
+产物：
+
+- `dist/uvcat-0.1.0-windows-x64-win7.zip`（绿色版，含 `libuvcpp.dll`、`libuv.dll`、`libwinpthread-1.dll`）
+- `dist/uvcat-0.1.0-windows-x64-win7-setup.exe`（Inno Setup 6.2.2，仍支持 Win7；`MinVersion=6.1sp1`）
+- `dist/sha256sums-windows.txt`（汇总全部 Windows 产物）
+
+Win7 包要求 Windows 7 SP1 x64 或更高版本；安装器与 `uvcat.exe` / `uvcat-verify.exe` / `libuvcpp.dll` / `libuv.dll` 均检查不得导入 Win8+/Win10-only API（`GetSystemTimePreciseAsFileTime` / `SetThreadDescription` / `GetDpiForWindow` / `CreateFile2`），且 `libuvcpp.dll` 不得导入 `zlib1*.dll`。安装向导仍为欢迎 → 目录 → 安装 → 完成，默认 `%LOCALAPPDATA%\uvcat`，可选桌面快捷方式/开机启动/完成后启动并打开 <http://127.0.0.1:8730/>。
+
+Win7 变体的 libuvcpp 实际启用能力（`uvcpp_config.h`：`UVCPP_DB_ENABLE=1`、`UVCPP_DB_RUNTIME_LOAD=1`、`UVCPP_TARGET_WINVER=0x0601`）：
+
+- 数据库后端：SQLite 静态内置（`UVCPP_DB_SQLITE_ENABLE=1`）；MySQL/MariaDB、PostgreSQL、ODBC、MongoDB、Oracle 后端编译在内（各自 `UVCPP_DB_*_ENABLE=1`），客户端库在运行时加载，需目标机安装对应客户端 DLL / ODBC 驱动，否则连接返回 `NO_DRIVER`/unsupported；Redis 内置（`UVCPP_REDIS_ENABLE=1`）。
+- Web：HTTP/HTTPS、WebSocket、静态服务、gzip、WebApp、OpenSSL 1.1.1w、zlib、libuv 1.40.0（`UVCPP_WEBAPP_ENABLE=1`、`UVCPP_OPENSSL_ENABLE=1`、`UVCPP_ZLIB_ENABLE=1`）。
+- 该 GCC 8.1 / Win7 配置未编译：Brotli、HTTP/2、HTTP/3/QUIC、C API、ORM、WSDL/SOAP、yyjson、内存池（对应宏为 0）。普通 Windows x64 版 libuvcpp 1.16.0 则包含这些模块（HTTP/2、HTTP/3/QUIC、Brotli、C API、ORM、WSDL、yyjson、内存池均开启）。
 
 ### 运行与安装
 
@@ -162,4 +192,8 @@ sudo dnf remove uvcat
 - 设置页的服务重启自切换
 - 外部子进程任务的暂停/恢复信号控制
 
-核心 Web 服务、登录与权限、配置/历史/连接等存储、静态前端以及 libuvcpp 提供的数据库后端随 `libuvcpp.dll` 一并提供。Windows x64 包依赖系统 `msvcrt.dll` 与 UCRT（Windows 10 及以上自带），随包附带 `libuvcpp.dll` 与 `libwinpthread-1.dll`。
+核心 Web 服务、登录与权限、配置/历史/连接等存储、静态前端以及 libuvcpp 提供的数据库后端随 `libuvcpp.dll` 一并提供。普通 Windows x64 包依赖系统 `msvcrt.dll` 与 UCRT（Windows 10 及以上自带），随包附带 `libuvcpp.dll` 与 `libwinpthread-1.dll`；Win7 变体只依赖 Win7 系统 DLL（`msvcrt.dll` 等），随包附带 `libuvcpp.dll`、`libuv.dll` 与 `libwinpthread-1.dll`，无需 UCRT 或 `zlib1__.dll`。
+
+### Linux libuvcpp 版本
+
+Linux 打包脚本默认 `UVCPP_ROOT=~/.local/opt/libuvcpp/1.16.0`（若 `build/CMakeCache.txt` 已指定 `UVCPP_ROOT` 则沿用缓存值）；产物 `lib/libuvcpp.so.1` 与 `~/.local/opt/libuvcpp/1.16.0/lib/libuvcpp.so.1.16.0` 的 SHA-256 一致（`de6aad46ec2d063e2948a739327a9793e3e14c9f11349f06d226078415ad3064`）。

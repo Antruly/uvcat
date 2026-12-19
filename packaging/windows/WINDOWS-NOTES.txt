@@ -1,9 +1,11 @@
 uvcat 0.1.0 - Windows x64 notes
 ================================
 
-This is a native Windows x64 build (MinGW-w64, UCRT/msvcrt runtime DLLs bundled
-where needed: libuvcpp.dll, libwinpthread-1.dll). Run uvcat-run.bat or uvcat.exe
-directly:
+This is a native Windows x64 build (MinGW-w64 GCC 16 cross toolchain, libuvcpp
+1.16.0 mingw-x64). All non-system runtime DLLs are bundled next to uvcat.exe:
+libuvcpp.dll and libwinpthread-1.dll (the C++ runtime and libuv are linked
+statically; libuvcpp.dll only imports system/UCRT DLLs). Run uvcat-run.bat or
+uvcat.exe directly:
 
   uvcat-run.bat --port 8730 --bind 127.0.0.1
 
@@ -16,7 +18,13 @@ Working in this build:
   - Storage-backed features (connections, history, snippets, schedules, etc.)
   - Internal .uvb/.nb3 backup archive creation and offline verification
     (uvcat-verify.exe)
-  - Database backends provided by libuvcpp (SQLite/MySQL/PostgreSQL/ODBC/etc.)
+  - Database backends provided by libuvcpp 1.16.0 mingw-x64: SQLite (statically
+    built in), MySQL/MariaDB, PostgreSQL, ODBC, MongoDB, Oracle (compiled in,
+    client libraries loaded at runtime), and Redis (built in). The separate
+    Windows 7 package uses a GCC 8.1 libuvcpp build with the same SQL/Redis
+    backends (SQLite static; MySQL/PostgreSQL/ODBC/MongoDB/Oracle runtime-loaded)
+    but without Brotli, HTTP/2, HTTP/3/QUIC, C API, ORM, WSDL/SOAP, yyjson,
+    or memory pool.
 
 Not available in this build (an explicit unsupported error is returned):
   - Terminal command execution

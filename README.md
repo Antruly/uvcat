@@ -135,8 +135,10 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | Linux x86_64 | `uvcat-0.1.0-linux-x86_64.tar.gz` | 便携包：`bin/uvcat-run` 启动，自带 `lib/` 与 MySQL 客户端插件 |
 | Debian / Ubuntu | `uvcat_0.1.0_amd64.deb` | 安装到 `/opt/uvcat`，提供 `/usr/bin/uvcat` 与 systemd 单元 `/etc/systemd/system/uvcat.service`（默认不启用） |
 | RHEL / Fedora | `uvcat-0.1.0-1.x86_64.rpm` | 布局同上 |
-| Windows x64 | `uvcat-0.1.0-windows-x64-setup.exe` | Inno Setup 安装向导，默认安装到 `%LOCALAPPDATA%\uvcat`，普通用户无需管理员权限 |
-| Windows x64 | `uvcat-0.1.0-windows-x64.zip` | 绿色版，解压后运行 `uvcat-run.bat` |
+| Windows x64 | `uvcat-0.1.0-windows-x64-setup.exe` | Inno Setup 安装向导，默认安装到 `%LOCALAPPDATA%\uvcat`，普通用户无需管理员权限；自带完整运行时 DLL |
+| Windows x64 | `uvcat-0.1.0-windows-x64.zip` | 绿色版，解压后运行 `uvcat-run.bat`；自带完整运行时 DLL |
+| Windows x64（Win7 SP1+） | `uvcat-0.1.0-windows-x64-win7-setup.exe` | Windows 7 SP1 x64 安装向导（GCC 8.1 / Win7 floor，Inno Setup 6.2.2），自带 `libuvcpp.dll`、`libuv.dll`、`libwinpthread-1.dll` |
+| Windows x64（Win7 SP1+） | `uvcat-0.1.0-windows-x64-win7.zip` | 绿色版，解压后运行 `uvcat-run.bat`，适用于 Windows 7 SP1 x64 及以上 |
 
 Linux 快速安装：
 
@@ -154,7 +156,7 @@ sudo dnf install ./uvcat-0.1.0-1.x86_64.rpm
 sudo systemctl daemon-reload && sudo systemctl enable --now uvcat
 ```
 
-Windows 运行安装包后按向导完成安装，默认监听 `127.0.0.1:8730`，打开 <http://127.0.0.1:8730/> 即可使用本机 local 登录。
+Windows 运行安装包后按向导完成安装，默认监听 `127.0.0.1:8730`，打开 <http://127.0.0.1:8730/> 即可使用本机 local 登录。Windows 7 SP1 及以上老机器请下载 `windows-x64-win7` 变体（基于 MinGW-w64 GCC 8.1 与 libuvcpp 1.16.0 Win7 构建，不依赖 UCRT）；该变体内置 SQLite 与 Redis，MySQL/MariaDB、PostgreSQL、ODBC、MongoDB、Oracle 后端编译在内但客户端库运行时加载（需目标机安装对应 DLL/ODBC 驱动），不含 Brotli、HTTP/2、HTTP/3/QUIC、C API、ORM、WSDL/SOAP、yyjson、内存池。普通 Windows x64 包基于 libuvcpp 1.16.0 mingw-x64（Windows 10 及以上自带 UCRT，包含上述全部模块）。两个变体均已随包附带完整非系统运行时 DLL。
 Windows 版暂不支持终端命令、SSH/代理隧道、外部工具官方格式备份与设置页重启自切换，详见 [`packaging/README.md`](packaging/README.md) 与包内 `WINDOWS-NOTES.txt`。
 Linux / Windows 的可复现打包脚本、服务配置、卸载方式与已知限制见 [`packaging/README.md`](packaging/README.md)。
 

@@ -28,7 +28,7 @@ if [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
     UVCPP_ROOT="$CACHE_UVCPP_ROOT"
   fi
 fi
-UVCPP_ROOT="${UVCPP_ROOT:-$HOME/.local/opt/libuvcpp/1.15.1}"
+UVCPP_ROOT="${UVCPP_ROOT:-$HOME/.local/opt/libuvcpp/1.16.0}"
 if [ ! -x "$BUILD_DIR/uvcat" ] || [ ! -x "$BUILD_DIR/uvcat-verify" ]; then
   log "building uvcat in $BUILD_DIR"
   cmake -S "$ROOT" -B "$BUILD_DIR" -DUVCPP_ROOT="$UVCPP_ROOT"

@@ -1,0 +1,54 @@
+uvcat 0.1.0 - Windows x64 (Windows 7 SP1) notes
+=================================================
+
+This is a native Windows x64 build for Windows 7 SP1 x64 and later, compiled
+with MinGW-w64 GCC 8.1 (x86_64-posix-seh) and libuvcpp 1.16.0 built with the
+Windows 7 floor (_WIN32_WINNT=0x0601 / WINVER=0x0601). The official libuvcpp
+v1.16.0 Windows 7 archive omits the database module, so libuvcpp is rebuilt
+from the same v1.16.0 source tag with the database module enabled and static
+zlib/libuv. The bundled DLLs import only Win7 system DLLs (no UCRT, no
+zlib1__.dll). Run uvcat-run.bat or uvcat.exe directly:
+
+  uvcat-run.bat --port 8730 --bind 127.0.0.1
+
+Complete runtime DLL environment (all placed next to uvcat.exe):
+  - libuvcpp.dll  (libuvcpp 1.16.0, database + web modules)
+  - libuv.dll     (libuv 1.40.0, bundled for completeness)
+  - libwinpthread-1.dll
+The C++ runtime and libgcc are linked statically. libuvcpp.dll statically
+links zlib and libuv, so zlib1__.dll is not required. No extra DLLs are needed.
+
+The default data directory is %LOCALAPPDATA%\uvcat-data . The web UI is served at
+http://127.0.0.1:8730/ by default (local login is available from the login page
+on loopback requests).
+
+Working in this build:
+  - HTTP service, static web UI, local login, users/roles, settings, audit/logs
+  - Storage-backed features (connections, history, snippets, schedules, etc.)
+  - Internal .uvb/.nb3 backup archive creation and offline verification
+    (uvcat-verify.exe)
+  - Database backends compiled into this Win7 libuvcpp 1.16.0 build
+    (UVCPP_DB_ENABLE=1, UVCPP_DB_RUNTIME_LOAD=1, Win7/GCC 8.1 profile):
+      * SQLite: statically built in, no external client DLL needed
+      * MySQL/MariaDB, PostgreSQL, ODBC, MongoDB, Oracle: compiled in, but
+        each client library is loaded at runtime. Install the matching
+        client DLL / ODBC driver on the target machine to use them;
+        otherwise opening a connection reports NO_DRIVER/unsupported.
+      * Redis client: built in (uvcpp_redis_client)
+    Modern-only libuvcpp modules NOT compiled into this Win7 build:
+      Brotli, HTTP/2, HTTP/3/QUIC, C API, ORM, WSDL/SOAP, yyjson,
+      memory pool. libuv is 1.40.0 and OpenSSL is 1.1.1w.
+
+Not available in this build (an explicit unsupported error is returned):
+  - Terminal command execution
+  - SSH tunnels (external ssh process)
+  - HTTP CONNECT / SOCKS5 proxy tunnels (raw POSIX sockets)
+  - Native external-tool backup/restore (mysqldump/pg_dump/mongodump/expdp)
+  - Restart-self from server settings (no fork/exec restart)
+  - Job pause/resume signalling for external child processes
+
+This build targets Windows 7 SP1 x64 or newer. The installer requires Windows
+7 SP1 (MinVersion=6.1sp1).
+
+Uninstall: use "uvcat" in Windows Settings > Apps, or run unins000.exe in the
+installation directory.

@@ -1,208 +1,148 @@
 # uvcat v0.1.0 发布打包结果
 
-日期：2026-12-20。仓库基线：`master` / `6196582`（本 worktree 分支 `chore/release-0.1.0-packaging`）。
-
-产物保留在本地 `dist/`，未 push、未创建/修改 tag 或 Release、未重启 8730 端口服务。
+日期：2026-12-20。仓库基线：`master` / `6196582`，本 worktree 分支 `chore/release-0.1.0-packaging`（含前序提交 `aacbb2f`）。产物保留在本地 `dist/`，未 push、未创建/修改 tag 或 Release、未重启 8730 端口服务。
 
 ## 产物与 SHA-256
 
-`dist/sha256sums.txt`：
+`dist/sha256sums.txt`（Linux，全部链接 libuvcpp 1.16.0）：
 
 ```
-7274e02b0b5511a5cad6998aa032deea408613927fec5b0137e09b94884d573c  uvcat-0.1.0-linux-x86_64.tar.gz
-300c3bc65fda7e960fd1188e9132ed2a0af09ba0b2fa291f6245e5a681aa6938  uvcat_0.1.0_amd64.deb
-b82685dff1a95f33db79f2e8317809d1fd2ff24265c7fc14dc4893891b9475a9  uvcat-0.1.0-1.x86_64.rpm
+45c93ffcface848fb512b3860d67a45c9f3b8538aaa0ea709a7bffbb97ccc692  uvcat-0.1.0-linux-x86_64.tar.gz
+dd4aa715e07b311b99e3a7df6266571f665268b220f2320a5a6c436aa881e135  uvcat_0.1.0_amd64.deb
+1302ee8f66f62f39d4e78cb346bfa3a90146d392a0a3397ef41aed826b8f87aa  uvcat-0.1.0-1.x86_64.rpm
 ```
 
-`dist/sha256sums-windows.txt`：
+`dist/sha256sums-windows.txt`（普通 Windows x64 + Windows 7 SP1 x64）：
 
 ```
-9f6732574e43eaf8cd8e498792f4255caaf2f79994b011c474e787b8d3a5dc9f  uvcat-0.1.0-windows-x64.zip
-e6500b3e9ace7ccc796dc04646f09d26102a037d44cb34d8ad4fc7c19fade2e1  uvcat-0.1.0-windows-x64-setup.exe
+d9a19cd37b8e3880c674b6fd9901afbb356ccf7b9f58ae250f4e8ae058cc5e64  uvcat-0.1.0-windows-x64-setup.exe
+e9c69fe49b7cf34d4d806d890475cfbf954222b93e84d429886fce617037a561  uvcat-0.1.0-windows-x64-win7-setup.exe
+d810f299f1dc3abb70de996ba7dc6226a1d11fa0a918ac1322035105967edb17  uvcat-0.1.0-windows-x64-win7.zip
+97ce45a86eb9b877c5b1fa4d1acf44c35976b709022c35c559b5d79493bf83e6  uvcat-0.1.0-windows-x64.zip
 ```
 
-文件大小（`ls -lh dist/`）：
+`sha256sum -c` 两份校验文件全部 OK。文件大小：Linux tar 17M / deb 17M / rpm 18M；普通 Windows zip 14M / setup 11M；Win7 zip 9.0M / setup 7.5M。
 
-- `uvcat-0.1.0-linux-x86_64.tar.gz` 20M
-- `uvcat_0.1.0_amd64.deb` 20M
-- `uvcat-0.1.0-1.x86_64.rpm` 21M
-- `uvcat-0.1.0-windows-x64.zip` 14M
-- `uvcat-0.1.0-windows-x64-setup.exe` 11M
-- `sha256sums.txt`、`sha256sums-windows.txt`
+## 一、Linux（libuvcpp 1.16.0）
 
-## 一、Linux
-
-### 构建命令
-
-```bash
-env -u UVCPP_ROOT -u LD_LIBRARY_PATH cmake -S . -B build -G Ninja \
-  -DUVCPP_ROOT=$HOME/.local/opt/libuvcpp/1.15.1 -DCMAKE_BUILD_TYPE=Release
-env -u UVCPP_ROOT -u LD_LIBRARY_PATH cmake --build build -j$(nproc)
-./packaging/linux/build_linux.sh
-```
-
-`build_linux.sh` 行为：
-
-- 复用 `build/uvcat`、`build/uvcat-verify`，组装便携目录 `bin/`、`web/`、`lib/`、`README.md`、`CHANGELOG.md`、`LICENSE`；
-- 从 `build/CMakeCache.txt` 读取 `UVCPP_ROOT`，结合 `third_party/mysql-client/lib` 与 `~/.local/opt/{pg,odbc,mongo,sqlite}-client/lib` 构造 `ldd` 搜索路径；
-- 收集全部非 glibc 共享库并按 soname 复制到 `lib/`，排除 `libc/libm/libdl/libpthread/librt/libresolv/ld-linux`；
-- 打包 MySQL 客户端插件目录 `third_party/mysql-client/lib/libmariadb3/plugin` 到 `lib/mariadb/plugin/`，并检查插件依赖；
-- 自动下载 `nfpm 2.43.3` Linux amd64 到 `/tmp/uvcat-packaging-tools`（不依赖全局安装），生成 deb/rpm；
-- 生成 `dist/sha256sums.txt`。
-
-便携包内文件：
-
-- `bin/uvcat`、`bin/uvcat-verify`、`bin/uvcat-run`
-- `web/`（`index.html`、`assets/index-DVfuIo2g.js`、`assets/index-DZnVEal1.css`、图标等）
-- `README.md`、`CHANGELOG.md`、`LICENSE`
-- `lib/` 30 个共享库：`libuvcpp.so`、`libuv.so.1`、`libllhttp.so.9.2`、`libsqlite3.so.0`、`libmariadb.so.3`、`libpq.so.5`、`libodbc.so.2`、`libmongoc2.so.2`、`libbson2.so.2`、`libmongocrypt.so.0`、`libutf8proc.so.3`、`libssl.so.3`、`libssl.so.4`、`libcrypto.so.3`、`libcrypto.so.4`、`libz.so.1`、`libzstd.so.1`、`libsnappy.so.1`、`libltdl.so.7`、`libgssapi_krb5.so.2`、`libkrb5.so.3`、`libk5crypto.so.3`、`libkrb5support.so.0`、`libcom_err.so.2`、`libkeyutils.so.1`、`libldap.so.2`、`liblber.so.2`、`libsasl2.so.2`、`libstdc++.so.6`、`libgcc_s.so.1`
-- `lib/mariadb/plugin/`：`caching_sha2_password.so`、`client_ed25519.so`、`dialog.so`、`mysql_clear_password.so`、`parsec.so`、`sha256_password.so`
-
-`bin/uvcat-run` 会解析符号链接得到安装根目录，设置 `LD_LIBRARY_PATH=$DIR/lib:...` 与 `MARIADB_PLUGIN_DIR=$DIR/lib/mariadb/plugin`（存在时），默认追加 `--web-root "$DIR/web"`（调用方显式传 `--web-root` 时不追加），其余参数原样透传并 `exec "$DIR/bin/uvcat"`。
-
-### 实测结果
-
-tar.gz 解压到 `/tmp/uvcat-rel-test` 后执行 `./bin/uvcat-run --port 19861 --data-dir /tmp/uvcat-rel-test-data`：
+- `packaging/linux/build_linux.sh` 默认 `UVCPP_ROOT` 已从 `1.15.1` 改为 `~/.local/opt/libuvcpp/1.16.0`（仍优先沿用 `build/CMakeCache.txt` 中的 `UVCPP_ROOT`）。
+- `build116/uvcat` 链接复核（`env -u LD_LIBRARY_PATH ldd build116/uvcat`）：
 
 ```
-health: {"ok":true,"service":"uvcat"}
-GET / HTTP 200 bytes=13448
-login_assets: index-DVfuIo2g.js index-DZnVEal1.css
-local-login HTTP 200
-login user=local admin token_len=64
-settings HTTP 200
-settings ok=True bind=127.0.0.1 current_port=19861 data_dir=/tmp/uvcat-rel-test-data
+libuvcpp.so.1 => /home/zwy/.local/opt/libuvcpp/1.16.0/lib/pkgconfig/../../lib/libuvcpp.so.1
+libuv.so.1 => /home/zwy/.local/opt/libuvcpp/1.16.0/lib/pkgconfig/../../lib/libuv.so.1
 ```
 
-静态 JS 中确认存在 `local-login` / `localLogin` / `登录` 文案与资源引用。
+- 三件套内 `libuvcpp.so.1` SHA-256 均等于 `~/.local/opt/libuvcpp/1.16.0/lib/libuvcpp.so.1.16.0` 的 `de6aad46ec2d063e2948a739327a9793e3e14c9f11349f06d226078415ad3064`：tar 解包、deb 提取（`dpkg-deb --fsys-tarfile`）、rpm payload（Python 解析 RPM header + gzip + cpio，`/opt/uvcat/lib/libuvcpp.so.1`）逐一核对一致。
+- Linux 包内 `libuvcpp.so.1` 与 `libuv.so.1` 等共享库、MySQL 插件、web 与 systemd 单元沿用前轮布局；本轮只更新脚本默认路径并重新生成 `dist/sha256sums.txt`。
 
-deb 元数据（`dpkg-deb -I dist/uvcat_0.1.0_amd64.deb`）：
+## 二、Windows x64（普通版，libuvcpp 1.16.0 mingw-x64）
 
-```
-Package: uvcat
-Version: 0.1.0
-Section: database
-Priority: optional
-Architecture: amd64
-License: MIT
-Maintainer: zhuweiye <61441059+Antruly@users.noreply.github.com>
-Depends: libc6 (>= 2.17)
-Homepage: https://github.com/Antruly/uvcat
-Description: uvcat database workbench
- A self-hosted web workbench and HTTP API for SQL and NoSQL databases.
-```
+产物：`dist/uvcat-0.1.0-windows-x64.zip`、`dist/uvcat-0.1.0-windows-x64-setup.exe`（Inno Setup 6.7.4，`MinVersion=6.1sp1`、默认 `%LOCALAPPDATA%\uvcat`、可选桌面快捷方式/开机启动/完成后启动并打开 `http://127.0.0.1:8730/`）。
 
-`dpkg-deb -c` 确认布局：
+zip 内容（不含 `web/`）：`README.md`、`CHANGELOG.md`、`WINDOWS-NOTES.txt`、`uvcat.exe`、`uvcat-verify.exe`、`uvcat-run.bat`、`libuvcpp.dll`、`libwinpthread-1.dll`、`LICENSE`。
 
-- `/opt/uvcat/bin/{uvcat,uvcat-run,uvcat-verify}`
-- `/opt/uvcat/lib/...`（含 `/opt/uvcat/lib/mariadb/plugin/`）
-- `/opt/uvcat/web/...`、`/opt/uvcat/{README.md,CHANGELOG.md,LICENSE}`
-- `/usr/bin/uvcat -> /opt/uvcat/bin/uvcat-run`
-- `/etc/systemd/system/uvcat.service`（conffile，默认未启用；`ExecStart=/usr/bin/uvcat --port 8730 --web-root /opt/uvcat/web --data-dir /var/lib/uvcat --bind 127.0.0.1`，`StateDirectory=uvcat`）
-
-deb 解包到 `/tmp/uvcat-deb-root` 后执行 `opt/uvcat/bin/uvcat-run --port 19862 --data-dir /tmp/uvcat-deb-test-data`：
+PE 导入闭包（`objdump -p`）：
 
 ```
-deb health: {"ok":true,"service":"uvcat"}
-deb GET / HTTP 200
+uvcat.exe:            KERNEL32.dll msvcrt.dll libwinpthread-1.dll WS2_32.dll libuvcpp.dll
+uvcat-verify.exe:     KERNEL32.dll msvcrt.dll libwinpthread-1.dll
+libuvcpp.dll:         ADVAPI32.dll bcrypt.dll CRYPT32.dll dbghelp.dll IPHLPAPI.DLL KERNEL32.dll
+                      api-ms-win-crt-convert-l1-1-0.dll api-ms-win-crt-environment-l1-1-0.dll
+                      api-ms-win-crt-filesystem-l1-1-0.dll api-ms-win-crt-heap-l1-1-0.dll
+                      api-ms-win-crt-locale-l1-1-0.dll api-ms-win-crt-math-l1-1-0.dll
+                      api-ms-win-crt-private-l1-1-0.dll api-ms-win-crt-runtime-l1-1-0.dll
+                      api-ms-win-crt-stdio-l1-1-0.dll api-ms-win-crt-string-l1-1-0.dll
+                      api-ms-win-crt-time-l1-1-0.dll api-ms-win-crt-utility-l1-1-0.dll
+                      ole32.dll SHELL32.dll USER32.dll USERENV.dll WS2_32.dll
+libwinpthread-1.dll:  KERNEL32.dll msvcrt.dll
+win-x64-setup.exe:    kernel32.dll comctl32.dll user32.dll oleaut32.dll advapi32.dll
 ```
 
-rpm（本机无 `rpm` / `rpm2cpio` 工具，未实测安装）：`file` 识别为 `RPM v3.0 bin i386/x86_64`；用 Python 解析 RPM lead/header/payload 得到：
+- 非系统 DLL 仅 `libuvcpp.dll` 与 `libwinpthread-1.dll`，均已随 zip/setup 放在 exe 同目录；`libuvcpp.dll` 依赖 UCRT（`api-ms-win-crt-*.dll`，Windows 10 及以上系统自带）且不导入 `libuv.dll` / `zlib1*.dll` / `libgcc_s_*` / `libstdc++-*`（C++ 运行时与 libgcc 静态链接）。
+- `build_windows.sh` 已改为对 stage 内全部 exe/DLL 做递归 PE 导入闭包检查（缺任何非系统 DLL 即失败），并汇总全部 Windows 产物生成 `sha256sums-windows.txt`。
+
+## 三、Windows x64 Windows 7 SP1 变体（MinGW-w64 GCC 8.1）
+
+### 依赖现状与处理
+
+- 官方 `github.com/Antruly/libuvcpp/releases/download/v1.16.0/uvcpp-win7-x64-mingw64.zip` 最新资产（`sha256:cd27d094adecf77e15e914b15243d7b0070081d2e80378b39a4f3aba708ec183`）已改为静态 zlib（DLL 不再导入 `zlib1__.dll`），但工作流只传 `UVCPP_FEATURES=full`（不含 DB 开关），实际配置为 `UVCPP_DB_ENABLE=0`：压缩包没有 `include/db`，`libuvcpp.dll.a` 与 DLL 均无 `uvcpp_db*` 导出，且不包含 `libuvcpp_db.h`/`uvcpp_mongo.h`，无法编译/链接 uvcat 数据库后端。
+- 因此新增 `packaging/windows/build_libuvcpp_win7.sh`：从 libuvcpp tag `v1.16.0`（commit `906b796f948807d79f974c6bc1cd256201a0656c`）源码，用同一套 MinGW-w64 GCC 8.1（Windows 原生 exe 经 `wine-mingw-wrapper.py` 在 Wine 下调用）和 `UVCPP_WINVER=0x0601` 重建，启用 `UVCPP_FEATURES=full` + `UVCPP_ENABLE_DB=ON` + SQLite 源码 amalgamation（3.54.0）+ MySQL/PostgreSQL/ODBC/MongoDB/Oracle 运行时加载（`UVCPP_DB_RUNTIME_LOAD=ON`），OpenSSL 1.1.1w、libuv 1.40.0、zlib 1.2.11 静态链接。本机构建结果装在 `/tmp/libuvcpp-win7-install`。
+- 实际 `include/uvcpp/uvcpp_config.h` 宏（Win7 构建）：
 
 ```
-NAME: uvcat
-VERSION: 0.1.0
-RELEASE: 1
-SUMMARY: uvcat database workbench
-LICENSE: MIT
-ARCH: x86_64
-OS: linux
-REQUIRES: ['glibc']
-PAYLOADFORMAT: cpio
-PAYLOADCOMPRESSOR: gzip
-payload uncompressed bytes 52679176, cpio magic b'070701', files 53
-/usr/bin/uvcat、/opt/uvcat/...、/etc/systemd/system/uvcat.service 均在 payload 中
+UVCPP_TARGET_WINVER 0x0601
+UVCPP_DB_ENABLE 1, UVCPP_DB_RUNTIME_LOAD 1
+UVCPP_DB_SQLITE_ENABLE 1, UVCPP_DB_MYSQL_ENABLE 1, UVCPP_DB_PGSQL_ENABLE 1,
+UVCPP_DB_ODBC_ENABLE 1, UVCPP_DB_MONGODB_ENABLE 1, UVCPP_DB_ORACLE_ENABLE 1
+UVCPP_REDIS_ENABLE 1
+UVCPP_NET_ENABLE 1, UVCPP_WEB_ENABLE 1, UVCPP_WEB_SERVER_ENABLE 1,
+UVCPP_WEB_CLIENT_ENABLE 1, UVCPP_WEB_WS_ENABLE 1, UVCPP_WEB_STATIC_ENABLE 1,
+UVCPP_WEBAPP_ENABLE 1, UVCPP_OPENSSL_ENABLE 1, UVCPP_ZLIB_ENABLE 1
+UVCPP_BROTLI_ENABLE 0, UVCPP_NGHTTP2_ENABLE 0, UVCPP_QUIC_ENABLE 0,
+UVCPP_HTTP3_ENABLE 0, UVCPP_CAPI_ENABLE 0, UVCPP_ORM_ENABLE 0,
+UVCPP_WSDL_ENABLE 0, UVCPP_YYJSON_ENABLE 0, UVCPP_ENABLE_MEMORY_POOL 0
+UVCPP_LIBUV_HEX 0x12800
 ```
 
-## 二、Windows x64
+  即 Win7 变体真实能力：SQLite 静态内置；MySQL/MariaDB、PostgreSQL、ODBC、MongoDB、Oracle 后端编译在内但客户端库运行时加载（目标机需安装对应客户端 DLL/ODBC 驱动，否则返回 NO_DRIVER/unsupported）；Redis 内置；不含 Brotli、HTTP/2、HTTP/3/QUIC、C API、ORM、WSDL/SOAP、yyjson、内存池（普通版 libuvcpp 1.16.0 这些宏均为 1，libuv 为 0x13300）。
+- 编译适配：uvcat 在 GCC 8.1 下唯一代码改动是 `src/main.cpp` 将 `_set_fmode(_O_BINARY)` 改为对 stdin/stdout/stderr 分别 `_setmode(_fileno(...), _O_BINARY)`（GCC 8.1 的 `libmsvcrt.a` 缺 `__imp__set_fmode`）；CMake Win7 toolchain 增加 `-Wa,-mbig-obj`（`server.cpp` 生成 >32767 COFF section 需要）与 `-D_WIN32_WINNT=0x0601 -DWINVER=0x0601`；对 Linux/现代 Windows 无影响。`wine-mingw-wrapper.py` 过滤 CMake 注入的 `-isystem <toolchain>/x86_64-w64-mingw32/include`（否则 GCC 8.1 的 `#include_next <stdlib.h>` 找不到头文件）。
 
-### 构建路径与网络记录
+### 产物
 
-- MinGW-w64 工具链：首次下载 MSYS2 基础包时 TUNA URL `https://mirrors.tuna.tsinghua.edu.cn/msys2/distrib/msys2-x86_64-latest.tar.xz` 的 GET 返回 `curl: (22) The requested URL returned error: 403`；改用 USTC 镜像 `https://mirrors.ustc.edu.cn/msys2/distrib/msys2-x86_64-latest.tar.xz` 下载成功（42M，`tar -tJf` 校验通过）并解压到 `/tmp/msys2`。MSYS2 bash 在 wine 下首次运行初始化较慢，重试后可执行。
-- 实际编译采用 Linux 宿主原生 MinGW-w64 交叉工具链：通过 `apt-get download` 拉取 Ubuntu 的 `g++-mingw-w64-x86-64-posix`、`gcc-mingw-w64-x86-64-posix`、`binutils-mingw-w64-x86-64`、`mingw-w64-x86-64-dev`、`mingw-w64-common`、`libz-mingw-w64-dev` 等 `.deb`，用 `dpkg-deb -x` 解压到 `/tmp/mingw64-root`，由 `packaging/windows/toolchain-mingw64.cmake` 驱动 CMake/Ninja 编译。
-- libuvcpp v1.16.0 Windows 包：从 `https://gh-proxy.com/https://github.com/Antruly/libuvcpp/releases/download/v1.16.0/libuvcpp-1.16.0-mingw-x64.zip` 下载完整 33M 文件，`unzip -tq` 校验通过并解压（包含 `bin/libuvcpp.dll`、`lib/libuvcpp.dll.a`）。
-- Inno Setup：官网 `https://files.jrsoftware.org/is/6/innosetup-6.4.3.exe`、`innosetup-6.7.4.exe` 等 URL 返回 404；从 `https://gh-proxy.com/https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe` 下载 11M 安装器，wine 静默安装到 `/tmp/innosetup`（`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=Z:\tmp\innosetup`，退出码 0），成功调用 `/tmp/innosetup/ISCC.exe` 编译安装包。
+- `dist/uvcat-0.1.0-windows-x64-win7.zip`（绿色版，含 `uvcat.exe`、`uvcat-verify.exe`、`uvcat-run.bat`、`web/`、`libuvcpp.dll`、`libuv.dll`、`libwinpthread-1.dll`、`README.md`、`CHANGELOG.md`、`LICENSE`、`WINDOWS-NOTES.txt`）
+- `dist/uvcat-0.1.0-windows-x64-win7-setup.exe`（Inno Setup 6.2.2；`uvcat.iss` 加 `MinVersion=6.1sp1`；Win7 变体使用 `/DArchAllowed=x64`，因 6.2.2 不识别 `x64compatible`；脚本使用 UTF-8 BOM 以兼容 6.2.2 的中文文案；默认安装到 `%LOCALAPPDATA%\uvcat`，普通用户无需管理员权限，可选桌面快捷方式/开机启动/完成后启动并打开 `http://127.0.0.1:8730/`）
 
-### 代码改动（Linux 零影响）
-
-- 新增 `include/uvcat/win_compat.h`（仅在 Windows 构建通过 `-include` 引入）：POSIX 缺失项 `fsync/fdatasync/mkstemp/pread/realpath/timegm/setenv/lstat/mkdir/kill/poll` 等兼容实现、`_POSIX_THREAD_SAFE_FUNCTIONS` 声明 `localtime_r/gmtime_r`、Winsock 初始化与 `GetModuleFileNameA` 自路径获取。
-- 新增 `src/win_stubs.cpp`（仅 WIN32 编译）：终端、SSH 隧道、HTTP/SOCKS5 代理隧道、外部工具备份/还原返回明确 unsupported 错误。
-- `CMakeLists.txt`：WIN32 条件排除上述四个 POSIX 模块源文件并加入 `src/win_stubs.cpp`，链接 `ws2_32`，跳过 RPATH 设置，使用 `-static-libstdc++ -static-libgcc`。
-- `include/uvcat/fs_compat.h`：Windows 的盘符路径逐级建目录、`MoveFileExA` 覆盖式改名。
-- `src/config.cpp`：Windows `home_dir` 使用 `USERPROFILE`，默认数据目录使用 `%LOCALAPPDATA%\uvcat-data`。
-- `src/server.cpp`：Windows 分支自路径、端口 bind 检测（Winsock）、重启自切换返回 false；`src/db/server_settings.cpp` 条件包含 `<arpa/inet.h>`；`src/main.cpp` Windows `_set_fmode(_O_BINARY)`。
-- 所有改动均以 `_WIN32` / `WIN32` 条件隔离，Linux 构建重新编译并重新打包通过。
-
-### Windows 产物
-
-`packaging/windows/build_windows.sh` 生成：
-
-- `dist/uvcat-0.1.0-windows-x64.zip`（19 个条目）：`uvcat.exe`、`uvcat-verify.exe`、`uvcat-run.bat`、`web/`、`libuvcpp.dll`、`libwinpthread-1.dll`、`README.md`、`CHANGELOG.md`、`LICENSE`、`WINDOWS-NOTES.txt`
-- `dist/uvcat-0.1.0-windows-x64-setup.exe`（Inno Setup 6.7.4，WizardStyle=modern，默认 `{localappdata}\uvcat`、`PrivilegesRequired=lowest`，可选桌面快捷方式/开机启动/完成后启动并打开 `http://127.0.0.1:8730/`，生成 `unins000.exe`）
-- `dist/sha256sums-windows.txt`
-
-PE 导入表（`objdump -p`）：
-
-- `uvcat.exe`：`KERNEL32.dll`、`libuvcpp.dll`、`libwinpthread-1.dll`、`msvcrt.dll`、`WS2_32.dll`（前两个非系统 DLL 已随包附带；`libuvcpp.dll` 仅导入 Windows/UCRT 系统 DLL，无额外 MinGW 运行时依赖）
-- `uvcat-0.1.0-windows-x64-setup.exe`：`advapi32.dll comctl32.dll kernel32.dll oleaut32.dll user32.dll`
-
-### 实测结果（wine 10.0，独立 WINEPREFIX）
-
-绿色 zip 解压到 `/tmp/uvcat-win-zip` 后运行 `wine ./uvcat.exe --port 19865 --web-root web --data-dir Z:\tmp\uvcat-win-zip-data`：
+PE 导入/API 检查（`objdump -p`，zip 内文件）：
 
 ```
-zip README updated: yes
-zip WINDOWS-NOTES updated: yes
-zip health: {"ok":true,"service":"uvcat"}
-zip GET / HTTP 200
-zip local-login HTTP 200
-zip login: True local token_len 64
+uvcat.exe:            libuvcpp.dll KERNEL32.dll msvcrt.dll libwinpthread-1.dll WS2_32.dll
+uvcat-verify.exe:     KERNEL32.dll msvcrt.dll libwinpthread-1.dll
+libuvcpp.dll:         ADVAPI32.dll CRYPT32.dll IPHLPAPI.DLL KERNEL32.dll msvcrt.dll USER32.dll USERENV.dll WS2_32.dll
+libuv.dll:            ADVAPI32.dll IPHLPAPI.DLL KERNEL32.dll msvcrt.dll USER32.dll USERENV.dll WS2_32.dll
+libwinpthread-1.dll:  KERNEL32.dll msvcrt.dll
+win7-setup.exe:       kernel32.dll comctl32.dll version.dll user32.dll oleaut32.dll netapi32.dll advapi32.dll
 ```
 
-安装包静默安装 `wine dist/uvcat-0.1.0-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=Z:\tmp\uvcat-installed`：
+- 闭包完整：非系统 DLL `libuvcpp.dll`、`libuv.dll`、`libwinpthread-1.dll` 均在 zip 与安装目录中；`uvcat.exe` 依赖的 `libuvcpp.dll`、`libwinpthread-1.dll` 均已附带；`libuvcpp.dll` 自身仅导入 Win7 系统 DLL（无 `zlib1*.dll`、无 `api-ms-win-crt-*`/UCRT、无 `libuv.dll` 导入，libuv/zlib 静态链接；`libuv.dll` 仍按完整环境随包附带）。
+- `uvcat.exe`、`uvcat-verify.exe`、`libuvcpp.dll`、`libuv.dll`、`libwinpthread-1.dll` 与 Win7/现代 setup 的 `objdump -p` 均未出现 `GetSystemTimePreciseAsFileTime|SetThreadDescription|GetDpiForWindow|CreateFile2`；Win7 setup 子系统版本 6.1。
+
+## 四、wine 实测输出（wine 10.0，独立临时目录）
+
+对最终 zip 解压目录与 setup 静默安装目录分别启动，原始输出：
 
 ```
-setup install exit=0
-安装目录文件: CHANGELOG.md libuvcpp.dll libwinpthread-1.dll LICENSE README.md unins000.dat unins000.exe uvcat.exe uvcat-run.bat uvcat-verify.exe web WINDOWS-NOTES.txt
-uninstaller present: yes
-installed health: {"ok":true,"service":"uvcat"}
-installed GET / HTTP 200
+win7-zip files: ['CHANGELOG.md', 'LICENSE', 'README.md', 'WINDOWS-NOTES.txt', 'libuv.dll', 'libuvcpp.dll', 'libwinpthread-1.dll', 'uvcat-run.bat', 'uvcat-verify.exe', 'uvcat.exe', 'web']
+win7-zip health: 200 {"ok":true,"service":"uvcat"}
+win7-zip GET / HTTP 200 bytes=13448
+win7-zip local-login HTTP 200 ok=True user=local token_len=64
+win7-setup setup install exit=0
+win7-setup installed files: ['CHANGELOG.md', 'LICENSE', 'README.md', 'WINDOWS-NOTES.txt', 'libuv.dll', 'libuvcpp.dll', 'libwinpthread-1.dll', 'unins000.dat', 'unins000.exe', 'uvcat-run.bat', 'uvcat-verify.exe', 'uvcat.exe', 'web']
+win7-installed health: 200 {"ok":true,"service":"uvcat"}
+win7-installed GET / HTTP 200 bytes=13448
+win7-installed local-login HTTP 200 ok=True user=local token_len=64
+zip files: ['CHANGELOG.md', 'LICENSE', 'README.md', 'WINDOWS-NOTES.txt', 'libuvcpp.dll', 'libwinpthread-1.dll', 'uvcat-run.bat', 'uvcat-verify.exe', 'uvcat.exe', 'web']
+zip health: 200 {"ok":true,"service":"uvcat"}
+zip GET / HTTP 200 bytes=13448
+zip local-login HTTP 200 ok=True user=local token_len=64
+setup setup install exit=0
+setup installed files: ['CHANGELOG.md', 'LICENSE', 'README.md', 'WINDOWS-NOTES.txt', 'libuvcpp.dll', 'libwinpthread-1.dll', 'unins000.dat', 'unins000.exe', 'uvcat-run.bat', 'uvcat-verify.exe', 'uvcat.exe', 'web']
+installed health: 200 {"ok":true,"service":"uvcat"}
+installed GET / HTTP 200 bytes=13448
+installed local-login HTTP 200 ok=True user=local token_len=64
 ```
 
-卸载 `wine /tmp/uvcat-installed/unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`：
+## 五、文档与脚本同步
 
-```
-uninstall exit=0
-剩余文件仅 unins000.exe（wine 下自删除未完成；其余安装文件已删除）
-```
+- 更新 `packaging/README.md`、`README.md` 下载与 Windows/Win7 说明（含 Win7 真实数据库后端能力与与普通版的差异）。
+- 新增 `packaging/windows/WINDOWS-NOTES-win7.txt`（Win7 SP1 x64、GCC 8.1、libuvcpp 1.16.0 重建说明、完整 DLL、数据库真实能力与限制）；更新 `packaging/windows/WINDOWS-NOTES.txt`（普通版完整能力与 Win7 差异）。
+- 新增 `packaging/windows/build_windows_win7.sh`、`packaging/windows/build_libuvcpp_win7.sh`、`packaging/windows/toolchain-mingw64-win7.cmake`、`packaging/windows/wine-mingw-wrapper.py`；更新 `packaging/windows/build_windows.sh`（递归 DLL 闭包检查、校验文件汇总）、`packaging/windows/uvcat.iss`（`MinVersion=6.1sp1`、可覆盖 OutputBaseName/ArchAllowed、UTF-8 BOM）与 `packaging/linux/build_linux.sh`（默认 libuvcpp 1.16.0）。
 
-### Windows 版功能限制（已写入 `packaging/README.md` 与包内 `WINDOWS-NOTES.txt`）
+## 六、未完成 / 未实测项
 
-以下功能在 Windows 构建中返回明确 unsupported 错误，不假称可用：
-
-- 终端命令执行
-- SSH 隧道
-- HTTP CONNECT / SOCKS5 代理隧道
-- 外部工具官方格式备份/还原（`mysqldump`/`pg_dump`/`mongodump`/`expdp` 等）；内部 `.uvb`/`.nb3` 归档与 `uvcat-verify.exe` 保留
-- 服务设置页的重启自切换
-- 外部子进程任务的暂停/恢复信号控制
-
-本次在 wine 下实测了启动、`/api/health`、登录页、`/api/auth/local-login`、服务设置读取（Windows 安装版与绿色版）；未连接真实数据库逐一验证 libuvcpp 提供的各数据库后端。
-
-## 三、未完成 / 未实测项
-
-1. 未在本机实际执行 `apt install ./uvcat_0.1.0_amd64.deb` / `dnf install` 与 `systemctl enable --now uvcat`（无 sudo，且不触碰现有 8730 服务）；已通过解包目录运行与 `dpkg-deb -I/-c` 验证布局与启动。
-2. 本机无 `rpm` / `rpm2cpio`，RPM 未做真实安装测试；已用 `file` 与 Python 解析 RPM header/payload 校验元数据、架构与文件列表。
-3. Windows 安装向导的交互式点击未在 wine 中人工执行（wine 静默安装/启动/卸载已实测）；卸载器在 wine 下残留自身 `unins000.exe`，真实 Windows 上通常由 Inno 自删除逻辑清理。
-4. Windows 构建未接入 MSYS2 工具链编译（虽已下载并验证 MSYS2 可运行），实际使用从 apt `.deb` 解压的 MinGW-w64 交叉工具链，产物为原生 Windows x64 PE。
-5. 未 push、未创建/修改 GitHub tag 或 Release、未重启 8730。
+1. Win7 包仅在 Linux 主机 Wine 10.0 下实测启动、`/api/health`、`GET /`、`/api/auth/local-login` 与静默安装；未在真实 Windows 7 SP1 虚拟机/实体机上运行验证。
+2. 未连接真实数据库逐一验证各后端；Win7 版 MySQL/MariaDB、PostgreSQL、ODBC、MongoDB、Oracle 的客户端库均为运行时加载，目标机未安装对应 DLL/驱动时应返回 NO_DRIVER/unsupported，也未在 Win7 目标机实测这些客户端库。
+3. 未在真实 Windows 上执行安装向导交互式点击（wine 静默安装/启动已实测）。
+4. Linux 未执行 `apt install`/`dnf install`/`systemctl enable --now uvcat`（无 sudo，且不触碰现有 8730 服务）；RPM 无 `rpm`/`rpm2cpio`，通过 Python 解析 header+payload 验证内容与哈希。
+5. `build_libuvcpp_win7.sh` 需要本机准备 GCC 8.1 工具链（`/tmp/win7tool/mingw64`）与 `7z`、可访问 GitHub/MSYS2/sqlite.org 下载依赖；本机已完整跑通并生成 `/tmp/libuvcpp-win7-install`。
+6. 未 push、未创建/修改 GitHub tag 或 Release、未重启 8730 端口服务。

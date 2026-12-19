@@ -1,4 +1,4 @@
-; Inno Setup script for uvcat Windows x64 installer.
+﻿; Inno Setup script for uvcat Windows x64 installer.
 ; Build with ISCC /DAppVersion=0.1.0 /DStageDir=... /DOutputDir=... uvcat.iss
 
 #ifndef AppVersion
@@ -9,6 +9,12 @@
 #endif
 #ifndef OutputDir
   #define OutputDir "..\..\dist"
+#endif
+#ifndef OutputBaseName
+  #define OutputBaseName "uvcat-" + AppVersion + "-windows-x64-setup"
+#endif
+#ifndef ArchAllowed
+  #define ArchAllowed "x64compatible"
 #endif
 
 [Setup]
@@ -24,10 +30,11 @@ DefaultDirName={localappdata}\uvcat
 DefaultGroupName=uvcat
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#ArchAllowed}
+ArchitecturesInstallIn64BitMode={#ArchAllowed}
 OutputDir={#OutputDir}
-OutputBaseFilename=uvcat-{#AppVersion}-windows-x64-setup
+OutputBaseFilename={#OutputBaseName}
+MinVersion=6.1sp1
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

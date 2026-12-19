@@ -18,7 +18,12 @@ void on_signal(int) { g_stop = true; }
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
-  _set_fmode(_O_BINARY);
+  // Put standard streams in binary mode. _set_fmode is missing from the
+  // MinGW-w64 GCC 8.1 msvcrt import library, so set the three std handles
+  // explicitly with _setmode instead.
+  _setmode(_fileno(stdin), _O_BINARY);
+  _setmode(_fileno(stdout), _O_BINARY);
+  _setmode(_fileno(stderr), _O_BINARY);
 #endif
   uvcat::AppConfig cfg = uvcat::parse_config(argc, argv);
 
