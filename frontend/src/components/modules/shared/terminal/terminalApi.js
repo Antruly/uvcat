@@ -2,7 +2,8 @@
  * 终端命令窗口的真实后端接口封装（无 mock）。
  *   GET  /api/auth/me            读取当前身份与权限（决定 terminal.execute 门控）
  *   POST /api/terminal/exec      { command, cwd?, timeout_ms? }
- *        -> { ok, stdout, stderr, exit_code, duration_ms, cwd, code?, error? }
+ *        -> { ok, stdout, stderr, exit_code, duration_ms, cwd, code?, error?,
+ *             stdout_truncated?, stderr_truncated? }
  */
 import { authHeaders } from '../../../../api'
 
@@ -60,4 +61,57 @@ export function errText(e) {
   return String(e || '操作失败')
 }
 
-export const QUICK_COMMANDS = ['pwd', 'whoami', 'ls', 'uname -a', 'uvcat --version', 'date']
+/** 与参考页一致的快捷 chips（除 clear 外点击后填入输入框，回车后经真实后端执行）。 */
+export const QUICK_COMMANDS = [
+  'help', 'whoami', 'pwd', 'ls -la', "mysql -e 'SELECT 1'", 'mysqldump --version',
+  'redis-cli PING', 'uvcat --version', 'date', 'clear'
+]
+
+/** 参考页卡片头的连接摘要（引擎提示）：仅用于展示当前连接，不参与命令执行。 */
+export function engineHint(conn) {
+  const kind = conn && conn.db ? String(conn.db).toLowerCase() : ''
+  const db = conn ? (conn.dbname || conn.database || '') : ''
+  switch (kind) {
+    case 'postgres':
+      return 'psql 16 · PostgreSQL 16.3' + (db ? ' · ' + db : '')
+    case 'oracle':
+      return 'sqlplus 19c · Oracle 19c' + (db ? ' · ' + db : '')
+    case 'sqlserver':
+      return 'sqlcmd 16 · SQL Server 2022' + (db ? ' · ' + db : '')
+    case 'redis':
+      return 'redis-cli 7.2 · Redis 7 · ' + (db ? (/^db/i.test(db) ? db : 'db' + db) : 'db0')
+    case 'mongo':
+      return 'mongosh 2.2 · MongoDB 7' + (db ? ' · ' + db : '')
+    case 'sqlite':
+      return 'sqlite3 3.46 · ' + (db || 'local.db')
+    case 'mariadb':
+      return 'mysql 8.0.42 · MariaDB' + (db ? ' · ' + db : '')
+    default:
+      return 'mysql 8.0.42 · MySQL 8.4' + (db ? ' · ' + db : ' · devdb')
+  }
+}
+
+/** 复制到剪贴板：优先 navigator.clipboard，不可用时回退 execCommand（同参考页 copyText）。 */
+export async function copyText(text) {
+  const s = String(text == null ? '' : text)
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(s)
+      return true
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = s
+    ta.style.position = 'fixed'
+    ta.style.left = '-9999px'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    ta.remove()
+    return !!ok
+  } catch (e) {
+    return false
+  }
+}
