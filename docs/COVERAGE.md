@@ -11,17 +11,11 @@
 | 🚧 | 有实现，但只覆盖部分后端/部分子功能，或没有验收用例 |
 | ❌ | 没有对应路由或函数；判据见「证据」列 |
 
-验收基线（2026-12-17，本机实测）：
+验收基线（2026-12-20 更新）：
 
-```
-$ ./scripts/run-all-tests.sh
-汇总: PASS 4444  FAIL 0  SKIP 2
-```
-
-`run-all-tests.sh` 启动 103 个套件，**103 个都打印了 `PASS n FAIL m` 汇总**（脚本自
-`1e65d3b` 起会单列「PASS 0 却退出 0」的异常套件）。2 个 SKIP 都是用例级跳过
-（`verify_export` 的 openpyxl 往返、`verify_admin` 的非 MySQL/PG 取消查询），
-不是套件级跳过。
+- 仓库现有 **116 个 `scripts/verify_*.py`（约 4.2 万行）** + 4 个 C++ 单测；v0.2.0 新增 `verify_smart_search.py`、`verify_jobs_progress.py`、`verify_upload_first_restore.py`、`verify_job_delete.py`、`verify_storage_cleaner.py`。
+- 历史全量基线（2026-12-17，103 个套件）：`PASS 4444 FAIL 0 SKIP 2`。当前 `run-all-tests.sh` 仍只接 103 个、`run-ci-tests.sh` 仅 21 个，且强制登录改造后旧脚本认证适配未完成（#142），统一夹具与全量门禁由 **issue #152** 跟踪；在 #152 完成前不要把上表历史行号/计数当作当前全量结果。
+- 下表记录各功能当时实现与验收证据；新增/变化的开放问题见 GitHub issues #142–#164。
 
 ## 逐项覆盖明细
 

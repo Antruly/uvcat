@@ -31,8 +31,6 @@
   以及实时生效的访问白名单/黑名单（支持 IPv4/IPv6 与 CIDR）。
 - 重新设计的登录页：分栏品牌展示 + 主题统一的登录表单，支持深浅色与中英文。
 
-首个开源版本，能力对齐 同类桌面工具的日常操作（详见 `README.md` 的特性表）：
-
 - 8 类后端：MySQL / MariaDB、PostgreSQL、SQLite、Redis、MongoDB、SQL Server（ODBC）、Oracle（ODBC / OCI）
 - 查询与分页、取消、执行计划；参数化查询
 - 多语句查询：`/api/query` 回 `results[]`（每条语句一个结果集），兼容字段 `columns`/`rows`
