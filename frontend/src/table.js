@@ -1,7 +1,7 @@
 /* 表 / 集合数据网格：筛选 SQL 生成、方言、复制文本、显示设置（与参考前端对齐） */
 import { isNumCol } from './format'
 
-export const FILTER_OPS = ['=', '<>', '<', '>', '<=', '>=', '包含', 'NOT LIKE', '从开始包含', '从结束包含', 'IN', 'NOT IN', 'IS NULL', 'IS NOT NULL', 'BETWEEN']
+export const FILTER_OPS = ['=', '<>', '<', '>', '<=', '>=', '包含', '不包含', '从开始包含', '从结束包含', 'IN', 'NOT IN', 'IS NULL', 'IS NOT NULL', 'BETWEEN']
 export const PAGE_SIZE = 50
 
 export const DISPLAY_DEFAULTS = { comments: true, types: true, pk: true, sort: true, rowno: true, compact: false }
@@ -115,9 +115,9 @@ export function condSQL(c, cols, eng) {
     return f + ' BETWEEN ' + quoteSqlVal(p[0], col, eng) + ' AND ' + quoteSqlVal(p[1], col, eng)
   }
   if (c.value === undefined || c.value === null || String(c.value).trim() === '') return null
-  if (op === '包含' || op === 'LIKE' || op === 'NOT LIKE' || op === '从开始包含' || op === '从结束包含') {
+  if (op === '包含' || op === '不包含' || op === 'LIKE' || op === 'NOT LIKE' || op === '从开始包含' || op === '从结束包含') {
     const pat = likePattern(c.value, op)
-    const sqlOp = (op === '从开始包含' || op === '从结束包含' || op === '包含') ? 'LIKE' : (op === 'LIKE' ? 'LIKE' : op)
+    const sqlOp = (op === '不包含' || op === 'NOT LIKE') ? 'NOT LIKE' : 'LIKE'
     return f + ' ' + sqlOp + ' ' + quoteSqlVal(pat, { name: col.name, type: 'VARCHAR' }, eng)
   }
   return f + ' ' + op + ' ' + quoteSqlVal(c.value, col, eng)
@@ -154,10 +154,10 @@ export function evalCond(c, cols, row) {
   if (op === 'IS NOT NULL') return !nul
   const raw = String(c.value == null ? '' : c.value).trim()
   if (raw === '') return true
-  if (op === '包含' || op === 'LIKE' || op === 'NOT LIKE' || op === '从开始包含' || op === '从结束包含') {
+  if (op === '包含' || op === '不包含' || op === 'LIKE' || op === 'NOT LIKE' || op === '从开始包含' || op === '从结束包含') {
     const pat = likePattern(raw, op).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.')
     const ok = new RegExp('^' + pat + '$', 'i').test(String(v == null ? '' : v))
-    return op === 'NOT LIKE' ? !ok : ok
+    return (op === '不包含' || op === 'NOT LIKE') ? !ok : ok
   }
   if (op === 'IN' || op === 'NOT IN') {
     const list = raw.split(',').map(s => s.trim())
@@ -238,10 +238,10 @@ function mongoCond(c, cols) {
     return { [f]: { $gte: mongoScalar(p[0], col), $lte: mongoScalar(p[1], col) } }
   }
   if (c.value === undefined || c.value === null || String(c.value).trim() === '') return null
-  if (op === '包含' || op === 'LIKE' || op === 'NOT LIKE' || op === '从开始包含' || op === '从结束包含') {
+  if (op === '包含' || op === '不包含' || op === 'LIKE' || op === 'NOT LIKE' || op === '从开始包含' || op === '从结束包含') {
     const pat = likePattern(c.value, op)
     const rx = mongoRegexFromLike(pat)
-    return { [f]: op === 'NOT LIKE' ? { $not: { $regex: rx, $options: 'i' } } : { $regex: rx, $options: 'i' } }
+    return { [f]: (op === '不包含' || op === 'NOT LIKE') ? { $not: { $regex: rx, $options: 'i' } } : { $regex: rx, $options: 'i' } }
   }
   const v = mongoScalar(c.value, col)
   const M = { '=': '$eq', '<>': '$ne', '!=': '$ne', '<': '$lt', '<=': '$lte', '>': '$gt', '>=': '$gte' }
