@@ -1,6 +1,6 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { connById, activeConn, ensureOpen, loadTableTab, openQueryTab, openDesignTab, openErTab, toast } from '../store'
+import { connById, activeConn, ensureOpen, loadTableTab, openQueryTab, openDesignTab, openObjectDesign, openErTab, toast } from '../store'
 import { api, rawFetch } from '../api'
 import { highlightSQL, exportResultCsv } from '../query'
 import { fmtElapsed, fmtClock, fmtFull, isNullVal, isNumCol } from '../format'
@@ -1815,7 +1815,7 @@ onBeforeUnmount(() => {
               title="显示设置：列注释 / 列字段类型 / 主键标记 / 排序角标 / 行号列 / 紧凑行高" @click="toggleDispMenu">
         <svg class="ic"><use href="#i-eye"/></svg><span>显示设置</span><svg class="ic disp-chev"><use href="#i-chev"/></svg>
       </button>
-      <button class="btn ghost" id="tbDesign" :disabled="tab.kind === 'view' || !conn" title="打开设计表：字段 / 主键 / 索引 / 外键 / DDL 预览" @click="openDesignTab(conn, schema, tab.name)"><svg class="ic"><use href="#i-edit"/></svg>设计表</button>
+      <button class="btn ghost" id="tbDesign" :disabled="!conn" :title="tab.kind === 'view' ? '打开设计视图：在独立标签页中编辑 SELECT 定义' : '打开设计表：字段 / 主键 / 索引 / 外键 / DDL 预览'" @click="tab.kind === 'view' ? openObjectDesign(conn, schema, 'view', tab.name) : openDesignTab(conn, schema, tab.name)"><svg class="ic"><use href="#i-edit"/></svg>{{ tab.kind === 'view' ? '设计视图' : '设计表' }}</button>
       <button class="btn ghost" id="tbEr" :disabled="!conn" title="打开当前库 ER 关系图" @click="openErTab(conn, schema)"><svg class="ic"><use href="#i-plan"/></svg>ER 图</button>
       <button class="btn ghost" id="tbRef" @click="refresh()"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
       <button class="btn ghost" id="tbExport" @click="exportCsv"><svg class="ic"><use href="#i-down"/></svg>导出</button>

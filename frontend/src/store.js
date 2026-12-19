@@ -834,8 +834,43 @@ export function openCreateModal(conn, schema, mode, presets) {
 }
 export function closeCreateModal() { S.createModal.open = false }
 
+export function openObjectDesignTab(conn, schema, objType, name) {
+  const w = curWs(); if (!w) return
+  if (!conn) conn = activeConn()
+  if (!conn) { toast('请先打开一个数据库连接', 'i-x'); return }
+  const sch = schema || (S.treeCurDb && S.treeCurDb.connId === conn.id ? S.treeCurDb.name : '') || conn.dbname || ''
+  const labels = { view: '设计视图', fn: '设计存储过程', routine: '设计存储过程', tr: '设计触发器', ev: '设计事件' }
+  const title = (labels[objType] || '设计对象') + ' · ' + name
+  const same = t => t.type === 'objdesign' && t.objType === objType && t.name === name && t.connId === conn.id && (t.schema || '') === sch
+  const ensureTab = ctx => {
+    let tab = ctx.tabs.find(same)
+    if (!tab) {
+      tab = { id: 'odef-' + objType + '-' + conn.id + '-' + Date.now(), type: 'objdesign', objType, title, name, connId: conn.id, engine: conn.db, dbName: sch, schema: sch }
+      if (S.connBarHidden) tab.__owner = conn.id
+      ctx.tabs.push(tab)
+    }
+    ctx.activeTab = tab.id
+    return tab
+  }
+  if (S.connBarHidden) {
+    const ctx = ensureCtx(w, conn.id)
+    const tab = ensureTab(ctx)
+    if (!S.hidden) buildHidden()
+    if (!S.hidden.tabs.find(x => x.id === tab.id)) S.hidden.tabs.push(tab)
+    S.hidden.activeTab = tab.id
+    w.activeConn = conn.id; switchConnection(conn)
+    S.tabRev = (S.tabRev || 0) + 1; wsSave()
+    return tab
+  }
+  if (w.activeConn === SYS_ID) { ensureCtx(w, conn.id); w.activeConn = conn.id; switchConnection(conn) }
+  const ctx = curCtx() || ensureCtx(w, conn.id)
+  const tab = ensureTab(ctx)
+  S.tabRev = (S.tabRev || 0) + 1; wsSave()
+  return tab
+}
+
 export function openObjectDesign(conn, schema, type, name) {
-  S.objDesign = { open: true, connId: conn ? conn.id : '', schema: schema || '', type, name, loading: false, error: '', content: '', previewSql: '', previewError: '', applying: false, previewing: false }
+  return openObjectDesignTab(conn, schema, type, name)
 }
 
 function guessMongoType(docs, key) {

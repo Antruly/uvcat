@@ -24,7 +24,7 @@ import ErPane from './components/ErPane.vue'
 import SqlExportModal from './components/SqlExportModal.vue'
 import DdlModal from './components/DdlModal.vue'
 import CreateObjectModal from './components/CreateObjectModal.vue'
-import ObjectDefModal from './components/ObjectDefModal.vue'
+import ObjectDesignPane from './components/ObjectDesignPane.vue'
 
 const clock = ref('--:--:--')
 let clockTimer = null
@@ -35,7 +35,7 @@ const activeId = computed(() => { S.tabRev; return activeTabId() })
 const active = computed(() => { S.tabRev; return activeTab() })
 const curConn = computed(() => activeConn())
 
-const TAB_ICONS = { query: 'i-play', table: 'i-tb', module: 'i-proc', design: 'i-edit', er: 'i-plan' }
+const TAB_ICONS = { query: 'i-play', table: 'i-tb', module: 'i-proc', design: 'i-edit', objdesign: 'i-edit', er: 'i-plan' }
 function tabIcon(t) { return TAB_ICONS[t.type] || 'i-proc' }
 function tabClosable(t) { return t.closable !== false }
 
@@ -364,6 +364,9 @@ onBeforeUnmount(() => {
             <!-- design table tab -->
             <DesignPane v-else-if="active.type === 'design'" :key="active.id" :tab="active" @close="closeTab(active.id)" />
 
+            <!-- object design tab (view / routine / trigger / event) -->
+            <ObjectDesignPane v-else-if="active.type === 'objdesign'" :key="active.id" :tab="active" @close="closeTab(active.id)" />
+
             <!-- ER diagram tab -->
             <ErPane v-else-if="active.type === 'er'" :key="active.id" :tab="active" @close="closeTab(active.id)" />
 
@@ -528,7 +531,6 @@ onBeforeUnmount(() => {
   <SqlExportModal v-if="S.sqlExport.open" :opts="S.sqlExport.opts || {}" @close="S.sqlExport.open = false" />
   <DdlModal v-if="S.ddlModal.open" />
   <CreateObjectModal v-if="S.createModal.open" />
-  <ObjectDefModal v-if="S.objDesign.open" />
 
   <div v-if="S.confirmModal.open" class="modal-backdrop" id="uvConfirmModal" style="z-index:260" @click.self="resolveConfirm(false)">
     <div class="modal" style="width:450px" role="alertdialog" aria-modal="true" :aria-label="S.confirmModal.title">
