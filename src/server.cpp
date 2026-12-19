@@ -15344,6 +15344,90 @@ class UvcatServer::Impl {
             }
           }
         }
+        // 预览有界：单表最多 12 行（max_preview_rows），总 content 预算 512 KiB，
+        // 并跳过二进制/LOB 列（文本列在 SQL 层截断），避免把数百 MB 的 LOB 原值
+        // 塞进 JSON 响应。下载（preview=false）仍走 SELECT *，保持完整列与原值。
+        const size_t kPreviewByteLimit = 512u * 1024u;
+        const size_t kPreviewReserve = 1024u;
+        const size_t kPreviewTruncateAt = kPreviewByteLimit - kPreviewReserve;
+        const size_t kPreviewTextChars = 256;
+        const size_t kPreviewMaxValueBytes = 4096;
+
+        auto is_one_of = [](const std::string& key, std::initializer_list<const char*> list) {
+          for (const char* s : list) if (key == s) return true;
+          return false;
+        };
+        // 列类型归一化：取 data_type（缺失时 column_type），去掉括号参数与空白并转大写。
+        // 例：longblob / LONG RAW / character varying(64) → LONGBLOB / LONGRAW / CHARACTERVARYING。
+        auto type_key = [](const ColumnInfo& c) -> std::string {
+          std::string t = c.data_type.empty() ? c.column_type : c.data_type;
+          if (t.empty()) t = c.column_type;
+          std::string out;
+          int depth = 0;
+          for (size_t i = 0; i < t.size(); ++i) {
+            char ch = t[i];
+            if (ch == '(') { ++depth; continue; }
+            if (ch == ')') { if (depth > 0) --depth; continue; }
+            if (depth > 0) continue;
+            if (std::isspace(static_cast<unsigned char>(ch))) continue;
+            out.push_back(static_cast<char>(
+                std::toupper(static_cast<unsigned char>(ch))));
+          }
+          return out;
+        };
+        auto is_array_type = [](const std::string& key) {
+          return key.size() > 2 && key.compare(key.size() - 2, 2, "[]") == 0;
+        };
+        auto is_binary_lob = [&](const std::string& key) {
+          if (is_array_type(key)) return false;
+          if (is_one_of(key, {"BLOB", "TINYBLOB", "MEDIUMBLOB", "LONGBLOB",
+                              "BYTEA", "BINARY", "VARBINARY", "RAW", "LONGRAW",
+                              "IMAGE", "BFILE", "LONG", "XMLTYPE", "GEOMETRY",
+                              "POINT", "LINESTRING", "POLYGON", "MULTIPOINT",
+                              "MULTILINESTRING", "MULTIPOLYGON",
+                              "GEOMETRYCOLLECTION", "GEOMCOLLECTION"})) {
+            return true;
+          }
+          // SQL Server 的 timestamp 是 rowversion 二进制，MySQL 的 timestamp 是时间。
+          return backend == "sqlserver" && key == "TIMESTAMP";
+        };
+        auto is_text_col = [&](const std::string& key) {
+          if (is_array_type(key)) return true;
+          return is_one_of(key, {"CHAR", "CHARACTER", "VARCHAR", "CHARACTERVARYING",
+                                 "NCHAR", "NVARCHAR", "NVARCHAR2", "VARCHAR2",
+                                 "TEXT", "TINYTEXT", "MEDIUMTEXT", "LONGTEXT",
+                                 "CLOB", "NCLOB", "NTEXT", "XML", "JSON", "JSONB",
+                                 "CITEXT", "BPCHAR"});
+        };
+        auto preview_select_expr = [&](const ColumnInfo& c,
+                                       const std::string& key) -> std::string {
+          const std::string ident = meta->quote_ident(c.name);
+          if (!is_text_col(key)) return ident;
+          const std::string n = std::to_string(kPreviewTextChars);
+          if (backend == "mysql" || backend == "mariadb")
+            return "LEFT(" + ident + ", " + n + ")";
+          if (backend == "postgres")
+            return "LEFT(CAST(" + ident + " AS TEXT), " + n + ")";
+          if (backend == "sqlserver")
+            return "LEFT(CAST(" + ident + " AS NVARCHAR(MAX)), " + n + ")";
+          if (backend == "oracle") {
+            if (key == "CLOB" || key == "NCLOB")
+              return "DBMS_LOB.SUBSTR(" + ident + ", " + n + ", 1)";
+            return "SUBSTR(" + ident + ", 1, " + n + ")";
+          }
+          if (backend == "sqlite")
+            return "SUBSTR(" + ident + ", 1, " + n + ")";
+          return ident;
+        };
+        auto join_names = [](const std::vector<std::string>& v) -> std::string {
+          std::string s;
+          for (size_t i = 0; i < v.size(); ++i) {
+            if (i) s += ", ";
+            s += v[i];
+          }
+          return s;
+        };
+
         std::string content;
         content.reserve(8192);
         content += "-- uvcat SQL export\n";
@@ -15359,15 +15443,28 @@ class UvcatServer::Impl {
         } else if (backend == "sqlserver") {
           content += "SET NOCOUNT ON;\nGO\n\n";
         }
+        // rows = 本次响应 content 中实际输出的 INSERT 数据行数：
+        // 下载时是完整行数；预览时受每表 12 行、总字节预算和跳列影响。
         uint64_t total_rows = 0;
         uint64_t exported_tables = 0;
+        bool preview_truncated = false;
+        size_t preview_skipped_tables = 0;
+        std::vector<std::string> preview_skipped_columns;
+        std::vector<std::string> preview_truncated_columns;
         std::string failed;
         auto qualified = [&](const TableInfo& t) {
           return meta->quote_ident(schema) + "." + meta->quote_ident(t.name);
         };
-        for (const auto& t : chosen) {
-          if (t.type != "BASE TABLE") continue;
-          ++exported_tables;
+        std::vector<const TableInfo*> base_tables;
+        for (const auto& t : chosen) if (t.type == "BASE TABLE") base_tables.push_back(&t);
+        for (size_t bi = 0; bi < base_tables.size(); ++bi) {
+          const TableInfo& t = *base_tables[bi];
+          if (preview && content.size() > kPreviewTruncateAt) {
+            preview_truncated = true;
+            preview_skipped_tables = base_tables.size() - bi;
+            break;
+          }
+          const size_t table_mark = content.size();
           const std::string qname = qualified(t);
           if (want_struct) {
             if (drop) {
@@ -15382,40 +15479,180 @@ class UvcatServer::Impl {
             if (ddl.empty() || (ddl.back() != ';' && ddl.back() != '\n')) content += ";\n";
             content += "\n";
           }
+          if (preview && content.size() > kPreviewTruncateAt) {
+            content.resize(table_mark);
+            preview_truncated = true;
+            preview_skipped_tables = base_tables.size() - bi;
+            break;
+          }
+          ++exported_tables;
+          bool stop_after_table = false;
           if (want_data) {
             std::vector<ColumnInfo> cols;
             if (!meta->list_columns(schema, t.name, &cols, &err)) { failed = t.name + ": " + err; break; }
-            std::string sql;
-            if (preview && max_preview_rows > 0) {
-              if (backend == "sqlserver") sql = "SELECT TOP " + std::to_string(max_preview_rows) + " * FROM " + qname;
-              else if (backend == "oracle") sql = "SELECT * FROM " + qname + " WHERE ROWNUM <= " + std::to_string(max_preview_rows);
-              else sql = "SELECT * FROM " + qname + " LIMIT " + std::to_string(max_preview_rows);
-            } else {
-              sql = "SELECT * FROM " + qname;
-            }
-            ResultSet rs = sess->query(sql);
-            if (!rs.ok) { failed = t.name + ": " + rs.error; break; }
-            std::string col_list;
-            for (size_t i = 0; i < cols.size(); ++i) {
-              if (i) col_list += ", ";
-              col_list += meta->quote_ident(cols[i].name);
-            }
-            for (const auto& row : rs.rows) {
-              content += "INSERT INTO " + qname + " (" + col_list + ") VALUES (";
-              const size_t n = std::min(row.size(), cols.size());
-              for (size_t i = 0; i < n; ++i) {
-                if (i) content += ", ";
-                if (row[i] == "\\N") content += "NULL";
-                else content += meta->quote_literal(row[i]);
+            if (preview) {
+              const size_t skipped_before = preview_skipped_columns.size();
+              const size_t trunc_before = preview_truncated_columns.size();
+              std::vector<size_t> kept;
+              std::vector<bool> kept_is_text;
+              std::vector<std::string> sel_exprs;
+              std::vector<std::string> skipped_cols;
+              for (size_t i = 0; i < cols.size(); ++i) {
+                const std::string key = type_key(cols[i]);
+                if (is_binary_lob(key)) {
+                  skipped_cols.push_back(cols[i].name);
+                  preview_skipped_columns.push_back(t.name + "." + cols[i].name);
+                  continue;
+                }
+                kept.push_back(i);
+                kept_is_text.push_back(is_text_col(key));
+                sel_exprs.push_back(preview_select_expr(cols[i], key));
               }
-              content += ");\n";
-              ++total_rows;
+              if (!skipped_cols.empty()) {
+                content += "-- 预览已跳过二进制/大字段列: " +
+                           join_names(skipped_cols) + "\n";
+              }
+              if (kept.empty()) {
+                if (!skipped_cols.empty())
+                  content += "-- 预览跳过该表数据：所有列均为二进制/大字段\n\n";
+                continue;
+              }
+              if (content.size() > kPreviewTruncateAt) {
+                content.resize(table_mark);
+                --exported_tables;
+                preview_skipped_columns.resize(skipped_before);
+                preview_truncated_columns.resize(trunc_before);
+                preview_truncated = true;
+                preview_skipped_tables = base_tables.size() - bi;
+                break;
+              }
+              std::string select_list = join_names(sel_exprs);
+              std::string col_list;
+              for (size_t k = 0; k < kept.size(); ++k) {
+                if (k) col_list += ", ";
+                col_list += meta->quote_ident(cols[kept[k]].name);
+              }
+              std::string sql;
+              if (max_preview_rows > 0) {
+                if (backend == "sqlserver")
+                  sql = "SELECT TOP " + std::to_string(max_preview_rows) + " " +
+                        select_list + " FROM " + qname;
+                else if (backend == "oracle")
+                  sql = "SELECT " + select_list + " FROM " + qname +
+                        " WHERE ROWNUM <= " + std::to_string(max_preview_rows);
+                else
+                  sql = "SELECT " + select_list + " FROM " + qname +
+                        " LIMIT " + std::to_string(max_preview_rows);
+              } else {
+                sql = "SELECT " + select_list + " FROM " + qname;
+              }
+              ResultSet rs = sess->query(sql);
+              if (!rs.ok) { failed = t.name + ": " + rs.error; break; }
+              // 只有真的截到了上限的文本列才提示，避免普通小表出现多余注释。
+              std::vector<bool> text_cut(kept.size(), false);
+              bool any_text_cut = false;
+              for (const auto& row : rs.rows) {
+                const size_t n = std::min(row.size(), kept.size());
+                for (size_t k = 0; k < n; ++k) {
+                  if (!kept_is_text[k] || row[k] == "\\N") continue;
+                  size_t chars = 0;
+                  for (size_t ci = 0; ci < row[k].size(); ++ci) {
+                    if ((static_cast<unsigned char>(row[k][ci]) & 0xC0) != 0x80) ++chars;
+                  }
+                  if (chars >= kPreviewTextChars) {
+                    if (!text_cut[k]) any_text_cut = true;
+                    text_cut[k] = true;
+                  }
+                }
+              }
+              if (any_text_cut) {
+                std::vector<std::string> cut_cols;
+                for (size_t k = 0; k < kept.size(); ++k) {
+                  if (text_cut[k]) {
+                    cut_cols.push_back(cols[kept[k]].name);
+                    preview_truncated_columns.push_back(
+                        t.name + "." + cols[kept[k]].name);
+                  }
+                }
+                std::string note = "-- 预览已截断大文本列（最多 " +
+                                   std::to_string(kPreviewTextChars) + " 字符）: " +
+                                   join_names(cut_cols) + "\n";
+                if (content.size() + note.size() > kPreviewTruncateAt) {
+                  content.resize(table_mark);
+                  --exported_tables;
+                  preview_skipped_columns.resize(skipped_before);
+                  preview_truncated_columns.resize(trunc_before);
+                  preview_truncated = true;
+                  preview_skipped_tables = base_tables.size() - bi;
+                  break;
+                }
+                content += note;
+              }
+              bool row_budget_cut = false;
+              for (const auto& row : rs.rows) {
+                std::string row_sql = "INSERT INTO " + qname + " (" + col_list + ") VALUES (";
+                const size_t n = std::min(row.size(), kept.size());
+                for (size_t k = 0; k < n; ++k) {
+                  if (k) row_sql += ", ";
+                  if (row[k] == "\\N") {
+                    row_sql += "NULL";
+                  } else {
+                    std::string val = row[k];
+                    if (val.size() > kPreviewMaxValueBytes) val.resize(kPreviewMaxValueBytes);
+                    row_sql += meta->quote_literal(val);
+                  }
+                }
+                row_sql += ");\n";
+                if (content.size() + row_sql.size() > kPreviewTruncateAt) {
+                  row_budget_cut = true;
+                  break;
+                }
+                content += row_sql;
+                ++total_rows;
+              }
+              if (row_budget_cut) {
+                content += "-- 预览已截断：当前表仅展示部分行（超出预览总量上限）\n";
+                stop_after_table = true;
+              } else if (!rs.rows.empty()) {
+                content += "\n";
+              }
+            } else {
+              // 下载：完整列、完整值，行为与本次修复前保持一致。
+              std::string sql = "SELECT * FROM " + qname;
+              ResultSet rs = sess->query(sql);
+              if (!rs.ok) { failed = t.name + ": " + rs.error; break; }
+              std::string col_list;
+              for (size_t i = 0; i < cols.size(); ++i) {
+                if (i) col_list += ", ";
+                col_list += meta->quote_ident(cols[i].name);
+              }
+              for (const auto& row : rs.rows) {
+                content += "INSERT INTO " + qname + " (" + col_list + ") VALUES (";
+                const size_t n = std::min(row.size(), cols.size());
+                for (size_t i = 0; i < n; ++i) {
+                  if (i) content += ", ";
+                  if (row[i] == "\\N") content += "NULL";
+                  else content += meta->quote_literal(row[i]);
+                }
+                content += ");\n";
+                ++total_rows;
+              }
+              if (!rs.rows.empty()) content += "\n";
             }
-            if (!rs.rows.empty()) content += "\n";
+          }
+          if (stop_after_table) {
+            preview_truncated = true;
+            preview_skipped_tables = base_tables.size() - bi - 1;
+            break;
           }
         }
         if (backend == "mysql" || backend == "mariadb") content += "SET FOREIGN_KEY_CHECKS = 1;\n";
         if (backend == "sqlserver") content += "GO\n";
+        if (preview && preview_truncated) {
+          content += "-- 预览已截断：剩余 " +
+                     std::to_string(preview_skipped_tables) +
+                     " 张表未在预览中展示；下载文件包含完整内容\n";
+        }
         // JSON 字符串必须是合法 UTF-8；二进制/非 UTF-8 列值若原样写入
         // content 会让 nlohmann::json::dump() 抛 type_error.316 直接终止进程。
         auto utf8_safe = [](const std::string& s) {
@@ -15462,7 +15699,20 @@ class UvcatServer::Impl {
         r["bytes"] = content.size();
         r["tables"] = exported_tables;
         r["rows"] = total_rows;
-        if (preview) r["preview_rows_per_table"] = max_preview_rows;
+        if (preview) {
+          r["preview_rows_per_table"] = max_preview_rows;
+          r["preview_truncated"] = preview_truncated;
+          r["preview_skipped_tables"] = preview_skipped_tables;
+          r["preview_max_bytes"] = static_cast<unsigned long long>(kPreviewByteLimit);
+          nlohmann::json skipped = nlohmann::json::array();
+          for (size_t i = 0; i < preview_skipped_columns.size(); ++i)
+            skipped.push_back(preview_skipped_columns[i]);
+          r["preview_skipped_columns"] = skipped;
+          nlohmann::json trunc_cols = nlohmann::json::array();
+          for (size_t i = 0; i < preview_truncated_columns.size(); ++i)
+            trunc_cols.push_back(preview_truncated_columns[i]);
+          r["preview_truncated_columns"] = trunc_cols;
+        }
         *out = r.dump();
         return true;
       });
