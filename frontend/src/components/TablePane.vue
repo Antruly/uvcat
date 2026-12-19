@@ -45,6 +45,7 @@ let ro = null
 
 const rowMenu = reactive({ open: false, x: 0, y: 0, row: null, pi: -1, kind: 'row' })
 const colMenu = reactive({ open: false, x: 0, y: 0, j: 0 })
+const cellMenu = reactive({ open: false, x: 0, y: 0, row: null, ri: -1, j: -1 })
 const dispMenu = reactive({ open: false, top: 0, left: 0 })
 const blob = reactive({ open: false, loading: false, error: '', col: null, ri: 0, data: null, hex: '', text: '', isText: false, downloading: false })
 
@@ -1087,10 +1088,11 @@ function applyDisplayToggle(key) {
 /* ---------- 右键菜单：行 / 列 / 待提交行 ---------- */
 function closeRowMenu() { rowMenu.open = false }
 function closeColMenu() { colMenu.open = false }
-function closeMenus() { closeRowMenu(); closeColMenu(); closeDispMenu() }
+function closeCellMenu() { cellMenu.open = false }
+function closeMenus() { closeRowMenu(); closeColMenu(); closeCellMenu(); closeDispMenu() }
 
 function openRowMenu(e, row, ri) {
-  closeColMenu(); closeDispMenu()
+  closeColMenu(); closeCellMenu(); closeDispMenu()
   const rowsArr = rows.value
   const sm = tab._selSet
   const nSel = row && sm.has(row) ? rowsArr.filter(r => sm.has(r)).length : 1
@@ -1104,7 +1106,7 @@ function openRowMenu(e, row, ri) {
   rowMenu.y = Math.max(6, Math.min(e.clientY, window.innerHeight - 380))
 }
 function openPendingMenu(e, pi) {
-  closeColMenu(); closeDispMenu()
+  closeColMenu(); closeCellMenu(); closeDispMenu()
   rowMenu.open = true
   rowMenu.kind = 'pending'
   rowMenu.pi = pi
@@ -1137,7 +1139,7 @@ function onRowMenuClick(e) {
   closeRowMenu()
 }
 function openColMenu(e, j) {
-  closeRowMenu(); closeDispMenu()
+  closeRowMenu(); closeCellMenu(); closeDispMenu()
   colMenu.open = true
   colMenu.j = j
   colMenu.x = Math.max(6, Math.min(e.clientX, window.innerWidth - 290))
@@ -1156,6 +1158,55 @@ function onColMenuClick(e) {
   if (a === 'sort-clear') { closeColMenu(); clearSort(); return }
   if (a === 'col-paste-tip') { closeColMenu(); toast('已全选该列后 Ctrl+V 可按顺序向下填充（需先解锁编辑）'); return }
   closeColMenu()
+}
+
+/* ---------- 右键菜单：单元格（设为 NULL / 空字符串） ---------- */
+function canSetEmptyString(col) {
+  if (eng.value === 'oracle') return false
+  const ty = String((col && col.type) || '')
+  if (!ty) return true
+  if (/Bool|Bit|Int|Long|Double|Decimal|Numeric|Number|Float|Real|Money|Serial|Date|Time|Year|ObjectId|Binary|Blob|Bytea|Image|Raw|Geometry/i.test(ty)) return false
+  return true
+}
+function emptyStringHint(col) {
+  if (eng.value === 'oracle') return 'Oracle 中空字符串与 NULL 等价，不支持单独设置空字符串'
+  return '当前列类型不支持空字符串：' + String((col && col.type) || '')
+}
+function openCellMenu(e, r, ri, j) {
+  closeRowMenu(); closeColMenu(); closeDispMenu()
+  const col = cols.value[j]
+  if (!col) return
+  ui.sel = { i: ri, j }
+  ui.mode = 'cell'; ui.docMode = false; ui.extError = ''; ui.extStatus = ''
+  const cm = tab._cellMap instanceof Map ? tab._cellMap : (tab._cellMap = new Map())
+  cm.clear(); cm.set(r, new Set([j]))
+  tab._cellAnchor = { r, j }; tab._rowAnchor = r; tab._selSet.clear()
+  if (!tab._delSet.has(r)) tab._selSet.add(r)
+  cellAll.value = false
+  setFormula(r)
+  cellMenu.open = true; cellMenu.row = r; cellMenu.ri = ri; cellMenu.j = j
+  cellMenu.x = Math.max(6, Math.min(e.clientX, window.innerWidth - 240))
+  cellMenu.y = Math.max(6, Math.min(e.clientY, window.innerHeight - 160))
+}
+function onCellMenuClick(e) {
+  const b = e.target.closest('[data-a]')
+  if (!b) return
+  const a = b.getAttribute('data-a')
+  const r = cellMenu.row, j = cellMenu.j, ri = cellMenu.ri
+  closeCellMenu()
+  if (!r || j < 0) return
+  const col = cols.value[j]
+  if (!col) return
+  if (!tab._editUnlocked) { toast('编辑已锁定：请先解锁编辑', 'i-x'); return }
+  if (tab._delSet.has(r)) { toast('该行已标记删除，请回滚后再编辑', 'i-x'); return }
+  if (a === 'cell-set-null') {
+    if (!setCellValue(r, j, '\\N')) { toast('单元格已经是 NULL：' + col.name, 'i-info'); return }
+    toast('已设置为 NULL（未提交）：' + col.name + ' · 行 ' + (ri + 1))
+  } else if (a === 'cell-set-empty') {
+    if (!canSetEmptyString(col)) { toast(emptyStringHint(col), 'i-x'); return }
+    if (!setCellValue(r, j, '')) { toast('单元格已经是空字符串：' + col.name, 'i-info'); return }
+    toast("已设置为空字符串 ''（未提交）：" + col.name + ' · 行 ' + (ri + 1))
+  }
 }
 
 /* ---------- 二进制元数据（真实 /api/cell/blob） ---------- */
@@ -1641,7 +1692,7 @@ async function downloadBlob() {
 function onDocKey(e) {
   const k = String(e.key || '').toLowerCase()
   if (e.key === 'Escape') {
-    if (rowMenu.open || colMenu.open || dispMenu.open) { closeMenus(); return }
+    if (rowMenu.open || colMenu.open || cellMenu.open || dispMenu.open) { closeMenus(); return }
     if (running.value) { e.preventDefault(); stopExec(); return }
     if (editing.value) { finishEdit(false); return }
     return
@@ -1674,6 +1725,7 @@ function onDocPaste(e) {
 function onDocClick(e) {
   if (rowMenu.open && !(e.target.closest && e.target.closest('#rowMenu'))) closeRowMenu()
   if (colMenu.open && !(e.target.closest && e.target.closest('#colMenu'))) closeColMenu()
+  if (cellMenu.open && !(e.target.closest && e.target.closest('#cellMenu'))) closeCellMenu()
   if (dispMenu.open && !(e.target.closest && e.target.closest('#dispMenu')) && !(e.target.closest && e.target.closest('#tbDisplay'))) closeDispMenu()
 }
 
@@ -1892,7 +1944,7 @@ onBeforeUnmount(() => {
                 :class="[cellKind(c, r[j]), isBinaryCol(c) ? 'bin' : '', tab._editUnlocked ? 'editable' : '', isDirty(r, j) ? 'cell-dirty' : '',
                          colSelHas(j) ? 'col-sel' : '', (cellAll && tab._selSet.has(r)) ? 'cell-sel cell-allsel' : (cellHas(r, j) ? 'cell-sel' : '')]"
                 :data-j="j" :title="editing && editing.ri === ri && editing.j === j ? '' : (isBinaryCol(c) ? '二进制数据 · 点击在扩展框中查看 / 编辑 HEX' : cellTitle(r[j]))"
-                @dblclick="onCellDblClick($event, r, ri, j)">
+                @dblclick="onCellDblClick($event, r, ri, j)" @contextmenu.prevent.stop="openCellMenu($event, r, ri, j)">
               <template v-if="editing && editing.ri === ri && editing.j === j">
                 <input class="cell-editor" :aria-label="'编辑 ' + c.name" v-model="editing.value" @keydown="onEditKey" @blur="finishEdit(true)" />
               </template>
@@ -1981,6 +2033,19 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 行 / 待提交行 右键菜单 -->
+    <div v-if="cellMenu.open" class="row-menu" id="cellMenu" :style="{ left: cellMenu.x + 'px', top: cellMenu.y + 'px' }" @click.stop="onCellMenuClick">
+      <div class="rm-hd">单元格 · 行 {{ cellMenu.ri + 1 }} · {{ cols[cellMenu.j] ? cols[cellMenu.j].name : '' }}<span v-if="cols[cellMenu.j] && cols[cellMenu.j].type" class="muted"> · {{ cols[cellMenu.j].type }}</span></div>
+      <div class="rm-lbl">设置值 <span class="muted">（修改进入未提交，需提交落库）</span></div>
+      <button type="button" class="rm-item rm-strong" :class="{ dis: !tab._editUnlocked }" data-a="cell-set-null">
+        <svg class="ic"><use href="#i-x"/></svg><span>设置为 NULL（空值）</span>
+        <span v-if="!tab._editUnlocked" class="rm-tip">需先解锁</span>
+      </button>
+      <button type="button" class="rm-item" :class="{ dis: !tab._editUnlocked || !canSetEmptyString(cols[cellMenu.j]) }" data-a="cell-set-empty"
+              :title="canSetEmptyString(cols[cellMenu.j]) ? '写入空字符串，不占 NULL' : emptyStringHint(cols[cellMenu.j])">
+        <svg class="ic"><use href="#i-edit"/></svg><span>设置为空字符串 ''</span>
+        <span v-if="!canSetEmptyString(cols[cellMenu.j])" class="rm-tip">{{ eng === 'oracle' ? 'Oracle 不支持' : '列类型不支持' }}</span>
+      </button>
+    </div>
     <div v-if="rowMenu.open" class="row-menu" id="rowMenu" :style="{ left: rowMenu.x + 'px', top: rowMenu.y + 'px' }" @click.stop="onRowMenuClick">
       <div class="rm-hd">{{ rowMenu.title }}</div>
       <template v-if="rowMenu.kind === 'pending'">

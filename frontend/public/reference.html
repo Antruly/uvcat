@@ -12885,7 +12885,9 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       });
       tr.addEventListener("contextmenu", function(e){
         e.preventDefault(); e.stopPropagation();
-        openRowMenu(t, pane, ds, e.clientX, e.clientY, r, -1);
+        var ctd = e.target.closest("td.cell");
+        if(ctd && ctd.dataset.j !== undefined) openCellCtxMenu(t, pane, ds, e.clientX, e.clientY, r, +ctd.dataset.j);
+        else openRowMenu(t, pane, ds, e.clientX, e.clientY, r, -1);
       });
     });
     decorateOrderSQL(t, pane, ds);
@@ -13141,6 +13143,50 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   /* ---------- 行右键菜单 ---------- */
   var RM = null;
   function closeRowMenu(){ if(RM){ RM.remove(); RM = null; } }
+  function canSetEmptyStrProto(t, ds, c){
+    var eng = engineOfTable(t, ds).engine;
+    if(eng === "oracle") return false;
+    var ty = String(c.type || "");
+    if(!ty) return true;
+    if(/Bool|Bit|Int|Long|Double|Decimal|Numeric|Number|Float|Real|Money|Serial|Date|Time|Year|ObjectId|Binary|Blob|Bytea|Image|Raw|Geometry/i.test(ty)) return false;
+    return true;
+  }
+  function openCellCtxMenu(t, pane, ds, x, y, row, j){
+    closeRowMenu();
+    var c = ds.columns[j]; if(!c) return;
+    var eng = engineOfTable(t, ds).engine || "";
+    var locked = !t._editUnlocked;
+    var emptyOk = canSetEmptyStrProto(t, ds, c);
+    var rows = (t._rows || ds.data);
+    var m = document.createElement("div");
+    m.className = "row-menu"; m.id = "cellCtxMenu";
+    m.innerHTML =
+      '<div class="rm-hd">单元格 · 行 ' + (rows.indexOf(row) + 1) + ' · ' + esc(c.name) + '<span class="muted">' + (c.type ? " · " + esc(c.type) : "") + '</span></div>' +
+      '<div class="rm-lbl">设置值 <span class="muted">（修改进入未提交，需提交落库）</span></div>' +
+      '<button type="button" class="rm-item rm-strong' + (locked ? " dis" : "") + '" data-a="cell-set-null">' + ico("i-x") + '<span>设置为 NULL（空值）</span>' + (locked ? '<span class="rm-tip">需先解锁</span>' : '') + '</button>' +
+      '<button type="button" class="rm-item' + (locked || !emptyOk ? " dis" : "") + '" data-a="cell-set-empty" title="' + (emptyOk ? "写入空字符串，不占 NULL" : (eng === "oracle" ? "Oracle 中空字符串与 NULL 等价，不支持单独设置空字符串" : "当前列类型不支持空字符串")) + '">' + ico("i-edit") + '<span>设置为空字符串 ''</span>' + (!emptyOk ? '<span class="rm-tip">' + (eng === "oracle" ? "Oracle 不支持" : "列类型不支持") + '</span>' : '') + '</button>';
+    document.body.appendChild(m); RM = m;
+    var mw = 240, mh = m.offsetHeight || 130;
+    m.style.left = Math.max(6, Math.min(x, innerWidth - mw - 8)) + "px";
+    m.style.top = Math.max(6, Math.min(y, innerHeight - mh - 8)) + "px";
+    m.addEventListener("click", function(e){
+      var b = e.target.closest("[data-a]"); if(!b) return;
+      var a = b.dataset.a;
+      if(!t._editUnlocked){ toast("编辑已锁定：请先解锁编辑", "i-x"); return; }
+      if(delSet(t).has(row)){ toast("该行已标记删除，请回滚后再编辑", "i-x"); return; }
+      if(a === "cell-set-empty" && !canSetEmptyStrProto(t, ds, c)){
+        toast(eng === "oracle" ? "Oracle 中空字符串与 NULL 等价，不支持单独设置空字符串" : ("当前列类型不支持空字符串：" + (c.type || "")), "i-x");
+        return;
+      }
+      var nv = a === "cell-set-null" ? "\\N" : "";
+      if(String(row[j]) === String(nv)){ toast("单元格值未变化：" + c.name, "i-info"); closeRowMenu(); return; }
+      var em = editsMap(t); if(!em.has(row)) em.set(row, Array.prototype.slice.call(row));
+      row[j] = nv;
+      renderEnhanced(t, pane, ds);
+      toast((a === "cell-set-null" ? "已设置为 NULL" : "已设置为空字符串") + "（未提交）：" + c.name);
+      closeRowMenu();
+    });
+  }
   function openRowMenu(t, pane, ds, x, y, row, pi){
     closeRowMenu();
     var rows = (t._rows || ds.data);
@@ -13196,7 +13242,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       closeRowMenu();
     });
   }
-  document.addEventListener("click", function(e){ if(RM && !e.target.closest("#rowMenu")) closeRowMenu(); }, true);
+  document.addEventListener("click", function(e){ if(RM && !e.target.closest("#rowMenu") && !e.target.closest("#cellMenu") && !e.target.closest("#cellCtxMenu")) closeRowMenu(); }, true);
   document.addEventListener("keydown", function(e){ if(e.key === "Escape") closeRowMenu(); });
 
   /* ---------- 粘贴新增行 ---------- */
