@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <functional>
 #include <atomic>
 
@@ -17,6 +18,13 @@ struct AppConfig {
 
   /// 命令行是否显式给了 `--data-dir`（给了就不再提示旧目录）
   bool data_dir_explicit = false;
+
+  /// 命令行/环境变量是否显式指定了监听地址或端口（显式值优先于 server_settings.json）
+  bool port_explicit = false;
+  bool bind_explicit = false;
+
+  /// 原始命令行参数（重启时复用，去掉监听相关参数后重新拼装）
+  std::vector<std::string> raw_args;
 
   /// 是否允许非本机访问。默认 false —— 安全默认值。
   bool allow_remote = false;

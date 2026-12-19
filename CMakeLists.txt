@@ -73,6 +73,7 @@ add_library(uvcat_core STATIC
   src/db/pseudonymize.cpp
   src/db/mask_template_store.cpp
   src/db/security_store.cpp
+  src/db/server_settings.cpp
   src/db/mask_runtime.cpp
   src/db/danger_guard.cpp
   src/db/audit_store.cpp

@@ -19,7 +19,7 @@ export const ALL = [
   'sync.structure', 'sync.data', 'transfer', 'schedule', 'tasks.runs',
   'admin.monitor', 'admin.processes', 'admin.kill', 'admin.vars', 'admin.locks', 'admin.slow', 'admin.connections',
   'security.users', 'security.roles', 'audit.read', 'audit.clear', 'approvals', 'privacy',
-  'skills.manage', 'api-keys.manage',
+  'skills.manage', 'api-keys.manage', 'server.settings',
   'mcp.connect', 'mcp.query', 'mcp.approval', 'mcp.resources',
   'terminal.execute'
 ]
@@ -39,6 +39,7 @@ export const LABELS = {
   'security.users': '用户管理', 'security.roles': '角色权限管理', 'audit.read': '安全与审计',
   'audit.clear': '清空审计', 'approvals': '审批', 'privacy': '隐私模式',
   'skills.manage': 'Skills / MCP 管理', 'api-keys.manage': 'API Keys 管理',
+  'server.settings': '服务监听与访问控制设置',
   'terminal.execute': '终端命令窗口',
   'mcp.connect': 'MCP 连接', 'mcp.query': 'MCP 查询', 'mcp.approval': 'MCP 审批', 'mcp.resources': 'MCP 资源'
 }
@@ -50,7 +51,8 @@ export const MOD_PERM = {
   'db-users': 'security.users', 'snippets': 'query.snippets', 'models': 'meta.read',
   'api-keys': 'api-keys.manage', 'mcp-skills': 'skills.manage', 'user-roles': 'security.roles',
   'tablespace': 'ddl:maintenance', 'events': 'schedule', 'triggers': 'ddl:alter',
-  'terminal': 'terminal.execute', 'sqlcmd': 'query.execute', 'rediscli': 'query.execute', 'mongosh': 'query.execute'
+  'terminal': 'terminal.execute', 'sqlcmd': 'query.execute', 'rediscli': 'query.execute', 'mongosh': 'query.execute',
+  'server-settings': 'server.settings'
 }
 
 /** 关键按钮门控映射（与参考原型一致，并覆盖编辑/删除/工作台等关键按钮） */
@@ -118,7 +120,7 @@ export function expandBackendPerms(raw) {
   if (list.indexOf('ddl:maintenance') >= 0) out['ddl:maintenance'] = true
   if (list.indexOf('mask:manage') >= 0) { out['mask'] = true; out['privacy'] = true }
   if (list.indexOf('security:manage') >= 0) {
-    addAll(out, ['security.users', 'security.roles', 'audit.read', 'audit.clear', 'api-keys.manage', 'skills.manage'])
+    addAll(out, ['security.users', 'security.roles', 'audit.read', 'audit.clear', 'api-keys.manage', 'skills.manage', 'server.settings'])
   }
   if (list.indexOf('approval:request') >= 0) { out['approvals'] = true; out['mcp.approval'] = true }
   list.forEach(p => {

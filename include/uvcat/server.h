@@ -25,6 +25,9 @@ class UvcatServer {
   /// 请求停止
   void stop();
 
+  /// 服务设置页触发重启：通知主循环优雅停止并退出进程
+  bool exit_requested() const;
+
   const AppConfig& config() const { return cfg_; }
 
  private:

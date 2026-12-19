@@ -53,6 +53,7 @@
 #include "uvcat/db/profile_store.h"
 #include "uvcat/db/mask_template_store.h"
 #include "uvcat/db/security_store.h"
+#include "uvcat/server_settings.h"
 #include "uvcat/db/mask_runtime.h"
 #include "uvcat/db/danger_guard.h"
 #include "uvcat/db/audit_store.h"
@@ -96,8 +97,12 @@
 #include <thread>
 #include <unordered_map>
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <fstream>
@@ -2186,6 +2191,8 @@ bool cc_prepare_sqlite_file(const std::string& p, std::string* err) {
 }  // namespace
 
 class UvcatServer::Impl {
+  friend class UvcatServer;
+
  public:
   explicit Impl(const AppConfig& cfg)
       : cfg_(cfg),
@@ -2201,6 +2208,7 @@ class UvcatServer::Impl {
         profiles_(cfg.data_dir),
         templates_(cfg.data_dir),
         security_(cfg.data_dir),
+        server_settings_(cfg.data_dir),
         api_keys_(cfg.data_dir),
         approvals_(cfg.data_dir),
         audit_(cfg.data_dir),
@@ -2213,6 +2221,9 @@ class UvcatServer::Impl {
     std::string terr;
     if (!transfer_templates_.load(&terr) && !terr.empty())
       std::fprintf(stderr, "uvcat: %s\n", terr.c_str());
+    std::string serr;
+    if (!server_settings_.load(&serr) && !serr.empty())
+      std::fprintf(stderr, "uvcat: server_settings.json: %s\n", serr.c_str());
   }
 
   /// 析构前先把在途的定时任务等完 —— 调度 worker 跑完 execute() 要回
@@ -3048,8 +3059,29 @@ class UvcatServer::Impl {
   }
 
   bool start() {
+    app_.set_host(cfg_.bind);
     app_.set_port(cfg_.port);
     app_.set_max_body_size(cfg_.max_body);
+
+    // 访问白名单/黑名单：所有 HTTP 请求（含静态页、登录页、health）在鉴权前统一检查，
+    // 只认真实对端 IP（peer_ip），不读取 X-Forwarded-For 等可伪造请求头。
+    app_.use([this](uvcpp_web_request& req, uvcpp_web_response& resp,
+                    uvcpp_web_next next) {
+      const AccessRules rules = server_settings_.get().access;
+      const int verdict = access_check(rules, req.peer_ip());
+      if (verdict != 0) {
+        const std::string code =
+            verdict == 1 ? "ip_blacklisted" : "ip_not_allowed";
+        const std::string msg =
+            verdict == 1 ? "来源 IP 已被禁止访问" : "来源 IP 不在访问白名单中";
+        std::string b = "{\"ok\":false,\"code\":\"" + code +
+                        "\",\"error\":\"" + json_escape(msg) + "\"}";
+        resp.status(403).json_str(b);
+        resp.end();
+        return;
+      }
+      next();
+    });
 
     // 认证 / 角色权限 / 脱敏只读中间件（必须在路由注册之前挂上）
     app_.use([this](uvcpp_web_request& req, uvcpp_web_response& resp,
@@ -3132,7 +3164,7 @@ class UvcatServer::Impl {
             "/api/transfer", "/api/sync/", "/api/backup/", "/api/import/",
             "/api/schedule", "/api/tasks/", "/api/admin/", "/api/security",
             "/api/api-keys", "/api/auth/", "/api/skills", "/api/audit",
-            "/api/logs", "/api/terminal/", nullptr};
+            "/api/logs", "/api/terminal/", "/api/server", nullptr};
         for (int di = 0; key_denied[di]; ++di) {
           // 允许 API Key 在 allowed_connections 范围内打开已保存连接（范围校验见下方）；
           // 注意 /api/connections 同时命中前缀 /api/connect，需整项放行
@@ -3340,6 +3372,11 @@ class UvcatServer::Impl {
       // 角色权限：管理类接口
       if (path.rfind("/api/security/", 0) == 0 &&
           path != "/api/security/password" &&
+          !auth_has_perm(a, "security:manage")) {
+        deny(403, "forbidden", "需要 security:manage 权限");
+        return;
+      }
+      if (path.rfind("/api/server/", 0) == 0 &&
           !auth_has_perm(a, "security:manage")) {
         deny(403, "forbidden", "需要 security:manage 权限");
         return;
@@ -6734,6 +6771,7 @@ class UvcatServer::Impl {
     register_snippet_routes();
     register_profile_routes();
     register_security_routes();
+    register_server_routes();
     register_auth_routes();
     register_terminal_routes();
     register_meta_extra_routes();
@@ -11952,8 +11990,416 @@ class UvcatServer::Impl {
     });
   }
 
+  bool exit_requested() const { return exit_flag_->load(); }
+
+  static std::string self_exe_path() {
+    char buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return "";
+    buf[n] = '\0';
+    return std::string(buf, static_cast<size_t>(n));
+  }
+
+  static std::string normalize_bind_text(const std::string& raw) {
+    std::string b = trim_ws2(raw);
+    if (b.size() >= 2 && b.front() == '[' && b.back() == ']')
+      b = b.substr(1, b.size() - 2);
+    return b;
+  }
+
+  /// 尝试 bind 指定地址/端口（不 listen），用于端口占用检测与重启等待
+  static bool test_bind_available(const std::string& bind_raw, int port,
+                                  std::string* err) {
+    const std::string host = normalize_bind_text(bind_raw);
+    const bool ipv6 = host.find(':') != std::string::npos;
+    const int family = ipv6 ? AF_INET6 : AF_INET;
+    const int fd = ::socket(family, SOCK_STREAM, 0);
+    if (fd < 0) {
+      if (err) *err = std::strerror(errno);
+      return false;
+    }
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    int rc = -1;
+    if (ipv6) {
+      struct sockaddr_in6 sa;
+      std::memset(&sa, 0, sizeof sa);
+      sa.sin6_family = AF_INET6;
+      sa.sin6_port = htons(static_cast<uint16_t>(port));
+      if (host.empty() || host == "::") {
+        sa.sin6_addr = in6addr_any;
+      } else if (::inet_pton(AF_INET6, host.c_str(), &sa.sin6_addr) != 1) {
+        ::close(fd);
+        if (err) *err = "非法 IPv6 地址";
+        return false;
+      }
+      rc = ::bind(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof sa);
+    } else {
+      struct sockaddr_in sa;
+      std::memset(&sa, 0, sizeof sa);
+      sa.sin_family = AF_INET;
+      sa.sin_port = htons(static_cast<uint16_t>(port));
+      if (host.empty() || host == "0.0.0.0") {
+        sa.sin_addr.s_addr = htonl(INADDR_ANY);
+      } else if (::inet_pton(AF_INET, host.c_str(), &sa.sin_addr) != 1) {
+        ::close(fd);
+        if (err) *err = "非法 IPv4 地址";
+        return false;
+      }
+      rc = ::bind(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof sa);
+    }
+    const int saved_errno = errno;
+    ::close(fd);
+    if (rc != 0) {
+      if (err) *err = std::strerror(saved_errno);
+      return false;
+    }
+    return true;
+  }
+
+  static std::string server_url_for(const std::string& bind_raw, int port) {
+    const std::string bind = normalize_bind_text(bind_raw);
+    std::string host;
+    if (bind == "0.0.0.0") host = "127.0.0.1";
+    else if (bind == "::" || bind == "0:0:0:0:0:0:0:0") host = "[::1]";
+    else if (bind.find(':') != std::string::npos) host = "[" + bind + "]";
+    else host = bind;
+    return "http://" + host + ":" + std::to_string(port);
+  }
+
+  /// 在响应之后 fork detached 子进程：等待旧进程退出/端口释放后 execv 同一可执行文件。
+  static bool spawn_restart_process(const std::string& binary,
+                                    const std::vector<std::string>& raw_args,
+                                    const std::string& data_dir,
+                                    const std::string& bind_raw, int port) {
+    if (binary.empty()) return false;
+    const std::string bind = normalize_bind_text(bind_raw);
+    std::vector<std::string> filtered;
+    for (size_t i = 0; i < raw_args.size(); ++i) {
+      const std::string& a = raw_args[i];
+      if (a == "--allow-remote") continue;
+      if (a == "--port" || a == "--bind") {
+        if (i + 1 < raw_args.size()) ++i;
+        continue;
+      }
+      filtered.push_back(a);
+    }
+    std::vector<std::string> args;
+    args.push_back(binary);
+    for (size_t i = 0; i < filtered.size(); ++i) args.push_back(filtered[i]);
+    args.push_back("--data-dir");
+    args.push_back(data_dir);
+    args.push_back("--bind");
+    args.push_back(bind);
+    args.push_back("--port");
+    args.push_back(std::to_string(port));
+    std::vector<char*> argv;
+    for (size_t i = 0; i < args.size(); ++i)
+      argv.push_back(const_cast<char*>(args[i].c_str()));
+    argv.push_back(nullptr);
+
+    bool ipv6 = bind.find(':') != std::string::npos;
+    struct sockaddr_storage ss;
+    std::memset(&ss, 0, sizeof ss);
+    socklen_t sslen = 0;
+    if (ipv6) {
+      struct sockaddr_in6 sa;
+      std::memset(&sa, 0, sizeof sa);
+      sa.sin6_family = AF_INET6;
+      sa.sin6_port = htons(static_cast<uint16_t>(port));
+      if (bind.empty() || bind == "::") sa.sin6_addr = in6addr_any;
+      else if (::inet_pton(AF_INET6, bind.c_str(), &sa.sin6_addr) != 1) return false;
+      std::memcpy(&ss, &sa, sizeof sa);
+      sslen = sizeof sa;
+    } else {
+      struct sockaddr_in sa;
+      std::memset(&sa, 0, sizeof sa);
+      sa.sin_family = AF_INET;
+      sa.sin_port = htons(static_cast<uint16_t>(port));
+      if (bind.empty() || bind == "0.0.0.0") sa.sin_addr.s_addr = htonl(INADDR_ANY);
+      else if (::inet_pton(AF_INET, bind.c_str(), &sa.sin_addr) != 1) return false;
+      std::memcpy(&ss, &sa, sizeof sa);
+      sslen = sizeof sa;
+    }
+    const std::string log_path = data_dir + "/restart.log";
+    const char* log_cstr = log_path.c_str();
+    const char* bin_cstr = binary.c_str();
+
+    const pid_t pid = ::fork();
+    if (pid < 0) return false;
+    if (pid > 0) return true;
+    ::setsid();
+    const pid_t pid2 = ::fork();
+    if (pid2 != 0) ::_exit(0);
+
+    for (int fd = 3; fd < 1024; ++fd) ::close(fd);
+    const int logfd = ::open(log_cstr, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (logfd >= 0) {
+      ::dup2(logfd, 1);
+      ::dup2(logfd, 2);
+      if (logfd > 2) ::close(logfd);
+    }
+    bool free = false;
+    for (int i = 0; i < 150; ++i) {
+      const int fd = ::socket(ss.ss_family, SOCK_STREAM, 0);
+      if (fd >= 0) {
+        int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        if (::bind(fd, reinterpret_cast<struct sockaddr*>(&ss), sslen) == 0) {
+          ::close(fd);
+          free = true;
+          break;
+        }
+        ::close(fd);
+      }
+      struct timespec ts;
+      ts.tv_sec = 0;
+      ts.tv_nsec = 100 * 1000 * 1000;
+      ::nanosleep(&ts, nullptr);
+    }
+    if (!free) {
+      const char msg[] = "uvcat restart: 等待旧进程释放监听端口超时，重启失败\n";
+      ssize_t wr = ::write(2, msg, sizeof(msg) - 1);
+      (void)wr;
+      ::_exit(1);
+    }
+    ::execv(bin_cstr, argv.data());
+    const char msg[] = "uvcat restart: execv 失败，无法启动新进程\n";
+    ssize_t wr = ::write(2, msg, sizeof(msg) - 1);
+    (void)wr;
+    ::_exit(127);
+  }
+
   /// 服务器监控增强：锁视图 + 指标快照/历史
-  // 本地角色 / 权限与隐私模式配置
+  void register_server_routes() {
+    auto access_json = [](const AccessRules& a) {
+      nlohmann::json j;
+      j["whitelist_enabled"] = a.whitelist_enabled;
+      j["blacklist_enabled"] = a.blacklist_enabled;
+      j["whitelist"] = a.whitelist;
+      j["blacklist"] = a.blacklist;
+      return j;
+    };
+    auto settings_payload = [this, access_json](const ServerSettings& s) {
+      nlohmann::json r;
+      r["ok"] = true;
+      r["bind"] = s.bind;
+      r["port"] = s.port;
+      r["access"] = access_json(s.access);
+      r["current_bind"] = cfg_.bind;
+      r["current_port"] = static_cast<int>(cfg_.port);
+      r["restart_required"] =
+          (s.bind != cfg_.bind || s.port != static_cast<int>(cfg_.port));
+      r["data_dir"] = cfg_.data_dir;
+      r["binary_path"] = self_exe_path();
+      r["settings_path"] = server_settings_.path();
+      return r;
+    };
+
+    app_.get("/api/server/settings", [this, settings_payload](
+                                          uvcpp_web_request&,
+                                          uvcpp_web_response& resp,
+                                          uvcpp_web_next) {
+      const ServerSettings s = server_settings_.get();
+      resp.json_str(settings_payload(s).dump());
+      resp.end();
+    });
+
+    app_.post("/api/server/settings", [this, settings_payload, access_json](
+                                          uvcpp_web_request& req,
+                                          uvcpp_web_response& resp,
+                                          uvcpp_web_next) {
+      auto fail = [&resp](int status, const std::string& code,
+                          const std::string& msg) {
+        nlohmann::json e;
+        e["ok"] = false;
+        if (!code.empty()) e["code"] = code;
+        e["error"] = msg;
+        resp.status(status).json_str(e.dump());
+        resp.end();
+      };
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc;
+      try {
+        doc = nlohmann::json::parse(body);
+      } catch (const std::exception& e) {
+        fail(400, "bad_request",
+             std::string("请求体不是合法 JSON: ") + e.what());
+        return;
+      }
+      if (!doc.is_object()) {
+        fail(400, "bad_request", "请求体必须是 JSON 对象");
+        return;
+      }
+      const ServerSettings old = server_settings_.get();
+      ServerSettings cand = old;
+      if (doc.contains("bind")) {
+        if (!doc["bind"].is_string()) {
+          fail(400, "invalid_bind", "bind 必须是字符串");
+          return;
+        }
+        const std::string b = normalize_bind_text(doc["bind"].get<std::string>());
+        if (!valid_bind_address(b)) {
+          fail(400, "invalid_bind",
+               "监听地址非法：仅支持 IPv4 / IPv6 地址（如 127.0.0.1、0.0.0.0、::1），不接受主机名");
+          return;
+        }
+        cand.bind = b;
+      }
+      if (doc.contains("port")) {
+        if (!doc["port"].is_number_integer()) {
+          fail(400, "invalid_port", "port 必须是 1..65535 的整数");
+          return;
+        }
+        const long long p = doc["port"].get<long long>();
+        if (p < 1 || p > 65535) {
+          fail(400, "invalid_port", "port 必须在 1..65535 之间（不能为 0）");
+          return;
+        }
+        cand.port = static_cast<int>(p);
+      }
+      if (doc.contains("access")) {
+        if (!doc["access"].is_object()) {
+          fail(400, "invalid_access", "access 必须是对象");
+          return;
+        }
+        const nlohmann::json& acc = doc["access"];
+        if (acc.contains("whitelist_enabled")) {
+          if (!acc["whitelist_enabled"].is_boolean()) {
+            fail(400, "invalid_access", "access.whitelist_enabled 必须是布尔值");
+            return;
+          }
+          cand.access.whitelist_enabled = acc["whitelist_enabled"].get<bool>();
+        }
+        if (acc.contains("blacklist_enabled")) {
+          if (!acc["blacklist_enabled"].is_boolean()) {
+            fail(400, "invalid_access", "access.blacklist_enabled 必须是布尔值");
+            return;
+          }
+          cand.access.blacklist_enabled = acc["blacklist_enabled"].get<bool>();
+        }
+        auto parse_list = [&](const char* key,
+                              std::vector<std::string>* dest) -> bool {
+          if (!acc.contains(key)) return true;
+          if (!acc[key].is_array()) {
+            fail(400, "invalid_access",
+                 std::string("access.") + key + " 必须是字符串数组");
+            return false;
+          }
+          std::vector<std::string> in;
+          for (size_t i = 0; i < acc[key].size(); ++i) {
+            if (!acc[key][i].is_string()) {
+              fail(400, "invalid_access",
+                   std::string("access.") + key + " 列表项必须是字符串");
+              return false;
+            }
+            in.push_back(acc[key][i].get<std::string>());
+          }
+          std::string lerr;
+          std::vector<std::string> out;
+          if (!normalize_access_list(in, &out, &lerr)) {
+            fail(400, "invalid_access",
+                 std::string("access.") + key + " 非法: " + lerr);
+            return false;
+          }
+          *dest = out;
+          return true;
+        };
+        if (!parse_list("whitelist", &cand.access.whitelist)) return;
+        if (!parse_list("blacklist", &cand.access.blacklist)) return;
+      }
+      const bool confirmed =
+          (doc.contains("confirm_lockout") &&
+           doc["confirm_lockout"].is_boolean() &&
+           doc["confirm_lockout"].get<bool>()) ||
+          (doc.contains("force") && doc["force"].is_boolean() &&
+           doc["force"].get<bool>());
+      const int verdict = access_check(cand.access, req.peer_ip());
+      if (verdict != 0 && !confirmed) {
+        fail(400, "would_lock_out",
+             "新的访问规则会阻止当前管理连接（来源 IP: " + req.peer_ip() +
+                 "）。请将当前 IP 加入白名单，或传入 confirm_lockout:true 确认");
+        return;
+      }
+      std::string serr;
+      if (!server_settings_.set(cand, &serr)) {
+        fail(500, "save_failed", "保存服务设置失败: " + serr);
+        return;
+      }
+      const ServerSettings saved = server_settings_.get();
+      nlohmann::json detail;
+      detail["old"] = {{"bind", old.bind},
+                       {"port", old.port},
+                       {"access", access_json(old.access)}};
+      detail["new"] = {{"bind", saved.bind},
+                       {"port", saved.port},
+                       {"access", access_json(saved.access)}};
+      AuthInfo a = auth_for(req);
+      audit_event(a, "server_settings_update", "", "", "", true, "", "", 0,
+                  detail.dump());
+      resp.json_str(settings_payload(saved).dump());
+      resp.end();
+    });
+
+    app_.post("/api/server/restart", [this](uvcpp_web_request& req,
+                                            uvcpp_web_response& resp,
+                                            uvcpp_web_next) {
+      auto fail = [&resp](int status, const std::string& code,
+                          const std::string& msg) {
+        nlohmann::json e;
+        e["ok"] = false;
+        if (!code.empty()) e["code"] = code;
+        e["error"] = msg;
+        resp.status(status).json_str(e.dump());
+        resp.end();
+      };
+      const ServerSettings saved = server_settings_.get();
+      const std::string bind = normalize_bind_text(saved.bind);
+      if (!valid_bind_address(bind) || saved.port < 1 || saved.port > 65535) {
+        fail(400, "invalid_settings", "保存的监听配置非法，无法重启");
+        return;
+      }
+      // 仅当目标端口与当前进程端口不同时才检测占用（同端口会在旧进程退出后释放）
+      if (saved.port != static_cast<int>(cfg_.port)) {
+        std::string berr;
+        if (!test_bind_available(bind, saved.port, &berr)) {
+          fail(400, "port_in_use",
+               "目标监听地址 " + bind + ":" + std::to_string(saved.port) +
+                   " 已被占用，无法重启：" + berr);
+          return;
+        }
+      }
+      const std::string binary = self_exe_path();
+      if (binary.empty()) {
+        fail(500, "no_binary_path", "无法解析当前可执行文件路径（/proc/self/exe）");
+        return;
+      }
+      const std::string data_dir = cfg_.data_dir;
+      const std::vector<std::string> raw_args = cfg_.raw_args;
+      const std::string url = server_url_for(bind, saved.port);
+      const int port = saved.port;
+      std::shared_ptr<std::atomic<bool>> exit_flag = exit_flag_;
+      std::thread([binary, raw_args, data_dir, bind, port, exit_flag]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        const bool ok =
+            spawn_restart_process(binary, raw_args, data_dir, bind, port);
+        if (ok) exit_flag->store(true);
+      }).detach();
+      AuthInfo a = auth_for(req);
+      audit_event(a, "server_restart", "", "", "", true, "", "", 0,
+                  "bind=" + bind + ";port=" + std::to_string(port));
+      nlohmann::json r;
+      r["ok"] = true;
+      r["restarting"] = true;
+      r["bind"] = bind;
+      r["port"] = port;
+      r["url"] = url;
+      resp.json_str(r.dump());
+      resp.end();
+    });
+  }
+
+  /// 本地角色 / 权限与隐私模式配置
   void register_security_routes() {
     app_.get("/api/security/status", [this](uvcpp_web_request& req,
                                             uvcpp_web_response& resp,
@@ -12055,6 +12501,10 @@ class UvcatServer::Impl {
         bad("缺少 username"); return;
       }
       const std::string username = trim_ws2(uit->get<std::string>());
+      if (username == "local") {
+        bad("local 是内置账号，不可创建或修改");
+        return;
+      }
       UvcatUser existing;
       const bool exists = security_.get_user(username, &existing);
       UvcatUser u = existing;
@@ -12166,6 +12616,12 @@ class UvcatServer::Impl {
       std::string username = json_get(body, "username");
       if (username.empty()) {
         resp.status(400).json_str("{\"ok\":false,\"error\":\"缺少 username\"}");
+        resp.end(); return;
+      }
+      if (username == "local") {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"code\":\"builtin_account\","
+            "\"error\":\"local 是内置账号，不可删除\"}");
         resp.end(); return;
       }
       UvcatUser u;
@@ -21837,6 +22293,10 @@ class UvcatServer::Impl {
   MaskTemplateStore templates_;
   TransferTemplateStore transfer_templates_;
   SecurityStore security_;
+  ServerSettingsStore server_settings_;
+  // 重启流程：通知主循环退出（共享指针保证后台线程生命周期安全）
+  std::shared_ptr<std::atomic<bool>> exit_flag_ =
+      std::make_shared<std::atomic<bool>>(false);
   // 仅本机「本地 local 直接登录」签发的内存令牌（关闭开关或登出即失效）
   mutable std::set<std::string> local_login_tokens_;
   mutable std::mutex local_login_tokens_mu_;
@@ -21859,5 +22319,8 @@ UvcatServer::~UvcatServer() { delete impl_; }
 bool UvcatServer::start() { return impl_->start(); }
 void UvcatServer::join() { impl_->join(); }
 void UvcatServer::stop() { impl_->stop(); }
+bool UvcatServer::exit_requested() const {
+  return impl_->exit_requested();
+}
 
 }  // namespace uvcat

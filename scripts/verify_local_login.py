@@ -165,6 +165,15 @@ def main():
         users0 = r.get("users") or []
         check("P3 独立临时实例初始无用户", st == 200 and len(users0) == 0,
               "count=%d" % len(users0))
+        st, raw, r = post("/api/security/users", {
+            "username": "local", "role": "admin", "password": PASSWORD},
+            token=local_tok)
+        check("P3 内置账号 local 不可创建/覆盖 → 400",
+              st == 400 and r.get("ok") is False, raw[:200])
+        st, raw, r = post("/api/security/users/delete",
+                          {"username": "local"}, token=local_tok)
+        check("P3 内置账号 local 不可删除 → 400",
+              st == 400 and r.get("ok") is False, raw[:200])
         st, raw, r = post("/api/security/config",
                           {"local_login_enabled": False}, token=local_tok)
         check("P3 无启用管理用户时关闭 local 登录 → 400 且提示明确",

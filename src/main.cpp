@@ -18,19 +18,22 @@ int main(int argc, char** argv) {
   std::printf(
     "uvcat %s\n"
     "  listening : http://%s:%u\n"
+    "  settings  : %s/server_settings.json\n"
     "  web root  : %s\n"
     "  data dir  : %s\n"
     "  max rows  : %zu\n"
     "  history   : %zu\n",
-    "0.1.0", cfg.bind.c_str(), cfg.port,
+    "0.1.0", cfg.bind.c_str(), cfg.port, cfg.data_dir.c_str(),
     cfg.web_root.c_str(), cfg.data_dir.c_str(), cfg.max_rows,
     cfg.history_size);
+  std::fflush(stdout);
 
-  if (cfg.bind == "0.0.0.0") {
+  if (cfg.bind == "0.0.0.0" || cfg.bind == "::" ||
+      cfg.bind == "0:0:0:0:0:0:0:0") {
     std::fprintf(stderr,
       "\n*** WARNING: listening on ALL interfaces. ***\n"
-      "*** uvcat has no authentication yet; anything that can reach\n"
-      "*** this port can query your databases. Use --bind 127.0.0.1.   ***\n\n");
+      "*** 请确认已使用强密码账号，并通过访问白名单/黑名单限制来源。 ***\n"
+      "*** 本地 local 直接登录仅在回环请求下可用。                    ***\n\n");
   }
 
   std::signal(SIGINT, on_signal);
@@ -41,7 +44,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  while (!g_stop.load()) {
+  while (!g_stop.load() && !server.exit_requested()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
   }
 

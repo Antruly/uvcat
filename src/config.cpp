@@ -1,5 +1,6 @@
 #include "uvcat/config.h"
 #include "uvcat/fs_compat.h"
+#include "uvcat/server_settings.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -71,6 +72,7 @@ std::string legacy_data_dir() {
 
 AppConfig parse_config(int argc, char** argv) {
   AppConfig cfg;
+  for (int i = 1; i < argc; ++i) cfg.raw_args.push_back(argv[i]);
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     auto next = [&](const char* what) -> std::string {
@@ -83,8 +85,10 @@ AppConfig parse_config(int argc, char** argv) {
 
     if (a == "--port") {
       cfg.port = static_cast<uint16_t>(std::strtoul(next("--port").c_str(), nullptr, 10));
+      cfg.port_explicit = true;
     } else if (a == "--bind") {
       cfg.bind = next("--bind");
+      cfg.bind_explicit = true;
     } else if (a == "--web-root") {
       cfg.web_root = next("--web-root");
     } else if (a == "--data-dir") {
@@ -93,6 +97,7 @@ AppConfig parse_config(int argc, char** argv) {
     } else if (a == "--allow-remote") {
       cfg.allow_remote = true;
       cfg.bind = "0.0.0.0";
+      cfg.bind_explicit = true;
     } else if (a == "--max-rows") {
       cfg.max_rows = static_cast<size_t>(std::strtoull(next("--max-rows").c_str(), nullptr, 10));
     } else if (a == "--history-size") {
@@ -120,7 +125,10 @@ AppConfig parse_config(int argc, char** argv) {
   }
 
   if (const char* p = std::getenv("UVCAT_PORT")) {
-    cfg.port = static_cast<uint16_t>(std::strtoul(p, nullptr, 10));
+    if (!cfg.port_explicit) {
+      cfg.port = static_cast<uint16_t>(std::strtoul(p, nullptr, 10));
+      cfg.port_explicit = true;
+    }
   }
   // 单请求体积上限（导入 CSV / SQL 用）。命令行不设，留给验收脚本把上限
   // 调小后验证「超限返回 ok:false 并提示分片」。
@@ -131,6 +139,22 @@ AppConfig parse_config(int argc, char** argv) {
   if (!cfg.data_dir_explicit) {
     cfg.data_dir = default_data_dir();
     legacy_data_hint(cfg.data_dir);
+  }
+
+  // 启动优先级：显式 CLI / UVCAT_PORT > server_settings.json > 默认 127.0.0.1:8730。
+  // CLI 覆盖只影响本次运行，不写回设置文件。
+  if (!cfg.bind_explicit || !cfg.port_explicit) {
+    ServerSettingsStore store(cfg.data_dir);
+    std::string serr;
+    if (!store.load(&serr)) {
+      if (!serr.empty())
+        std::fprintf(stderr, "uvcat: server_settings.json 读取失败，使用默认监听配置: %s\n",
+                     serr.c_str());
+    } else {
+      const ServerSettings saved = store.get();
+      if (!cfg.bind_explicit) cfg.bind = saved.bind;
+      if (!cfg.port_explicit) cfg.port = static_cast<uint16_t>(saved.port);
+    }
   }
   return cfg;
 }
