@@ -50,7 +50,7 @@ export function rawErr(j, fallback) {
   const status = (j && j.__status) ? j.__status : 0
   if (j && j.error != null && j.error !== '') {
     let e = String(j.error)
-    if (status >= 400 && e.indexOf('HTTP') < 0) e += '（HTTP ' + status + '）'
+    if (status >= 400 && e.indexOf('HTTP ' + status) < 0) e += '（HTTP ' + status + '）'
     return e
   }
   if (status) return fallback + '（HTTP ' + status + '）'
@@ -70,7 +70,7 @@ export async function apiCall(path, opts = {}) {
   try {
     j = text ? JSON.parse(text) : {}
   } catch (e) {
-    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
+    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）：' + String(text || '').slice(0, 200) }
   }
   if (!r.ok && j && j.ok === undefined) j.ok = false
   if (j && typeof j === 'object') j.__status = r.status
@@ -198,6 +198,37 @@ export function forwardModel(body) {
 
 export function fetchSchemas(connectionId) {
   return apiCall('/api/meta/schemas?' + enc({ connection_id: connectionId }))
+}
+
+/* ================= 表列徽标（PK / FK / UQ） ================= */
+
+export function tableColumnFlags(tb) {
+  tb = tb || {}
+  const unique = {}
+  const fk = {}
+  const indexes = Array.isArray(tb.indexes) ? tb.indexes : []
+  indexes.forEach(ix => {
+    ix = ix || {}
+    if (!ix.unique) return
+    const cols = Array.isArray(ix.columns) ? ix.columns : []
+    if (cols.length !== 1) return
+    const cn = txt(cols[0]).toLowerCase()
+    if (cn) unique[cn] = true
+  })
+  const fks = Array.isArray(tb.foreign_keys) ? tb.foreign_keys : []
+  fks.forEach(def => {
+    def = def || {}
+    const cols = Array.isArray(def.columns) ? def.columns.map(txt) : []
+    const refCols = Array.isArray(def.ref_columns) ? def.ref_columns.map(txt) : []
+    const ref = txt(def.ref_table) + (refCols.length ? '(' + refCols.join(', ') + ')' : '')
+    cols.forEach(cn => {
+      const k = cn.toLowerCase()
+      if (!k) return
+      const label = 'FK→' + ref
+      fk[k] = fk[k] ? (fk[k] + ', ' + label) : label
+    })
+  })
+  return { unique, fk }
 }
 
 /* ================= 画布（节点 / 连线）纯函数 ================= */

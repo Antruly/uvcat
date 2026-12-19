@@ -6,7 +6,7 @@ import {
   schemaNames, defaultSchema, normalizeModel, normalizeItem, modelSchemaOf, statsOf,
   fetchModels, fetchModel, saveModel, deleteModel, reverseModel, forwardModel, fetchSchemas,
   autoLayoutPositions, columnRowOffset, buildGraph,
-  addForeignKeyLine, removeForeignKeyLine
+  addForeignKeyLine, removeForeignKeyLine, tableColumnFlags
 } from './models/modelsApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
@@ -110,7 +110,32 @@ const detailTitle = computed(() =>
 )
 const currentKey = computed(() => st.currentIsPreview ? '__preview' : ('saved:' + txt(st.currentName)))
 const busyDelCurrent = computed(() => st.delBusy && st.delName === st.currentName)
-const fwdDisabled = computed(() => !!(st.fwdBusy || st.applyBusy))
+const fwdDisabled = computed(() => !!(st.fwdBusy || st.applyBusy || !st.current || !findConn(st.connId)))
+const hasConn = computed(() => !!findConn(st.connId))
+const revDisabled = computed(() => !!(st.reverseBusy || !hasConn.value || st.schemaBusy || !st.schema))
+const revTitle = computed(() => {
+  if (st.reverseBusy) return '正在逆向生成…'
+  if (!hasConn.value) return '请先选择 SQL 连接'
+  if (st.schemaBusy) return '正在加载数据库 / 模式…'
+  if (!st.schema) return '请先选择数据库 / 模式'
+  const nm = txt(revName.value).trim()
+  return nm ? ('从数据库逆向生成模型并保存为「' + nm + '」') : '从数据库逆向生成模型（未填保存名称则只生成不保存）'
+})
+const fwdTitle = computed(() => {
+  if (st.fwdBusy) return '正在生成正向 SQL…'
+  if (st.applyBusy) return '正在执行 DDL…'
+  if (!st.current) return '请先选择或生成模型'
+  if (!hasConn.value) return '请先选择 SQL 连接'
+  return '按当前连接方言生成 CREATE TABLE / INDEX / 外键 SQL'
+})
+const fwdSqlText = computed(() => {
+  const f = st.fwd
+  if (!f || !Array.isArray(f.sql)) return ''
+  return f.sql.map(stmt => txt(stmt)).join('\n\n')
+})
+const schemaLoading = computed(() =>
+  !!(st.schemaBusy || (st.connId && st.schemaLoadedFor !== st.connId && !st.schemaErr))
+)
 
 const filteredModels = computed(() => {
   const filter = txt(st.filter).trim().toLowerCase()
@@ -131,6 +156,7 @@ const tableCards = computed(() => {
     if (Array.isArray(tb.primary_key)) tb.primary_key.forEach(x => { pkSet[txt(x).toUpperCase()] = true })
     const indexes = Array.isArray(tb.indexes) ? tb.indexes : []
     const fks = Array.isArray(tb.foreign_keys) ? tb.foreign_keys : []
+    const flags = tableColumnFlags(tb)
     return {
       key: (txt(tb.schema) || '') + '|' + txt(tb.name) + '|' + idx,
       name: txt(tb.name) || ('（未命名表 #' + (idx + 1) + '）'),
@@ -147,6 +173,8 @@ const tableCards = computed(() => {
           isPk: !!c.primary_key || !!pkSet[cn.toUpperCase()],
           auto: !!c.auto_increment,
           isNotNull: c.nullable === false,
+          fk: flags.fk[cn.toLowerCase()] || '',
+          unique: !!flags.unique[cn.toLowerCase()],
           def: (c.default !== undefined && c.default !== null && String(c.default) !== '') ? txt(c.default) : '',
           comment: (c.comment !== undefined && c.comment !== null && String(c.comment) !== '') ? txt(c.comment) : ''
         }
@@ -402,6 +430,7 @@ async function selectModel(name) {
     if (!j || j.ok !== true || !j.item) {
       const msg = rawErr(j, '加载模型失败')
       st.detailErr = msg
+      toast('加载模型失败：' + msg.slice(0, 120), 'i-x')
       if (!keep) st.current = null
       return
     }
@@ -420,6 +449,7 @@ async function selectModel(name) {
     if (!alive || my !== seqs.detail) return
     st.detailBusy = false
     st.detailErr = fmtErr(e)
+    toast('加载模型失败：' + st.detailErr.slice(0, 120), 'i-x')
     if (!keep) st.current = null
   }
 }
@@ -1004,8 +1034,8 @@ onBeforeUnmount(() => {
                 </select>
               </label>
               <label class="field">数据库 / 模式
-                <select id="mdSchema" class="inp" style="min-width:150px;max-width:100%" v-model="st.schema" :disabled="st.schemaBusy">
-                  <template v-if="st.schemaBusy"><option value="">加载中…</option></template>
+                <select id="mdSchema" class="inp" style="min-width:150px;max-width:100%" v-model="st.schema" :disabled="schemaLoading || st.schemaBusy">
+                  <template v-if="schemaLoading"><option value="">加载中…</option></template>
                   <template v-else-if="st.schemaErr && !st.schemas.length"><option value="">加载失败</option></template>
                   <template v-else-if="!st.schemas.length"><option value="">（无）</option></template>
                   <template v-else>
@@ -1018,13 +1048,9 @@ onBeforeUnmount(() => {
                 <template v-else><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>刷新列表</template>
               </button>
               <span class="spacer"></span>
-              <label class="field">保存为模型名称
+              <label class="field">逆向保存名称（可选）
                 <input class="inp" id="mdRevName" v-model="revName" placeholder="留空则只生成不保存" autocomplete="off" style="min-width:190px">
               </label>
-              <button type="button" class="btn run" id="mdRev" :disabled="st.reverseBusy" @click="doReverse">
-                <template v-if="st.reverseBusy"><span class="spin"></span>逆向中…</template>
-                <template v-else><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>逆向生成</template>
-              </button>
             </div>
             <div id="mdErr" class="md-err" :class="{ on: !!st.errMsg }">{{ st.errMsg }}</div>
           </div>
@@ -1033,291 +1059,297 @@ onBeforeUnmount(() => {
         <div class="md-grid" style="margin-top:12px">
           <div class="card" id="mdListCard">
             <div class="card-h">
-              <svg class="ic" aria-hidden="true"><use href="#i-tb"/></svg>模型列表
+              <svg class="ic" aria-hidden="true"><use href="#i-db"/></svg>模型
               <span id="mdListCount" class="muted">{{ modelsCountText }}</span>
               <span class="spacer"></span>
-              <button type="button" class="btn ghost" id="mdNew" @click="openNewModal">
-                <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>新建模型
+              <button type="button" class="btn ghost" id="mdNew" title="新建空白模型" @click="openNewModal">
+                <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>新建
               </button>
             </div>
             <div class="card-b">
               <input class="inp" id="mdFilter" v-model="filterInput" placeholder="筛选模型名称…" autocomplete="off" style="width:100%;margin-bottom:8px" @input="onFilterInput">
+              <div id="mdListErr" class="md-err" :class="{ on: !!st.modelsErr }" style="margin:0 0 8px">{{ st.modelsErr }}</div>
               <div id="mdList">
-                <div v-if="st.modelsBusy && !st.modelsLoaded" class="muted" style="padding:10px 4px">加载中…</div>
-                <div v-else-if="st.modelsErr && !st.modelsLoaded" class="md-err on" style="margin:0">{{ st.modelsErr }}</div>
-                <div v-else-if="!st.models.length" class="muted" style="padding:10px 4px;line-height:1.6">暂无模型，点击『逆向工程』从数据库生成并保存，或新建空白模型</div>
-                <div v-else-if="!filteredModels.length" class="muted" style="padding:10px 4px">没有匹配「{{ st.filter }}」的模型</div>
+                <div v-if="!st.modelsLoaded">
+                  <div v-if="!st.modelsErr" class="muted" style="padding:10px 4px">加载中…</div>
+                </div>
                 <template v-else>
-                  <div v-for="it in visibleModels" :key="it.name" class="md-item" :class="{ active: it.name === st.selName }">
-                    <button type="button" class="md-item-main" data-act="select" :data-name="it.name" :title="it.name" @click="selectModel(it.name)">
-                      <span class="md-item-name">{{ it.name }}</span>
-                      <span class="md-item-meta">{{ tableCount(it) }} 表 · {{ fmtTime(it.updated_at_ms) }}</span>
-                    </button>
-                    <button type="button" class="btn ghost md-item-del" data-act="del-list" :data-name="it.name" :disabled="st.delBusy && st.delName === it.name" @click="confirmDelete(it.name)">
-                      {{ st.delBusy && st.delName === it.name ? '删除中…' : '删除模型' }}
-                    </button>
-                  </div>
-                  <div v-if="filteredModels.length > 200" class="muted" style="font-size:11px;margin-top:6px">仅显示前 200 个模型（共 {{ filteredModels.length }} 个）</div>
+                  <div v-if="!st.models.length" class="muted" style="padding:10px 4px;line-height:1.6">暂无模型，点击「逆向（从数据库）」从数据库生成并保存，或点击「新建」创建空白模型</div>
+                  <div v-else-if="!filteredModels.length" class="muted" style="padding:10px 4px">没有匹配「{{ st.filter }}」的模型</div>
+                  <template v-else>
+                    <div v-for="it in visibleModels" :key="it.name" class="md-item" :class="{ active: it.name === st.selName }">
+                      <button type="button" class="md-item-main" data-act="select" :data-name="it.name" :title="it.name" @click="selectModel(it.name)">
+                        <span class="md-item-name">{{ it.name }}</span>
+                        <span class="md-item-meta">{{ tableCount(it) }} 表 · {{ fmtTime(it.updated_at_ms) }}</span>
+                      </button>
+                      <button type="button" class="btn ghost md-item-del" data-act="del-list" :data-name="it.name" :disabled="st.delBusy && st.delName === it.name" @click="confirmDelete(it.name)">
+                        {{ st.delBusy && st.delName === it.name ? '删除中…' : '删除模型' }}
+                      </button>
+                    </div>
+                    <div v-if="filteredModels.length > 200" class="muted" style="font-size:11px;margin-top:6px">仅显示前 200 个模型（共 {{ filteredModels.length }} 个）</div>
+                  </template>
                 </template>
               </div>
             </div>
           </div>
 
-          <div class="card" id="mdDetail">
-            <template v-if="!st.current">
-              <div class="card-h">
-                <svg class="ic" aria-hidden="true"><use href="#i-tb"/></svg><span>模型详情</span>
-              </div>
-              <div class="card-b">
-                <div id="mdDetailErr" class="md-err" :class="{ on: !!st.detailErr }">{{ st.detailErr }}</div>
-                <div class="muted" style="font-size:12px">{{ st.detailBusy ? '加载中…' : '请选择左侧模型，或点击「逆向生成」/「新建模型」。' }}</div>
-              </div>
-            </template>
-            <template v-else>
+          <div class="md-right">
+            <div class="card" id="mdDetail">
               <div class="card-h md-detail-h">
                 <svg class="ic" aria-hidden="true"><use href="#i-tb"/></svg>
-                <span class="mono" id="mdDetailTitle">{{ detailTitle }}</span>
-                <span v-if="st.currentIsPreview" class="badge y">临时预览</span>
-                <span v-else-if="st.detailBusy" class="muted" style="font-size:11px"><span class="spin"></span>加载中…</span>
-                <span v-else class="badge g">已保存</span>
+                <span class="mono" id="mdName">{{ st.current ? detailTitle : '模型详情' }}</span>
+                <span v-if="st.current && st.currentIsPreview" class="badge y">临时预览</span>
+                <span v-else-if="st.current && st.detailBusy" class="muted" style="font-size:11px"><span class="spin"></span>加载中…</span>
+                <span v-else-if="st.current" class="badge g">已保存</span>
                 <span class="spacer"></span>
-                <button type="button" class="btn ghost" id="mdFwd" data-act="preview" :disabled="fwdDisabled" @click="doForward(false)">
+                <button type="button" class="btn ghost" id="mdRev" :disabled="revDisabled" :title="revTitle" @click="doReverse">
+                  <template v-if="st.reverseBusy"><span class="spin"></span>逆向中…</template>
+                  <template v-else><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>逆向（从数据库）</template>
+                </button>
+                <button type="button" class="btn ghost" id="mdFwd" data-act="preview" :disabled="fwdDisabled" :title="fwdTitle" @click="doForward(false)">
                   <template v-if="st.fwdBusy"><span class="spin"></span>生成中…</template>
                   <template v-else><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>正向 SQL 预览</template>
                 </button>
-                <button type="button" class="btn run" id="mdApply" data-act="apply" :disabled="fwdDisabled" @click="doForward(true)">
+                <button type="button" class="btn run" id="mdApply" data-act="apply" :disabled="fwdDisabled" :title="fwdTitle" @click="doForward(true)">
                   <template v-if="st.applyBusy"><span class="spin"></span>执行中…</template>
-                  <template v-else><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg>执行 DDL / 应用</template>
+                  <template v-else><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg>应用</template>
                 </button>
-                <button type="button" class="btn ghost" id="mdSave" data-act="save" :disabled="st.saveBusy" @click="doSave">
-                  <template v-if="st.saveBusy"><span class="spin"></span>保存中…</template>
-                  <template v-else><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>保存到存储</template>
-                </button>
-                <button v-if="!st.currentIsPreview && txt(st.currentName)" type="button" class="btn ghost" id="mdDel" data-act="del-detail" :disabled="busyDelCurrent" @click="confirmDelete(st.currentName)">
-                  <template v-if="busyDelCurrent">删除中…</template>
-                  <template v-else><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>删除模型</template>
-                </button>
+                <template v-if="st.current">
+                  <button type="button" class="btn ghost" id="mdSave" data-act="save" :disabled="st.saveBusy" @click="doSave">
+                    <template v-if="st.saveBusy"><span class="spin"></span>保存中…</template>
+                    <template v-else><svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>保存到存储</template>
+                  </button>
+                  <button v-if="!st.currentIsPreview && txt(st.currentName)" type="button" class="btn ghost" id="mdDel" data-act="del-detail" :disabled="busyDelCurrent" @click="confirmDelete(st.currentName)">
+                    <template v-if="busyDelCurrent">删除中…</template>
+                    <template v-else><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>删除模型</template>
+                  </button>
+                </template>
               </div>
               <div class="card-b">
-                <div class="md-meta">
-                  <span class="md-stats">{{ curStats.tables }} 张表 / {{ curStats.cols }} 列 / {{ curStats.indexes }} 索引 / {{ curStats.fks }} 外键</span>
-                  <span class="muted">schema: {{ curSchema || '—' }}</span>
-                  <span class="muted">更新时间: {{ fmtTime(st.current && st.current.updated_at_ms) }}</span>
-                </div>
-                <div class="md-row" style="margin:8px 0">
-                  <label class="field">模型名称
-                    <input class="inp" id="mdSaveName" v-model="st.editName" placeholder="保存为模型名称" autocomplete="off" style="min-width:220px">
-                  </label>
-                </div>
-                <div class="md-viewbar">
-                  <span class="muted" style="font-size:11.5px">视图</span>
-                  <div class="md-view-switch">
-                    <button type="button" class="btn ghost" :class="{ on: st.viewMode === 'cards' }" @click="st.viewMode = 'cards'">表格视图</button>
-                    <button type="button" class="btn ghost" :class="{ on: st.viewMode === 'canvas' }" @click="st.viewMode = 'canvas'">关系画布</button>
-                  </div>
-                  <template v-if="st.viewMode === 'canvas'">
-                    <button type="button" class="btn ghost" id="mdAutoLayout" @click="autoLayoutCanvas">
-                      <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>自动布局
-                    </button>
-                    <span class="muted md-view-hint">拖拽表节点移动位置；从列右侧圆点拖到另一张表可创建外键连线；点击连线可选中删除（保存到存储后生效）</span>
-                  </template>
-                </div>
                 <div id="mdDetailErr" class="md-err" :class="{ on: !!st.detailErr }">{{ st.detailErr }}</div>
+                <div v-if="!st.current" id="mdEnts">
+                  <div class="muted" style="font-size:12px">{{ st.detailBusy ? '加载中…' : '请选择左侧模型，或点击「逆向（从数据库）」生成 /「新建」空白模型。' }}</div>
+                </div>
+                <template v-else>
+                  <div class="md-meta">
+                    <span class="md-stats">{{ curStats.tables }} 张表 / {{ curStats.cols }} 列 / {{ curStats.indexes }} 索引 / {{ curStats.fks }} 外键</span>
+                    <span class="muted">schema: {{ curSchema || '—' }}</span>
+                    <span class="muted">更新时间: {{ fmtTime(st.current && st.current.updated_at_ms) }}</span>
+                  </div>
+                  <div class="md-row" style="margin:8px 0">
+                    <label class="field">模型名称
+                      <input class="inp" id="mdSaveName" v-model="st.editName" placeholder="保存为模型名称" autocomplete="off" style="min-width:220px">
+                    </label>
+                  </div>
+                  <div class="md-viewbar">
+                    <span class="muted" style="font-size:11.5px">视图</span>
+                    <div class="md-view-switch">
+                      <button type="button" class="btn ghost" :class="{ on: st.viewMode === 'cards' }" @click="st.viewMode = 'cards'">表格视图</button>
+                      <button type="button" class="btn ghost" :class="{ on: st.viewMode === 'canvas' }" @click="st.viewMode = 'canvas'">关系画布</button>
+                    </div>
+                    <template v-if="st.viewMode === 'canvas'">
+                      <button type="button" class="btn ghost" id="mdAutoLayout" @click="autoLayoutCanvas">
+                        <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>自动布局
+                      </button>
+                      <span class="muted md-view-hint">拖拽表节点移动位置；从列右侧圆点拖到另一张表可创建外键连线；点击连线可选中删除（保存到存储后生效）</span>
+                    </template>
+                  </div>
 
-                <template v-if="st.viewMode === 'cards'">
-                  <template v-if="!modelTables.length">
-                    <div class="muted" style="font-size:12px;margin:10px 0">该模型暂无表（空模型）。</div>
-                  </template>
-                  <template v-else>
-                    <div v-if="modelTables.length > 200" class="muted" style="font-size:11px;margin:6px 0">仅显示前 200 张表（共 {{ modelTables.length }} 张）</div>
-                    <div class="md-tblgrid">
-                      <div v-for="card in tableCards" :key="card.key" class="md-tbcard">
-                        <div class="md-tbhead">
-                          <svg class="ic" aria-hidden="true"><use href="#i-tb"/></svg>
-                          <span class="mono">{{ card.name }}</span>
-                          <span class="muted" style="font-size:11px">{{ card.colCount }} 列</span>
-                          <span v-if="card.schema" class="muted" style="font-size:11px">{{ card.schema }}</span>
-                          <span v-if="card.comment" class="muted" style="font-size:11px">{{ card.comment }}</span>
-                        </div>
-                        <div class="md-tbbody">
-                          <table class="mini md-cols">
-                            <thead>
-                              <tr><th>列名</th><th>类型</th><th>NULL</th><th>默认值</th><th>注释</th></tr>
-                            </thead>
-                            <tbody>
-                              <tr v-if="!card.columns.length"><td colspan="5" class="muted">该表没有列</td></tr>
-                              <tr v-for="c in card.columns" :key="c.name">
-                                <td class="mono">
-                                  {{ c.name }}
-                                  <span v-if="c.isPk" class="badge y">PK</span>
-                                  <span v-if="c.auto" class="badge g">AUTO_INCREMENT</span>
-                                </td>
-                                <td class="mono dim">{{ c.type }}</td>
-                                <td>
-                                  <span v-if="c.isNotNull" class="badge n">NOT NULL</span>
-                                  <span v-else class="muted">NULL</span>
-                                </td>
-                                <td class="mono">
-                                  <template v-if="c.def">{{ c.def }}</template>
-                                  <span v-else class="dim">—</span>
-                                </td>
-                                <td>
-                                  <template v-if="c.comment">{{ c.comment }}</template>
-                                  <span v-else class="dim">—</span>
-                                </td>
-                              </tr>
-                            </tbody>
-                          </table>
-                          <div v-if="card.totalCols > 300" class="muted" style="font-size:11px;margin-top:4px">仅显示前 300 列（共 {{ card.totalCols }} 列）</div>
-                          <template v-if="card.indexes.length">
-                            <div class="md-sec">索引（{{ card.indexes.length }}）</div>
-                            <div style="overflow:auto">
+                  <div id="mdEnts">
+                    <template v-if="st.viewMode === 'cards'">
+                      <template v-if="!modelTables.length">
+                        <div class="muted" style="font-size:12px;margin:10px 0">该模型暂无表（空模型）。</div>
+                      </template>
+                      <template v-else>
+                        <div v-if="modelTables.length > 200" class="muted" style="font-size:11px;margin:6px 0">仅显示前 200 张表（共 {{ modelTables.length }} 张）</div>
+                        <div class="md-tblgrid">
+                          <div v-for="card in tableCards" :key="card.key" class="md-tbcard">
+                            <div class="md-tbhead">
+                              <svg class="ic" aria-hidden="true"><use href="#i-tb"/></svg>
+                              <span class="mono">{{ card.name }}</span>
+                              <span class="muted" style="font-size:11px">{{ card.colCount }} 列</span>
+                              <span v-if="card.schema" class="muted" style="font-size:11px">{{ card.schema }}</span>
+                              <span v-if="card.comment" class="muted" style="font-size:11px">{{ card.comment }}</span>
+                            </div>
+                            <div class="md-tbbody">
                               <table class="mini md-cols">
-                                <thead><tr><th>名称</th><th>列</th><th>UNIQUE</th></tr></thead>
+                                <thead>
+                                  <tr><th>列名</th><th>类型</th><th>NULL</th><th>默认值</th><th>注释</th></tr>
+                                </thead>
                                 <tbody>
-                                  <tr v-for="(ix, ii) in card.indexes" :key="ii">
-                                    <td class="mono">{{ ix.name }}</td>
-                                    <td class="mono">{{ ix.columns.join(', ') }}</td>
+                                  <tr v-if="!card.columns.length"><td colspan="5" class="muted">该表没有列</td></tr>
+                                  <tr v-for="c in card.columns" :key="c.name">
+                                    <td class="mono">
+                                      {{ c.name }}
+                                      <span v-if="c.isPk" class="badge y">PK</span>
+                                      <span v-if="c.fk" class="badge n">{{ c.fk }}</span>
+                                      <span v-if="c.unique" class="badge g">UQ</span>
+                                      <span v-if="c.auto" class="badge g">AUTO_INCREMENT</span>
+                                    </td>
+                                    <td class="mono dim">{{ c.type }}</td>
                                     <td>
-                                      <span v-if="ix.unique" class="badge g">UNIQUE</span>
-                                      <span v-else class="muted">—</span>
+                                      <span v-if="c.isNotNull" class="badge n">NOT NULL</span>
+                                      <span v-else class="muted">NULL</span>
+                                    </td>
+                                    <td class="mono">
+                                      <template v-if="c.def">{{ c.def }}</template>
+                                      <span v-else class="dim">—</span>
+                                    </td>
+                                    <td>
+                                      <template v-if="c.comment">{{ c.comment }}</template>
+                                      <span v-else class="dim">—</span>
                                     </td>
                                   </tr>
                                 </tbody>
                               </table>
+                              <div v-if="card.totalCols > 300" class="muted" style="font-size:11px;margin-top:4px">仅显示前 300 列（共 {{ card.totalCols }} 列）</div>
+                              <template v-if="card.indexes.length">
+                                <div class="md-sec">索引（{{ card.indexes.length }}）</div>
+                                <div style="overflow:auto">
+                                  <table class="mini md-cols">
+                                    <thead><tr><th>名称</th><th>列</th><th>UNIQUE</th></tr></thead>
+                                    <tbody>
+                                      <tr v-for="(ix, ii) in card.indexes" :key="ii">
+                                        <td class="mono">{{ ix.name }}</td>
+                                        <td class="mono">{{ ix.columns.join(', ') }}</td>
+                                        <td>
+                                          <span v-if="ix.unique" class="badge g">UNIQUE</span>
+                                          <span v-else class="muted">—</span>
+                                        </td>
+                                      </tr>
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </template>
+                              <template v-if="card.fks.length">
+                                <div class="md-sec">外键（{{ card.fks.length }}）</div>
+                                <div style="overflow:auto">
+                                  <table class="mini md-cols">
+                                    <thead><tr><th>名称</th><th>列 → 引用</th><th>ON DELETE</th></tr></thead>
+                                    <tbody>
+                                      <tr v-for="(fk, fi) in card.fks" :key="fi">
+                                        <td class="mono">{{ fk.name }}</td>
+                                        <td class="mono">{{ fk.cols.join(', ') }} → {{ fk.ref }}</td>
+                                        <td class="mono">{{ fk.onDelete }}</td>
+                                      </tr>
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </template>
                             </div>
-                          </template>
-                          <template v-if="card.fks.length">
-                            <div class="md-sec">外键（{{ card.fks.length }}）</div>
-                            <div style="overflow:auto">
-                              <table class="mini md-cols">
-                                <thead><tr><th>名称</th><th>列 → 引用</th><th>ON DELETE</th></tr></thead>
-                                <tbody>
-                                  <tr v-for="(fk, fi) in card.fks" :key="fi">
-                                    <td class="mono">{{ fk.name }}</td>
-                                    <td class="mono">{{ fk.cols.join(', ') }} → {{ fk.ref }}</td>
-                                    <td class="mono">{{ fk.onDelete }}</td>
-                                  </tr>
-                                </tbody>
-                              </table>
-                            </div>
-                          </template>
-                        </div>
-                      </div>
-                    </div>
-                  </template>
-                </template>
-
-                <template v-else>
-                  <template v-if="!modelTables.length">
-                    <div class="muted" style="font-size:12px;margin:10px 0">该模型暂无表（空模型）。</div>
-                  </template>
-                  <template v-else>
-                    <div v-if="modelTables.length > 200" class="muted" style="font-size:11px;margin:6px 0">仅显示前 200 张表（共 {{ modelTables.length }} 张）</div>
-                    <div v-if="selectedEdgeObj" class="md-edge-bar">
-                      <span class="mono" style="font-size:11.5px">已选外键：{{ selectedEdgeObj.name }} · {{ selectedEdgeObj.label }}</span>
-                      <span class="spacer"></span>
-                      <button type="button" class="btn ghost" id="mdEdgeDel" @click="deleteSelectedEdge">
-                        <svg class="ic" aria-hidden="true"><use href="#i-tr"/></svg>删除连线
-                      </button>
-                    </div>
-                    <div class="md-canvas" :class="{ dragging: canvasState.active }">
-                      <div ref="canvasInnerRef" class="md-canvas-inner" :style="{ width: innerW + 'px', height: innerH + 'px' }" @pointerdown.self="st.selectedEdge = ''">
-                        <svg class="md-canvas-svg" :width="innerW" :height="innerH" :viewBox="'0 0 ' + innerW + ' ' + innerH">
-                          <path
-                            v-for="edge in graph.edges"
-                            :key="edge.id"
-                            class="md-edge"
-                            :class="{ on: st.selectedEdge === edge.id }"
-                            :d="edge.d"
-                            @click.stop="selectEdge(edge)"
-                          />
-                          <line
-                            v-if="tempLink"
-                            class="md-edge-temp"
-                            :x1="tempLink.x1"
-                            :y1="tempLink.y1"
-                            :x2="tempLink.x2"
-                            :y2="tempLink.y2"
-                          />
-                        </svg>
-                        <div
-                          v-for="edge in graph.edges"
-                          :key="'lbl-' + edge.id"
-                          class="md-edge-lbl mono"
-                          :class="{ on: st.selectedEdge === edge.id }"
-                          :style="{ left: edge.lx + 'px', top: edge.ly + 'px' }"
-                          :title="edge.name + ': ' + edge.label"
-                          @click.stop="selectEdge(edge)"
-                        >{{ edge.label }}</div>
-                        <div
-                          v-for="node in graph.nodes"
-                          :key="node.key"
-                          class="md-node"
-                          :class="{ dragging: drag.type === 'node' && drag.key === node.key, hover: drag.type === 'link' && canvasState.hoverKey === node.key }"
-                          :style="{ left: node.x + 'px', top: node.y + 'px', width: node.width + 'px' }"
-                          @pointerdown="startNodeDrag(node, $event)"
-                        >
-                          <div class="md-node-h">
-                            <svg class="ic" aria-hidden="true"><use href="#i-tb"/></svg>
-                            <span class="md-node-name mono" :title="node.name">{{ node.name }}</span>
-                            <span class="muted md-node-cnt">{{ node.totalCols }} 列</span>
-                            <button type="button" class="md-port-h" title="拖拽连线到目标表（自动选择列）" @pointerdown.stop.prevent="startLinkDrag(node, '', $event)" @click.stop>＋</button>
-                          </div>
-                          <div class="md-node-body">
-                            <div v-for="col in node.columns" :key="col.name" class="md-node-col" :class="{ pk: col.pk }">
-                              <span class="md-col-name mono" :title="col.name">
-                                <span v-if="col.pk" class="md-pk">PK</span>{{ col.name }}
-                              </span>
-                              <span class="md-col-type mono dim">{{ col.type }}</span>
-                              <button type="button" class="md-port" :title="'从列 ' + col.name + ' 拖拽连线到目标表'" @pointerdown.stop.prevent="startLinkDrag(node, col.name, $event)" @click.stop></button>
-                            </div>
-                            <div v-if="node.totalCols > node.columns.length" class="md-node-more">… 其余 {{ node.totalCols - node.columns.length }} 列</div>
-                            <div v-if="!node.columns.length" class="md-node-more">该表没有列</div>
                           </div>
                         </div>
-                        <div
-                          v-if="tempLink && tempLink.label"
-                          class="md-link-hint mono"
-                          :style="{ left: (tempLink.hintX + 12) + 'px', top: (tempLink.hintY + 12) + 'px' }"
-                        >{{ tempLink.label }}</div>
-                      </div>
-                    </div>
-                  </template>
-                </template>
-
-                <div id="mdFwdOut" class="md-fwdout">
-                  <template v-if="st.fwdBusy || st.applyBusy">
-                    <div class="md-sec" style="font-size:12px">正向 SQL</div>
-                    <div class="muted" style="font-size:12px">{{ st.applyBusy ? '执行中…' : '生成中…' }}</div>
-                  </template>
-                  <template v-else-if="!st.fwd">
-                    <div class="md-sec" style="font-size:12px">正向 SQL</div>
-                    <div class="muted" style="font-size:12px">尚未生成正向 SQL。点击「正向 SQL 预览」或「执行 DDL / 应用」。</div>
-                  </template>
-                  <template v-else>
-                    <div class="md-sec" style="font-size:12px">{{ st.fwd.mode === 'apply' ? '执行 DDL / 应用' : '正向 SQL 预览' }}</div>
-                    <template v-if="st.fwd.ok">
-                      <div style="font-size:12px;margin-bottom:6px">
-                        {{ st.fwd.mode === 'apply' ? ('已执行 ' + (st.fwd.sql ? st.fwd.sql.length : 0) + ' 条 SQL') : ('预览成功：共 ' + (st.fwd.sql ? st.fwd.sql.length : 0) + ' 条 SQL（未执行）') }}
-                      </div>
+                      </template>
                     </template>
+
                     <template v-else>
-                      <div class="md-err on" style="margin:6px 0">{{ txt(st.fwd.error) || '操作失败' }}</div>
-                      <div v-if="st.fwd.code" class="muted" style="font-size:11px;margin-bottom:6px">code: {{ txt(st.fwd.code) }}</div>
-                      <div v-if="st.fwd.sql && st.fwd.sql.length" class="muted" style="font-size:12px;margin-bottom:4px">后端返回的部分 SQL（{{ st.fwd.sql.length }} 条）：</div>
+                      <template v-if="!modelTables.length">
+                        <div class="muted" style="font-size:12px;margin:10px 0">该模型暂无表（空模型）。</div>
+                      </template>
+                      <template v-else>
+                        <div v-if="modelTables.length > 200" class="muted" style="font-size:11px;margin:6px 0">仅显示前 200 张表（共 {{ modelTables.length }} 张）</div>
+                        <div v-if="selectedEdgeObj" class="md-edge-bar">
+                          <span class="mono" style="font-size:11.5px">已选外键：{{ selectedEdgeObj.name }} · {{ selectedEdgeObj.label }}</span>
+                          <span class="spacer"></span>
+                          <button type="button" class="btn ghost" id="mdEdgeDel" @click="deleteSelectedEdge">
+                            <svg class="ic" aria-hidden="true"><use href="#i-tr"/></svg>删除连线
+                          </button>
+                        </div>
+                        <div class="md-canvas" :class="{ dragging: canvasState.active }">
+                          <div ref="canvasInnerRef" class="md-canvas-inner" :style="{ width: innerW + 'px', height: innerH + 'px' }" @pointerdown.self="st.selectedEdge = ''">
+                            <svg class="md-canvas-svg" :width="innerW" :height="innerH" :viewBox="'0 0 ' + innerW + ' ' + innerH">
+                              <path
+                                v-for="edge in graph.edges"
+                                :key="edge.id"
+                                class="md-edge"
+                                :class="{ on: st.selectedEdge === edge.id }"
+                                :d="edge.d"
+                                @click.stop="selectEdge(edge)"
+                              />
+                              <line
+                                v-if="tempLink"
+                                class="md-edge-temp"
+                                :x1="tempLink.x1"
+                                :y1="tempLink.y1"
+                                :x2="tempLink.x2"
+                                :y2="tempLink.y2"
+                              />
+                            </svg>
+                            <div
+                              v-for="edge in graph.edges"
+                              :key="'lbl-' + edge.id"
+                              class="md-edge-lbl mono"
+                              :class="{ on: st.selectedEdge === edge.id }"
+                              :style="{ left: edge.lx + 'px', top: edge.ly + 'px' }"
+                              :title="edge.name + ': ' + edge.label"
+                              @click.stop="selectEdge(edge)"
+                            >{{ edge.label }}</div>
+                            <div
+                              v-for="node in graph.nodes"
+                              :key="node.key"
+                              class="md-node"
+                              :class="{ dragging: drag.type === 'node' && drag.key === node.key, hover: drag.type === 'link' && canvasState.hoverKey === node.key }"
+                              :style="{ left: node.x + 'px', top: node.y + 'px', width: node.width + 'px' }"
+                              @pointerdown="startNodeDrag(node, $event)"
+                            >
+                              <div class="md-node-h">
+                                <svg class="ic" aria-hidden="true"><use href="#i-tb"/></svg>
+                                <span class="md-node-name mono" :title="node.name">{{ node.name }}</span>
+                                <span class="muted md-node-cnt">{{ node.totalCols }} 列</span>
+                                <button type="button" class="md-port-h" title="拖拽连线到目标表（自动选择列）" @pointerdown.stop.prevent="startLinkDrag(node, '', $event)" @click.stop>＋</button>
+                              </div>
+                              <div class="md-node-body">
+                                <div v-for="col in node.columns" :key="col.name" class="md-node-col" :class="{ pk: col.pk }">
+                                  <span class="md-col-name mono" :title="col.name">
+                                    <span v-if="col.pk" class="md-pk">PK</span>{{ col.name }}
+                                  </span>
+                                  <span class="md-col-type mono dim">{{ col.type }}</span>
+                                  <button type="button" class="md-port" :title="'从列 ' + col.name + ' 拖拽连线到目标表'" @pointerdown.stop.prevent="startLinkDrag(node, col.name, $event)" @click.stop></button>
+                                </div>
+                                <div v-if="node.totalCols > node.columns.length" class="md-node-more">… 其余 {{ node.totalCols - node.columns.length }} 列</div>
+                                <div v-if="!node.columns.length" class="md-node-more">该表没有列</div>
+                              </div>
+                            </div>
+                            <div
+                              v-if="tempLink && tempLink.label"
+                              class="md-link-hint mono"
+                              :style="{ left: (tempLink.hintX + 12) + 'px', top: (tempLink.hintY + 12) + 'px' }"
+                            >{{ tempLink.label }}</div>
+                          </div>
+                        </div>
+                      </template>
                     </template>
-                    <div v-if="st.fwd.sql && st.fwd.sql.length" class="md-sqlwrap">
-                      <div v-for="(stmt, i) in st.fwd.sql" :key="i">
-                        <div class="muted" style="font-size:11px;margin-bottom:2px">#{{ i + 1 }}</div>
-                        <pre class="mono md-sqlstmt">{{ txt(stmt) }}</pre>
-                      </div>
-                    </div>
-                    <div v-else-if="st.fwd.ok" class="muted" style="font-size:12px">后端返回 0 条 SQL。</div>
-                  </template>
-                </div>
+                  </div>
+                </template>
               </div>
-            </template>
+            </div>
+
+            <div class="card" id="mdSqlCard" :hidden="!(st.fwd || st.fwdBusy || st.applyBusy)" style="margin-top:12px">
+              <div class="card-h">
+                <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>正向 SQL（按方言生成 CREATE TABLE / INDEX / 外键）
+              </div>
+              <div class="card-b">
+                <template v-if="st.fwdBusy || st.applyBusy">
+                  <div class="muted" style="font-size:12px">{{ st.applyBusy ? '正在执行 DDL…' : '正在生成正向 SQL…' }}</div>
+                </template>
+                <template v-else-if="st.fwd">
+                  <div class="md-sec" style="margin-top:0;font-size:12px">{{ st.fwd.mode === 'apply' ? '执行 DDL / 应用' : '正向 SQL 预览' }}</div>
+                  <template v-if="st.fwd.ok">
+                    <div style="font-size:12px;margin-bottom:6px">
+                      {{ st.fwd.mode === 'apply' ? ('已执行 ' + (st.fwd.sql ? st.fwd.sql.length : 0) + ' 条 SQL') : ('预览成功：共 ' + (st.fwd.sql ? st.fwd.sql.length : 0) + ' 条 SQL（未执行）') }}
+                    </div>
+                  </template>
+                  <template v-else>
+                    <div class="md-err on" style="margin:6px 0">{{ txt(st.fwd.error) || '操作失败' }}</div>
+                    <div v-if="st.fwd.code" class="muted" style="font-size:11px;margin-bottom:6px">code: {{ txt(st.fwd.code) }}</div>
+                    <div v-if="st.fwd.sql && st.fwd.sql.length" class="muted" style="font-size:12px;margin-bottom:4px">后端返回的部分 SQL（{{ st.fwd.sql.length }} 条）：</div>
+                  </template>
+                  <pre id="mdSql" class="mono md-sqlpre">{{ fwdSqlText }}</pre>
+                  <div v-if="st.fwd.ok && !(st.fwd.sql && st.fwd.sql.length)" class="muted" style="font-size:12px">后端返回 0 条 SQL。</div>
+                </template>
+                <pre v-else id="mdSql" class="mono md-sqlpre"></pre>
+              </div>
+            </div>
           </div>
         </div>
       </template>
@@ -1361,8 +1393,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style>
-.md-grid{display:grid;grid-template-columns:minmax(240px,300px) minmax(0,1fr);gap:12px;align-items:start}
+.md-grid{display:grid;grid-template-columns:minmax(220px,1fr) minmax(0,1.4fr);gap:12px;align-items:start}
 .md-grid > .card{min-width:0}
+.md-right{min-width:0}
+.md-right > .card{min-width:0}
+#mdSqlCard[hidden]{display:none}
 @media(max-width:820px){.md-grid{grid-template-columns:1fr}}
 .md-row{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
 .md-row .field{min-width:120px}
@@ -1375,17 +1410,17 @@ onBeforeUnmount(() => {
 .md-item-meta{font-size:11px;color:var(--fg-muted)}
 .md-item-del{flex:none;align-self:center;font-size:11px;padding:4px 8px}
 .md-detail-h{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.md-detail-h #mdName{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
 .md-meta{display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:12px;margin-bottom:6px}
 .md-stats{color:var(--fg);font-weight:500}
-.md-tblgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px;margin-top:10px}
-.md-tbcard{border:1px solid var(--border-soft);border-radius:8px;overflow:hidden;background:var(--bg);min-width:0}
+.md-tblgrid{display:flex;flex-wrap:wrap;gap:12px;margin-top:10px;align-items:flex-start}
+.md-tbcard{border:1px solid var(--border-soft);border-radius:8px;overflow:hidden;background:var(--bg);min-width:min(200px,100%);flex:1 1 320px;max-width:100%}
 .md-tbhead{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:6px 8px;border-bottom:1px solid var(--border-soft);font-size:12px}
 .md-tbbody{padding:6px 8px;overflow:auto;max-width:100%}
 .md-cols{width:100%;font-size:11px}
 .md-cols th,.md-cols td{white-space:nowrap}
 .md-sec{margin-top:8px;font-size:11px;color:var(--fg-muted);font-weight:600}
-.md-fwdout{margin-top:14px;padding-top:10px;border-top:1px solid var(--border-soft)}
-.md-sqlwrap{display:flex;flex-direction:column;gap:8px}
+.md-sqlpre{margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.5;background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px;max-height:520px;overflow:auto}
 .md-sqlstmt{margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px}
 .md-viewbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 8px}
 .md-view-switch{display:inline-flex;border:1px solid var(--border);border-radius:var(--r-sm);overflow:hidden}
@@ -1430,9 +1465,12 @@ onBeforeUnmount(() => {
   .md-row .field{flex:1 1 100%;min-width:0}
   .md-row .field .inp,.md-row .field select{width:100%!important;max-width:100%!important;min-width:0!important}
   .md-row .btn{min-height:34px}
-  .md-tblgrid{grid-template-columns:1fr}
+  .md-tblgrid{display:block}
+  .md-tbcard{width:100%;min-width:0;margin-bottom:10px}
   .md-detail-h .btn{flex:1 1 auto;justify-content:center}
+  .md-detail-h #mdName{flex:1 1 100%;white-space:normal;overflow-wrap:anywhere}
   .md-canvas{min-height:320px}
   .md-viewbar .btn{min-height:32px}
+  .md-sqlpre{font-size:11.5px}
 }
 </style>
