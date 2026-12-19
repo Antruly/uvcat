@@ -5,6 +5,7 @@ import { rawFetch, api } from '../api'
 import { P } from '../perm'
 import DbIcon from './DbIcon.vue'
 import AccountDrawer from './AccountDrawer.vue'
+import { lang, toggleLang } from '../i18n'
 
 const connPop = ref(false)
 const accountOpen = ref(false)
@@ -12,9 +13,7 @@ const avatarText = computed(() => {
   const u = String(P.me.username || P.user || 'uv').trim()
   return (u.length >= 2 ? u.slice(0, 2) : u).toUpperCase()
 })
-const avatarTitle = computed(() => P.demo
-  ? '我的账号（演示身份 ' + P.demo + ' · 非真实登录）'
-  : '我的账号（个人信息 / 我的访问 Key）')
+const avatarTitle = computed(() => '我的账号（个人信息 / 我的访问 Key）')
 const wsMenuOpen = ref(false)
 const popPos = reactive({ top: 0, left: 0 })
 const wsPos = reactive({ top: 0, left: 0 })
@@ -206,6 +205,9 @@ onBeforeUnmount(() => {
     <button class="tb-btn" :class="{ on: S.layout.details !== 'hidden' }" id="btnDetails" aria-pressed="true" title="显示 / 隐藏 预览面板（当前表 / 视图的注释、行数、创建时间、列结构等）" @click="togglePanel('details')"><svg class="ic"><use href="#i-plan"/></svg>预览</button>
     <button class="tb-btn" id="btnHelpAbout" aria-label="帮助与关于" title="帮助与关于（说明文档 · GitHub · Star · 版本更新）" style="width:32px;padding:0;justify-content:center;flex:0 0 auto" @click="openSys('help-about')">
       <span style="font-weight:700;font-size:14px;line-height:1">?</span>
+    </button>
+    <button class="tb-btn" id="btnLang" data-no-i18n :title="lang === 'zh' ? 'Switch to English' : '切换中文'" :aria-label="lang === 'zh' ? 'Switch to English' : '切换中文'" style="padding:0 8px;min-width:34px;justify-content:center" @click="toggleLang">
+      <span style="font-weight:650;font-size:11.5px;letter-spacing:.2px">{{ lang === 'zh' ? 'EN' : '中文' }}</span>
     </button>
     <button class="tb-btn" id="btnTheme" aria-label="切换深浅色" @click="toggleTheme">
       <svg class="ic" id="themeIcon"><use :href="S.theme === 'dark' ? '#i-sun' : '#i-moon'"/></svg>

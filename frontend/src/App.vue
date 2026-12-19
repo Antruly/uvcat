@@ -9,6 +9,9 @@ import {
   refreshTx, toggleTxReal, txBegin, txCommit, txRollback, resolveConfirm
 } from './store'
 import { api } from './api'
+import { P, refresh } from './perm'
+import { startI18nDom } from './i18n'
+import LoginPage from './components/LoginPage.vue'
 import TopBar from './components/TopBar.vue'
 import ObjectsPanel from './components/ObjectsPanel.vue'
 import ModulesPanel from './components/ModulesPanel.vue'
@@ -28,6 +31,9 @@ import ObjectDesignPane from './components/ObjectDesignPane.vue'
 
 const clock = ref('--:--:--')
 let clockTimer = null
+const mainReady = ref(false)
+let mainStarted = false
+let authReloading = false
 
 const ws = computed(() => curWs())
 const tabs = computed(() => { S.tabRev; return activeTabs() })
@@ -264,12 +270,23 @@ function mobTheme(t) {
 function mobWsSwitch(id) { closeMobile(); wsSwitch(id) }
 function mobOpenHelp() { closeMobile(); openModuleTab('help-about') }
 
-onMounted(async () => {
-  document.addEventListener('click', closeMenusOnDoc)
-  document.addEventListener('keydown', onKey)
-  window.addEventListener('resize', measureCompact)
-  window.addEventListener('beforeunload', wsSave)
+function onUnauthorized() {
+  if (authReloading) return
+  authReloading = true
+  try {
+    localStorage.removeItem('uvcat.token')
+    localStorage.removeItem('uvcat.session')
+    sessionStorage.removeItem('uvcat.token')
+    sessionStorage.removeItem('uvcat.session')
+  } catch (e) {}
+  window.location.reload()
+}
+
+async function startMain() {
+  if (mainStarted) return
+  mainStarted = true
   await boot()
+  mainReady.value = true
   stamp()
   clockTimer = setInterval(stamp, 1000)
   // periodic snapshot of workspace state
@@ -279,6 +296,8 @@ onMounted(async () => {
   const c0 = activeConn()
   if (c0) {
     toggleConnTree(c0).then(() => {
+      // SQL Server：顶层按「系统数据库 / 数据库」分组，不在启动时自动展开某个数据库
+      if (c0.db === 'sqlserver') return
       const d0 = (c0.children || []).find(x => x.name === c0.dbname) || (c0.children || [])[0]
       if (d0 && c0.open) return toggleDbNode(c0, d0).then(() => {
         const g0 = (d0.children || []).find(x => x.type === 'group' && /^表/.test(x.name))
@@ -286,18 +305,39 @@ onMounted(async () => {
       })
     })
   }
+}
+
+function onLoggedIn() { startMain() }
+
+watch(() => [P.ready, P.needLogin, P.authenticated], () => {
+  if (P.ready && !P.needLogin && P.authenticated) startMain()
+})
+
+onMounted(async () => {
+  startI18nDom()
+  document.addEventListener('click', closeMenusOnDoc)
+  document.addEventListener('keydown', onKey)
+  window.addEventListener('resize', measureCompact)
+  window.addEventListener('beforeunload', wsSave)
+  window.addEventListener('uvcat:unauthorized', onUnauthorized)
+  await refresh()
+  if (P.needLogin) return
+  await startMain()
 })
 onBeforeUnmount(() => {
   document.removeEventListener('click', closeMenusOnDoc)
   document.removeEventListener('keydown', onKey)
   window.removeEventListener('resize', measureCompact)
   window.removeEventListener('beforeunload', wsSave)
+  window.removeEventListener('uvcat:unauthorized', onUnauthorized)
   if (clockTimer) clearInterval(clockTimer)
   if (window.__uvSaveTimer) clearInterval(window.__uvSaveTimer)
 })
 </script>
 
 <template>
+  <LoginPage v-if="P.needLogin" @logged-in="onLoggedIn" />
+  <template v-else-if="mainReady">
   <TopBar />
 
   <div class="shell">
@@ -557,5 +597,10 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+  </div>
+  </template>
+  <div v-else class="boot-splash" id="bootSplash">
+    <div class="boot-spin"></div>
+    <div class="boot-text">uvcat</div>
   </div>
 </template>

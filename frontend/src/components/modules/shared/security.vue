@@ -1472,7 +1472,7 @@ async function doLogout() {
   mark('__uvLastRbacLogout', { ok: true, token_rotated: !!j.token_rotated })
   toast('已登出，令牌已轮换（已清除本地会话）', 'i-check')
   state.rbac.loaded = false
-  loadRbac()
+  setTimeout(() => { try { window.location.reload() } catch (e) {} }, 250)
 }
 
 /* ===================== 页签切换与初始化 ===================== */

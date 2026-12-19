@@ -5,7 +5,7 @@
  * - auth_enabled:false 或 admin/DBA 视为全权限；
  * - 后端不可达时降级为全权限并标注来源，不抛出未捕获异常；
  * - 对模块卡片与关键按钮做 DOM 门控（无权限置灰/禁用 + title 提示），支持隐藏无权限功能；
- * - 演示身份仅用于本地降级演示（不是真实登录），不改变账号信息与后端返回来源。
+ * - 权限仅来自真实 /api/auth/me（后端 RBAC）；前端不再提供演示身份。
  */
 import { reactive } from 'vue'
 import { authHeaders } from './api'
@@ -75,17 +75,6 @@ export const CTRL = {
   '#tbDesign': 'ddl:alter'
 }
 
-export const DEMO_USERS = [
-  { user: 'admin', role: 'DBA', label: 'admin · DBA（全部权限）', desc: 'admin · DBA（全部权限）' },
-  { user: 'analyst', role: 'analyst', label: 'analyst · 只读（查询 / 剖析 / 图表）', desc: 'analyst · 只读（查询 / 剖析 / 图表）' },
-  { user: 'ci-deploy', role: 'data_writer', label: 'ci-deploy · data_writer（读写 / 导出 / 备份）', desc: 'ci-deploy · data_writer（读写 / 导出 / 备份）' },
-  { user: 'auditor', role: 'auditor', label: 'auditor · 审计（只读 + 审计）', desc: 'auditor · 审计（只读 + 审计）' },
-  { user: 'guest', role: 'guest', label: 'guest · 无权限（全部置灰）', desc: 'guest · 无权限（全部置灰）' }
-]
-
-const DEMO_ROLE = {}
-DEMO_USERS.forEach(d => { DEMO_ROLE[d.user] = d.role })
-
 const ALL_SET = new Set(ALL)
 
 function fullPerms() {
@@ -140,17 +129,6 @@ export function expandBackendPerms(raw) {
   return Object.keys(out)
 }
 
-function demoPerms(user) {
-  if (!user) return fullPerms()
-  if (user === 'guest') return {}
-  const out = {}
-  if (user === 'admin') return fullPerms()
-  addAll(out, READ_EXPANSION)
-  if (user === 'ci-deploy') addAll(out, EDIT_EXPANSION)
-  if (user === 'auditor') out['audit.read'] = true
-  return out
-}
-
 function readHideDenied() {
   try { return localStorage.getItem('uvcat.hideDenied') === '1' } catch (e) { return false }
 }
@@ -166,7 +144,7 @@ export const P = reactive({
   me: { username: '', role: '', auth_enabled: null, authenticated: false, permissions: [], ok: false, source: '' },
   rawPermissions: [],
   expandedPermissions: [],
-  demo: '',
+  needLogin: false,
   perms: fullPerms(),
   backendSource: '尚未读取 /api/auth/me（暂按全权限放行）',
   source: '尚未读取 /api/auth/me（暂按全权限放行）',
@@ -178,7 +156,6 @@ export const P = reactive({
   why,
   refresh,
   apply,
-  setDemo,
   setHideDenied
 })
 
@@ -196,19 +173,8 @@ export function why(key) {
 }
 
 function recomputeEffective() {
-  if (P.demo && DEMO_ROLE[P.demo]) {
-    P.perms = demoPerms(P.demo)
-    P.source = '本地演示身份（非真实登录）：' + P.demo + ' / ' + DEMO_ROLE[P.demo]
-  } else {
-    P.perms = Object.assign({}, basePerms)
-    P.source = P.backendSource
-  }
-}
-
-export function setDemo(user) {
-  P.demo = (user && DEMO_ROLE[user]) ? user : ''
-  recomputeEffective()
-  apply()
+  P.perms = Object.assign({}, basePerms)
+  P.source = P.backendSource
 }
 
 export function setHideDenied(on) {
@@ -243,6 +209,7 @@ function setBackendState(j) {
   if (expanded.length === ALL.length && (authEnabled === false || isFullIdentity(username, role))) basePerms = fullPerms()
   P.auth_enabled = authEnabled
   P.authenticated = authenticated
+  P.needLogin = (authEnabled === true && !authenticated)
   P.user = username
   P.role = role
   P.me = { username, role, auth_enabled: authEnabled, authenticated, permissions: rawList, ok: !!(j && j.ok !== false), source: 'GET /api/auth/me' }
@@ -260,6 +227,7 @@ function degrade(msg) {
   P.error = msg
   P.auth_enabled = null
   P.authenticated = false
+  P.needLogin = true
   P.user = '—'
   P.role = '—'
   P.me = { username: '—', role: '—', auth_enabled: null, authenticated: false, permissions: [], ok: false, source: msg }

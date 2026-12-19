@@ -85,6 +85,10 @@ export function deleteRole(name) {
   return reqJson('/api/security/roles/delete', { method: 'POST', body: { name } })
 }
 
+export function saveSecurityConfig(body) {
+  return reqJson('/api/security/config', { method: 'POST', body })
+}
+
 export function changePassword(old_password, new_password) {
   return reqJson('/api/security/password', { method: 'POST', body: { old_password, new_password } })
 }

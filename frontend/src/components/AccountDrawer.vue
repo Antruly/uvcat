@@ -1,7 +1,7 @@
 <script setup>
 import { reactive, ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { toast } from '../store'
-import { P, can, why, refresh, setDemo, setHideDenied, DEMO_USERS } from '../perm'
+import { P, can, why, refresh, setHideDenied } from '../perm'
 import { apiCall, errText, netErr } from './modules/shared/api-keys/apiKeysApi'
 import AccountKeys from './account/AccountKeys.vue'
 
@@ -24,17 +24,6 @@ const rawPermText = computed(() => {
   const arr = P.rawPermissions || []
   return arr.length ? arr.join(', ') : '（空）'
 })
-const demoRole = computed(() => {
-  const d = DEMO_USERS.find(x => x.user === P.demo)
-  return d ? d.role : ''
-})
-
-function onSimChange(e) {
-  const v = e.target.value || ''
-  setDemo(v)
-  toast(v ? ('已切换演示身份：' + v + '（非真实登录，仅本地权限门控演示）') : '已恢复真实后端身份权限')
-}
-
 function onHideDeniedChange(e) {
   setHideDenied(!!e.target.checked)
   toast(e.target.checked ? '已隐藏无权限的功能卡片' : '已恢复显示无权限的功能（置灰）')
@@ -95,6 +84,7 @@ async function logout() {
   if (j && j.ok === true) {
     toast('已退出登录，本地会话状态已清除')
     emit('close')
+    if (P.auth_enabled === true) { window.location.reload(); return }
     return
   }
   const raw = j ? errText(j, '退出登录失败') : net
@@ -177,9 +167,9 @@ onBeforeUnmount(() => {
                   <tr>
                     <th>当前生效</th>
                     <td>
-                      <template v-if="P.demo">
-                        <span class="badge y">演示身份（非真实登录）</span>
-                        <span class="mono" style="margin-left:4px">{{ P.demo }} · {{ demoRole }}</span>
+                      <template v-if="P.auth_enabled === false">
+                        <span class="badge y">本地免认证</span>
+                        <span class="muted" style="margin-left:4px">local · admin</span>
                       </template>
                       <template v-else>
                         <span class="badge g">真实后端身份</span>
@@ -202,23 +192,12 @@ onBeforeUnmount(() => {
               <span class="muted">角色 {{ me.role || P.role || '—' }} · {{ permCount }} 项</span>
             </div>
             <div class="card-b">
-              <div class="my-sim">
-                <div class="du-sub">演示身份切换（仅本地降级演示，不是真实登录）</div>
-                <div class="my-sim-row">
-                  <label class="field" style="flex:1;min-width:0">生效身份
-                    <select class="inp" id="mySimSel" :value="P.demo" @change="onSimChange">
-                      <option value="">真实后端身份（GET /api/auth/me）</option>
-                      <option v-for="d in DEMO_USERS" :key="d.user" :value="d.user">{{ d.label }}</option>
-                    </select>
-                  </label>
-                </div>
-                <div class="muted" style="font-size:11px;line-height:1.5;margin-top:5px">
-                  当前权限来源：{{ P.source }}。演示身份只在浏览器本地模拟权限用于门控演示，不会调用登录接口、不会改变后端账号，也不是真实登录。
-                </div>
-                <label class="ur-check" style="margin-top:6px">
-                  <input type="checkbox" id="hideDeniedChk" :checked="P.hideDenied" @change="onHideDeniedChange">
-                  不显示无权限的功能（无权限卡片直接隐藏，不再置灰；仅影响本机显示）
-                </label>
+              <label class="ur-check" style="margin-top:6px">
+                <input type="checkbox" id="hideDeniedChk" :checked="P.hideDenied" @change="onHideDeniedChange">
+                不显示无权限的功能（无权限卡片直接隐藏，不再置灰；仅影响本机显示）
+              </label>
+              <div class="muted" style="font-size:11px;line-height:1.5;margin-top:5px">
+                当前权限来源：{{ P.source }}。
               </div>
 
               <div class="my-perms" id="myPermBadges">

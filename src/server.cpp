@@ -1843,6 +1843,8 @@ class UvcatServer::Impl {
         continue;
       }
       if (c == '/' && i + 1 < n && sql[i + 1] == '*') {
+        // MySQL 可执行注释 /*! ... */：不能当普通注释跳过，按不可判定为只读处理
+        if (i + 2 < n && sql[i + 2] == '!') return false;
         i += 2;
         while (i + 1 < n && !(sql[i] == '*' && sql[i + 1] == '/')) ++i;
         i = (i + 1 < n) ? i + 2 : n;
@@ -1881,6 +1883,7 @@ class UvcatServer::Impl {
       if (ws.empty()) continue;
       any = true;
       if (!allowed_first.count(ws[0])) return false;
+      if (ws[0] == "pragma" && sql.find('=') != std::string::npos) return false;
       for (size_t k = 0; k < ws.size(); ++k)
         if (forbidden.count(ws[k])) return false;
     }
@@ -1911,6 +1914,12 @@ class UvcatServer::Impl {
       }
       if (c == '#') { while (i < n && sql[i] != '\n') ++i; continue; }
       if (c == '/' && i + 1 < n && sql[i + 1] == '*') {
+        if (i + 2 < n && sql[i + 2] == '!') {
+          // MySQL 可执行注释 /*!50000 ... */：内容按 SQL 词法继续解析，防止跳过 DDL 关键字
+          i += 3;
+          while (i < n && std::isdigit(static_cast<unsigned char>(sql[i]))) ++i;
+          continue;
+        }
         i += 2;
         while (i + 1 < n && !(sql[i] == '*' && sql[i + 1] == '/')) ++i;
         i = (i + 1 < n) ? i + 2 : n;
@@ -1935,28 +1944,35 @@ class UvcatServer::Impl {
     if (sql_is_read_only(sql)) return true;
     const std::vector<std::string> words = sql_words(sql);
     bool need_edit = false, need_create = false, need_alter = false;
-    bool need_drop = false, need_maint = false;
+    bool need_drop = false, need_maint = false, need_admin = false;
+    bool recognized = false;
     for (size_t i = 0; i < words.size(); ++i) {
       const std::string& w = words[i];
       if (w == "insert" || w == "update" || w == "delete" || w == "replace" ||
-          w == "merge" || w == "upsert")
-        need_edit = true;
-      if (w == "create") need_create = true;
-      if (w == "alter" || w == "grant" || w == "revoke") need_alter = true;
-      if (w == "drop" || w == "truncate" || w == "rename") need_drop = true;
+          w == "merge" || w == "upsert") { need_edit = true; recognized = true; }
+      if (w == "create") { need_create = true; recognized = true; }
+      if (w == "alter") { need_alter = true; recognized = true; }
+      if (w == "grant" || w == "revoke") { need_admin = true; recognized = true; }
+      if (w == "drop" || w == "truncate" || w == "rename") { need_drop = true; recognized = true; }
       if (w == "analyze" || w == "optimize" || w == "vacuum" ||
-          w == "reindex" || w == "repair")
-        need_maint = true;
+          w == "reindex" || w == "repair") { need_maint = true; recognized = true; }
       if (w == "call" || w == "exec" || w == "execute") {
-        need_edit = true;
-        need_alter = true;
+        need_edit = true; need_alter = true; recognized = true;
       }
+      if (w == "use") recognized = true;
     }
-    if (!need_edit && !need_create && !need_alter && !need_drop && !need_maint)
-      need_edit = true;
+    if (!recognized) {
+      // SET / LOAD DATA / LOCK / HANDLER / DO / INTO OUTFILE 等未归类语句：仅管理员可执行
+      need_admin = true;
+    }
     if (need_edit && !auth_has_perm(a, "data:edit")) {
       if (code) *code = "read_only";
       if (msg) *msg = "当前用户没有 data:edit 权限，只允许执行只读查询";
+      return false;
+    }
+    if (need_admin && !auth_has_perm(a, "security:manage")) {
+      if (code) *code = "forbidden";
+      if (msg) *msg = "该 SQL 语句需要 security:manage 权限";
       return false;
     }
     struct Req { bool on; const char* perm; };
@@ -1985,12 +2001,13 @@ class UvcatServer::Impl {
       return is_get;
     if (path.rfind("/api/meta/", 0) == 0) return is_get;
     if (path == "/api/ping" || path == "/api/connect" || path == "/api/disconnect" ||
+        path == "/api/connections/open" ||
         path == "/api/query" || path == "/api/query/page" ||
         path == "/api/query/build" || path == "/api/export" ||
         path == "/api/export/xlsx" || path == "/api/backup/dump_sql" ||
         path == "/api/backup/uvb/write" || path == "/api/backup/nb3/write" ||
         path == "/api/backup/schema" || path == "/api/format/sql" ||
-        path == "/api/dictionary" || path == "/api/terminal/exec")
+        path == "/api/dictionary")
       return true;
     return false;
   }
@@ -2003,7 +2020,8 @@ class UvcatServer::Impl {
         "/api/redis/key/write", "/api/mongo/insert", "/api/mongo/update",
         "/api/mongo/delete", "/api/mongo/collection", "/api/mongo/index",
         "/api/mask/table", "/api/mask/transfer", "/api/mask/database",
-        "/api/backup/restore", "/api/backup/native",
+        "/api/backup/restore", "/api/backup/native", "/api/backup/delete",
+        "/api/backup/uvb/restore", "/api/routine/execute", "/api/redis/publish",
         "/api/schedule/add", "/api/schedule/remove", "/api/schedule/enable",
         "/api/schedule/run_now", nullptr};
     for (int i = 0; prefixes[i]; ++i)
@@ -2076,6 +2094,268 @@ class UvcatServer::Impl {
     for (size_t i = 0; i < a.allowed_schemas.size(); ++i)
       if (a.allowed_schemas[i] == schema) return true;
     return false;
+  }
+  /// 提取 SQL 中引用的 Schema/数据库限定名（FROM/JOIN/UPDATE/INTO/TABLE/USE/
+  /// 限定函数调用等），用于 API Key 的 allowed_schemas 精细范围校验。
+  /// 返回空串表示无越界；否则返回第一个越界的 Schema 名。
+  static std::string sql_schema_violation(const AuthInfo& a,
+                                          const std::string& sql) {
+    if (!a.is_api_key || a.allowed_schemas.empty() || sql.empty())
+      return std::string();
+    struct Tok { bool word; std::string s; };
+    std::vector<Tok> t;
+    auto low = [](const std::string& x) {
+      std::string o = x;
+      for (auto& ch : o) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      return o;
+    };
+    auto allowed = [&](const std::string& x) {
+      const std::string lx = low(x);
+      for (const auto& v : a.allowed_schemas)
+        if (low(v) == lx) return true;
+      return false;
+    };
+    const size_t n = sql.size();
+    size_t i = 0;
+    while (i < n) {
+      const char c = sql[i];
+      if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
+      if (c == '-' && i + 1 < n && sql[i + 1] == '-') {
+        while (i < n && sql[i] != '\n') ++i;
+        continue;
+      }
+      if (c == '#') { while (i < n && sql[i] != '\n') ++i; continue; }
+      if (c == '/' && i + 1 < n && sql[i + 1] == '*') {
+        if (i + 2 < n && sql[i + 2] == '!') {
+          i += 3;
+          while (i < n && std::isdigit(static_cast<unsigned char>(sql[i]))) ++i;
+          continue;
+        }
+        i += 2;
+        while (i + 1 < n && !(sql[i] == '*' && sql[i + 1] == '/')) ++i;
+        i = (i + 1 < n) ? i + 2 : n;
+        continue;
+      }
+      if (c == '\'') {
+        ++i;
+        while (i < n) {
+          if (sql[i] == '\\' && i + 1 < n) { i += 2; continue; }
+          if (sql[i] == '\'') {
+            if (i + 1 < n && sql[i + 1] == '\'') { i += 2; continue; }
+            ++i; break;
+          }
+          ++i;
+        }
+        continue;
+      }
+      auto read_quoted = [&](char open, char close, bool double_escape) -> bool {
+        if (sql[i] != open) return false;
+        ++i; std::string v;
+        while (i < n) {
+          if (sql[i] == close) {
+            if (double_escape && i + 1 < n && sql[i + 1] == close) {
+              v.push_back(close); i += 2; continue;
+            }
+            ++i; break;
+          }
+          v.push_back(sql[i++]);
+        }
+        t.push_back({true, low(v)});
+        return true;
+      };
+      if (c == '`') { read_quoted('`', '`', true); continue; }
+      if (c == '"') { read_quoted('"', '"', true); continue; }
+      if (c == '[') { read_quoted('[', ']', false); continue; }
+      if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$') {
+        size_t j = i;
+        while (j < n && (std::isalnum(static_cast<unsigned char>(sql[j])) ||
+                         sql[j] == '_' || sql[j] == '$')) ++j;
+        t.push_back({true, low(sql.substr(i, j - i))});
+        i = j; continue;
+      }
+      t.push_back({false, std::string(1, c)});
+      ++i;
+    }
+    const size_t nt = t.size();
+    auto is_stop = [](const std::string& w) {
+      static const std::set<std::string> st = {
+          "where", "group", "order", "having", "limit", "union", "except",
+          "intersect", "join", "inner", "left", "right", "full", "cross",
+          "natural", "straight_join", "on", "using", "set", "values",
+          "returning", "window", "for", "lock", "offset", "fetch", "option",
+          "procedure", "into", "select", "update", "delete", "insert",
+          "replace", "from"};
+      return st.count(w) > 0;
+    };
+    auto skip_parens = [&](size_t& k) {
+      if (k >= nt || t[k].word || t[k].s != "(") return;
+      int depth = 1; ++k;
+      while (k < nt && depth > 0) {
+        if (!t[k].word && t[k].s == "(") ++depth;
+        else if (!t[k].word && t[k].s == ")") --depth;
+        ++k;
+      }
+    };
+    std::string bad;
+    // 解析一个表/对象引用（可带 a.b 或 a.b.c）；越界时写入 bad
+    auto consume_ref = [&](size_t& k, bool* has) {
+      *has = false;
+      if (k >= nt || !t[k].word || is_stop(t[k].s)) return;
+      std::vector<std::string> q;
+      q.push_back(t[k].s); ++k; *has = true;
+      while (k + 1 < nt && !t[k].word && t[k].s == "." && t[k + 1].word) {
+        q.push_back(t[k + 1].s); k += 2;
+      }
+      if (q.size() >= 2) {
+        for (size_t z = 0; z + 1 < q.size(); ++z) {
+          if (!allowed(q[z])) { if (bad.empty()) bad = q[z]; break; }
+        }
+      }
+    };
+    auto scan_ref_list = [&](size_t k, bool allow_comma) {
+      while (k < nt && bad.empty()) {
+        while (k < nt && t[k].word &&
+               (t[k].s == "lateral" || t[k].s == "only" ||
+                t[k].s == "if" || t[k].s == "not" || t[k].s == "exists" ||
+                t[k].s == "temporary" || t[k].s == "temp" ||
+                t[k].s == "unlogged" || t[k].s == "global" ||
+                t[k].s == "local")) ++k;
+        if (k >= nt) break;
+        if (!t[k].word && t[k].s == "(") {
+          skip_parens(k);
+        } else {
+          bool has = false;
+          consume_ref(k, &has);
+          if (!has) break;
+        }
+        if (!allow_comma) break;
+        bool next = false;
+        while (k < nt) {
+          if (!t[k].word) {
+            if (t[k].s == ",") { ++k; next = true; break; }
+            if (t[k].s == "(") { skip_parens(k); continue; }
+            break;
+          }
+          if (is_stop(t[k].s)) break;
+          ++k;
+        }
+        if (!next) break;
+      }
+    };
+    bool stmt_start = true;
+    int ignore_depth = 0;
+    std::vector<bool> paren_ignore;
+    for (size_t idx = 0; idx < nt; ++idx) {
+      if (!t[idx].word) {
+        const std::string& pc = t[idx].s;
+        if (pc == ";") { stmt_start = true; continue; }
+        if (pc == "(") {
+          bool ign = false;
+          if (idx > 0 && t[idx - 1].word) {
+            const std::string& pw = t[idx - 1].s;
+            if (pw == "extract" || pw == "trim" || pw == "substring" ||
+                pw == "substr" || pw == "position" || pw == "overlay")
+              ign = true;
+          }
+          paren_ignore.push_back(ign);
+          if (ign) ++ignore_depth;
+        } else if (pc == ")") {
+          if (!paren_ignore.empty()) {
+            if (paren_ignore.back()) --ignore_depth;
+            paren_ignore.pop_back();
+          }
+        }
+        stmt_start = false;
+        continue;
+      }
+      const std::string& w = t[idx].s;
+      // 限定函数调用 schema.func(...)
+      if (idx + 3 < nt && !t[idx + 1].word && t[idx + 1].s == "." &&
+          t[idx + 2].word && !t[idx + 3].word && t[idx + 3].s == "(") {
+        if (!allowed(w) && bad.empty()) bad = w;
+      }
+      if (w == "call" || w == "exec" || w == "execute") {
+        if (bad.empty()) bad = "<dynamic-sql>";
+        stmt_start = false; continue;
+      }
+      if (w == "from" || w == "join") {
+        if (w == "from" && ignore_depth > 0) { stmt_start = false; continue; }
+        scan_ref_list(idx + 1, w == "from");
+        stmt_start = false; continue;
+      }
+      if (w == "update" || w == "into" || w == "table" || w == "truncate") {
+        size_t k = idx + 1;
+        if (w == "truncate" && k < nt && t[k].word && t[k].s == "table") ++k;
+        scan_ref_list(k, w == "update" || w == "table");
+        stmt_start = false; continue;
+      }
+      if (w == "insert" || w == "replace") {
+        size_t k = idx + 1;
+        while (k < nt && t[k].word &&
+               (t[k].s == "low_priority" || t[k].s == "delayed" ||
+                t[k].s == "high_priority" || t[k].s == "ignore" ||
+                t[k].s == "into")) ++k;
+        scan_ref_list(k, false);
+        stmt_start = false; continue;
+      }
+      if (w == "delete") {
+        size_t k = idx + 1;
+        while (k < nt && t[k].word &&
+               (t[k].s == "low_priority" || t[k].s == "quick" ||
+                t[k].s == "ignore")) ++k;
+        if (!(k < nt && t[k].word && t[k].s == "from")) scan_ref_list(k, true);
+        stmt_start = false; continue;
+      }
+      if (w == "use" || w == "database" || w == "schema") {
+        bool eligible = false;
+        if (w == "use") {
+          // 排除 MySQL 索引提示 USE INDEX / USE KEY 及列名为 use 的情况
+          eligible = true;
+        } else if (idx == 0) {
+          eligible = true;
+        } else if (idx > 0 && t[idx - 1].word) {
+          static const std::set<std::string> obj_kw = {
+              "create", "drop", "alter", "show", "refresh", "analyze",
+              "optimize", "repair", "check", "truncate"};
+          eligible = obj_kw.count(t[idx - 1].s) > 0;
+        }
+        if (eligible && idx + 1 < nt && t[idx + 1].word &&
+            !is_stop(t[idx + 1].s) && t[idx + 1].s != "function" &&
+            t[idx + 1].s != "table" && t[idx + 1].s != "name" &&
+            t[idx + 1].s != "index" && t[idx + 1].s != "key") {
+          const std::string& nm = t[idx + 1].s;
+          // DATABASE()/SCHEMA() 函数：word 后紧跟 '('，这里排除
+          if (!(idx + 2 < nt && !t[idx + 2].word && t[idx + 2].s == "(")) {
+            if (!allowed(nm) && bad.empty()) bad = nm;
+          }
+        }
+        stmt_start = false; continue;
+      }
+      if (w == "view" || w == "function" || w == "procedure" ||
+          w == "event" || w == "index" || w == "trigger") {
+        size_t k = idx + 1;
+        while (k < nt && t[k].word &&
+               (t[k].s == "if" || t[k].s == "not" || t[k].s == "exists" ||
+                t[k].s == "or" || t[k].s == "replace" || t[k].s == "concurrently" ||
+                t[k].s == "unique" || t[k].s == "fulltext" || t[k].s == "spatial"))
+          ++k;
+        scan_ref_list(k, false);
+        if ((w == "index" || w == "trigger") && bad.empty()) {
+          // CREATE INDEX idx ON db.t / CREATE TRIGGER trg ... ON db.t
+          for (size_t z = idx + 1; z < nt && z < idx + 16; ++z) {
+            if (t[z].word && t[z].s == "on") { scan_ref_list(z + 1, false); break; }
+            if (t[z].word && (t[z].s == "select" || t[z].s == "begin")) break;
+          }
+        }
+        stmt_start = false; continue;
+      }
+      if (stmt_start && (w == "desc" || w == "describe")) {
+        scan_ref_list(idx + 1, false);
+        stmt_start = false; continue;
+      }
+      stmt_start = false;
+    }
+    return bad;
   }
   void audit_event(const AuthInfo& a, const std::string& action,
                    const std::string& cid, const std::string& schema,
@@ -2228,7 +2508,32 @@ class UvcatServer::Impl {
         const std::string* sp = req.query("schema");
         if (sp) req_schema = *sp;
       }
+      std::string req_database;
+      if (has_reqdoc && reqdoc.contains("database") && reqdoc["database"].is_string())
+        req_database = reqdoc["database"].get<std::string>();
+      if (req_database.empty()) {
+        const std::string* dp = req.query("database");
+        if (dp) req_database = *dp;
+      }
       if (a.is_api_key) {
+        // API Key 仅用于数据/对象操作，禁止连接管理、传输、备份、安全/审计、终端等管理接口
+        static const char* key_denied[] = {
+            "/api/connections", "/api/connect", "/api/disconnect",
+            "/api/transfer", "/api/sync/", "/api/backup/", "/api/import/",
+            "/api/schedule", "/api/tasks/", "/api/admin/", "/api/security",
+            "/api/api-keys", "/api/auth/", "/api/skills", "/api/audit",
+            "/api/logs", "/api/terminal/", nullptr};
+        for (int di = 0; key_denied[di]; ++di) {
+          if (path.rfind(key_denied[di], 0) == 0) {
+            deny(403, "forbidden", "API Key 不允许访问该管理接口");
+            return;
+          }
+        }
+        if (path.rfind("/api/approvals", 0) == 0 &&
+            path != "/api/approvals/request") {
+          deny(403, "forbidden", "API Key 不允许访问审批管理接口");
+          return;
+        }
         if (!req_cid.empty() && !api_key_conn_allowed(a, req_cid)) {
           audit_event(a, "api_key_denied", req_cid, req_schema, req_sql, false,
                       "api_key_forbidden", "API Key 无权访问该连接");
@@ -2239,12 +2544,35 @@ class UvcatServer::Impl {
           deny(403, "api_key_forbidden", "API Key 无权访问该 Schema");
           return;
         }
-        if (req_schema.empty() && !req_cid.empty()) {
+        if (!req_database.empty() && !api_key_schema_allowed(a, req_database)) {
+          deny(403, "api_key_forbidden", "API Key 无权访问该数据库 / Schema");
+          return;
+        }
+        if (req_schema.empty() && req_database.empty() && !req_cid.empty()) {
           DbSession* ks = sessions_.get(req_cid);
           if (ks && ks->backend() != "sqlite" &&
               !api_key_schema_allowed(a, ks->database_name())) {
             deny(403, "api_key_forbidden", "API Key 无权访问该 Schema");
             return;
+          }
+        }
+        if (has_reqdoc && reqdoc.contains("actions") && reqdoc["actions"].is_array()) {
+          for (const auto& act : reqdoc["actions"]) {
+            if (!act.is_object()) continue;
+            if (act.contains("schema") && act["schema"].is_string()) {
+              const std::string as = act["schema"].get<std::string>();
+              if (!as.empty() && !api_key_schema_allowed(a, as)) {
+                deny(403, "api_key_forbidden", "API Key 无权访问该 Schema");
+                return;
+              }
+            }
+            if (act.contains("database") && act["database"].is_string()) {
+              const std::string ad = act["database"].get<std::string>();
+              if (!ad.empty() && !api_key_schema_allowed(a, ad)) {
+                deny(403, "api_key_forbidden", "API Key 无权访问该数据库 / Schema");
+                return;
+              }
+            }
           }
         }
       }
@@ -2264,7 +2592,8 @@ class UvcatServer::Impl {
           return;
         }
       }
-      if (path == "/api/query" || path == "/api/query/page") {
+      if (path == "/api/query" || path == "/api/query/page" ||
+          path == "/api/explain") {
         std::string body(req.body_data(), req.body_size());
         std::string sql;
         try {
@@ -2278,6 +2607,16 @@ class UvcatServer::Impl {
             deny(403, pcode, pmsg);
             return;
           }
+          if (a.is_api_key) {
+            const std::string bads = sql_schema_violation(a, sql);
+            if (!bads.empty()) {
+              deny(403, "api_key_forbidden",
+                   bads == "<dynamic-sql>"
+                       ? "API Key 限制了可访问 Schema，禁止执行存储过程/动态 SQL"
+                       : "API Key 无权访问 Schema: " + bads);
+              return;
+            }
+          }
           const GuardConfig gcfg = guard_config_of(security_.config());
           GuardVerdict gv = analyze_dangerous_sql(sql, gcfg, true);
           if (gv.blocked) {
@@ -2286,6 +2625,47 @@ class UvcatServer::Impl {
             deny(403, "dangerous_sql", gv.reason + " [" + gv.rule + "]");
             return;
           }
+        }
+      }
+      if (path == "/api/bi/query" && has_reqdoc &&
+          reqdoc.contains("chart") && reqdoc["chart"].is_object() &&
+          reqdoc["chart"].contains("sql") && reqdoc["chart"]["sql"].is_string()) {
+        const std::string bsql = reqdoc["chart"]["sql"].get<std::string>();
+        if (!bsql.empty()) {
+          std::string pcode, pmsg;
+          if (!sql_permissions_ok(a, bsql, &pcode, &pmsg)) {
+            deny(403, pcode, pmsg);
+            return;
+          }
+          if (a.is_api_key) {
+            const std::string bads = sql_schema_violation(a, bsql);
+            if (!bads.empty()) {
+              deny(403, "api_key_forbidden",
+                   bads == "<dynamic-sql>"
+                       ? "API Key 限制了可访问 Schema，禁止执行存储过程/动态 SQL"
+                       : "API Key 无权访问 Schema: " + bads);
+              return;
+            }
+          }
+        }
+      }
+      if (path == "/api/mongo/aggregate" && has_reqdoc &&
+          !auth_has_perm(a, "data:edit")) {
+        std::function<bool(const nlohmann::json&)> has_write_stage =
+            [&has_write_stage](const nlohmann::json& v) -> bool {
+          if (v.is_object()) {
+            for (auto it = v.begin(); it != v.end(); ++it) {
+              if (it.key() == "$out" || it.key() == "$merge") return true;
+              if (has_write_stage(it.value())) return true;
+            }
+          } else if (v.is_array()) {
+            for (const auto& x : v) if (has_write_stage(x)) return true;
+          }
+          return false;
+        };
+        if (has_write_stage(reqdoc)) {
+          deny(403, "read_only", "聚合写入（$out / $merge）需要 data:edit 权限");
+          return;
         }
       }
       // DDL 权限（独立于 data:edit，可按用户配置）
@@ -2310,6 +2690,9 @@ class UvcatServer::Impl {
         if (!require_perm("ddl:maintenance")) return;
       } else if (path == "/api/backup/restore") {
         if (!require_perm("ddl:create")) return;
+      } else if (path == "/api/backup/uvb/restore") {
+        if (!require_perm("ddl:create")) return;
+        if (!require_perm("ddl:drop")) return;
       } else if (path == "/api/sync/structure" || path == "/api/transfer" ||
                  path == "/api/transfer/apply" || path == "/api/transfer/resume" ||
                  path == "/api/sync/smart") {
@@ -2379,6 +2762,25 @@ class UvcatServer::Impl {
         const bool write = req.method() != uvcpp::http_method::HTTP_GET &&
                            req.method() != uvcpp::http_method::HTTP_HEAD;
         if (write && !require_perm("security:manage")) return;
+      }
+      {
+        const bool is_get = req.method() == uvcpp::http_method::HTTP_GET ||
+                            req.method() == uvcpp::http_method::HTTP_HEAD;
+        if (path.rfind("/api/admin/", 0) == 0) {
+          if (!require_perm("security:manage")) return;
+        }
+        if (path.rfind("/api/connections", 0) == 0 &&
+            path != "/api/connections/open" &&
+            !(path == "/api/connections" && is_get)) {
+          if (!require_perm("security:manage")) return;
+        }
+        if ((path.rfind("/api/schedule/", 0) == 0 && !is_get) ||
+            path == "/api/tasks/runs/clear") {
+          if (!require_perm("security:manage")) return;
+        }
+        if (path == "/api/meta/grant" || path.rfind("/api/user/", 0) == 0) {
+          if (!require_perm("security:manage")) return;
+        }
       }
       if (path_requires_edit(path) && !auth_has_perm(a, "data:edit")) {
         deny(403, "read_only", "当前用户没有 data:edit 权限");
@@ -11692,6 +12094,9 @@ class UvcatServer::Impl {
           if (pv.get<std::string>() == "security:manage") {
             bad("API Key 不允许拥有 security:manage 权限"); return;
           }
+          if (pv.get<std::string>() == "terminal.execute") {
+            bad("API Key 不允许拥有 terminal.execute 权限"); return;
+          }
           k.permissions.push_back(pv.get<std::string>());
         }
       }
@@ -12993,6 +13398,17 @@ class UvcatServer::Impl {
             audit_event(a, "mcp_query", cid, schema, sql, false, pcode, pmsg, 0,
                         "tool=uvcat_query");
             return make_reply(tool_err(pcode, pmsg));
+          }
+          if (a.is_api_key) {
+            const std::string bads = sql_schema_violation(a, sql);
+            if (!bads.empty()) {
+              const std::string sm = bads == "<dynamic-sql>"
+                  ? "API Key 限制了可访问 Schema，禁止执行存储过程/动态 SQL"
+                  : "API Key 无权访问 Schema: " + bads;
+              audit_event(a, "mcp_query", cid, schema, sql, false,
+                          "api_key_forbidden", sm, 0, "tool=uvcat_query");
+              return make_reply(tool_err("api_key_forbidden", sm));
+            }
           }
           const GuardConfig gcfg = guard_config_of(security_.config());
           GuardVerdict gv = analyze_dangerous_sql(sql, gcfg, true);
@@ -14395,6 +14811,18 @@ class UvcatServer::Impl {
         }
         if (lim < 1 || lim > 5000) { bad("limit 必须在 1..5000 之间"); return; }
         opt.limit = static_cast<uint64_t>(lim);
+      }
+      if (!raw_sql.empty()) {
+        std::string pcode, pmsg;
+        if (!sql_permissions_ok(auth_for(req), raw_sql, &pcode, &pmsg)) {
+          nlohmann::json e;
+          e["ok"] = false;
+          e["code"] = pcode;
+          e["error"] = pmsg;
+          resp.status(403).json_str(e.dump());
+          resp.end();
+          return;
+        }
       }
       run_async_status(resp, next, [sess, kind, raw_sql, opt, req_limit](
                                         std::string* out) -> int {

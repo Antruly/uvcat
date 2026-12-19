@@ -3,7 +3,7 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { toast } from '../../../store'
 import {
   fetchStatus, fetchUsers, saveUser, deleteUser,
-  fetchRoles, saveRole, deleteRole, changePassword,
+  fetchRoles, saveRole, deleteRole, changePassword, saveSecurityConfig,
   rawErr, fmtErr
 } from './user-roles/userRolesApi'
 import {
@@ -23,6 +23,7 @@ const busy = reactive({
   saveRole: false,
   addRole: false,
   delRole: false,
+  auth: false,
   userAction: ''
 })
 
@@ -124,6 +125,37 @@ function selectRole(name) {
   UI.role = name
   rolesErr.value = ''
   syncEditPerms()
+}
+
+async function onAuthToggle(e) {
+  if (busy.auth) return
+  const el = e && e.target
+  const want = !!(el && el.checked)
+  busy.auth = true
+  loadErr.value = ''
+  try {
+    const j = await saveSecurityConfig({ auth_enabled: want })
+    if (!j || j.ok !== true) {
+      if (el) el.checked = !want
+      const msg = rawErr(j, '保存认证设置失败')
+      loadErr.value = msg
+      toast(msg, 'i-x')
+      markAction({ op: 'auth_toggle', ok: false, auth_enabled: want, error: msg })
+      return
+    }
+    if (me.value) me.value.auth_enabled = want
+    markAction({ op: 'auth_toggle', ok: true, auth_enabled: want })
+    setMsg(want ? '认证已启用，请使用已创建的账号重新登录' : '认证已关闭，当前为本地免认证模式', true)
+    toast(want ? '认证已启用，请使用已创建的账号重新登录' : '认证已关闭，当前为本地免认证模式', want ? 'i-check' : 'i-x')
+    setTimeout(() => { try { window.location.reload() } catch (err) {} }, 700)
+  } catch (err) {
+    if (el) el.checked = !want
+    const msg = fmtErr(err)
+    loadErr.value = msg
+    toast(msg, 'i-x')
+  } finally {
+    busy.auth = false
+  }
 }
 
 async function loadAll(opts = {}) {
@@ -641,6 +673,11 @@ onBeforeUnmount(() => {
             <span class="badge y">{{ me.role || '—' }}</span>
             <span class="badge" :class="me.auth_enabled ? 'g' : 'n'">auth_enabled · {{ me.auth_enabled ? '已启用' : '未启用' }}</span>
           </span>
+          <label class="ur-auth-switch" id="urAuthSwitch" title="POST /api/security/config · 开启后访问工作台需要账号密码登录" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--fg-muted);white-space:nowrap;cursor:pointer;padding:0 4px">
+            <input type="checkbox" id="urAuthEnabled" :checked="!!(me && me.auth_enabled)" :disabled="busy.auth || busy.load" @change="onAuthToggle" style="accent-color:var(--accent);width:14px;height:14px;margin:0">
+            <span>启用登录认证</span>
+            <span v-if="busy.auth" class="spin"></span>
+          </label>
           <button type="button" class="btn ghost" title="修改当前登录用户口令" @click="openSelfPwd">
             <svg class="ic"><use href="#i-key"/></svg>改口令
           </button>

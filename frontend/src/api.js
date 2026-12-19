@@ -6,8 +6,14 @@ export function token() {
   }
 }
 
+import { getLang } from './i18n'
+
 export function authHeaders(extra = {}) {
-  const h = { Accept: 'application/json', ...extra }
+  const h = {
+    Accept: 'application/json',
+    'Accept-Language': getLang() === 'en' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9',
+    ...extra
+  }
   const tk = token()
   if (tk) h.Authorization = 'Bearer ' + tk
   return h
@@ -25,6 +31,15 @@ export async function api(path, opts = {}) {
   let j = {}
   try { j = text ? JSON.parse(text) : {} } catch (e) { j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' } }
   if (!r.ok && j.ok === undefined) j.ok = false
+  if (r.status === 401 && j && j.code === 'unauthorized') {
+    try {
+      localStorage.removeItem('uvcat.token')
+      localStorage.removeItem('uvcat.session')
+      sessionStorage.removeItem('uvcat.token')
+      sessionStorage.removeItem('uvcat.session')
+    } catch (e) {}
+    try { if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('uvcat:unauthorized')) } catch (e) {}
+  }
   return j
 }
 
