@@ -5,8 +5,53 @@
  *   POST /api/dictionary { connection_id, schema, format, tables?, output_file?,
  *                          include_views, include_routines, include_triggers,
  *                          include_indexes, include_foreign_keys }
+ *
+ * 后端真实入口只有 POST /api/dictionary（没有 /api/dictionary/export）；
+ * format 支持 markdown（md 别名）/ html / json / csv，output_file 写盘 0600。
  */
 import { rawFetch, enc } from '../../../../api'
+
+export const FORMATS = [
+  { value: 'markdown', label: 'Markdown' },
+  { value: 'html', label: 'HTML' },
+  { value: 'json', label: 'JSON' },
+  { value: 'csv', label: 'CSV' }
+]
+
+export function formatLabel(v) {
+  const f = FORMATS.find(x => x.value === v)
+  return f ? f.label : txt(v)
+}
+
+export function formatExt(v) {
+  const s = String(v || '').toLowerCase()
+  if (s === 'markdown' || s === 'md') return 'md'
+  if (s === 'html') return 'html'
+  if (s === 'json') return 'json'
+  if (s === 'csv') return 'csv'
+  return s || 'txt'
+}
+
+export function formatMime(v) {
+  const s = String(v || '').toLowerCase()
+  if (s === 'html') return 'text/html;charset=utf-8'
+  if (s === 'json') return 'application/json;charset=utf-8'
+  if (s === 'csv') return 'text/csv;charset=utf-8'
+  return 'text/markdown;charset=utf-8'
+}
+
+/** tables 子集输入框：支持英文/中文逗号、顿号、分号与空白分隔，去重保序 */
+export function parseTablesInput(s) {
+  const out = []
+  const seen = {}
+  String(s == null ? '' : s).split(/[\s,，、;；]+/).forEach(x => {
+    const name = x.trim()
+    if (!name || seen[name]) return
+    seen[name] = true
+    out.push(name)
+  })
+  return out
+}
 
 /** 与参考页 __uvApiCall 一致：解析 JSON 并保留 HTTP 状态供错误原文展示 */
 export async function apiCall(path, opts = {}) {
