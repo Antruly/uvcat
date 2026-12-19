@@ -13164,9 +13164,9 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       '<div class="rm-hd">单元格 · 行 ' + (rows.indexOf(row) + 1) + ' · ' + esc(c.name) + '<span class="muted">' + (c.type ? " · " + esc(c.type) : "") + '</span></div>' +
       '<div class="rm-lbl">设置值 <span class="muted">（修改进入未提交，需提交落库）</span></div>' +
       '<button type="button" class="rm-item rm-strong' + (locked ? " dis" : "") + '" data-a="cell-set-null">' + ico("i-x") + '<span>设置为 NULL（空值）</span>' + (locked ? '<span class="rm-tip">需先解锁</span>' : '') + '</button>' +
-      '<button type="button" class="rm-item' + (locked || !emptyOk ? " dis" : "") + '" data-a="cell-set-empty" title="' + (emptyOk ? "写入空字符串，不占 NULL" : (eng === "oracle" ? "Oracle 中空字符串与 NULL 等价，不支持单独设置空字符串" : "当前列类型不支持空字符串")) + '">' + ico("i-edit") + '<span>设置为空字符串 ''</span>' + (!emptyOk ? '<span class="rm-tip">' + (eng === "oracle" ? "Oracle 不支持" : "列类型不支持") + '</span>' : '') + '</button>';
+      '<button type="button" class="rm-item' + (locked || !emptyOk ? " dis" : "") + '" data-a="cell-set-empty" title="' + (emptyOk ? "写入空字符串，不占 NULL" : (eng === "oracle" ? "Oracle 中空字符串与 NULL 等价，不支持单独设置空字符串" : "当前列类型不支持空字符串")) + '">' + ico("i-edit") + '<span>设置为空字符串 \'\'</span>' + (!emptyOk ? '<span class="rm-tip">' + (eng === "oracle" ? "Oracle 不支持" : "列类型不支持") + '</span>' : '') + '</button>';
     document.body.appendChild(m); RM = m;
-    var mw = 240, mh = m.offsetHeight || 130;
+    var mw = m.offsetWidth || 262, mh = m.offsetHeight || 130;
     m.style.left = Math.max(6, Math.min(x, innerWidth - mw - 8)) + "px";
     m.style.top = Math.max(6, Math.min(y, innerHeight - mh - 8)) + "px";
     m.addEventListener("click", function(e){

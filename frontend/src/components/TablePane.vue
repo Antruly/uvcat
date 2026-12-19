@@ -1185,8 +1185,15 @@ function openCellMenu(e, r, ri, j) {
   cellAll.value = false
   setFormula(r)
   cellMenu.open = true; cellMenu.row = r; cellMenu.ri = ri; cellMenu.j = j
-  cellMenu.x = Math.max(6, Math.min(e.clientX, window.innerWidth - 240))
+  cellMenu.x = Math.max(6, Math.min(e.clientX, window.innerWidth - 270))
   cellMenu.y = Math.max(6, Math.min(e.clientY, window.innerHeight - 160))
+  nextTick(() => {
+    const el = document.getElementById('cellMenu')
+    const mw = el && el.offsetWidth ? el.offsetWidth : 262
+    const mh = el && el.offsetHeight ? el.offsetHeight : 130
+    cellMenu.x = Math.max(6, Math.min(e.clientX, window.innerWidth - mw - 8))
+    cellMenu.y = Math.max(6, Math.min(e.clientY, window.innerHeight - mh - 8))
+  })
 }
 function onCellMenuClick(e) {
   const b = e.target.closest('[data-a]')
