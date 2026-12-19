@@ -11,6 +11,10 @@
  *          where:[{column,op,value?,values?}], group_by:[], order_by:[{column,dir}],
  *          distinct, limit, offset, execute }
  *        返回 { ok, dialect, sql, columns?, rows?, elapsed_ms?, error? }
+ *   POST /api/query
+ *        { connection_id, sql }
+ *        条件树含 OR 时 /api/query/build 的 where 只能表达 AND 列表，此时按方言在本地
+ *        生成等价 SQL，再经真实 /api/query 校验 / 执行，返回同样的结果结构。
  */
 import { rawFetch, enc } from '../../../../api'
 
@@ -24,7 +28,7 @@ export function txt(v) {
   return v == null ? '' : String(v)
 }
 
-/** 与参考页 __uvApiCall 一致：解析 JSON 并保留 HTTP 状态供错误原文展示 */
+/** 与参考页 __uvApiCall 一致：解析 JSON、保留 HTTP 状态与非 JSON 原始片段 */
 export async function apiCall(path, opts = {}) {
   const r = await rawFetch(path, opts)
   const text = await r.text()
@@ -32,11 +36,25 @@ export async function apiCall(path, opts = {}) {
   try {
     j = text ? JSON.parse(text) : {}
   } catch (e) {
-    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
+    const snippet = String(text == null ? '' : text).trim().slice(0, 200)
+    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' + (snippet ? '：' + snippet : '') }
   }
-  if (!r.ok && j && j.ok === undefined) j.ok = false
-  if (j && typeof j === 'object') j.__status = r.status
+  if (Array.isArray(j)) {
+    j.__status = r.status
+    return j
+  }
+  if (!j || typeof j !== 'object') {
+    j = { ok: false, error: '服务端返回非对象 JSON（HTTP ' + r.status + '）' }
+  }
+  if (!r.ok && j.ok === undefined) j.ok = false
+  j.__status = r.status
   return j
+}
+
+export function apiFailed(j) {
+  if (!j) return true
+  if (j.ok !== true) return true
+  return typeof j.__status === 'number' && j.__status >= 400
 }
 
 export function fmtErr(e) {
@@ -45,15 +63,30 @@ export function fmtErr(e) {
   return String(e || '操作失败')
 }
 
-export function rawErr(j, fallback) {
-  const status = (j && j.__status) ? j.__status : 0
-  if (j && j.error != null && j.error !== '') {
-    let e = String(j.error)
-    if (status >= 400 && e.indexOf('HTTP') < 0) e += '（HTTP ' + status + '）'
-    return e
+export function errText(j, fallback) {
+  const fb = fallback || '请求失败'
+  if (Array.isArray(j)) return fb
+  const status = (j && j.__status) ? Number(j.__status) : 0
+  let msg = fb
+  if (j) {
+    if (j.error != null && j.error !== '') {
+      msg = (typeof j.error === 'string') ? j.error : (j.error.message ? String(j.error.message) : String(j.error))
+    } else if (j.message != null && j.message !== '') {
+      msg = String(j.message)
+    }
   }
-  if (status) return fallback + '（HTTP ' + status + '）'
-  return fallback
+  if (status >= 400 && String(msg).indexOf('HTTP') < 0) msg = String(msg) + '（HTTP ' + status + '）'
+  return String(msg)
+}
+
+export function rawErr(j, fallback) {
+  return errText(j, fallback || '操作失败')
+}
+
+function apiError(j, fallback) {
+  const e = new Error(rawErr(j, fallback))
+  if (j && j.__status) e.__status = j.__status
+  return e
 }
 
 function schemaNameOf(x) {
@@ -69,7 +102,7 @@ function tableNameOf(x) {
 export async function getSchemas(connectionId, dbname) {
   const j = await apiCall('/api/meta/schemas?' + enc({ connection_id: connectionId }))
   if (Array.isArray(j)) return j.map(schemaNameOf).filter(Boolean)
-  if (!j || j.ok === false) throw new Error(rawErr(j, '读取库列表失败'))
+  if (apiFailed(j)) throw apiError(j, '读取库列表失败')
   let arr = j.schemas || j.items || []
   if (!Array.isArray(arr)) arr = []
   let out = arr.map(schemaNameOf).filter(Boolean)
@@ -80,7 +113,7 @@ export async function getSchemas(connectionId, dbname) {
 export async function getTables(connectionId, schema) {
   const j = await apiCall('/api/meta/tables?' + enc({ connection_id: connectionId, schema: schema }))
   if (Array.isArray(j)) return j.map(tableNameOf).filter(Boolean)
-  if (!j || j.ok === false) throw new Error(rawErr(j, '读取表列表失败'))
+  if (apiFailed(j)) throw apiError(j, '读取表列表失败')
   const arr = j.tables || j.items || []
   if (!Array.isArray(arr)) return []
   return arr.map(tableNameOf).filter(Boolean)
@@ -92,7 +125,7 @@ export async function getColumns(connectionId, schema, table) {
     schema: schema,
     table: table
   }))
-  if (!j || j.ok === false) throw new Error(rawErr(j, '读取字段列表失败'))
+  if (apiFailed(j)) throw apiError(j, '读取字段列表失败')
   const arr = Array.isArray(j.columns) ? j.columns : (Array.isArray(j.items) ? j.items : [])
   return arr.map(c => {
     if (typeof c === 'string') return { name: c, type: '', nullable: '', key: '', comment: '' }
@@ -111,6 +144,11 @@ export function buildQuery(body) {
   return apiCall('/api/query/build', { method: 'POST', body })
 }
 
+/** 含 OR / 复杂条件树时的真实执行 / 校验入口（POST /api/query） */
+export function executeSql(connectionId, sql) {
+  return apiCall('/api/query', { method: 'POST', body: { connection_id: connectionId, sql: sql } })
+}
+
 /** 复制文本：优先 Clipboard API，降级 textarea + execCommand（与参考页 copyText 一致） */
 export async function copyText(text) {
   const s = String(text == null ? '' : text)
@@ -123,10 +161,13 @@ export async function copyText(text) {
   try {
     const ta = document.createElement('textarea')
     ta.value = s
+    ta.setAttribute('readonly', '')
     ta.style.position = 'fixed'
+    ta.style.left = '-9999px'
     ta.style.opacity = '0'
     document.body.appendChild(ta)
     ta.select()
+    try { ta.setSelectionRange(0, ta.value.length) } catch (e) {}
     const ok = document.execCommand('copy')
     ta.remove()
     return !!ok

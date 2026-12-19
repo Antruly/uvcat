@@ -39,7 +39,10 @@ export function placeholderForOp(op) {
 
 export function parseScalar(raw) {
   const s = String(raw == null ? '' : raw).trim()
-  if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s)
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) {
+    const n = Number(s)
+    if (isFinite(n)) return n
+  }
   if (s === 'true') return true
   if (s === 'false') return false
   if (s === 'null') return null
@@ -95,11 +98,28 @@ export function enabledCondCount(nodes) {
   return n
 }
 
-/** 条件树是否含 OR（后端 /api/query/build 的 where 仅支持 AND 列表） */
+/**
+ * 条件树是否含 OR（后端 /api/query/build 的 where 仅支持 AND 列表）。
+ * 含 OR 时前端按方言生成等价 SQL 并经 POST /api/query 校验 / 执行。
+ */
+export function hasActiveCondition(nodes) {
+  for (const it of (nodes || [])) {
+    if (!it || it.enabled === false) continue
+    if (it.kind === 'group') {
+      if (hasActiveCondition(it.items || [])) return true
+    } else if (it.field) {
+      return true
+    }
+  }
+  return false
+}
+
 export function hasOrLogic(nodes) {
   let seen = false
   for (const it of (nodes || [])) {
     if (!it || it.enabled === false) continue
+    const active = it.kind === 'group' ? hasActiveCondition(it.items) : !!it.field
+    if (!active) continue
     if (seen && String(it.conn || 'AND').toUpperCase() === 'OR') return true
     seen = true
     if (it.kind === 'group' && hasOrLogic(it.items || [])) return true
@@ -410,7 +430,7 @@ export function shapeResult(j) {
     columns: names,
     rows: shown,
     totalRows: rows.length,
-    truncated: rows.length > shown.length,
+    truncated: rows.length > shown.length || !!j.truncated,
     elapsed: (j.elapsed_ms == null) ? '' : String(j.elapsed_ms) + ' ms'
   }
 }

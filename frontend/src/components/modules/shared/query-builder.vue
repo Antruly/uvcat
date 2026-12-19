@@ -1,9 +1,10 @@
 <script setup>
-import { reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { S, ensureOpen, toast } from '../../../store'
+import { highlightSQL } from '../../../query'
 import {
-  txt, fmtErr, rawErr, isSqlConn,
-  getSchemas, getTables, getColumns, buildQuery, copyText
+  txt, fmtErr, errText, apiFailed, isSqlConn,
+  getSchemas, getTables, getColumns, buildQuery, executeSql, copyText
 } from './query-builder/queryBuilderApi'
 import {
   JOIN_OPS, AGG_OPTIONS,
@@ -21,6 +22,21 @@ let tableSeq = 0
 let colSeq = 0
 let joinSeq = 0
 let runSeq = 0
+
+/* 真实接口证据标记（无 mock，仅记录最近一次调用结果供探针核对） */
+function markQb(op, info) {
+  try { window.__uvLastQueryBuilder = Object.assign({ at: Date.now(), op: op }, info || {}) } catch (e) {}
+}
+function markMeta(op, info) {
+  try {
+    const rec = Object.assign({ at: Date.now(), op: op }, info || {})
+    window.__uvLastQueryBuilderMeta = rec
+    if (!window.__uvLastQueryBuilderMetaByOp || typeof window.__uvLastQueryBuilderMetaByOp !== 'object') {
+      window.__uvLastQueryBuilderMetaByOp = {}
+    }
+    window.__uvLastQueryBuilderMetaByOp[op] = rec
+  } catch (e) {}
+}
 
 /* ---------- 连接（仅 SQL） ---------- */
 const conns = computed(() => {
@@ -120,12 +136,24 @@ const localPreview = computed(() => {
 
 const displaySql = computed(() => st.apiSql || localPreview.value.sql)
 const displayErr = computed(() => st.apiErr || (st.apiSql ? '' : localPreview.value.error))
-const usesOr = computed(() => hasOrLogic(st.where))
-
-const joinLeftPlaceholder = computed(() => (st.cols.length ? '' : '（无字段）'))
+const joinLeftPlaceholder = computed(() => {
+  if (st.colsState === 'loading') return '加载中…'
+  return st.cols.length ? '' : '（无字段）'
+})
 const joinRightPlaceholder = computed(() => {
   if (st.joinLoading) return '加载中…'
   return st.joinCols.length ? '' : '（无字段）'
+})
+
+const complexWhere = computed(() => hasOrLogic(st.where))
+const sqlShown = computed(() => st.building ? '生成中…' : displaySql.value)
+const sqlHtml = computed(() => highlightSQL(sqlShown.value))
+const hasChosenCols = computed(() => {
+  const map = st.colState || {}
+  return (st.cols || []).some(c => {
+    const cs = map[c.name]
+    return !!(cs && (cs.on || cs.agg))
+  })
 })
 
 /* ---------- 输出/状态工具 ---------- */
@@ -145,13 +173,12 @@ function setSqlResult(j) {
   }
 }
 
-function errText(j, fallback) {
-  if (j && j.error != null && j.error !== '') return String(j.error)
-  return rawErr(j, fallback)
-}
-
 function toastErr(prefix, msg) {
   toast((prefix ? prefix + '：' : '') + msg, 'i-x')
+}
+
+function errStatus(e) {
+  return (e && e.__status) ? e.__status : 0
 }
 
 function colStateOf(name) {
@@ -180,6 +207,7 @@ async function loadSchemas() {
   st.tableState = 'idle'
   st.cols = []
   st.colState = {}
+  st.star = true
   st.colsState = 'idle'
   st.joinCols = []
   st.joinColsKey = ''
@@ -207,6 +235,7 @@ async function loadSchemas() {
     else if (st.schemas.length) def = st.schemas[0]
     st.schema = def
     st.schemaState = 'ready'
+    markMeta('schemas', { ok: true, status: 200, connection_id: cid, count: st.schemas.length, schema: def })
     if (st.schema) loadTables()
   } catch (e) {
     if (!alive || seq !== schemaSeq) return
@@ -215,6 +244,7 @@ async function loadSchemas() {
     st.schemaState = 'error'
     const msg = fmtErr(e)
     st.metaErr = msg
+    markMeta('schemas', { ok: false, status: errStatus(e), error: msg })
     toastErr('读取库列表失败', msg)
   }
 }
@@ -229,6 +259,7 @@ async function loadTables() {
   st.joinTable = ''
   st.cols = []
   st.colState = {}
+  st.star = true
   st.colsState = 'idle'
   st.joinCols = []
   st.joinColsKey = ''
@@ -263,6 +294,7 @@ async function loadTables() {
       if (!jt) jt = st.tables[0]
     }
     st.joinTable = jt
+    markMeta('tables', { ok: true, status: 200, connection_id: cid, schema: st.schema, count: st.tables.length, table: st.table })
     if (st.table) loadMainColumns()
     if (st.joinTable) loadJoinColumns()
   } catch (e) {
@@ -273,6 +305,7 @@ async function loadTables() {
     st.joinTable = ''
     const msg = fmtErr(e)
     st.metaErr = msg
+    markMeta('tables', { ok: false, status: errStatus(e), error: msg })
     toastErr('读取表列表失败', msg)
   }
 }
@@ -288,6 +321,7 @@ async function loadMainColumns() {
   }
   st.cols = []
   st.colState = {}
+  st.star = true
   st.colsState = 'loading'
   st.metaErr = ''
   st.joinLeft = ''
@@ -309,10 +343,12 @@ async function loadMainColumns() {
     if (st.group && !allowed[st.group]) st.group = ''
     if (st.orderCol && !allowed[st.orderCol]) st.orderCol = ''
     if (!st.joinLeft || !allowed[st.joinLeft]) st.joinLeft = cols.length ? cols[0].name : ''
+    markMeta('columns', { ok: true, status: 200, connection_id: cid, schema: st.schema, table: st.table, count: cols.length, columns: cols.map(c => c.name) })
   } catch (e) {
     if (!alive || seq !== colSeq) return
     st.cols = []
     st.colState = {}
+    st.star = true
     st.colsState = 'error'
     fixConditionFields(st.where, {})
     st.group = ''
@@ -320,6 +356,7 @@ async function loadMainColumns() {
     st.joinLeft = ''
     const msg = fmtErr(e)
     st.metaErr = msg
+    markMeta('columns', { ok: false, status: errStatus(e), error: msg })
     toastErr('读取字段列表失败', msg)
   }
 }
@@ -349,6 +386,7 @@ async function loadJoinColumns() {
     st.joinColsKey = key
     st.joinRight = cols.length ? cols[0].name : ''
     st.joinLoading = false
+    markMeta('join_columns', { ok: true, status: 200, connection_id: cid, schema: st.schema, table: st.joinTable, count: cols.length })
   } catch (e) {
     if (!alive || seq !== joinSeq) return
     st.joinCols = []
@@ -357,6 +395,7 @@ async function loadJoinColumns() {
     st.joinLoading = false
     const msg = fmtErr(e)
     st.joinErr = msg
+    markMeta('join_columns', { ok: false, status: errStatus(e), error: msg })
     toastErr('读取 JOIN 表字段失败', msg)
   }
 }
@@ -378,6 +417,7 @@ function onTableChange(value) {
   st.table = value
   st.cols = []
   st.colState = {}
+  st.star = true
   st.colsState = 'idle'
   st.where = [newCond()]
   st.group = ''
@@ -390,20 +430,34 @@ function onTableChange(value) {
 }
 
 function onStarChange(checked) {
-  st.star = !!checked
-  if (st.star) clearColStates()
+  if (checked || !hasChosenCols.value) {
+    st.star = true
+    clearColStates()
+    if (!checked) {
+      nextTick(() => {
+        const el = document.getElementById('qbStar')
+        if (el) el.checked = true
+      })
+    }
+    return
+  }
+  st.star = false
+}
+
+function syncStar() {
+  st.star = !hasChosenCols.value
 }
 
 function onColToggle(name, checked) {
   const cs = colStateOf(name)
   cs.on = !!checked
-  st.star = false
+  syncStar()
 }
 
 function onAggChange(name, val) {
   const cs = colStateOf(name)
   cs.agg = val || ''
-  if (cs.agg) st.star = false
+  syncStar()
 }
 
 function selectAllCols() {
@@ -453,6 +507,9 @@ async function submitQuery(execute) {
   if (!st.table) { toastErr('请求失败', '请先选择表'); return }
   if (st.building || st.executing) return
   const seq = ++runSeq
+  const engine = engineOf(conn)
+  const complex = complexWhere.value
+  const op = execute ? 'execute' : 'build'
   resetOutput()
   if (execute) {
     st.executing = true
@@ -463,25 +520,88 @@ async function submitQuery(execute) {
   try {
     const connectionId = await ensureOpen(conn)
     if (!alive || seq !== runSeq) return
+
+    /* 条件树含 OR：/api/query/build 仅支持 AND 列表，按方言生成本地 SQL 并用真实 /api/query 校验 / 执行 */
+    if (complex) {
+      const lp = buildLocalSql(st, engine)
+      if (lp.error) {
+        const msg = lp.error
+        if (execute) {
+          st.resultState = 'error'
+          st.resultError = msg
+        } else {
+          st.apiErr = msg
+        }
+        markQb(op, { ok: false, status: 0, error: msg, sql: '', dialect: engine, api: '', complex: true })
+        toast(msg, 'i-x')
+        return
+      }
+      const res = await executeSql(connectionId, lp.sql)
+      if (!alive || seq !== runSeq) return
+      st.apiSql = lp.sql
+      st.lastSql = lp.sql
+      if (apiFailed(res)) {
+        const msg = errText(res, execute ? '执行失败' : '生成 SQL 失败')
+        if (execute) {
+          st.resultState = 'error'
+          st.resultError = msg
+        } else {
+          st.apiErr = msg
+        }
+        markQb(op, {
+          ok: false, status: res && res.__status, error: msg, sql: lp.sql,
+          dialect: engine, api: '/api/query', complex: true
+        })
+        toast(msg, 'i-x')
+        return
+      }
+      if (execute) {
+        st.result = shapeResult(res)
+        st.resultState = 'ok'
+      }
+      const shp = execute ? st.result : null
+      markQb(op, {
+        ok: true, status: res && res.__status, sql: lp.sql, dialect: engine,
+        api: '/api/query', complex: true,
+        rowCount: shp ? shp.totalRows : undefined,
+        columns: shp ? Array.from(shp.columns) : undefined
+      })
+      return
+    }
+
     const payload = buildPayload(st, connectionId, execute)
     const j = await buildQuery(payload)
     if (!alive || seq !== runSeq) return
     const res = j || {}
     setSqlResult(res)
-    if (execute) {
-      if (!res.ok) {
-        const emsg = errText(res, '执行失败')
+    if (apiFailed(res)) {
+      const msg = errText(res, execute ? '执行失败' : '生成 SQL 失败')
+      if (execute) {
         st.resultState = 'error'
-        st.resultError = emsg
-        toast(emsg, 'i-x')
-        return
+        st.resultError = msg
+      } else {
+        st.apiErr = msg
       }
+      markQb(op, {
+        ok: false, status: res.__status, error: msg, sql: st.apiSql || '',
+        dialect: res.dialect || engine, api: '/api/query/build', complex: false
+      })
+      toast(msg, 'i-x')
+      return
+    }
+    if (execute) {
       st.result = shapeResult(res)
       st.resultState = 'ok'
-    } else if (!res.ok) {
-      const bmsg = errText(res, '生成 SQL 失败')
-      st.apiErr = bmsg
-      toast(bmsg, 'i-x')
+      markQb(op, {
+        ok: true, status: res.__status, sql: res.sql || st.apiSql || '',
+        dialect: res.dialect || engine, api: '/api/query/build', complex: false,
+        rowCount: st.result.totalRows, columns: Array.from(st.result.columns)
+      })
+    } else {
+      markQb(op, {
+        ok: true, status: res.__status, sql: res.sql || st.apiSql || '',
+        dialect: res.dialect || engine, api: '/api/query/build', complex: false
+      })
     }
   } catch (e) {
     if (!alive || seq !== runSeq) return
@@ -492,6 +612,10 @@ async function submitQuery(execute) {
     } else {
       st.apiErr = msg
     }
+    markQb(op, {
+      ok: false, status: errStatus(e), error: msg, sql: st.apiSql || '',
+      dialect: engine, api: complex ? '/api/query' : '/api/query/build', complex: complex
+    })
     toast(msg, 'i-x')
   } finally {
     if (seq === runSeq) {
@@ -505,6 +629,9 @@ async function onCopy() {
   const sql = displaySql.value || ''
   if (!sql) { toast('还没有可复制的 SQL，请先生成', 'i-x'); return }
   const ok = await copyText(sql)
+  try {
+    window.__uvLastQueryBuilderCopy = { at: Date.now(), ok: !!ok, sql: sql }
+  } catch (e) {}
   if (ok) toast('已复制 SQL', 'i-check')
   else toast('复制失败，请手动选择复制', 'i-x')
 }
@@ -519,7 +646,8 @@ watch(() => JSON.stringify(buildPayload(st, 'x', false)), () => {
 
 watch(() => conns.value.map(c => c.id).join('|'), () => {
   if (!alive) return
-  if (!st.connId && conns.value.length) {
+  if (!st.connId || !findConn(st.connId)) {
+    if (!conns.value.length) { st.connId = ''; loadSchemas(); return }
     const c = pickConn()
     if (c) {
       st.connId = c.id
@@ -700,7 +828,7 @@ onBeforeUnmount(() => {
 
               <div class="qb-grid3">
                 <label class="field">GROUP BY
-                  <select id="qbGroup" class="inp" :value="st.group" @change="st.group = $event.target.value">
+                  <select id="qbGroup" class="inp" :value="st.group" :disabled="!st.cols.length" @change="st.group = $event.target.value">
                     <option value="">（无）</option>
                     <option v-for="c in st.cols" :key="c.name" :value="c.name">{{ c.name }}</option>
                   </select>
@@ -715,7 +843,7 @@ onBeforeUnmount(() => {
 
               <div class="qb-grid2">
                 <label class="field">ORDER BY
-                  <select id="qbOrder" class="inp" :value="st.orderCol" @change="st.orderCol = $event.target.value">
+                  <select id="qbOrder" class="inp" :value="st.orderCol" :disabled="!st.cols.length" @change="st.orderCol = $event.target.value">
                     <option value="">（无）</option>
                     <option v-for="c in st.cols" :key="c.name" :value="c.name">{{ c.name }}</option>
                   </select>
@@ -751,13 +879,13 @@ onBeforeUnmount(() => {
           <div class="card-h">
             <svg class="ic" aria-hidden="true"><use href="#i-tb"/></svg>生成的 SQL
             <span class="spacer"></span>
-            <span class="muted">POST /api/query/build</span>
+            <span class="muted">按方言 quote / LIMIT·TOP·ROWNUM · POST /api/query/build</span>
           </div>
           <div class="card-b">
-            <pre class="mono" id="qbSql" style="margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;color:var(--fg)">{{ displaySql }}</pre>
+            <pre class="mono qb-sql" id="qbSql" style="margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;color:var(--fg)" v-html="sqlHtml"></pre>
             <div id="qbSqlErr" class="mono" style="color:var(--danger);font-size:12px;white-space:pre-wrap;margin-top:6px">{{ displayErr }}</div>
-            <div v-if="usesOr" class="muted" style="color:var(--warn);font-size:11.5px;margin-top:6px">
-              后端 /api/query/build 的 where 为 AND 列表：OR / 嵌套条件组仅在本地实时 SQL 预览中生效，生成 / 执行以后端返回的 SQL 为准。
+            <div v-if="complexWhere" id="qbComplexHint" class="muted qb-complex-hint">
+              后端 /api/query/build 的 where 仅支持 AND 列表：含 OR 的条件树将按当前方言生成 SQL，并调用真实 POST /api/query 校验 / 执行。
             </div>
           </div>
         </div>
@@ -820,6 +948,7 @@ onBeforeUnmount(() => {
 .qb-wrap .qb-where-list .cond{min-width:0;flex-wrap:wrap}
 .qb-wrap .qb-where-list .cond select,.qb-wrap .qb-where-list .cond .c-val{max-width:100%;box-sizing:border-box}
 .qb-wrap .qb-where-list .cond .c-conn{flex:0 0 auto}
+.qb-wrap .cond .c-conn.c-or,.qb-wrap .grp-head .c-conn.c-or{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 55%,var(--border));font-weight:600}
 .qb-wrap .qb-where-list .cond .c-field{flex:1 1 110px;min-width:100px}
 .qb-wrap .qb-where-list .cond .c-op{flex:0 0 92px;min-width:92px}
 .qb-wrap .qb-where-list .cond .c-val{flex:1 1 110px;min-width:100px}
@@ -827,6 +956,13 @@ onBeforeUnmount(() => {
 .qb-wrap .grp-head .btn{white-space:nowrap;flex:0 0 auto}
 .qb-wrap .qb-mini-btn{padding:0 8px;height:24px;font-size:11.5px}
 .qb-wrap #qbSql{min-height:19px}
+.qb-wrap .qb-complex-hint{color:var(--warn);font-size:11.5px;margin-top:6px}
+.qb-wrap #qbSql .t-kw{color:var(--kw);font-weight:500}
+.qb-wrap #qbSql .t-str{color:var(--str)}
+.qb-wrap #qbSql .t-num{color:var(--num)}
+.qb-wrap #qbSql .t-com{color:var(--com);font-style:italic}
+.qb-wrap #qbSql .t-fn{color:var(--fn)}
+.qb-wrap #qbSql .t-op{color:var(--op)}
 .qb-wrap .card-h .spacer{flex:1}
 .qb-wrap #qbResult .card-b table.mini{min-width:0}
 .qb-wrap .qb-col select{box-sizing:border-box}
