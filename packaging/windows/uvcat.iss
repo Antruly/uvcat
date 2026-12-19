@@ -1,8 +1,8 @@
 ﻿; Inno Setup script for uvcat Windows x64 installer.
-; Build with ISCC /DAppVersion=0.1.0 /DStageDir=... /DOutputDir=... uvcat.iss
+; Build with ISCC /DAppVersion=<VERSION> /DStageDir=... /DOutputDir=... uvcat.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\build-win\pkgroot\uvcat"
@@ -41,6 +41,7 @@ WizardStyle=modern
 LicenseFile={#StageDir}\LICENSE
 UninstallDisplayName=uvcat
 UninstallDisplayIcon={app}\uvcat.exe
+SetupIconFile=uvcat.ico
 VersionInfoVersion={#AppVersion}
 VersionInfoDescription=uvcat database workbench
 VersionInfoProductName=uvcat
@@ -57,9 +58,9 @@ Name: "autostart"; Description: "开机时自动启动 uvcat（当前用户）";
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\uvcat\uvcat"; Filename: "{app}\uvcat-run.bat"; WorkingDir: "{app}"
+Name: "{autoprograms}\uvcat\uvcat"; Filename: "{app}\uvcat-run.bat"; WorkingDir: "{app}"; IconFilename: "{app}\uvcat.exe"
 Name: "{autoprograms}\uvcat\uvcat 说明"; Filename: "{app}\WINDOWS-NOTES.txt"
-Name: "{autodesktop}\uvcat"; Filename: "{app}\uvcat-run.bat"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\uvcat"; Filename: "{app}\uvcat-run.bat"; WorkingDir: "{app}"; IconFilename: "{app}\uvcat.exe"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "uvcat"; ValueData: """{app}\uvcat-run.bat"""; Flags: uninsdeletevalue; Tasks: autostart

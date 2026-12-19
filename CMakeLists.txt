@@ -125,12 +125,16 @@ target_compile_options(uvcat_core PRIVATE ${UVCPP_PC_CFLAGS_OTHER} -Wall -Wextra
 if(WIN32)
   target_compile_options(uvcat_core PRIVATE -include ${CMAKE_SOURCE_DIR}/include/uvcat/win_compat.h)
   target_link_libraries(uvcat_core PUBLIC ws2_32)
+  configure_file(${CMAKE_SOURCE_DIR}/packaging/windows/uvcat.ico ${CMAKE_BINARY_DIR}/uvcat.ico COPYONLY)
 endif()
 # 官方工具备份（mysqldump 等）需要能找到仓库自带的 MySQL 客户端库
 target_compile_definitions(uvcat_core PRIVATE UVCAT_REPO_ROOT="${CMAKE_SOURCE_DIR}")
 
 add_executable(uvcat src/main.cpp)
 target_link_libraries(uvcat PRIVATE uvcat_core)
+if(WIN32)
+  target_sources(uvcat PRIVATE packaging/windows/uvcat.rc)
+endif()
 # 老设备上没有新版 libstdc++：把 C++ 运行时静态链进来，只依赖 glibc。
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_link_libraries(uvcat PRIVATE -static-libstdc++ -static-libgcc)
@@ -140,6 +144,9 @@ endif()
 # 只用到 core 里的归档解析层（uvb_archive），静态链接不会拖进未引用的对象。
 add_executable(uvcat-verify src/tools/verify_main.cpp)
 target_link_libraries(uvcat-verify PRIVATE uvcat_core)
+if(WIN32)
+  target_sources(uvcat-verify PRIVATE packaging/windows/uvcat.rc)
+endif()
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_link_libraries(uvcat-verify PRIVATE -static-libstdc++ -static-libgcc)
 endif()
