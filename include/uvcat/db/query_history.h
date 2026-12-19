@@ -36,6 +36,7 @@ namespace uvcat {
 /// 一条历史记录
 struct QueryHistoryEntry {
   uint64_t    id = 0;           ///< 稳定 id（jsonl 行的起始偏移 + 1）
+  std::string username;         ///< 发起查询的认证主体（用户名 / apikey:name；旧数据为空）
   std::string ts;               ///< ISO-8601 UTC，毫秒精度
   std::string connection_id;
   std::string connection_name;  ///< 保存的连接名；临时连接为空

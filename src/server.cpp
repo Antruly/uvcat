@@ -196,9 +196,11 @@ void record_history(QueryHistory& hist, const std::string& conn_id,
                     const ResultSet& rs, const char* source,
                     const std::string& conn_kind = {},
                     const std::string& db_name = {},
-                    const std::string& code = {}) {
+                    const std::string& code = {},
+                    const std::string& username = {}) {
   QueryHistoryEntry e;
   e.ts = QueryHistory::now_iso8601_ms();
+  e.username = username;
   e.connection_id = conn_id;
   e.connection_name = conn_name;
   e.connection_kind = conn_kind;
@@ -2606,7 +2608,8 @@ class UvcatServer::Impl {
     if (path == "/api/health" || path == "/api/backends" ||
         path == "/api/security/status" || path == "/api/privacy" ||
         path == "/api/mask/templates" || path == "/api/connections" ||
-        path == "/api/search" || path == "/api/complete")
+        path == "/api/search" || path == "/api/complete" ||
+        path == "/api/quick_search")
       return is_get;
     if (path.rfind("/api/meta/", 0) == 0) return is_get;
     if (path == "/api/ping" || path == "/api/connect" || path == "/api/disconnect" ||
@@ -3911,7 +3914,7 @@ class UvcatServer::Impl {
                                                   : nullptr;
               record_history(*hist, id, conn_name, sql, rs, "query",
                              sess->backend(), sess->database_name(),
-                             code ? code : "");
+                             code ? code : "", auth.username);
               audit_event(auth, "query", id, sess->database_name(), sql,
                           rs.ok, code ? code : "",
                           rs.ok ? std::string() : sanitize_error(rs.error),
@@ -4009,7 +4012,7 @@ class UvcatServer::Impl {
             }
             record_history(*hist, id, conn_name, sql, summary, "query",
                            sess->backend(), sess->database_name(),
-                           mr.unsupported ? "unsupported" : "");
+                           mr.unsupported ? "unsupported" : "", auth.username);
             audit_event(auth, "query_multi", id, sess->database_name(), sql,
                         mr.ok, mr.unsupported ? "unsupported" : "",
                         mr.ok ? std::string() : sanitize_error(mr.error),
@@ -4094,6 +4097,7 @@ class UvcatServer::Impl {
                               const char* code = nullptr) {
           QueryHistoryEntry he;
           he.ts = QueryHistory::now_iso8601_ms();
+          he.username = auth.username;
           he.connection_id = id;
           he.connection_name = conn_name;
           he.connection_kind = sess->backend();
@@ -4161,6 +4165,7 @@ class UvcatServer::Impl {
         {
           QueryHistoryEntry he;
           he.ts = QueryHistory::now_iso8601_ms();
+          he.username = auth.username;
           he.connection_id = id;
           he.connection_name = conn_name;
           he.connection_kind = sess->backend();
@@ -6856,6 +6861,7 @@ class UvcatServer::Impl {
     // 统一形式：GET /api/meta/<what>?connection_id=c1&schema=...&table=...
     register_metadata_routes();
     register_search_routes();
+    register_quick_search_routes();
     register_edit_routes();
     register_alter_routes();
     register_alter_object_routes();
@@ -8571,9 +8577,10 @@ class UvcatServer::Impl {
       const std::string conn_id = e.connection_id;
       const uint64_t hist_id = e.id;
       QueryHistory* hist = &history_;
+      const AuthInfo auth = auth_for(req);
 
       run_async(resp, next, [sess, sql, conn_id, conn_name, hist_id, hist,
-                             max_rows, qt](std::string* out) {
+                             max_rows, qt, auth](std::string* out) {
         TimedQueryResult tq = run_query_with_timeout(
             *sess, sql, std::vector<std::string>(), qt.ms, qt.explicit_);
         ResultSet rs = std::move(tq.rs);
@@ -8584,7 +8591,7 @@ class UvcatServer::Impl {
                                             : nullptr;
         record_history(*hist, conn_id, conn_name, sql, rs, "replay",
                        sess->backend(), sess->database_name(),
-                       code ? code : "");
+                       code ? code : "", auth.username);
         std::ostringstream o;
         o << "{\"ok\":" << (rs.ok ? "true" : "false")
           << ",\"replay_of\":" << hist_id
@@ -19637,7 +19644,8 @@ class UvcatServer::Impl {
     // `disk_path` 非空 = 请求体已经落盘（流式收体时不再整包留在内存），
     // 空 = 用 `q.text` 内联文本。`cleanup_path` 非空时工作线程结束后删除它。
     auto dispatch = [this, fail](uvcpp_web_response& resp, const ImportRequest& q,
-                                 bool is_csv, const std::string& disk_path) {
+                                 bool is_csv, const std::string& disk_path,
+                                 const std::string& username) {
       // 先登记任务：参数校验失败也要能通过 status 查到（state=failed），
       // 客户端轮询 `import_id` 时不会拿到 404。
       const std::string import_id =
@@ -19710,7 +19718,7 @@ class UvcatServer::Impl {
       w->queue_work(
           app_.loop(),
           [sess, kind, q, is_csv, hist, conn_name, job, cleanup,
-           disk_path, result, import_id](uvcpp_work*) {
+           disk_path, result, import_id, username](uvcpp_work*) {
             auto meta = make_metadata_provider(kind, *sess);
             ImportReport rep;
             if (!meta) {
@@ -19725,9 +19733,10 @@ class UvcatServer::Impl {
               const std::string db_name = sess->database_name();
               // SQL 导入逐条记录历史（CSV 导入不经过这里，也不记录）。
               opt.on_statement = [hist, conn_id, conn_name, conn_kind,
-                                  db_name](const StatementOutcome& so) {
+                                  db_name, username](const StatementOutcome& so) {
                 QueryHistoryEntry he;
                 he.ts = QueryHistory::now_iso8601_ms();
+                he.username = username;
                 he.connection_id = conn_id;
                 he.connection_name = conn_name;
                 he.connection_kind = conn_kind;
@@ -19788,6 +19797,8 @@ class UvcatServer::Impl {
             // `text/plain` 请求的 body 不可能同时是 JSON 与脚本文本，所以按
             // Content-Type 二选一；其余 Content-Type 一律按 JSON 解析。
             const bool plain = req.content_type().rfind("text/plain", 0) == 0;
+            const AuthInfo import_auth = auth_for(req);
+            const std::string import_user = import_auth.username;
             uvcpp_web_stream* s = req.stream();
             if (!s) {  // 理论上不会走到；兜底按普通请求体处理
               std::string raw(req.body_data(), req.body_size());
@@ -19798,7 +19809,7 @@ class UvcatServer::Impl {
                 resp.end();
                 return;
               }
-              dispatch(resp, q, is_csv, std::string());
+              dispatch(resp, q, is_csv, std::string(), import_user);
               return;
             }
             // 流式收体：超过 max_body 的请求不再累积，直接回可读的 JSON。
@@ -19860,7 +19871,7 @@ class UvcatServer::Impl {
               return doc.dump();
             };
             s->on_end([this, dispatch, fail, on_oversize, tmp, over, write_failed,
-                       &resp, is_csv, plain, plain_params]() {
+                       &resp, is_csv, plain, plain_params, import_user]() {
               if (*over) {
                 on_oversize(resp, is_csv);
                 return;
@@ -19883,10 +19894,10 @@ class UvcatServer::Impl {
                 }
                 if (q.file.empty()) {
                   // 文本在盘上，导入器按块读 —— 不读回内存。
-                  dispatch(resp, q, is_csv, tmp->release());
+                  dispatch(resp, q, is_csv, tmp->release(), import_user);
                   return;
                 }
-                dispatch(resp, q, is_csv, std::string());
+                dispatch(resp, q, is_csv, std::string(), import_user);
                 return;
               } else {
                 // JSON 请求体必须整份解析（nlohmann 没有流式解析）。
@@ -19910,7 +19921,7 @@ class UvcatServer::Impl {
                 resp.end();
                 return;
               }
-              dispatch(resp, q, is_csv, std::string());
+              dispatch(resp, q, is_csv, std::string(), import_user);
             });
           });
     };
@@ -21725,6 +21736,487 @@ class UvcatServer::Impl {
     });
   }
 
+  /// 全局本地搜索：GET/POST /api/quick_search?q=<关键词>&limit=10
+  ///
+  /// 只搜索本地数据（连接、已配置库名、查询历史、代码片段、服务端备份文件），
+  /// **不会为搜索去连库扫描大实例**；对象树里已加载的表/视图/例程由前端合并。
+  /// 所有数据源在匹配前先按当前认证主体做权限过滤（API Key 的
+  /// allowed_connections / allowed_schemas、普通用户只看自己的历史、脱敏只读
+  /// 角色只看连接元数据），再统一排序并截断到最多 10 条。
+  void register_quick_search_routes() {
+    auto run = [this](uvcpp_web_request& req, std::string raw_q, long long req_limit,
+                      uvcpp_web_response& resp) {
+      auto lower = [](std::string x) {
+        for (size_t i = 0; i < x.size(); ++i)
+          if (x[i] >= 'A' && x[i] <= 'Z')
+            x[i] = static_cast<char>(x[i] - 'A' + 'a');
+        return x;
+      };
+      auto trim = [](const std::string& x) {
+        size_t b = 0, e = x.size();
+        while (b < e && std::isspace(static_cast<unsigned char>(x[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(x[e - 1]))) --e;
+        return x.substr(b, e - b);
+      };
+      auto icontains = [&lower](const std::string& hay, const std::string& qlow) {
+        if (qlow.empty()) return true;
+        return lower(hay).find(qlow) != std::string::npos;
+      };
+      auto iquality = [&lower](const std::string& primary, const std::string& qlow) {
+        if (primary.empty()) return 99;
+        const std::string p = lower(primary);
+        if (p == qlow) return 0;
+        if (p.size() >= qlow.size() && p.compare(0, qlow.size(), qlow) == 0)
+          return 1;
+        if (p.find(qlow) != std::string::npos) return 2;
+        return 99;
+      };
+      auto one_line = [](std::string x) {
+        std::string o;
+        bool sp = false;
+        for (size_t i = 0; i < x.size(); ++i) {
+          const unsigned char c = static_cast<unsigned char>(x[i]);
+          if (std::isspace(c)) {
+            sp = !o.empty();
+            continue;
+          }
+          if (sp) { o.push_back(' '); sp = false; }
+          o.push_back(static_cast<char>(c));
+        }
+        return o;
+      };
+      auto safe_tok = [](const std::string& s) {
+        std::string out;
+        for (size_t i = 0; i < s.size() && out.size() < 48; ++i) {
+          const unsigned char c = static_cast<unsigned char>(s[i]);
+          if (std::isalnum(c) || c == '_' || c == '-' || c == '.')
+            out.push_back(static_cast<char>(c));
+          else
+            out.push_back('_');
+        }
+        return out.empty() ? std::string("x") : out;
+      };
+
+      const std::string q_trim = trim(raw_q);
+      const std::string qlow = lower(q_trim);
+      long long lim = req_limit;
+      if (lim <= 0) lim = 10;
+      if (lim > 10) lim = 10;
+      const size_t kLimit = static_cast<size_t>(lim);
+
+      const AuthInfo a = auth_for(req);
+      const bool masked_view = a.authenticated && !auth_has_perm(a, "data:real");
+      auto is_admin_principal = [&a]() {
+        if (a.role == "admin") return true;
+        for (size_t i = 0; i < a.permissions.size(); ++i)
+          if (a.permissions[i] == "security:manage") return true;
+        return false;
+      };
+      auto conn_allowed = [&a, &safe_tok](const std::string& name,
+                                          const std::string& saved_name = {}) {
+        if (!a.is_api_key) return true;
+        if (a.allowed_connections.empty()) return true;
+        for (size_t i = 0; i < a.allowed_connections.size(); ++i) {
+          const std::string& v = a.allowed_connections[i];
+          if (v == name || (!saved_name.empty() && v == saved_name)) return true;
+          if (!name.empty() && (v == safe_tok(name) || safe_tok(v) == name))
+            return true;
+        }
+        return false;
+      };
+      auto schema_allowed = [&a](const std::string& schema) {
+        if (!a.is_api_key) return true;
+        if (a.allowed_schemas.empty() || schema.empty()) return true;
+        for (size_t i = 0; i < a.allowed_schemas.size(); ++i)
+          if (a.allowed_schemas[i] == schema) return true;
+        return false;
+      };
+
+      nlohmann::json out;
+      out["ok"] = true;
+      out["q"] = q_trim;
+      out["limit"] = static_cast<long long>(kLimit);
+      if (q_trim.empty()) {
+        out["total"] = 0;
+        out["matched_total"] = 0;
+        out["items"] = nlohmann::json::array();
+        out["groups"] = nlohmann::json::array();
+        resp.json_str(out.dump(-1, ' ', false,
+                               nlohmann::json::error_handler_t::replace));
+        resp.end();
+        return;
+      }
+
+      struct Cand {
+        int quality = 9;
+        int weight = 9;
+        long long recency = 0;
+        std::string stable;
+        nlohmann::json item;
+      };
+      std::vector<Cand> cands;
+      auto add_cand = [&cands](int quality, int weight, long long recency,
+                               const std::string& stable, nlohmann::json item) {
+        Cand c;
+        c.quality = quality; c.weight = weight; c.recency = recency;
+        c.stable = stable; c.item = std::move(item);
+        cands.push_back(std::move(c));
+      };
+      const auto saved = connections_.list();
+
+      /* ---- 连接与已配置库名（后端本地数据，不连库） ---- */
+      for (size_t si = 0; si < saved.size(); ++si) {
+        const ConnectionSpec& sp = saved[si].spec;
+        if (!conn_allowed(sp.name)) continue;
+        const std::string kind = to_string(sp.kind);
+        const std::string endpoint = sp.host + (sp.port ? ":" + std::to_string(sp.port) : "");
+        const int qn = iquality(sp.name, qlow);
+        std::string mf;
+        int qv = qn;
+        if (qn <= 2) mf = "name";
+        else if (icontains(kind, qlow) || icontains(endpoint, qlow)) {
+          qv = 3;
+          mf = icontains(kind, qlow) ? "kind" : "host";
+        } else if (!sp.database.empty() && icontains(sp.database, qlow)) {
+          qv = 3;
+          mf = "database";
+        }
+        if (qv <= 3) {
+          nlohmann::json it;
+          it["category"] = "object";
+          it["type"] = "connection";
+          it["connection_id"] = sp.name;
+          it["connection_name"] = sp.name;
+          it["database"] = sp.database;
+          it["schema"] = "";
+          it["name"] = sp.name;
+          it["comment"] = "";
+          it["title"] = sp.name;
+          it["subtitle"] = kind + " · " + endpoint;
+          it["match_field"] = mf.empty() ? "name" : mf;
+          it["kind"] = kind;
+          it["host"] = sp.host;
+          it["port"] = sp.port;
+          add_cand(qv, 1, 0, "object|connection|" + sp.name, std::move(it));
+        }
+        if (!sp.database.empty() && schema_allowed(sp.database)) {
+          const int dq = iquality(sp.database, qlow);
+          if (dq <= 2) {
+            nlohmann::json it;
+            it["category"] = "object";
+            it["type"] = "db";
+            it["connection_id"] = sp.name;
+            it["connection_name"] = sp.name;
+            it["database"] = sp.database;
+            it["schema"] = sp.database;
+            it["name"] = sp.database;
+            it["comment"] = "";
+            it["title"] = sp.database;
+            it["subtitle"] = sp.name + " · 数据库";
+            it["match_field"] = "name";
+            add_cand(dq, 0, 0, "object|db|" + sp.name + "|" + sp.database,
+                     std::move(it));
+          }
+        }
+      }
+
+      /* ---- 查询历史（按主体权限过滤） ---- */
+      if (!masked_view) {
+        QueryHistoryFilter hf;
+        hf.limit = std::max<size_t>(history_.size(), history_.capacity()) + 32;
+        size_t htotal = 0;
+        const std::vector<QueryHistoryRow> hrows = history_.list(hf, &htotal);
+        const bool admin_principal = is_admin_principal();
+        for (size_t hi = 0; hi < hrows.size(); ++hi) {
+          const QueryHistoryEntry& e = hrows[hi].entry;
+          if (a.is_api_key) {
+            const std::string cname = sessions_.saved_name_of(e.connection_id);
+            if (!conn_allowed(e.connection_id, cname) &&
+                !conn_allowed(e.connection_name))
+              continue;
+            if (!schema_allowed(e.database)) continue;
+          } else if (!admin_principal) {
+            if (e.username.empty() || e.username != a.username) continue;
+          }
+          const int sq = iquality(e.sql, qlow);
+          std::string mf;
+          int qv = sq;
+          if (sq <= 2) mf = "sql";
+          else {
+            if (!e.connection_name.empty() && icontains(e.connection_name, qlow)) {
+              qv = 3; mf = "connection";
+            } else if (!e.connection_id.empty() && icontains(e.connection_id, qlow)) {
+              qv = 3; mf = "connection";
+            } else if (!e.database.empty() && icontains(e.database, qlow)) {
+              qv = 3; mf = "database";
+            } else if (icontains(e.ts, qlow)) {
+              qv = 3; mf = "time";
+            } else {
+              for (size_t ti = 0; ti < e.tables.size(); ++ti)
+                if (icontains(e.tables[ti], qlow)) { qv = 3; mf = "table"; break; }
+            }
+          }
+          if (qv > 3) continue;
+          std::string one = one_line(e.sql);
+          if (one.size() > 160) one = one.substr(0, 160) + "…";
+          nlohmann::json it;
+          it["category"] = "history";
+          it["type"] = "history";
+          it["id"] = e.id;
+          it["sql"] = e.sql;
+          it["connection_id"] = e.connection_id;
+          it["connection_name"] = e.connection_name;
+          it["connection_kind"] = e.connection_kind;
+          it["database"] = e.database;
+          it["ts"] = e.ts;
+          it["ok"] = e.ok;
+          it["rows"] = e.rows;
+          it["elapsed_ms"] = e.elapsed_ms;
+          it["source"] = e.source;
+          it["title"] = one;
+          std::string sub = "历史 · ";
+          if (!e.ts.empty()) sub += e.ts + " · ";
+          if (!e.connection_name.empty()) sub += e.connection_name;
+          else if (!e.connection_id.empty()) sub += e.connection_id;
+          if (!e.database.empty()) sub += " · " + e.database;
+          it["subtitle"] = sub;
+          it["match_field"] = mf.empty() ? "sql" : mf;
+          add_cand(qv, 2, static_cast<long long>(e.id),
+                   "history|" + std::to_string(e.id), std::move(it));
+        }
+      }
+
+      /* ---- 代码片段（内置 + 自定义，沿用现有全局可见规则） ---- */
+      if (!masked_view) {
+        std::vector<Snippet> snips = builtin_snippets();
+        const std::vector<Snippet> custom = snippets_.list();
+        snips.insert(snips.end(), custom.begin(), custom.end());
+        for (size_t i = 0; i < snips.size(); ++i) {
+          const Snippet& sn = snips[i];
+          const int nq = iquality(sn.name, qlow);
+          std::string mf;
+          int qv = nq;
+          if (nq <= 2) mf = "name";
+          else if (icontains(sn.label, qlow)) { qv = 3; mf = "label"; }
+          else if (icontains(sn.remarks, qlow)) { qv = 3; mf = "remarks"; }
+          else {
+            bool ph_hit = false;
+            for (size_t pi = 0; pi < sn.placeholders.size(); ++pi)
+              if (icontains(sn.placeholders[pi], qlow)) { ph_hit = true; break; }
+            if (ph_hit) { qv = 3; mf = "placeholders"; }
+            else if (icontains(sn.code, qlow)) { qv = 3; mf = "code"; }
+          }
+          if (qv > 3) continue;
+          nlohmann::json it;
+          it["category"] = "snippet";
+          it["type"] = "snippet";
+          it["id"] = sn.id;
+          it["name"] = sn.name;
+          it["kind"] = sn.kind;
+          it["label"] = sn.label;
+          it["remarks"] = sn.remarks;
+          it["code"] = sn.code;
+          it["placeholders"] = sn.placeholders;
+          it["builtin"] = sn.builtin;
+          it["title"] = sn.name;
+          std::string sub = "代码片段";
+          if (!sn.label.empty()) sub += " · " + sn.label;
+          if (!sn.kind.empty() && sn.kind != "all") sub += " · " + sn.kind;
+          if (sn.builtin) sub += " · 内置";
+          it["subtitle"] = sub;
+          it["match_field"] = mf.empty() ? "name" : mf;
+          add_cand(qv, 3, 0, "snippet|" + sn.id, std::move(it));
+        }
+      }
+
+      /* ---- 备份文件（/api/backup/list 同源，按连接权限过滤） ---- */
+      if (!masked_view) {
+        const std::string root = cfg_.data_dir + "/backups";
+        DIR* d = opendir(root.c_str());
+        if (d) {
+          struct dirent* ent;
+          while ((ent = readdir(d)) != nullptr) {
+            const std::string name = ent->d_name;
+            if (name == "." || name == "..") continue;
+            const std::string abs = root + "/" + name;
+            struct stat st;
+            if (::lstat(abs.c_str(), &st) != 0) continue;
+            std::string fmt;
+            if (S_ISDIR(st.st_mode)) {
+              struct stat mst;
+              if (::stat((abs + "/manifest.json").c_str(), &mst) == 0) fmt = "dir";
+              else continue;
+            } else if (S_ISREG(st.st_mode)) {
+              const std::string low = lower(name);
+              const size_t dot = low.rfind('.');
+              const std::string ext = dot == std::string::npos ? std::string() : low.substr(dot + 1);
+              if (ext == "uvb" || ext == "uvbak") fmt = "uvb";
+              else if (ext == "sql" && name.find("__native__") != std::string::npos) fmt = "native";
+              else if (ext == "sql") fmt = "sql";
+              else fmt = "native";
+            } else {
+              continue;
+            }
+            std::string conn_part, schema_part;
+            const size_t p1 = name.find("__");
+            if (p1 != std::string::npos) {
+              conn_part = name.substr(0, p1);
+              const size_t p2 = name.find("__", p1 + 2);
+              if (p2 != std::string::npos)
+                schema_part = name.substr(p1 + 2, p2 - (p1 + 2));
+            }
+            std::string conn_name;
+            for (size_t si = 0; si < saved.size(); ++si) {
+              const std::string& nm = saved[si].spec.name;
+              if ((!conn_part.empty() && (nm == conn_part || safe_tok(nm) == conn_part)) ||
+                  (!conn_part.empty() && lower(nm) == lower(conn_part))) {
+                conn_name = nm;
+                break;
+              }
+            }
+            if (a.is_api_key) {
+              if (!a.allowed_connections.empty()) {
+                bool ok = false;
+                if (!conn_part.empty()) {
+                  for (size_t ai = 0; ai < a.allowed_connections.size(); ++ai) {
+                    const std::string& v = a.allowed_connections[ai];
+                    if (v == conn_part || safe_tok(v) == conn_part ||
+                        (!conn_name.empty() && v == conn_name))
+                      ok = true;
+                  }
+                }
+                if (!ok && !conn_name.empty()) ok = conn_allowed(conn_name);
+                if (!ok) continue;
+              }
+              if (!a.allowed_schemas.empty()) {
+                if (schema_part.empty() || !schema_allowed(schema_part)) continue;
+              }
+            }
+            const int nq = iquality(name, qlow);
+            std::string mf;
+            int qv = nq;
+            if (nq <= 2) mf = "name";
+            else if (!conn_name.empty() && icontains(conn_name, qlow)) {
+              qv = 3; mf = "connection";
+            } else if (!conn_part.empty() && icontains(conn_part, qlow)) {
+              qv = 3; mf = "connection";
+            } else if (!schema_part.empty() && icontains(schema_part, qlow)) {
+              qv = 3; mf = "database";
+            } else if (icontains(fmt, qlow)) {
+              qv = 3; mf = "format";
+            }
+            if (qv > 3) continue;
+            char tbuf[32] = {0};
+            time_t tt = st.st_mtime;
+            struct tm tmv;
+            localtime_r(&tt, &tmv);
+            strftime(tbuf, sizeof tbuf, "%Y-%m-%d %H:%M:%S", &tmv);
+            nlohmann::json it;
+            it["category"] = "backup";
+            it["type"] = "backup";
+            it["name"] = name;
+            it["rel"] = name;
+            it["format"] = fmt;
+            it["size"] = static_cast<long long>(st.st_size);
+            it["mtime_ms"] = static_cast<long long>(st.st_mtime) * 1000LL;
+            it["mtime"] = tbuf;
+            it["connection_name"] = conn_name.empty() ? conn_part : conn_name;
+            it["database"] = schema_part;
+            it["title"] = name;
+            std::string sub = "备份 · ";
+            if (!conn_name.empty()) sub += conn_name + " · ";
+            else if (!conn_part.empty()) sub += conn_part + " · ";
+            if (!schema_part.empty()) sub += schema_part + " · ";
+            sub += fmt;
+            it["subtitle"] = sub;
+            it["match_field"] = mf.empty() ? "name" : mf;
+            add_cand(qv, 4, static_cast<long long>(st.st_mtime) * 1000LL,
+                     "backup|" + name, std::move(it));
+          }
+          closedir(d);
+        }
+      }
+
+      std::sort(cands.begin(), cands.end(),
+                [](const Cand& x, const Cand& y) {
+        if (x.quality != y.quality) return x.quality < y.quality;
+        if (x.weight != y.weight) return x.weight < y.weight;
+        if (x.recency != y.recency) return x.recency > y.recency;
+        return x.stable < y.stable;
+      });
+      const size_t matched_total = cands.size();
+      if (cands.size() > kLimit) cands.resize(kLimit);
+
+      nlohmann::json flat = nlohmann::json::array();
+      for (size_t i = 0; i < cands.size(); ++i) flat.push_back(cands[i].item);
+      nlohmann::json groups = nlohmann::json::array();
+      struct GCat { const char* key; const char* label; };
+      const GCat cats[] = {{"object", "对象树"},
+                           {"history", "查询历史"},
+                           {"snippet", "代码片段"},
+                           {"backup", "备份文件"}};
+      for (int ci = 0; ci < 4; ++ci) {
+        nlohmann::json items = nlohmann::json::array();
+        for (size_t i = 0; i < cands.size(); ++i) {
+          if (cands[i].item.value("category", "") == cats[ci].key)
+            items.push_back(cands[i].item);
+        }
+        if (items.empty()) continue;
+        nlohmann::json g;
+        g["category"] = cats[ci].key;
+        g["label"] = cats[ci].label;
+        g["items"] = std::move(items);
+        groups.push_back(std::move(g));
+      }
+      out["total"] = static_cast<long long>(cands.size());
+      out["matched_total"] = static_cast<long long>(matched_total);
+      out["items"] = std::move(flat);
+      out["groups"] = std::move(groups);
+      resp.json_str(out.dump(-1, ' ', false,
+                             nlohmann::json::error_handler_t::replace));
+      resp.end();
+    };
+
+    app_.get("/api/quick_search", [this, run](uvcpp_web_request& req,
+                                              uvcpp_web_response& resp,
+                                              uvcpp_web_next) {
+      std::string q;
+      const std::string* qp = req.query("q");
+      if (qp) q = *qp;
+      long long lim = 10;
+      const std::string* lp = req.query("limit");
+      if (lp && !lp->empty()) {
+        try { lim = std::stoll(*lp); } catch (...) { lim = 10; }
+      }
+      run(req, q, lim, resp);
+    });
+
+    app_.post("/api/quick_search", [this, run](uvcpp_web_request& req,
+                                               uvcpp_web_response& resp,
+                                               uvcpp_web_next) {
+      std::string q;
+      long long lim = 10;
+      const std::string body(req.body_data(), req.body_size());
+      if (!body.empty()) {
+        try {
+          nlohmann::json doc = nlohmann::json::parse(body);
+          if (doc.is_object()) {
+            if (doc.contains("q") && doc["q"].is_string())
+              q = doc["q"].get<std::string>();
+            if (doc.contains("limit")) {
+              if (doc["limit"].is_number_integer())
+                lim = doc["limit"].get<long long>();
+              else if (doc["limit"].is_string()) {
+                try { lim = std::stoll(doc["limit"].get<std::string>()); } catch (...) { lim = 10; }
+              }
+            }
+          }
+        } catch (...) {}
+      }
+      run(req, q, lim, resp);
+    });
+  }
+
   void register_metadata_routes() {
     // B1/B2: 库列表
     // 服务器级数据库列表（SQL Server：master/tempdb/model/msdb + 用户库；系统库与用户库分组由前端呈现）
@@ -22044,7 +22536,8 @@ class UvcatServer::Impl {
             << ",\"table\":\"" << json_escape(v[i].table) << "\""
             << ",\"timing\":\"" << json_escape(v[i].timing) << "\""
             << ",\"statement\":\"" << json_escape(v[i].statement) << "\""
-            << ",\"ddl\":\"" << json_escape(v[i].ddl) << "\"}";
+            << ",\"ddl\":\"" << json_escape(v[i].ddl) << "\""
+            << ",\"comment\":\"" << json_escape(v[i].comment) << "\"}";
         }
         o << "]}";
         *out = o.str();
@@ -22078,7 +22571,8 @@ class UvcatServer::Impl {
           o << "{\"schema\":\"" << json_escape(v[i].schema) << "\""
             << ",\"name\":\"" << json_escape(v[i].name) << "\""
             << ",\"updatable\":\"" << json_escape(v[i].is_updatable) << "\""
-            << ",\"definition\":\"" << json_escape(v[i].definition) << "\"}";
+            << ",\"definition\":\"" << json_escape(v[i].definition) << "\""
+            << ",\"comment\":\"" << json_escape(v[i].comment) << "\"}";
         }
         o << "]}";
         *out = o.str();
@@ -22110,7 +22604,8 @@ class UvcatServer::Impl {
           o << "{\"schema\":\"" << json_escape(v[i].schema) << "\""
             << ",\"name\":\"" << json_escape(v[i].name) << "\""
             << ",\"type\":\"" << json_escape(v[i].type) << "\""
-            << ",\"ddl\":\"" << json_escape(v[i].ddl) << "\"}";
+            << ",\"ddl\":\"" << json_escape(v[i].ddl) << "\""
+            << ",\"comment\":\"" << json_escape(v[i].comment) << "\"}";
         }
         o << "]}";
         *out = o.str();

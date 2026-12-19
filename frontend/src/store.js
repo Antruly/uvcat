@@ -327,6 +327,14 @@ function group(name, children) {
   return { type: 'group', name, count: children.length, open: false, children }
 }
 
+function objectComment(raw) {
+  if (!raw || typeof raw !== 'object') return ''
+  const v = raw.comment != null && raw.comment !== '' ? raw.comment
+    : (raw.remarks != null && raw.remarks !== '' ? raw.remarks
+      : (raw.description != null && raw.description !== '' ? raw.description : ''))
+  return v == null ? '' : String(v)
+}
+
 export async function toggleDbNode(conn, dbNode) {
   if (dbNode.open) { dbNode.open = false; return }
   if (!dbNode._loaded) {
@@ -354,7 +362,7 @@ export async function toggleDbNode(conn, dbNode) {
           const raw = (typeof x === 'string') ? { name: x } : (x || {})
           if (!raw.name) return null
           const schema = raw.schema || 'dbo'
-          return Object.assign({ type, name: raw.name, schema, database, label: schema + '.' + raw.name }, extra ? extra(raw) : {})
+          return Object.assign({ type, name: raw.name, schema, database, label: schema + '.' + raw.name, comment: objectComment(raw) }, extra ? extra(raw) : {})
         }
         // tables 里包含 BASE TABLE 与 VIEW：只保留基表
         const tableRows = (by.tables && by.tables.tables) || []
@@ -374,20 +382,20 @@ export async function toggleDbNode(conn, dbNode) {
         const res = await Promise.all(eps.map(ep => api('/api/meta/' + ep + '?' + enc(base)).catch(e => ({ ok: false, error: e.message }))))
         const by = {}
         eps.forEach((ep, i) => { by[ep] = res[i] })
-        const listOf = (ep, rows) => (rows || []).map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
         const groups = []
         const tableRows = (by.tables && by.tables.tables) || []
         const tables = tableRows.filter(x => typeof x === 'string' || !x.type || String(x.type).toUpperCase() === 'BASE TABLE')
-          .map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
+          .map(x => typeof x === 'string' ? { type: 'table', name: x, comment: '' } : { type: 'table', name: x.name, comment: objectComment(x) })
+          .filter(x => x.name)
         const viewRows = (by.views && by.views.views) || []
         const routineRows = (by.routines && by.routines.routines) || []
         const triggerRows = (by.triggers && by.triggers.triggers) || []
         const eventRows = (by.events && by.events.events) || []
-        groups.push(group('表', tables.map(n => ({ type: 'table', name: n }))))
-        groups.push(group('视图', viewRows.map(x => typeof x === 'string' ? { type: 'view', name: x } : { type: 'view', name: x.name, definition: x.definition || '', updatable: x.updatable || '' })))
-        if (conn.db !== 'sqlite') groups.push(group('存储过程', routineRows.map(x => typeof x === 'string' ? { type: 'fn', name: x } : { type: 'fn', name: x.name, routineType: x.type || '', ddl: x.ddl || '' })))
-        groups.push(group('触发器', triggerRows.map(x => typeof x === 'string' ? { type: 'tr', name: x } : { type: 'tr', name: x.name, table: x.table || '', timing: x.timing || '', event: x.event || '', statement: x.statement || '', ddl: x.ddl || '' })))
-        if (conn.db === 'mysql' || conn.db === 'mariadb') groups.push(group('事件', eventRows.map(x => typeof x === 'string' ? { type: 'ev', name: x } : { type: 'ev', name: x.name, status: x.status || '', ddl: x.ddl || '', body: x.body || '', comment: x.comment || '' })))
+        groups.push(group('表', tables))
+        groups.push(group('视图', viewRows.map(x => typeof x === 'string' ? { type: 'view', name: x, comment: '' } : { type: 'view', name: x.name, comment: objectComment(x), definition: x.definition || '', updatable: x.updatable || '' })))
+        if (conn.db !== 'sqlite') groups.push(group('存储过程', routineRows.map(x => typeof x === 'string' ? { type: 'fn', name: x, comment: '' } : { type: 'fn', name: x.name, comment: objectComment(x), routineType: x.type || '', ddl: x.ddl || '' })))
+        groups.push(group('触发器', triggerRows.map(x => typeof x === 'string' ? { type: 'tr', name: x, comment: '' } : { type: 'tr', name: x.name, comment: objectComment(x), table: x.table || '', timing: x.timing || '', event: x.event || '', statement: x.statement || '', ddl: x.ddl || '' })))
+        if (conn.db === 'mysql' || conn.db === 'mariadb') groups.push(group('事件', eventRows.map(x => typeof x === 'string' ? { type: 'ev', name: x, comment: '' } : { type: 'ev', name: x.name, status: x.status || '', ddl: x.ddl || '', body: x.body || '', comment: objectComment(x) })))
         dbNode.children = groups
       }
       dbNode._loaded = true
@@ -1197,6 +1205,14 @@ export function takeSchedulePrefill() {
   return p
 }
 
+/* 备份模块一次性预填（全局搜索定位备份文件） */
+let backupPrefill = null
+export function takeBackupPrefill() {
+  const p = backupPrefill
+  backupPrefill = null
+  return p
+}
+
 export function openModuleTab(key, opts) {
   const need = MOD_PERM[key]
   if (need && !permCan(need)) { toast(permWhy(need), 'i-x'); return }
@@ -1233,6 +1249,10 @@ export function openModuleTab(key, opts) {
   }
   if (isSys && key === 'schedule' && opts && opts.prefill) {
     schedulePrefill = opts.prefill
+    tab.__ctxRev = (tab.__ctxRev || 0) + 1
+  }
+  if (key === 'backup' && opts && opts.prefill) {
+    backupPrefill = opts.prefill
     tab.__ctxRev = (tab.__ctxRev || 0) + 1
   }
   if (!isSys && opts && (opts.conn || opts.node || opts.dbName || opts.schema)) {
@@ -1483,14 +1503,19 @@ export function searchIndex() {
   const out = []
   const ids = openConnIds()
   S.connections.forEach(conn => {
-    if (!ids.includes(conn.id)) return
-    ;(conn.children || []).forEach(dbNode => {
-      if (dbNode.type !== 'db') return
+    // 已打开连接的树 + 其它已加载（_loaded）的连接树都参与本地搜索
+    if (!ids.includes(conn.id) && !conn._loaded) return
+    const dbNodes = []
+    ;(conn.children || []).forEach(x => {
+      if (x.type === 'db') dbNodes.push(x)
+      else if (x.type === 'group') (x.children || []).forEach(c => { if (c.type === 'db') dbNodes.push(c) })
+    })
+    dbNodes.forEach(dbNode => {
       ;(dbNode.children || []).forEach(g => {
         if (g.type === 'group') {
           ;(g.children || []).forEach(k => {
             if (k.type === 'table' || k.type === 'view' || k.type === 'fn' || k.type === 'tr' || k.type === 'ev') {
-              out.push({ conn, db: dbNode.name, gtype: g.name, type: k.type, name: k.name })
+              out.push({ conn, db: dbNode.name, gtype: g.name, type: k.type, name: k.name, schema: k.schema || dbNode.schema || '', comment: objectComment(k), database: k.database || dbNode.database || '' })
             }
           })
         }

@@ -282,7 +282,7 @@ class PgMetadata final : public MetadataProvider {
       "  c.relname, "
       "  CASE WHEN t.tgtype & 2 <> 0 THEN 'BEFORE' "
       "       WHEN t.tgtype & 64 <> 0 THEN 'INSTEAD OF' ELSE 'AFTER' END, "
-      "  pg_get_triggerdef(t.oid) "
+      "  pg_get_triggerdef(t.oid), COALESCE(obj_description(t.oid, 'pg_trigger'), '') "
       "FROM pg_trigger t "
       "JOIN pg_class c ON c.oid = t.tgrelid "
       "JOIN pg_namespace n ON n.oid = c.relnamespace "
@@ -299,6 +299,7 @@ class PgMetadata final : public MetadataProvider {
       t.timing = cell(rs,i,3);
       t.statement = cell(rs,i,4);
       t.ddl = t.statement;  // pg_get_triggerdef 即完整 CREATE TRIGGER
+      t.comment = cell(rs,i,5);
       out->push_back(std::move(t));
     }
     return true;
@@ -307,15 +308,22 @@ class PgMetadata final : public MetadataProvider {
   bool list_views(const std::string& schema,
                   std::vector<ViewInfo>* out, std::string* err) override {
     std::string sql =
-      "SELECT table_name, is_updatable, COALESCE(view_definition,'') "
-      "FROM information_schema.views "
-      "WHERE table_schema = " + quote_literal(schema) +
-      " ORDER BY table_name";
+      "SELECT v.table_name, v.is_updatable, COALESCE(v.view_definition,''), "
+      "  COALESCE(obj_description(c.oid),'') "
+      "FROM information_schema.views v "
+      "JOIN pg_class c ON c.relname = v.table_name "
+      "JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = v.table_schema "
+      "WHERE v.table_schema = " + quote_literal(schema) +
+      " ORDER BY v.table_name";
     ResultSet rs = sess_.query(sql);
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
-    for (size_t i = 0; i < rs.rows.size(); ++i)
-      out->push_back({cell(rs,i,0), cell(rs,i,1), cell(rs,i,2)});
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      ViewInfo v;
+      v.name = cell(rs,i,0); v.is_updatable = cell(rs,i,1);
+      v.definition = cell(rs,i,2); v.comment = cell(rs,i,3);
+      out->push_back(std::move(v));
+    }
     return true;
   }
 
@@ -326,7 +334,8 @@ class PgMetadata final : public MetadataProvider {
     std::string sql =
       "SELECT p.proname, "
       "  CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, "
-      "  COALESCE(pg_get_function_identity_arguments(p.oid), '') "
+      "  COALESCE(pg_get_function_identity_arguments(p.oid), ''), "
+      "  COALESCE(obj_description(p.oid, 'pg_proc'), '') "
       "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
       "WHERE n.nspname = " + quote_literal(schema) +
       " ORDER BY p.proname";
@@ -336,6 +345,7 @@ class PgMetadata final : public MetadataProvider {
     for (size_t i = 0; i < rs.rows.size(); ++i) {
       RoutineInfo r;
       r.name = cell(rs,i,0); r.type = cell(rs,i,1);
+      r.comment = cell(rs,i,3);
       const std::string ident_args = cell(rs,i,2);
       r.signature = ident_args.empty() ? std::string() : "(" + ident_args + ")";
       ResultSet d = sess_.query("SELECT pg_get_functiondef(p.oid) FROM pg_proc p "

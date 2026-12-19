@@ -1,8 +1,8 @@
 <script setup>
-import { computed, reactive, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { computed, reactive, ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { fmtSize } from '../../../api'
 import { can as permCan, why as permWhy } from '../../../perm'
-import { S, ensureOpen, toast, openModuleTab } from '../../../store'
+import { S, ensureOpen, toast, openModuleTab, takeBackupPrefill } from '../../../store'
 import {
   connMeta, engineOf, defArgsOf, incInfoOf, isSqlConn, isMongoConn, isRedisConn,
   loadToolCfg, saveToolCfg, defaultToolPath, stamp, safe, basename, nativeRestoreFmt,
@@ -317,10 +317,18 @@ const listItems = ref([])
 const listLoading = ref(false)
 const listLoaded = ref(false)
 const listError = ref('')
+const listFilter = ref('')
+const highlightRel = ref('')
 
 const recentItems = computed(() => {
   const c = curConn.value
   if (!c) return []
+  const f = String(listFilter.value || '').trim().toLowerCase()
+  if (f) {
+    return (listItems.value || [])
+      .filter(it => String((it && (it.name || it.rel)) || '').toLowerCase().includes(f))
+      .slice(0, 80)
+  }
   const prefix = safe(c.name) + '__'
   return (listItems.value || [])
     .filter(it => String((it && it.name) || '').startsWith(prefix))
@@ -1184,6 +1192,18 @@ function onConnSelect(e) {
   resetConnView()
 }
 
+function applyPrefill() {
+  const p = takeBackupPrefill()
+  if (!p) return
+  listFilter.value = String((p && (p.filter || p.highlight || p.name)) || '')
+  highlightRel.value = String((p && (p.highlight || p.filter || p.name)) || '')
+  if (p && p.connection_name) {
+    const hit = conns.value.find(c => c && (c.name === p.connection_name || safe(c.name) === safe(p.connection_name)))
+    if (hit && hit.id !== selectedConnId.value) { selectedConnId.value = hit.id; resetConnView() }
+  }
+  nextTick(() => { const el = document.getElementById('bkRecent'); if (el && el.scrollIntoView) try { el.scrollIntoView({ block: 'nearest' }) } catch (e) {} })
+}
+
 function resetConnView() {
   const c = curConn.value
   schemaDirty = false
@@ -1248,11 +1268,14 @@ onMounted(() => {
   if (!conns.value.length) return
   if (!selectedConnId.value) selectedConnId.value = conns.value[0].id
   applyToolConfig()
+  applyPrefill()
   loadTools()
   loadList()
   loadSchemas()
   if (scope.value === 'tables') loadTables()
 })
+
+watch(() => props.tab && props.tab.__ctxRev, () => { if (alive) applyPrefill() })
 
 onBeforeUnmount(() => {
   alive = false
@@ -1613,6 +1636,7 @@ onBeforeUnmount(() => {
               <svg class="ic"><use href="#i-hist"/></svg>
               <span class="bk-ttl">最近备份</span>
               <span class="muted" id="bkRecentSub">{{ recentSub }}</span>
+              <input class="inp" v-model="listFilter" id="bkRecentFilter" placeholder="按文件名筛选…" aria-label="按文件名筛选备份" style="max-width:180px;height:26px;font-size:11.5px">
               <span class="spacer"></span>
               <button class="btn ghost" id="bkRefresh" :disabled="listLoading" title="刷新备份列表" @click="loadList()">
                 <svg class="ic"><use href="#i-refresh"/></svg>{{ listLoading ? '刷新中…' : '刷新' }}
@@ -1622,6 +1646,7 @@ onBeforeUnmount(() => {
             <div class="card-b" style="overflow-x:auto" id="bkRecent">
               <div v-if="listLoading && !listLoaded" class="muted">加载中…</div>
               <span v-else-if="listError" style="color:var(--danger)">{{ listError }}</span>
+              <span v-else-if="!recentItems.length && listFilter" class="muted">没有匹配该筛选条件的备份文件</span>
               <span v-else-if="!recentItems.length" class="muted">当前连接还没有服务器端备份；点击「开始备份」后文件会保存在服务器上。</span>
               <table v-else class="mini">
                 <thead>
@@ -1631,7 +1656,7 @@ onBeforeUnmount(() => {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="it in recentItems" :key="it.rel || it.name">
+                  <tr v-for="it in recentItems" :key="it.rel || it.name" :class="{ 'bk-hit': highlightRel && (it.name === highlightRel || it.rel === highlightRel) }" :style="highlightRel && (it.name === highlightRel || it.rel === highlightRel) ? { background: 'var(--accent-soft)' } : null">
                     <td class="mono" :title="it.abs || it.rel">
                       <div>{{ it.name }}</div>
                       <div class="muted bk-file-meta">{{ recentEngine(it) }} · {{ recentSchema(it) }}</div>

@@ -291,13 +291,19 @@ class OracleMetadata final : public MetadataProvider {
   bool list_views(const std::string& schema,
                   std::vector<ViewInfo>* out, std::string* err) override {
     std::string sql =
-      "SELECT view_name, '', 'SELECT ' FROM all_views WHERE owner = " +
-      quote_literal(schema) + " ORDER BY view_name";
+      "SELECT v.view_name, '', 'SELECT ', NVL(c.comments,'') "
+      "FROM all_views v LEFT JOIN all_tab_comments c "
+      "  ON c.owner = v.owner AND c.table_name = v.view_name "
+      "WHERE v.owner = " + quote_literal(schema) + " ORDER BY v.view_name";
     ResultSet rs = sess_.query(sql);
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
-    for (size_t i = 0; i < rs.rows.size(); ++i)
-      out->push_back({cell(rs,i,0), cell(rs,i,1), cell(rs,i,2)});
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      ViewInfo v;
+      v.name = cell(rs,i,0); v.is_updatable = cell(rs,i,1);
+      v.definition = cell(rs,i,2); v.comment = cell(rs,i,3);
+      out->push_back(std::move(v));
+    }
     return true;
   }
 

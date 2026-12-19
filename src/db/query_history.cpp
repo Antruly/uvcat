@@ -81,6 +81,7 @@ json entry_to_json(const QueryHistoryEntry& e) {
   o["id"] = e.id;
   o["ts"] = e.ts;
   o["connection_id"] = e.connection_id;
+  if (!e.username.empty()) o["username"] = e.username;
   if (!e.connection_name.empty()) o["connection_name"] = e.connection_name;
   if (!e.connection_kind.empty()) o["connection_kind"] = e.connection_kind;
   if (!e.database.empty()) o["database"] = e.database;
@@ -105,6 +106,7 @@ bool json_to_entry(const json& o, QueryHistoryEntry* e) {
   e->id = uint_or(o, "id", 0);
   e->ts = str_or(o, "ts");
   e->connection_id = str_or(o, "connection_id");
+  e->username = str_or(o, "username");
   e->connection_name = str_or(o, "connection_name");
   e->connection_kind = str_or(o, "connection_kind");
   e->database = str_or(o, "database");

@@ -87,6 +87,7 @@ struct TriggerInfo {
   /// PG/SQL Server/SQLite 直接取元数据里的定义，Oracle 由字段合成）。
   std::string ddl;
   std::string schema;       ///< SQL Server：对象所属 schema
+  std::string comment;      ///< 注释（后端可得时）
 };
 
 struct RoutineInfo {
@@ -95,6 +96,7 @@ struct RoutineInfo {
   std::string ddl;         ///< SHOW CREATE {PROCEDURE|FUNCTION}
   std::string signature;   ///< 参数签名，如 "(x int4)"；`.uvb`/`.nb3` 的对象名要用 name+signature
   std::string schema;      ///< SQL Server：对象所属 schema
+  std::string comment;     ///< 注释（后端可得时）
 };
 
 struct EventInfo {
@@ -123,6 +125,7 @@ struct ViewInfo {
   std::string is_updatable;
   std::string definition;
   std::string schema;      ///< SQL Server：对象所属 schema
+  std::string comment;     ///< 注释（后端可得时）
 };
 
 // ---- 表空间 / 分区 ----

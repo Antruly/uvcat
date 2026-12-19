@@ -401,15 +401,21 @@ class MysqlMetadata final : public MetadataProvider {
   bool list_views(const std::string& schema,
                   std::vector<ViewInfo>* out, std::string* err) override {
     std::string sql =
-        "SELECT TABLE_NAME, IS_UPDATABLE, VIEW_DEFINITION "
-        "  FROM information_schema.VIEWS "
-        " WHERE TABLE_SCHEMA = " + quote_literal(schema) +
-        " ORDER BY TABLE_NAME";
+        "SELECT v.TABLE_NAME, v.IS_UPDATABLE, v.VIEW_DEFINITION, "
+        "       IFNULL(t.TABLE_COMMENT,'') "
+        "  FROM information_schema.VIEWS v "
+        "  LEFT JOIN information_schema.TABLES t "
+        "    ON t.TABLE_SCHEMA = v.TABLE_SCHEMA AND t.TABLE_NAME = v.TABLE_NAME "
+        " WHERE v.TABLE_SCHEMA = " + quote_literal(schema) +
+        " ORDER BY v.TABLE_NAME";
     ResultSet rs = sess_.query(sql);
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
     for (size_t i = 0; i < rs.rows.size(); ++i) {
-      out->push_back({cell(rs,i,0), cell(rs,i,1), cell(rs,i,2)});
+      ViewInfo v;
+      v.name = cell(rs,i,0); v.is_updatable = cell(rs,i,1);
+      v.definition = cell(rs,i,2); v.comment = cell(rs,i,3);
+      out->push_back(std::move(v));
     }
     return true;
   }
@@ -417,7 +423,8 @@ class MysqlMetadata final : public MetadataProvider {
   bool list_routines(const std::string& schema,
                      std::vector<RoutineInfo>* out, std::string* err) override {
     std::string sql =
-        "SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES "
+        "SELECT ROUTINE_NAME, ROUTINE_TYPE, IFNULL(ROUTINE_COMMENT,'') "
+        "  FROM information_schema.ROUTINES "
         " WHERE ROUTINE_SCHEMA = " + quote_literal(schema) +
         " ORDER BY ROUTINE_TYPE, ROUTINE_NAME";
     ResultSet rs = sess_.query(sql);
@@ -427,6 +434,7 @@ class MysqlMetadata final : public MetadataProvider {
       RoutineInfo ri;
       ri.name = cell(rs, i, 0);
       ri.type = cell(rs, i, 1);
+      ri.comment = cell(rs, i, 2);
       // 兼容格式 `.nb3` 里 MySQL 例程名不带参数签名
       // 取完整定义
       std::string ddl_sql = "SHOW CREATE " + ri.type + " " +

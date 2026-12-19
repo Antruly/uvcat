@@ -87,7 +87,10 @@ class MssqlMetadata final : public MetadataProvider {
       "   JOIN " + b + "sys.objects o2 ON o2.object_id=p.object_id "
       "   JOIN " + b + "sys.schemas s2 ON s2.schema_id=o2.schema_id "
       "   WHERE s2.name=t.TABLE_SCHEMA AND o2.name=t.TABLE_NAME "
-      "     AND p.index_id IN (0,1)), 0, 0, '' "
+      "     AND p.index_id IN (0,1)), 0, 0, '', "
+      "  ISNULL((SELECT CAST(ep.value AS NVARCHAR(4000)) FROM " + b + "sys.extended_properties ep "
+      "    WHERE ep.class=1 AND ep.minor_id=0 AND ep.name='MS_Description' "
+      "      AND ep.major_id=OBJECT_ID(QUOTENAME(t.TABLE_SCHEMA)+'.'+QUOTENAME(t.TABLE_NAME))),'') "
       "FROM " + b + "INFORMATION_SCHEMA.TABLES t ";
     if (!schema.empty()) sql += "WHERE t.TABLE_SCHEMA = " + quote_literal(schema) + " ";
     sql += "ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME";
@@ -101,6 +104,7 @@ class MssqlMetadata final : public MetadataProvider {
       const std::string ty = cell(rs,i,2);
       t.type = (ty == "VIEW") ? "VIEW" : "BASE TABLE";
       t.rows_estimate = u64(rs,i,5);
+      t.comment = cell(rs,i,9);
       out->push_back(std::move(t));
     }
     return true;
@@ -134,7 +138,10 @@ class MssqlMetadata final : public MetadataProvider {
       "          AND k.COLUMN_NAME=c.COLUMN_NAME "
       "        WHERE tc.CONSTRAINT_TYPE='UNIQUE' AND tc.TABLE_SCHEMA=c.TABLE_SCHEMA "
       "          AND tc.TABLE_NAME=c.TABLE_NAME) THEN 'UNI' ELSE '' END, "
-      "  ISNULL(CAST(c.COLUMN_DEFAULT AS NVARCHAR(4000)),''), '', '', "
+      "  ISNULL(CAST(c.COLUMN_DEFAULT AS NVARCHAR(4000)),''), '', "
+      "  ISNULL((SELECT CAST(ep.value AS NVARCHAR(4000)) FROM " + b + "sys.extended_properties ep "
+      "    WHERE ep.class=1 AND ep.name='MS_Description' AND ep.major_id=OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA)+'.'+QUOTENAME(c.TABLE_NAME)) "
+      "      AND ep.minor_id=COLUMNPROPERTY(OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA)+'.'+QUOTENAME(c.TABLE_NAME)), c.COLUMN_NAME, 'ColumnId')),''), "
       "  c.ORDINAL_POSITION "
       "FROM " + b + "INFORMATION_SCHEMA.COLUMNS c "
       "WHERE c.TABLE_SCHEMA = " + quote_literal(schema) +
@@ -148,7 +155,8 @@ class MssqlMetadata final : public MetadataProvider {
       c.name = cell(rs,i,0); c.data_type = cell(rs,i,1);
       c.column_type = cell(rs,i,2); c.is_nullable = cell(rs,i,3);
       c.column_key = cell(rs,i,4); c.column_default = cell(rs,i,5);
-      c.ordinal = u32(rs,i,9);
+      c.comment = cell(rs,i,7);
+      c.ordinal = u32(rs,i,8);
       out->push_back(std::move(c));
     }
     return true;
@@ -219,10 +227,13 @@ class MssqlMetadata final : public MetadataProvider {
                   std::vector<ViewInfo>* out, std::string* err) override {
     const std::string b = catalog_prefix();
     std::string sql =
-      "SELECT TABLE_SCHEMA, TABLE_NAME, '', ISNULL(VIEW_DEFINITION,'') "
-      "FROM " + b + "INFORMATION_SCHEMA.VIEWS ";
-    if (!schema.empty()) sql += "WHERE TABLE_SCHEMA = " + quote_literal(schema) + " ";
-    sql += "ORDER BY TABLE_SCHEMA, TABLE_NAME";
+      "SELECT v.TABLE_SCHEMA, v.TABLE_NAME, '', ISNULL(v.VIEW_DEFINITION,''), "
+      "  ISNULL((SELECT CAST(ep.value AS NVARCHAR(4000)) FROM " + b + "sys.extended_properties ep "
+      "    WHERE ep.class=1 AND ep.minor_id=0 AND ep.name='MS_Description' "
+      "      AND ep.major_id=OBJECT_ID(QUOTENAME(v.TABLE_SCHEMA)+'.'+QUOTENAME(v.TABLE_NAME))),'') "
+      "FROM " + b + "INFORMATION_SCHEMA.VIEWS v ";
+    if (!schema.empty()) sql += "WHERE v.TABLE_SCHEMA = " + quote_literal(schema) + " ";
+    sql += "ORDER BY v.TABLE_SCHEMA, v.TABLE_NAME";
     ResultSet rs = sess_.query(sql);
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
@@ -232,6 +243,7 @@ class MssqlMetadata final : public MetadataProvider {
       v.name = cell(rs,i,1);
       v.is_updatable = cell(rs,i,2);
       v.definition = cell(rs,i,3);
+      v.comment = cell(rs,i,4);
       out->push_back(std::move(v));
     }
     return true;
@@ -242,7 +254,9 @@ class MssqlMetadata final : public MetadataProvider {
     const std::string b = catalog_prefix();
     std::string sql =
       "SELECT o.name, CASE WHEN o.type = 'P' THEN 'PROCEDURE' ELSE 'FUNCTION' END, "
-      "  ISNULL(m.definition, N''), s.name "
+      "  ISNULL(m.definition, N''), s.name, "
+      "  ISNULL((SELECT CAST(ep.value AS NVARCHAR(4000)) FROM " + b + "sys.extended_properties ep "
+      "    WHERE ep.class=1 AND ep.minor_id=0 AND ep.name='MS_Description' AND ep.major_id=o.object_id), N'') "
       "FROM " + b + "sys.objects o "
       "JOIN " + b + "sys.schemas s ON s.schema_id = o.schema_id "
       "LEFT JOIN " + b + "sys.sql_modules m ON m.object_id = o.object_id "
@@ -258,6 +272,7 @@ class MssqlMetadata final : public MetadataProvider {
       r.type = cell(rs,i,1);
       r.ddl = cell(rs,i,2);
       r.schema = cell(rs,i,3);
+      r.comment = cell(rs,i,4);
       out->push_back(std::move(r));
     }
     return true;
@@ -353,7 +368,9 @@ class MssqlMetadata final : public MetadataProvider {
       "  o.name, "
       "  CASE WHEN OBJECTPROPERTY(tr.object_id,'ExecIsAfterTrigger')=1 THEN 'AFTER' "
       "       ELSE 'INSTEAD OF' END, "
-      "  ISNULL(OBJECT_DEFINITION(tr.object_id),''), s.name "
+      "  ISNULL(OBJECT_DEFINITION(tr.object_id),''), s.name, "
+      "  ISNULL((SELECT CAST(ep.value AS NVARCHAR(4000)) FROM " + b + "sys.extended_properties ep "
+      "    WHERE ep.class=1 AND ep.minor_id=0 AND ep.name='MS_Description' AND ep.major_id=tr.object_id),'') "
       "FROM " + b + "sys.triggers tr "
       "JOIN " + b + "sys.objects o ON o.object_id=tr.parent_id "
       "JOIN " + b + "sys.schemas s ON s.schema_id=o.schema_id "
@@ -372,6 +389,7 @@ class MssqlMetadata final : public MetadataProvider {
       t.statement = cell(rs,i,4);
       t.ddl = t.statement;
       t.schema = cell(rs,i,5);
+      t.comment = cell(rs,i,6);
       out->push_back(std::move(t));
     }
     return true;
