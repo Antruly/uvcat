@@ -4,6 +4,7 @@
 #include "uvcat/db/alter_object.h"
 
 #include <cctype>
+#include <cstring>
 #include <sstream>
 
 namespace uvcat {
@@ -58,6 +59,142 @@ std::string inject_after_create(const std::string& def, const std::string& words
   // "CREATE <words> <rest>"
   if (!starts_ci(d, "CREATE ")) return d;
   return "CREATE " + words + " " + d.substr(7);
+}
+
+// ---- EVENT 定义里的 schema 限定 ----
+// MySQL 的 SHOW CREATE EVENT 给出的是未限定事件名（EVENT `name`），而
+// ALTER EVENT / CREATE EVENT 会按连接的默认库解析；请求里的 schema 可能
+// 不是默认库，所以生成 SQL 前要把未限定事件名补成 `schema`.`name`。
+
+bool is_ident_char(unsigned char c) {
+  return std::isalnum(c) || c == '_' || c == '$' || c >= 0x80;
+}
+
+/// 跳过空白以及 SQL 注释（/* */、--、#），返回下一个有效字符位置。
+size_t skip_ws_comments(const std::string& s, size_t i) {
+  const size_t n = s.size();
+  for (;;) {
+    while (i < n && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i >= n) return n;
+    if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+      const size_t e = s.find("*/", i + 2);
+      if (e == std::string::npos) return n;
+      i = e + 2;
+      continue;
+    }
+    if (i + 1 < n && s[i] == '-' && s[i + 1] == '-') {
+      const size_t e = s.find('\n', i + 2);
+      if (e == std::string::npos) return n;
+      i = e + 1;
+      continue;
+    }
+    if (s[i] == '#') {
+      const size_t e = s.find('\n', i + 1);
+      if (e == std::string::npos) return n;
+      i = e + 1;
+      continue;
+    }
+    return i;
+  }
+}
+
+/// 跳过反引号/单引号/双引号包围的内容（支持反斜杠与双写转义）。
+size_t skip_quoted(const std::string& s, size_t i) {
+  const char q = s[i];
+  ++i;
+  while (i < s.size()) {
+    if (s[i] == '\\') { i += 2; continue; }
+    if (s[i] == q) {
+      if (i + 1 < s.size() && s[i + 1] == q) { i += 2; continue; }
+      return i + 1;
+    }
+    ++i;
+  }
+  return s.size();
+}
+
+/// 当前位置是否是完整的（区分大小写不敏感）关键字 word。
+bool read_word_ci(const std::string& s, size_t i, const char* word,
+                  size_t* end) {
+  const size_t n = s.size();
+  const size_t len = std::strlen(word);
+  if (i + len > n) return false;
+  for (size_t k = 0; k < len; ++k) {
+    const unsigned char a = static_cast<unsigned char>(s[i + k]);
+    const unsigned char b = static_cast<unsigned char>(word[k]);
+    if (std::toupper(a) != std::toupper(b)) return false;
+  }
+  if (i + len < n && is_ident_char(static_cast<unsigned char>(s[i + len])))
+    return false;
+  *end = i + len;
+  return true;
+}
+
+/// 把 CREATE/ALTER ... EVENT 后面的未限定事件名限定为请求 schema。
+/// 已写成 schema.name / `schema`.`name` 的原样返回；解析不出事件名时
+/// 也原样返回，让后端报原始错误。
+std::string qualify_event_name(const std::string& def, const std::string& schema,
+                               MetadataProvider& meta) {
+  if (schema.empty()) return def;
+  const size_t n = def.size();
+
+  // 找第一个作关键字用的 EVENT（跳过引号/注释里的内容；DEFINER 用户值
+  // 紧跟 = / @ / . 的也跳过）。
+  size_t i = 0;
+  size_t after_event = n;
+  while (i < n) {
+    i = skip_ws_comments(def, i);
+    if (i >= n) break;
+    const char c = def[i];
+    if (c == '`' || c == '\'' || c == '"') {
+      i = skip_quoted(def, i);
+      continue;
+    }
+    if (!is_ident_char(static_cast<unsigned char>(c))) {
+      ++i;
+      continue;
+    }
+    const size_t b = i;
+    while (i < n && is_ident_char(static_cast<unsigned char>(def[i]))) ++i;
+    if (upper_ascii(def.substr(b, i - b)) == "EVENT") {
+      const size_t j = skip_ws_comments(def, i);
+      if (j < n && (def[j] == '=' || def[j] == '@' || def[j] == '.'))
+        continue;
+      after_event = i;
+      break;
+    }
+  }
+  if (after_event >= n) return def;
+
+  // EVENT 后可带 IF [NOT] EXISTS（CREATE 用 IF NOT EXISTS，ALTER 可带 IF EXISTS）。
+  size_t p = skip_ws_comments(def, after_event);
+  size_t e = p;
+  if (read_word_ci(def, p, "IF", &e)) {
+    p = skip_ws_comments(def, e);
+    if (read_word_ci(def, p, "NOT", &e)) p = skip_ws_comments(def, e);
+    if (read_word_ci(def, p, "EXISTS", &e)) p = skip_ws_comments(def, e);
+  }
+
+  if (p >= n) return def;
+  const size_t name_start = p;
+  size_t name_end = p;
+  if (def[p] == '`') {
+    name_end = skip_quoted(def, p);
+    if (name_end == n && (n == 0 || def[n - 1] != '`')) return def;
+  } else if (is_ident_char(static_cast<unsigned char>(def[p]))) {
+    while (name_end < n &&
+           is_ident_char(static_cast<unsigned char>(def[name_end])))
+      ++name_end;
+  } else {
+    return def;
+  }
+
+  // 已经带 schema（name 后有 '.'）就不重复限定。
+  const size_t dot = skip_ws_comments(def, name_end);
+  if (dot < n && def[dot] == '.') return def;
+
+  return def.substr(0, name_start) + meta.quote_ident(schema) + "." +
+         def.substr(name_start);
 }
 
 }  // namespace
@@ -472,7 +609,7 @@ AlterObjectResult ObjectAlterer::alter_event(const AlterEventOptions& opt) {
       if (!starts_ci(upper_ascii(def), "CREATE "))
         return fail(r, "invalid_request",
                     "事件 definition 必须以 CREATE 开头");
-      r.sql.push_back(def);
+      r.sql.push_back(qualify_event_name(def, opt.schema, meta_));
     } else {
       if (schedule.empty() || body.empty())
         return fail(r, "invalid_request",
@@ -517,13 +654,15 @@ AlterObjectResult ObjectAlterer::alter_event(const AlterEventOptions& opt) {
     r.sql.push_back("ALTER EVENT " + qn + " " + action);
   } else if (!def.empty()) {
     const std::string up = upper_ascii(def);
+    std::string sql;
     if (starts_ci(up, "CREATE "))
-      r.sql.push_back("ALTER " + def.substr(7));
+      sql = "ALTER " + def.substr(7);
     else if (starts_ci(up, "ALTER "))
-      r.sql.push_back(def);
+      sql = def;
     else
       return fail(r, "invalid_request",
                   "事件 definition 必须以 CREATE 或 ALTER 开头");
+    r.sql.push_back(qualify_event_name(sql, opt.schema, meta_));
   } else {
     if (schedule.empty() && body.empty() && !opt.has_enabled && !has_comment)
       return fail(r, "invalid_request",
