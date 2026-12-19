@@ -99,6 +99,7 @@ add_library(uvcat_core STATIC
   src/db/ssh_tunnel.cpp
   src/schedule.cpp
   src/xlsx_writer.cpp
+  src/terminal.cpp
   src/server.cpp
 )
 target_include_directories(uvcat_core PUBLIC include PRIVATE ${UVCPP_PC_INCLUDE_DIRS})
