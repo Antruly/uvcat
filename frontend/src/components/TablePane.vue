@@ -1300,13 +1300,27 @@ function setFormSelection(ri) {
   clearCells()
   if (row) setFormula(row)
 }
+function selectFormField(ri, j) {
+  ui.sel = { i: ri, j: j }
+  ui.mode = 'cell'; ui.docMode = false
+  ui.extError = ''; ui.extStatus = ''
+  const row = (pageRows.value || [])[ri]
+  if (row) setFormula(row)
+}
+function onFormItemClick(e, j) {
+  if (e && e.target && e.target.closest && e.target.closest('.uv-bin-open')) return
+  selectFormField(formRowIndex.value, j)
+}
 function formNav(delta) {
   const rs = pageRows.value || []
   if (!rs.length) return
   const cur = formRowIndex.value >= 0 ? formRowIndex.value : 0
   const n = Math.max(0, Math.min(rs.length - 1, cur + delta))
-  ui.sel = { i: n, j: null }
-  ui.mode = 'cell'; ui.docMode = false; ui.extError = ''; ui.extStatus = ''
+  const keepDoc = eng.value === 'mongo' && ui.mode === 'doc'
+  const cj = keepDoc ? null : ((ui.sel && ui.sel.j !== null && ui.sel.j !== undefined) ? ui.sel.j : 0)
+  ui.sel = { i: n, j: cj }
+  if (!keepDoc) { ui.mode = 'cell'; ui.docMode = false }
+  ui.extError = ''; ui.extStatus = ''
   setFormSelection(n)
 }
 function openExtCell(ri, j) {
@@ -1357,9 +1371,12 @@ function setView(v) {
   ui.extError = ''; ui.extStatus = ''
   if (ui.view === 'form' && pageRows.value.length) {
     const i = ui.sel ? ui.sel.i : null
+    const docMode = eng.value === 'mongo' && ui.mode === 'doc'
     if (!(i !== null && i !== undefined && i >= 0 && i < pageRows.value.length)) {
-      ui.sel = { i: 0, j: null }
+      ui.sel = { i: 0, j: docMode ? null : 0 }
       setFormSelection(0)
+    } else if (!docMode && (ui.sel.j === null || ui.sel.j === undefined)) {
+      ui.sel = { i, j: 0 }
     }
   }
 }
@@ -1912,7 +1929,8 @@ onBeforeUnmount(() => {
       <div v-if="!pageRows.length" class="uv-form-empty">当前结果没有数据行</div>
       <div v-else-if="!formRow" class="uv-form-empty">请选择一行查看表单</div>
       <div v-else class="uv-form-body">
-        <div v-for="(c, j) in cols" :key="c.name + ':' + j" class="uv-form-item">
+        <div v-for="(c, j) in cols" :key="c.name + ':' + j" class="uv-form-item" :data-j="j"
+             @click="onFormItemClick($event, j)">
           <div class="uv-form-label">
             <b>{{ c.name }}</b>
             <span v-if="c.type" class="uv-form-type">{{ c.type }}</span>
@@ -1935,6 +1953,7 @@ onBeforeUnmount(() => {
           <textarea v-else class="uv-form-inp" :data-j="j"
                     :rows="formRowsFor(formRow[j])" :placeholder="isNullVal(formRow[j]) ? 'NULL' : ''"
                     :value="formInputText(formRow[j])"
+                    @focus="selectFormField(formRowIndex, j)"
                     @change="onFormFieldChange(formRowIndex, j, $event)"
                     @keydown="onFormFieldKey($event, formRowIndex, j)"></textarea>
         </div>

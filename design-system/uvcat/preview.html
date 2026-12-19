@@ -38699,6 +38699,10 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         var ctx = tableCtx(t, pane); if (!ctx) return;
         ensureTableUi(pane, t, ctx);
         var st = stOf(t);
+        if (!st.sel || st.sel.i === null || st.sel.i === undefined) {
+          var selTd = pane.querySelector('#tbGrid tbody tr[data-i] td.cell.cell-sel');
+          if (selTd && selTd.closest('tr[data-i]')) { var selTr = selTd.closest('tr[data-i]'); st.sel = { i:+selTr.dataset.i, j:+selTd.dataset.j }; }
+        }
         pane.classList.toggle('uv-form-mode', st.view === 'form');
         pane.querySelectorAll('.uv-view-switch [data-uv-view]').forEach(function(b){ b.classList.toggle('on', b.getAttribute('data-uv-view') === st.view); });
         if (st.view === 'form') renderTableForm(ctx, pane); else { var f = pane.querySelector('#uvTbForm'); if (f) f.__uvSig = ''; }
@@ -38714,6 +38718,11 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         }
         var qc = qParse(pane); if (!qc){ return; }
         var st2 = stOf(t);
+        if (!st2.sel || st2.sel.i === null || st2.sel.i === undefined) {
+          var qselTd = pane.querySelector('#results td.uv-q-cell-sel');
+          if (qselTd && qselTd.closest('tr[data-i]')) { var qselTr = qselTd.closest('tr[data-i]'); st2.sel = { i:+qselTr.dataset.i, j:qCellIndex(qselTd) }; }
+          else { var qrowSel = pane.querySelector('#results tr.uv-q-row-sel'); if (qrowSel) st2.sel = { i:+qrowSel.dataset.i, j:null }; }
+        }
         var res2 = pane.querySelector('#results');
         res2.classList.toggle('uv-form-mode', st2.view === 'form');
         pane.querySelectorAll('.uv-view-switch [data-uv-view]').forEach(function(b){ b.classList.toggle('on', b.getAttribute('data-uv-view') === st2.view); });

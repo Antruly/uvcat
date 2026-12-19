@@ -1726,6 +1726,7 @@ td.bin .bin-ph{color:#8fb7ff;border-color:rgba(126,145,255,.45);background:rgba(
 .uv-form-lock{display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--fg-dim)}
 .uv-form-empty{padding:28px 16px;text-align:center;color:var(--fg-muted);font-size:12px}
 /* extended box */
+.pane.uv-ext-open,.results.uv-ext-open{overflow-y:auto}
 .results.uv-form-mode>.grid-scroll{display:none}
 #uvExtBox.open{display:flex}
 #uvExtBox{display:none;flex:none;flex-direction:column;height:clamp(150px,24vh,280px);min-height:120px;max-height:72vh;border-top:1px solid var(--border);background:var(--card);overflow:hidden}

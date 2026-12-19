@@ -533,16 +533,23 @@ function setQView(v) {
   if (ui.view === 'form' && visibleRows.value.length) {
     const i = ui.sel ? ui.sel.i : null
     if (!(i !== null && i !== undefined && i >= 0 && i < visibleRows.value.length)) {
-      ui.sel = { i: 0, j: null }
+      ui.sel = { i: 0, j: 0 }
+    } else if (ui.sel.j === null || ui.sel.j === undefined) {
+      ui.sel = { i, j: 0 }
     }
   }
+}
+function selectQFormField(ri, ci) {
+  ui.sel = { i: ri, j: ci }
+  selRow.value = ri
 }
 function qFormNav(delta) {
   const rs = visibleRows.value || []
   if (!rs.length) return
   const cur = qFormRowIndex.value >= 0 ? qFormRowIndex.value : 0
   const n = Math.max(0, Math.min(rs.length - 1, cur + delta))
-  ui.sel = { i: n, j: null }
+  const cj = (ui.sel && ui.sel.j !== null && ui.sel.j !== undefined) ? ui.sel.j : 0
+  ui.sel = { i: n, j: cj }
   selRow.value = n
 }
 function openQExtCell(ri, ci) {
@@ -901,7 +908,8 @@ onBeforeUnmount(() => {
             </div>
             <div v-if="!qFormRow" class="uv-form-empty">查询结果没有数据行</div>
             <div v-else class="uv-form-body">
-              <div v-for="(c, ci) in cols" :key="c.name + ':' + ci" class="uv-form-item">
+              <div v-for="(c, ci) in cols" :key="c.name + ':' + ci" class="uv-form-item" :data-j="ci"
+                   @click="selectQFormField(qFormRowIndex, ci)">
                 <div class="uv-form-label">
                   <b>{{ c.name }}</b>
                   <span v-if="c.type || c.type_name" class="uv-form-type">{{ c.type || c.type_name }}</span>
