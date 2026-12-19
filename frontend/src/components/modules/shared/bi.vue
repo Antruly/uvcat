@@ -860,6 +860,7 @@ async function loadDashboards() {
 }
 
 function runDashboard(name) {
+  if (dashRun.running) return
   const item = findDashItem(name)
   const spec = specOf(item)
   const rawWidgets = Array.isArray(spec.widgets) ? spec.widgets : []
@@ -1174,7 +1175,12 @@ function initAll() {
 }
 
 watch(() => conns.value.map(c => c.id).join('|'), () => {
-  if (!alive || !conns.value.length) return
+  if (!alive) return
+  if (!conns.value.length) {
+    /* 连接被清空后再次加载时按首次进入重建列表与元数据 */
+    inited = false
+    return
+  }
   if (!inited) {
     const c = pickInitialConn()
     if (c) {
@@ -1182,12 +1188,17 @@ watch(() => conns.value.map(c => c.id).join('|'), () => {
       setLastBiConnId(c.id)
     }
     initAll()
-  } else if (!findConn(lastConnId.value)) {
+    return
+  }
+  if (!findConn(lastConnId.value)) {
     const c = pickInitialConn()
     if (c) {
       lastConnId.value = c.id
       setLastBiConnId(c.id)
     }
+    editSeq++
+    buildErr.value = ''
+    loadBuildMetaChain()
   }
 })
 
@@ -1789,8 +1800,12 @@ onBeforeUnmount(() => {
 @media (max-width:820px){
   #biSecBuild .split2{grid-template-columns:1fr}
   .bi-metric-row,.bi-where-row{flex-wrap:wrap}
-  .bi-metric-row .bi-m-col,.bi-where-row .bi-w-col{flex:1 1 120px!important}
-  .bi-where-row .bi-w-op{width:96px!important}
+  .bi-metric-row .bi-m-fn{flex:0 0 86px}
+  .bi-metric-row .bi-m-col,.bi-where-row .bi-w-col{flex:1 1 110px!important}
+  .bi-metric-row .bi-m-alias{flex:1 1 80px;width:auto!important;min-width:70px}
+  .bi-where-row .bi-w-op{flex:0 0 96px;width:96px!important}
+  .bi-where-row .bi-w-val{flex:1 1 100px!important;min-width:90px!important}
+  .bi-metric-row .bi-m-del,.bi-where-row .bi-w-del{flex:0 0 auto}
   .bi-res-table-wrap table.mini{display:table!important;white-space:nowrap}
   .bi-res-table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
 }

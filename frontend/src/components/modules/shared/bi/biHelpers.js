@@ -201,11 +201,13 @@ export function copySqlText(s) {
     try {
       const ta = document.createElement('textarea')
       ta.value = val
+      ta.setAttribute('readonly', '')
       ta.style.position = 'fixed'
+      ta.style.left = '-9999px'
       ta.style.opacity = '0'
       document.body.appendChild(ta)
-      ta.focus()
       ta.select()
+      try { ta.setSelectionRange(0, ta.value.length) } catch (e) {}
       const ok = document.execCommand('copy')
       ta.remove()
       toast(ok ? '已复制 SQL' : '复制失败', ok ? 'i-check' : 'i-x')
@@ -221,7 +223,10 @@ export function copySqlText(s) {
   } catch (e) {}
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(val).then(() => toast('已复制 SQL', 'i-check'), fallback)
+      Promise.resolve(navigator.clipboard.writeText(val)).then(
+        () => toast('已复制 SQL', 'i-check'),
+        fallback
+      )
       return
     }
   } catch (e) {}
