@@ -2,10 +2,11 @@
  * 通用「API Keys」模块的后端接口封装（按 src/server.cpp 真实契约，无 mock）。
  *
  *   GET  /api/api-keys
- *   POST /api/api-keys            { name, enabled?, permissions?, allowed_connections?, allowed_schemas?, expires_at_ms? }
+ *   POST /api/api-keys            { name, enabled?, permissions?, allowed_connections?, allowed_schemas?, expires_at_ms?, rotate? }
  *   POST /api/api-keys/rotate     { name }
  *   POST /api/api-keys/delete     { name }
  *   GET  /api/audit?actor=apikey:<name>&limit=&before_id=
+ *   POST /api/audit/clear
  */
 import { rawFetch, enc } from '../../../../api'
 
@@ -17,11 +18,19 @@ export async function apiCall(path, opts = {}) {
   try {
     j = text ? JSON.parse(text) : {}
   } catch (e) {
-    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
+    const snippet = String(text || '').slice(0, 200)
+    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' + (snippet ? '：' + snippet : '') }
   }
-  if (!r.ok && j && j.ok === undefined) j.ok = false
-  if (j && typeof j === 'object') j.__status = r.status
+  if (!j || typeof j !== 'object') j = { ok: false, error: '服务端返回非对象 JSON（HTTP ' + r.status + '）' }
+  if (!r.ok && j.ok === undefined) j.ok = false
+  j.__status = r.status
   return j
+}
+
+export function apiFailed(j) {
+  if (!j) return true
+  if (j.ok !== true) return true
+  return typeof j.__status === 'number' && j.__status >= 400
 }
 
 export function txt(v) {
@@ -30,17 +39,20 @@ export function txt(v) {
 
 export function errText(j, fallback) {
   let msg = fallback || '请求失败'
+  const status = (j && j.__status) ? Number(j.__status) : 0
   if (j) {
-    if (j.error) {
+    if (j.error != null && j.error !== '') {
       if (typeof j.error === 'string') msg = j.error
       else if (j.error.message) msg = String(j.error.message)
       else msg = String(j.error)
-    } else if (j.message) {
+    } else if (j.message != null && j.message !== '') {
       msg = String(j.message)
     }
-    if (j.__status !== undefined && j.__status !== null && String(msg).indexOf('（HTTP ' + j.__status + '）') < 0) {
-      msg = String(msg) + '（HTTP ' + j.__status + '）'
+    if (status >= 400 && String(msg).indexOf('HTTP ' + status) < 0 && String(msg).indexOf('HTTP') < 0) {
+      msg = String(msg) + '（HTTP ' + status + '）'
     }
+  } else if (status >= 400) {
+    msg = fallback + '（HTTP ' + status + '）'
   }
   return String(msg)
 }
@@ -72,4 +84,8 @@ export function fetchApiKeyUsage(name, limit, beforeId) {
     url += '&before_id=' + encodeURIComponent(beforeId)
   }
   return apiCall(url, { method: 'GET' })
+}
+
+export function clearAuditLog() {
+  return apiCall('/api/audit/clear', { method: 'POST', body: {} })
 }
