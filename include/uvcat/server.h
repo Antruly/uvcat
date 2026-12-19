@@ -9,6 +9,9 @@
  */
 #include "uvcat/config.h"
 
+#include <string>
+#include <vector>
+
 namespace uvcat {
 
 class UvcatServer {
@@ -27,6 +30,9 @@ class UvcatServer {
 
   /// 服务设置页触发重启：通知主循环优雅停止并退出进程
   bool exit_requested() const;
+
+  /// systemd 托管下重启：主循环优雅停止后取出新的 execv 参数（同一 PID 自替换）
+  bool take_restart_exec(std::vector<std::string>* argv);
 
   const AppConfig& config() const { return cfg_; }
 

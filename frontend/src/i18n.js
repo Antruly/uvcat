@@ -836,11 +836,84 @@ const EN = {
   '清理': 'Clean up',
   '释放空间': 'Space freed',
   '文件仍在被任务使用，无法删除': 'File is in use by a task and cannot be deleted',
+  '服务设置': 'Server Settings',
+  '目标连接': 'Target connection',
+  '目标库 / 模式': 'Target schema / database',
+  '通过 POST /api/jobs/start 提交：kind=restore、subtype=sql、upload_id': 'Submitted via POST /api/jobs/start: kind=restore, subtype=sql, upload_id',
+  'UVB 归档': 'UVB archive',
+  '目录备份': 'Directory backup',
+  'SQL 脚本': 'SQL script',
+  '结果导出': 'Result export',
+  '表 SQL 导出': 'Table SQL export',
+  '库 SQL 导出': 'Database SQL export',
+  '原生工具': 'Native tool',
+  'UVB + 原生': 'UVB + Native',
+  'SQL 导出': 'SQL export',
+  '压缩 ZIP': 'ZIP archive',
+  '备份任务': 'Backup jobs',
+  '任务已取消：': 'Job cancelled: ',
+  '任务失败：': 'Job failed: ',
+  '压缩完成：': 'Compression finished: ',
+  '备份完成：': 'Backup finished: ',
+  '备份任务已创建：': 'Backup job created: ',
+  'SQL 导出任务已创建：': 'SQL export job created: ',
+  '已开始压缩：': 'Compression started: ',
+  '压缩失败：': 'Compression failed: ',
+  '已开始下载：': 'Download started: ',
+  '请选择连接并填写目标库': 'Choose a connection and enter the target database',
+  '没有可用的 SQL 连接': 'No SQL connection available',
+  '已提交还原任务：': 'Restore job submitted: ',
+  '还原失败：': 'Restore failed: ',
+  '上传失败：': 'Upload failed: ',
+  '已删除备份：': 'Backup deleted: ',
+  '读取已上传文件失败：': 'Failed to load uploaded files: ',
+  '读取备份任务失败：': 'Failed to load backup jobs: ',
+  '没有可压缩的文件': 'No file to compress',
+  '启动压缩任务失败': 'Failed to start compression job',
+  '启动备份任务失败': 'Failed to start backup job',
+  '备份失败：': 'Backup failed: ',
+  'SQL 导出任务启动失败': 'Failed to start SQL export job',
+  '目录型备份请使用还原，不支持单文件下载': 'Directory backups must be restored; single-file download is not supported',
+  '已恢复默认工具路径': 'Restored default tool paths',
+  '校验通过：': 'Validation passed: ',
+  '还原完成：': 'Restore completed: ',
+  '正在压缩中': 'Compressing',
+  '准备中': 'Preparing',
+  '正在备份': 'Backing up',
+  '已取消': 'Cancelled',
+  '任务完成': 'Job completed',
+  '还原完成': 'Restore completed',
+  '导入完成': 'Import completed',
+  '正在还原': 'Restoring',
+  '正在导入': 'Importing',
+  '正在读取 UVB 归档': 'Reading UVB archive',
+  '正在查询导出数据': 'Querying data for export',
+  '正在生成 XLSX': 'Generating XLSX',
+  '正在准备原生备份工具': 'Preparing native backup tool',
+  '任务已创建，等待工作线程': 'Job created; waiting for worker thread',
+  '导出已取消，已清理未完成的输出文件': 'Export cancelled; incomplete output files cleaned up',
+  '还原已取消，目标库可能留下部分已还原对象': 'Restore cancelled; partially restored objects may remain in the target database',
+  '准备语句失败：': 'Prepare statement failed: ',
+  'SQLite 准备语句失败：': 'SQLite prepare statement failed: ',
+  '确认停止任务 ': 'Stop job ',
+  '读取任务失败：': 'Failed to load jobs: ',
+  '任务操作失败': 'Job operation failed',
+  '确认停止任务': 'Stop job',
 
 }
 
 /* 动态句子正则（先匹配再走词典） */
 const PATTERNS = [
+  [/^任务完成$/, 'Job completed'],
+  [/^SQLite 准备语句失败：([\s\S]+)$/, 'SQLite prepare statement failed: $1'],
+  [/^准备语句失败：([\s\S]+)$/, 'Prepare statement failed: $1'],
+  [/^正在导出表 (.+)$/, 'Exporting table $1'],
+  [/^已导出表 (.+)$/, 'Exported table $1'],
+  [/^正在还原表 (.+)$/, 'Restoring table $1'],
+  [/^正在写入 (.+?) \((\d+) 行\)$/, 'Writing $1 ($2 rows)'],
+  [/^正在压缩 (.+)$/, 'Compressing $1'],
+  [/^准备压缩 (.+)$/, 'Preparing to compress $1'],
+  [/^缺少工具 (.+?)（(.+?) 不可Run；Default目录 (.+?)）$/, 'Missing tool $1 ($2 is not executable; default directory $3)'],
   [/^用户（(\d+)）$/g, 'Users ($1)'],
   [/^角色与权限（(\d+)）$/g, 'Roles & Permissions ($1)'],
   [/^(\d+) 个用户$/g, '$1 users'],
@@ -930,6 +1003,23 @@ export function translateString(raw, force) {
   }
   out = out.replace(/\s{2,}/g, ' ').trim()
   return lead + out + tail
+}
+
+export function translateJobMessage(raw) {
+  if (lang.value !== 'en') return String(raw == null ? '' : raw)
+  const s = String(raw == null ? '' : raw)
+  if (!s || !/[\u4e00-\u9fff]/.test(s)) return s
+  if (Object.prototype.hasOwnProperty.call(EN, s)) return EN[s]
+  for (let i = 0; i < PATTERNS.length; i++) {
+    const p = PATTERNS[i]
+    p[0].lastIndex = 0
+    if (p[0].test(s)) {
+      p[0].lastIndex = 0
+      const out = s.replace(p[0], p[1])
+      if (!/[\u4e00-\u9fff]/.test(out)) return out
+    }
+  }
+  return s
 }
 
 export function t(zh, en) {
@@ -1043,4 +1133,4 @@ export function startI18nDom() {
   if (lang.value === 'en') walk(document.body)
 }
 
-export default { lang, t, getLang, setLang, toggleLang, translateString, startI18nDom, isEn }
+export default { lang, t, getLang, setLang, toggleLang, translateString, translateJobMessage, startI18nDom, isEn }

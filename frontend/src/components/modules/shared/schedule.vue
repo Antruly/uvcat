@@ -728,6 +728,14 @@ let pendingPrefill = null
 
 function resetKindForPrefill(kind) {
   newForm.kind = ['schema', 'native', 'dump_sql'].includes(kind) ? kind : 'schema'
+  newForm.name = ''
+  newForm.connId = ''
+  newForm.schema = ''
+  newForm.outDir = ''
+  newForm.schemaOptions = []
+  newForm.schemaLoading = false
+  newForm.schemaHint = ''
+  newSchemaSeq++
   applyKindDefaults(newForm.kind)
   resetScheduleFields()
   newForm.formErr = ''
@@ -753,7 +761,13 @@ function applyPrefill(p) {
     if (hit) cid = hit.id
   }
   if (cid) newForm.connId = cid
-  if (p.outDir) newForm.outDir = txt(p.outDir)
+  else if (!newForm.connId && sqlConns.value.length) {
+    const pick = (props.conn && sqlConns.value.some(c => c.id === props.conn.id))
+      ? props.conn.id
+      : (S.curConnId && sqlConns.value.some(c => c.id === S.curConnId) ? S.curConnId : sqlConns.value[0].id)
+    newForm.connId = pick
+  }
+  newForm.outDir = p.outDir ? txt(p.outDir) : ''
   const targetSchema = txt(p.schema || p.dbName || '').trim()
   newForm.schema = targetSchema
   loadNewSchemas(selectedSourceConn.value, targetSchema)
@@ -1070,6 +1084,14 @@ onMounted(() => {
   const consumed = tryConsumePrefill()
   if (!consumed && !pendingPrefill && activeTab.value !== 'new') switchTab('tasks')
 })
+
+// 调度标签页已存在时，store.openModuleTab 再次写入预填并递增 __ctxRev。
+// flush: 'post' 确保若宿主按 __ctxRev 重新挂载，旧实例已卸载不会抢先消费预填。
+watch(() => props.tab && props.tab.__ctxRev, () => {
+  if (!alive) return
+  const p = takeSchedulePrefill()
+  if (p) applyPrefill(p)
+}, { flush: 'post' })
 
 onBeforeUnmount(() => {
   alive = false
