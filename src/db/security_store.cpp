@@ -107,6 +107,17 @@ std::string sha256_hex_s(const std::string& msg) {
     for (int sh = 28; sh >= 0; sh -= 4) out.push_back(tab[(h[i] >> sh) & 0xf]);
   return out;
 }
+// 旧版内置角色默认权限（不含 terminal.execute），用于加载时兼容旧 security.json
+std::vector<std::string> legacy_default_permissions(const std::string& role) {
+  std::vector<std::string> p = SecurityStore::default_permissions(role);
+  if (role == "admin") {
+    for (std::vector<std::string>::iterator it = p.begin(); it != p.end();) {
+      if (*it == "terminal.execute") it = p.erase(it);
+      else ++it;
+    }
+  }
+  return p;
+}
 }  // namespace
 
 SecurityStore::SecurityStore(const std::string& data_dir)
@@ -125,6 +136,7 @@ std::vector<std::string> SecurityStore::default_permissions(const std::string& r
     p.push_back("mask:manage");
     p.push_back("security:manage");
     p.push_back("approval:request");
+    p.push_back("terminal.execute");
   } else if (role == "real") {
     p.push_back("data:real");
     p.push_back("data:edit");
@@ -148,7 +160,7 @@ bool SecurityStore::valid_permission(const std::string& p) {
   return p == "data:real" || p == "data:edit" || p == "ddl:create" ||
          p == "ddl:alter" || p == "ddl:drop" || p == "ddl:maintenance" ||
          p == "mask:manage" || p == "security:manage" ||
-         p == "approval:request";
+         p == "approval:request" || p == "terminal.execute";
 }
 std::string SecurityStore::hash_password(const std::string& password,
                                          const std::string& salt) {
@@ -277,6 +289,14 @@ bool SecurityStore::load(std::string* err) {
       roles_.push_back(std::move(r));
     }
   }
+  // 兼容旧版 security.json：内置 admin 角色仍为旧默认权限时补入 terminal.execute；
+  // 自定义角色与用户显式权限不受影响。
+  for (size_t k = 0; k < roles_.size(); ++k) {
+    if (roles_[k].name == "admin" &&
+        roles_[k].permissions == legacy_default_permissions("admin")) {
+      roles_[k].permissions = default_permissions("admin");
+    }
+  }
   auto uit = root.find("users");
   if (uit != root.end() && uit->is_array()) {
     for (const auto& item : *uit) {
@@ -301,7 +321,8 @@ bool SecurityStore::load(std::string* err) {
         } else if (!u.permissions.empty()) {
           // 兼容旧版 security.json：旧版把角色默认权限也写进了 permissions
           const std::vector<std::string> dp = default_permissions(u.role);
-          u.custom_permissions = (u.permissions != dp);
+          u.custom_permissions = (u.permissions != dp &&
+                                  u.permissions != legacy_default_permissions(u.role));
         }
       }
       if (item.contains("password_salt") && item["password_salt"].is_string())

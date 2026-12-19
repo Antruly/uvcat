@@ -31,6 +31,9 @@ PASS, FAIL = [], []
 PID = os.getpid()
 ADMIN_USER = "uv_term_admin_%d" % PID
 REAL_USER = "uv_term_real_%d" % PID
+PERM_USER = "uv_term_perm_%d" % PID
+ROLE_USER = "uv_term_roleuser_%d" % PID
+ROLE_NAME = "uv_term_role_%d" % PID
 PASSWORD = "TermPass%d" % PID
 TMP_CWD = "/tmp/uvcat_terminal_cwd_%d" % PID
 
@@ -81,6 +84,7 @@ def exec_term(payload, headers=None, timeout=30):
 
 def main():
     created_users = []
+    created_role = ""
     try:
         print("\n[T1] 真实执行 echo / pwd")
         st, raw, r = exec_term(
@@ -186,6 +190,71 @@ def main():
               st == 200 and r.get("ok") is True and
               (r.get("stdout") or "").strip() == "admin-ok", raw[:160])
 
+        print("\n[T7b] terminal.execute 注册与授予（角色 / 用户权限）")
+        st, raw, r = get("/api/security/roles")
+        all_perms = r.get("all_permissions") or []
+        role_map = {x.get("role"): x for x in (r.get("roles") or [])}
+        check("T7b all_permissions 含 terminal.execute（共 10 项）",
+              st == 200 and "terminal.execute" in all_perms and
+              len(all_perms) == 10, raw[:260])
+        check("T7b 内置 admin 默认含 terminal.execute，real/masked 不含",
+              "terminal.execute" in role_map.get("admin", {}).get("permissions", []) and
+              "terminal.execute" not in role_map.get("real", {}).get("permissions", []) and
+              "terminal.execute" not in role_map.get("masked", {}).get("permissions", []))
+
+        st, raw, r = post("/api/security/roles", {
+            "name": ROLE_NAME, "description": "终端授权角色",
+            "permissions": ["terminal.execute"]})
+        role_ok = st == 200 and r.get("ok") is True and r.get("created") is True and             (r.get("role") or {}).get("permissions") == ["terminal.execute"]
+        if role_ok:
+            created_role = ROLE_NAME
+        check("T7b 创建带 terminal.execute 的自定义角色", role_ok, raw[:200])
+        st, raw, r = post("/api/security/roles", {
+            "name": ROLE_NAME, "description": "终端授权角色（修改）",
+            "permissions": ["data:real", "terminal.execute"]})
+        check("T7b 修改角色权限为 data:real + terminal.execute",
+              st == 200 and r.get("ok") is True and
+              (r.get("role") or {}).get("permissions") ==
+              ["data:real", "terminal.execute"], raw[:200])
+        st, raw, r = get("/api/security/roles")
+        persisted = {x.get("role"): x for x in (r.get("roles") or [])}
+        check("T7b 角色权限持久化并回读一致",
+              st == 200 and
+              persisted.get(ROLE_NAME, {}).get("permissions") ==
+              ["data:real", "terminal.execute"])
+
+        st, raw, r = post("/api/security/users", {
+            "username": ROLE_USER, "role": ROLE_NAME,
+            "password": PASSWORD, "enabled": True})
+        role_token = r.get("token") if r.get("ok") else ""
+        if r.get("ok") and role_token:
+            created_users.append(ROLE_USER)
+        check("T7b 创建使用该角色的用户", bool(role_token), raw[:160])
+        st, raw, r = exec_term(
+            {"command": "echo role-terminal-ok"},
+            headers={"Authorization": "Bearer " + role_token})
+        check("T7b 自定义角色授予后非 admin 可执行终端",
+              st == 200 and r.get("ok") is True and r.get("exit_code") == 0 and
+              (r.get("stdout") or "").strip() == "role-terminal-ok", raw[:180])
+
+        st, raw, r = post("/api/security/users", {
+            "username": PERM_USER, "role": "real",
+            "permissions": ["terminal.execute"],
+            "password": PASSWORD, "enabled": True})
+        perm_token = r.get("token") if r.get("ok") else ""
+        if r.get("ok") and perm_token:
+            created_users.append(PERM_USER)
+        check("T7b 创建带 permissions=[terminal.execute] 的用户",
+              st == 200 and r.get("ok") is True and
+              (r.get("user") or {}).get("permissions") == ["terminal.execute"],
+              raw[:200])
+        st, raw, r = exec_term(
+            {"command": "echo user-perm-ok"},
+            headers={"Authorization": "Bearer " + perm_token})
+        check("T7b 用户级 terminal.execute 授权后可执行终端",
+              st == 200 and r.get("ok") is True and r.get("exit_code") == 0 and
+              (r.get("stdout") or "").strip() == "user-perm-ok", raw[:180])
+
         print("\n[T8] 审计日志")
         marker = "echo TERM_AUDIT_%d" % PID
         st, raw, r = exec_term(
@@ -216,6 +285,11 @@ def main():
         for u in created_users:
             try:
                 post("/api/security/users/delete", {"username": u})
+            except Exception:
+                pass
+        if created_role:
+            try:
+                post("/api/security/roles/delete", {"name": created_role})
             except Exception:
                 pass
         shutil.rmtree(TMP_CWD, ignore_errors=True)

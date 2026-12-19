@@ -1946,7 +1946,7 @@ class UvcatServer::Impl {
         path == "/api/export/xlsx" || path == "/api/backup/dump_sql" ||
         path == "/api/backup/uvb/write" || path == "/api/backup/nb3/write" ||
         path == "/api/backup/schema" || path == "/api/format/sql" ||
-        path == "/api/dictionary")
+        path == "/api/dictionary" || path == "/api/terminal/exec")
       return true;
     return false;
   }
@@ -10749,7 +10749,7 @@ class UvcatServer::Impl {
       r["all_permissions"] = nlohmann::json::array(
           {"data:real", "data:edit", "ddl:create", "ddl:alter", "ddl:drop",
            "ddl:maintenance", "mask:manage", "security:manage",
-           "approval:request"});
+           "approval:request", "terminal.execute"});
       resp.json_str(r.dump());
       resp.end();
     });
