@@ -436,7 +436,7 @@ export function shapeResult(j) {
 }
 
 export function cellDisplay(v) {
-  if (v === null || v === undefined) return { text: 'NULL', isNull: true }
+  if (v === null || v === undefined || v === '\\N') return { text: 'NULL', isNull: true }
   if (typeof v === 'object') return { text: JSON.stringify(v), isNull: false }
   return { text: String(v), isNull: false }
 }
