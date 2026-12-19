@@ -7,18 +7,18 @@
 `dist/sha256sums.txt`（Linux，全部链接 libuvcpp 1.16.0）：
 
 ```
-45c93ffcface848fb512b3860d67a45c9f3b8538aaa0ea709a7bffbb97ccc692  uvcat-0.1.0-linux-x86_64.tar.gz
-dd4aa715e07b311b99e3a7df6266571f665268b220f2320a5a6c436aa881e135  uvcat_0.1.0_amd64.deb
-1302ee8f66f62f39d4e78cb346bfa3a90146d392a0a3397ef41aed826b8f87aa  uvcat-0.1.0-1.x86_64.rpm
+0c197da4a25721ddf73ef9e981cba55ee7d0e2cc5c933b26c7c8d3ad30cc859f  uvcat-0.1.0-linux-x86_64.tar.gz
+dddd9f97a6e93417932d8b99f261feef3da4dc1c506dd66f3bb255217b0314d9  uvcat_0.1.0_amd64.deb
+aa1450d2151e1482828d44a4e9b049313f4181967ade9932dac921ab550bb071  uvcat-0.1.0-1.x86_64.rpm
 ```
 
 `dist/sha256sums-windows.txt`（普通 Windows x64 + Windows 7 SP1 x64）：
 
 ```
-d9a19cd37b8e3880c674b6fd9901afbb356ccf7b9f58ae250f4e8ae058cc5e64  uvcat-0.1.0-windows-x64-setup.exe
-e9c69fe49b7cf34d4d806d890475cfbf954222b93e84d429886fce617037a561  uvcat-0.1.0-windows-x64-win7-setup.exe
-d810f299f1dc3abb70de996ba7dc6226a1d11fa0a918ac1322035105967edb17  uvcat-0.1.0-windows-x64-win7.zip
-97ce45a86eb9b877c5b1fa4d1acf44c35976b709022c35c559b5d79493bf83e6  uvcat-0.1.0-windows-x64.zip
+cfda24f46e5f2e4b467e753d18b77c6e95d381d804812c23ec4854dc0e19b660  uvcat-0.1.0-windows-x64-setup.exe
+45ed5d153fdb3ae0f65d109daf92f9fb4abf17ae333f9f197fc8b96943320ccf  uvcat-0.1.0-windows-x64-win7-setup.exe
+3677c69a8af07c1215e12de8eb71aa8e5d0c99f1cbad59075c73dba202ee0ae2  uvcat-0.1.0-windows-x64-win7.zip
+30beca607b29712ed5be47920f57608bdb810a796a84b827f957c030715f7512  uvcat-0.1.0-windows-x64.zip
 ```
 
 `sha256sum -c` 两份校验文件全部 OK。文件大小：Linux tar 17M / deb 17M / rpm 18M；普通 Windows zip 14M / setup 11M；Win7 zip 9.0M / setup 7.5M。
@@ -146,3 +146,8 @@ installed local-login HTTP 200 ok=True user=local token_len=64
 4. Linux 未执行 `apt install`/`dnf install`/`systemctl enable --now uvcat`（无 sudo，且不触碰现有 8730 服务）；RPM 无 `rpm`/`rpm2cpio`，通过 Python 解析 header+payload 验证内容与哈希。
 5. `build_libuvcpp_win7.sh` 需要本机准备 GCC 8.1 工具链（`/tmp/win7tool/mingw64`）与 `7z`、可访问 GitHub/MSYS2/sqlite.org 下载依赖；本机已完整跑通并生成 `/tmp/libuvcpp-win7-install`。
 6. 未 push、未创建/修改 GitHub tag 或 Release、未重启 8730 端口服务。
+
+
+## 七、重新打包记录
+
+- 合并 master（含透明底 favicon 提交 `ee58807`）后重新执行三个打包脚本，`dist/` 全部产物已包含透明圆角 favicon（tar/两个 zip 内 `web/favicon.ico` 角落 alpha=0 已核对），SHA-256 已更新为上面列出的最终值。
