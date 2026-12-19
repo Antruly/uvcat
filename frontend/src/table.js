@@ -1,7 +1,7 @@
 /* 表 / 集合数据网格：筛选 SQL 生成、方言、复制文本、显示设置（与参考前端对齐） */
 import { isNumCol } from './format'
 
-export const FILTER_OPS = ['=', '<>', '<', '>', '<=', '>=', 'LIKE', 'NOT LIKE', 'IN', 'NOT IN', 'IS NULL', 'IS NOT NULL', 'BETWEEN']
+export const FILTER_OPS = ['=', '<>', '<', '>', '<=', '>=', 'LIKE', 'NOT LIKE', '从开始包含', '从结束包含', 'IN', 'NOT IN', 'IS NULL', 'IS NOT NULL', 'BETWEEN']
 export const PAGE_SIZE = 50
 
 export const DISPLAY_DEFAULTS = { comments: true, types: true, pk: true, sort: true, rowno: true, compact: false }
@@ -89,6 +89,15 @@ export function quoteSqlVal(v, col) {
   if (isNumCol(col) && /^-?\d+(\.\d+)?$/.test(s)) return s
   return "'" + s.replace(/'/g, "''") + "'"
 }
+function likePattern(raw, op) {
+  const s = String(raw == null ? '' : raw).trim()
+  if (op === '从开始包含') return s.endsWith('%') ? s : s + '%'
+  if (op === '从结束包含') return s.startsWith('%') ? s : '%' + s
+  let p = s
+  if (!p.startsWith('%')) p = '%' + p
+  if (!p.endsWith('%')) p = p + '%'
+  return p
+}
 export function condSQL(c, cols, eng) {
   const col = (cols || []).find(x => x.name === c.field) || { name: c.field, type: '' }
   const f = qi(eng || 'mysql', c.field)
@@ -105,6 +114,11 @@ export function condSQL(c, cols, eng) {
     return f + ' BETWEEN ' + quoteSqlVal(p[0], col) + ' AND ' + quoteSqlVal(p[1], col)
   }
   if (c.value === undefined || c.value === null || String(c.value).trim() === '') return null
+  if (op === 'LIKE' || op === 'NOT LIKE' || op === '从开始包含' || op === '从结束包含') {
+    const pat = likePattern(c.value, op)
+    const sqlOp = (op === '从开始包含' || op === '从结束包含') ? 'LIKE' : op
+    return f + ' ' + sqlOp + ' ' + quoteSqlVal(pat, { name: col.name, type: 'VARCHAR' })
+  }
   return f + ' ' + op + ' ' + quoteSqlVal(c.value, col)
 }
 export function whereSQL(node, cols, eng) {
@@ -139,10 +153,10 @@ export function evalCond(c, cols, row) {
   if (op === 'IS NOT NULL') return !nul
   const raw = String(c.value == null ? '' : c.value).trim()
   if (raw === '') return true
-  if (op === 'LIKE' || op === 'NOT LIKE') {
-    const pat = raw.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.')
+  if (op === 'LIKE' || op === 'NOT LIKE' || op === '从开始包含' || op === '从结束包含') {
+    const pat = likePattern(raw, op).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*').replace(/_/g, '.')
     const ok = new RegExp('^' + pat + '$', 'i').test(String(v == null ? '' : v))
-    return op === 'LIKE' ? ok : !ok
+    return op === 'NOT LIKE' ? !ok : ok
   }
   if (op === 'IN' || op === 'NOT IN') {
     const list = raw.split(',').map(s => s.trim())
