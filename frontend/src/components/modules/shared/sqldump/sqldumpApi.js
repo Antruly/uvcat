@@ -5,6 +5,8 @@
  *   POST /api/connections/open      { name, password? } -> { ok, connection_id }
  *   GET  /api/meta/schemas?connection_id=<id>
  *   GET  /api/meta/tables?connection_id=<id>&schema=<schema>
+ *   GET  /api/meta/columns?connection_id=<id>&schema=<schema>&table=<table>
+ *   GET  /api/mongo/collections?connection_id=<id>&database=<database>
  *   POST /api/table/export_sql      { connection_id, schema, tables:[], mode,
  *                                     drop, preview }
  *   返回 { ok, engine, schema, mode, preview, generated_at, content, bytes,
@@ -49,27 +51,41 @@ export function pad2(n) {
   return (n < 10 ? '0' : '') + n
 }
 
+export function asDate(v, fallback) {
+  const fb = (fallback instanceof Date && !isNaN(fallback.getTime())) ? fallback : new Date()
+  if (v instanceof Date) return isNaN(v.getTime()) ? fb : v
+  if (v != null && v !== '') {
+    const d = new Date(v)
+    if (!isNaN(d.getTime())) return d
+  }
+  return fb
+}
+
 export function fmtDateTime(d) {
-  if (!(d instanceof Date)) d = d ? new Date(d) : new Date()
-  if (isNaN(d.getTime())) d = new Date()
+  d = asDate(d, new Date())
   return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' +
     pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds())
 }
 
-export function stamp() {
-  const d = new Date()
+export function stampOf(d) {
+  d = asDate(d, new Date())
   return d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '_' +
     pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds())
+}
+
+export function stamp() {
+  return stampOf(new Date())
 }
 
 export function safePart(s) {
   return String(s == null ? '' : s).replace(/[^\w-]+/g, '_')
 }
 
-export function fileNameFor(schema, tables, mode) {
+export function fileNameFor(schema, tables, mode, at) {
   const list = Array.isArray(tables) ? tables : []
   const part = list.length === 1 ? list[0] : 'database'
-  return safePart(schema || 'db') + '_' + safePart(part) + '_' + mode + '_' + stamp() + '.sql'
+  const st = at ? stampOf(asDate(at, new Date())) : stamp()
+  return safePart(schema || 'db') + '_' + safePart(part) + '_' + mode + '_' + st + '.sql'
 }
 
 /** 与参考页 __uvApiCall 一致：解析 JSON 并保留 HTTP 状态供错误原文展示 */
@@ -93,19 +109,17 @@ export function fmtErr(e) {
   return String(e || '操作失败')
 }
 
+/** 后端 error 字段原样返回；仅在响应没有 error 时用 HTTP 状态兜底 */
 export function rawErr(j, fallback) {
+  if (j && j.error != null && j.error !== '') return String(j.error)
+  if (j && j.message != null && j.message !== '') return String(j.message)
   const status = (j && j.__status) ? j.__status : 0
-  if (j && j.error != null && j.error !== '') {
-    let e = String(j.error)
-    if (status >= 400 && e.indexOf('HTTP') < 0) e += '（HTTP ' + status + '）'
-    return e
-  }
   if (status) return fallback + '（HTTP ' + status + '）'
   return fallback
 }
 
 export function normalizeEngine(c) {
-  let e = String((c && c.db) || '').toLowerCase()
+  let e = String((c && (c.db || c.kind)) || '').toLowerCase()
   if (e === 'mongodb') e = 'mongo'
   if (e === 'mssql') e = 'sqlserver'
   if (e === 'postgresql') e = 'postgres'
@@ -128,6 +142,12 @@ export function isSqlConn(c) {
 export function isNoSqlEngine(c) {
   const e = normalizeEngine(c)
   return e === 'mongo' || e === 'redis'
+}
+
+/** 参考页 hasAnyTable 不列出 Redis；MongoDB 保留（后端会返回真实的不支持错误） */
+export function isDumpConn(c) {
+  if (!c) return false
+  return isSqlConn(c) || normalizeEngine(c) === 'mongo'
 }
 
 export function connLabel(c) {
@@ -178,21 +198,72 @@ export async function fetchSchemas(connectionId, conn) {
   return schemaNames(j.schemas || j.items || [])
 }
 
-export async function fetchTables(connectionId, conn, schema) {
+function parseRows(v) {
+  if (v == null || v === '') return null
+  const n = Number(v)
+  if (!isFinite(n) || n < 0) return null
+  return Math.trunc(n)
+}
+
+/** 读取真实表/集合列表（仅基表，过滤视图；保留元数据行数估算） */
+export async function fetchTableList(connectionId, conn, schema) {
   if (conn && normalizeEngine(conn) === 'mongo') {
     const j = await apiCall('/api/mongo/collections?' + enc({
       connection_id: connectionId,
       database: schema
     }))
     if (!j || j.ok === false) throw new Error(rawErr(j, '读取集合列表失败'))
-    return tableNames(j.collections || [])
+    const out = []
+    const seen = {}
+    tableNames(j.collections || []).forEach(n => {
+      if (!seen[n]) { seen[n] = true; out.push({ name: n, rows: null, type: 'COLLECTION', collection: true }) }
+    })
+    return out
   }
   const j = await apiCall('/api/meta/tables?' + enc({
     connection_id: connectionId,
     schema: schema
   }))
   if (!j || j.ok === false) throw new Error(rawErr(j, '读取表列表失败'))
-  return tableNames(j.tables || j.items || j.data || [])
+  const raw = Array.isArray(j) ? j : (j.tables || j.items || j.data || [])
+  const out = []
+  const seen = {}
+  ;(raw || []).forEach(x => {
+    const isObj = x && typeof x === 'object'
+    const n = isObj
+      ? txt(x.name || x.table || x.object_name)
+      : txt(x)
+    if (!n || seen[n]) return
+    const type = isObj ? txt(x.type).toUpperCase() : ''
+    if (type && type !== 'BASE TABLE' && type !== 'TABLE') return
+    seen[n] = true
+    out.push({
+      name: n,
+      rows: isObj ? parseRows(x.rows != null ? x.rows : (x.rows_estimate != null ? x.rows_estimate : x.count)) : null,
+      type: type || 'BASE TABLE',
+      engine: isObj ? txt(x.engine) : '',
+      comment: isObj ? txt(x.comment) : '',
+      collection: false
+    })
+  })
+  return out
+}
+
+/** 兼容旧导出：只返回表/集合名称 */
+export async function fetchTables(connectionId, conn, schema) {
+  const list = await fetchTableList(connectionId, conn, schema)
+  return list.map(t => t.name)
+}
+
+export async function fetchColumns(connectionId, schema, table) {
+  const j = await apiCall('/api/meta/columns?' + enc({
+    connection_id: connectionId,
+    schema: schema,
+    table: table
+  }))
+  if (!j || j.ok === false) throw new Error(rawErr(j, '读取列信息失败'))
+  const arr = j.columns || j.items || []
+  return Array.isArray(arr) ? arr : []
 }
 
 export async function exportSql(connectionId, opts) {
@@ -212,14 +283,60 @@ export async function exportSql(connectionId, opts) {
   return j
 }
 
+/**
+ * 预览里的每表 12 行截断提示：与参考页一致，在达到预览行数上限的表数据后追加注释。
+ * 后端预览用 LIMIT 12 取数，不返回单表总行数，因此只在计数达到上限时提示。
+ */
+export function annotatePreview(full, maxRows) {
+  const text = txt(full)
+  const limit = Number(maxRows) || 0
+  if (limit <= 0) return text
+  const lines = text.split('\n')
+  const out = []
+  let cur = ''
+  let cnt = 0
+  const flush = () => {
+    if (cur && cnt >= limit) {
+      out.push('-- … 预览已截断：该表仅展示前 ' + limit + ' 行；下载文件包含完整数据')
+    }
+    cur = ''
+    cnt = 0
+  }
+  const re = /^INSERT INTO (.+?) \(/
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const m = re.exec(line)
+    if (m) {
+      const key = m[1]
+      if (cur && key !== cur) flush()
+      if (!cur) cur = key
+      cnt++
+      out.push(line)
+    } else {
+      if (cur) flush()
+      out.push(line)
+    }
+  }
+  flush()
+  return out.join('\n')
+}
+
+function byteLen(s) {
+  try {
+    return new Blob([s]).size
+  } catch (e) {
+    try { return new TextEncoder().encode(s).length } catch (e2) { return String(s).length }
+  }
+}
+
 /** 预览截断：最多 160 行 / 约 16 KB，与参考页一致 */
 export function clipPreview(full) {
   const text = txt(full)
-  const linesAll = text.split('\n').length
+  const all = text.split('\n')
   let shown = text
   let truncated = false
-  if (linesAll > PREVIEW_MAX_LINES) {
-    shown = shown.split('\n').slice(0, PREVIEW_MAX_LINES).join('\n')
+  if (all.length > PREVIEW_MAX_LINES) {
+    shown = all.slice(0, PREVIEW_MAX_LINES).join('\n')
     truncated = true
   }
   if (shown.length > PREVIEW_MAX_CHARS) {
@@ -229,10 +346,17 @@ export function clipPreview(full) {
     truncated = true
   }
   if (truncated) {
-    shown += '\n-- … 预览已截断（仅展示前 ' + PREVIEW_MAX_LINES + ' 行 / 约 ' +
-      Math.round(PREVIEW_MAX_CHARS / 1000) + ' KB），完整内容请下载 .sql 文件'
+    shown += '\n-- … 预览已截断（最多显示 ' + PREVIEW_MAX_LINES + ' 行 / 约 ' +
+      Math.round(PREVIEW_MAX_CHARS / 1000) + ' KB），完整 SQL 请点击「下载 .sql 文件」'
   }
-  return { text: shown, linesAll: linesAll, truncated: truncated }
+  return {
+    text: shown,
+    lines: shown.split('\n').length,
+    bytes: byteLen(shown),
+    linesAll: all.length,
+    bytesAll: byteLen(text),
+    truncated: truncated
+  }
 }
 
 export function downloadText(filename, text) {
