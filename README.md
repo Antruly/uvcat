@@ -126,6 +126,38 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 
 完整清单与每条的实现位置、验收脚本见 [`docs/GAPS.md`](docs/GAPS.md) 与 [`docs/COVERAGE.md`](docs/COVERAGE.md)。
 
+## 下载与安装（v0.1.0）
+
+发布产物位于 `dist/`（本地构建，`sha256sums.txt` / `sha256sums-windows.txt` 提供校验值）：
+
+| 平台 | 产物 | 说明 |
+| --- | --- | --- |
+| Linux x86_64 | `uvcat-0.1.0-linux-x86_64.tar.gz` | 便携包：`bin/uvcat-run` 启动，自带 `lib/` 与 MySQL 客户端插件 |
+| Debian / Ubuntu | `uvcat_0.1.0_amd64.deb` | 安装到 `/opt/uvcat`，提供 `/usr/bin/uvcat` 与 systemd 单元 `/etc/systemd/system/uvcat.service`（默认不启用） |
+| RHEL / Fedora | `uvcat-0.1.0-1.x86_64.rpm` | 布局同上 |
+| Windows x64 | `uvcat-0.1.0-windows-x64-setup.exe` | Inno Setup 安装向导，默认安装到 `%LOCALAPPDATA%\uvcat`，普通用户无需管理员权限 |
+| Windows x64 | `uvcat-0.1.0-windows-x64.zip` | 绿色版，解压后运行 `uvcat-run.bat` |
+
+Linux 快速安装：
+
+```bash
+# 便携包
+tar -xzf uvcat-0.1.0-linux-x86_64.tar.gz -C /opt/uvcat
+/opt/uvcat/bin/uvcat-run --port 8730 --bind 127.0.0.1
+
+# Debian / Ubuntu
+sudo apt install ./uvcat_0.1.0_amd64.deb
+# RHEL / Fedora
+sudo dnf install ./uvcat-0.1.0-1.x86_64.rpm
+
+# systemd（安装后手动启用）
+sudo systemctl daemon-reload && sudo systemctl enable --now uvcat
+```
+
+Windows 运行安装包后按向导完成安装，默认监听 `127.0.0.1:8730`，打开 <http://127.0.0.1:8730/> 即可使用本机 local 登录。
+Windows 版暂不支持终端命令、SSH/代理隧道、外部工具官方格式备份与设置页重启自切换，详见 [`packaging/README.md`](packaging/README.md) 与包内 `WINDOWS-NOTES.txt`。
+Linux / Windows 的可复现打包脚本、服务配置、卸载方式与已知限制见 [`packaging/README.md`](packaging/README.md)。
+
 ## 快速开始
 
 依赖：CMake ≥ 3.20、C++20 编译器、libuvcpp（DB + Web 模块）、zlib；各数据库的客户端库按需装。

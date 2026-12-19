@@ -1,0 +1,30 @@
+uvcat 0.1.0 - Windows x64 notes
+================================
+
+This is a native Windows x64 build (MinGW-w64, UCRT/msvcrt runtime DLLs bundled
+where needed: libuvcpp.dll, libwinpthread-1.dll). Run uvcat-run.bat or uvcat.exe
+directly:
+
+  uvcat-run.bat --port 8730 --bind 127.0.0.1
+
+The default data directory is %LOCALAPPDATA%\uvcat-data . The web UI is served at
+http://127.0.0.1:8730/ by default (local login is available from the login page
+on loopback requests).
+
+Working in this build:
+  - HTTP service, static web UI, local login, users/roles, settings, audit/logs
+  - Storage-backed features (connections, history, snippets, schedules, etc.)
+  - Internal .uvb/.nb3 backup archive creation and offline verification
+    (uvcat-verify.exe)
+  - Database backends provided by libuvcpp (SQLite/MySQL/PostgreSQL/ODBC/etc.)
+
+Not available in this build (an explicit unsupported error is returned):
+  - Terminal command execution
+  - SSH tunnels (external ssh process)
+  - HTTP CONNECT / SOCKS5 proxy tunnels (raw POSIX sockets)
+  - Native external-tool backup/restore (mysqldump/pg_dump/mongodump/expdp)
+  - Restart-self from server settings (no fork/exec restart)
+  - Job pause/resume signalling for external child processes
+
+Uninstall: use "uvcat" in Windows Settings > Apps, or run unins000.exe in the
+installation directory.

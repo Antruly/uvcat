@@ -1,0 +1,12 @@
+[Unit]
+Description=uvcat database workbench service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/uvcat --port 8730 --web-root /opt/uvcat/web --data-dir /var/lib/uvcat --bind 127.0.0.1
+Restart=on-failure
+StateDirectory=uvcat
+
+[Install]
+WantedBy=multi-user.target

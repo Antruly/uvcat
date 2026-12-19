@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Build Windows x64 release artifacts for uvcat on a Linux host:
+#   dist/uvcat-<ver>-windows-x64.zip        (portable)
+#   dist/uvcat-<ver>-windows-x64-setup.exe  (Inno Setup installer)
+#
+# Toolchain: MinGW-w64 cross compiler (POSIX threads), libuvcpp 1.16.0
+# mingw-x64 release, Inno Setup 6.7.4 (compiled under Wine).
+set -euo pipefail
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+VERSION=$(tr -d '[:space:]' < "$ROOT/VERSION")
+DIST_DIR="${DIST_DIR:-$ROOT/dist}"
+WIN_BUILD="${WIN_BUILD:-$ROOT/build-win}"
+MINGW64_ROOT="${MINGW64_ROOT:-/tmp/mingw64-root}"
+WIN_DEPS_CACHE="${WIN_DEPS_CACHE:-/tmp/uvcat-win-deps}"
+STAGE="$WIN_BUILD/pkgroot/uvcat"
+UVCPP_VERSION="${UVCPP_VERSION:-1.16.0}"
+INNO_VERSION="${INNO_VERSION:-6.7.4}"
+INNO_DIR="${INNO_DIR:-/tmp/innosetup}"
+INNO_INSTALLER_CACHE="$WIN_DEPS_CACHE/innosetup-${INNO_VERSION}.exe"
+ISCC="${ISCC:-$INNO_DIR/ISCC.exe}"
+
+log() { printf '[build_windows] %s\n' "$*"; }
+die() { printf '[build_windows] ERROR: %s\n' "$*" >&2; exit 1; }
+
+to_win_path() {
+  printf 'Z:%s' "$1" | sed 's|/|\\|g'
+}
+
+# --- 1. Toolchain -----------------------------------------------------------
+if [ ! -x "$MINGW64_ROOT/usr/bin/x86_64-w64-mingw32-g++-posix" ]; then
+  log "MinGW-w64 cross toolchain not found at $MINGW64_ROOT; downloading Debian/Ubuntu packages"
+  command -v apt-get >/dev/null || die "need apt-get to fetch MinGW packages (or pre-populate MINGW64_ROOT)"
+  DEBS="$WIN_DEPS_CACHE/mingw-debs"
+  mkdir -p "$DEBS" "$MINGW64_ROOT"
+  (
+    cd "$DEBS"
+    apt-get download \
+      binutils-mingw-w64-x86-64 \
+      g++-mingw-w64-x86-64-posix \
+      gcc-mingw-w64-base \
+      gcc-mingw-w64-x86-64-posix \
+      gcc-mingw-w64-x86-64-posix-runtime \
+      mingw-w64-common \
+      mingw-w64-x86-64-dev \
+      libz-mingw-w64-dev
+  ) || die "apt-get download failed"
+  for f in "$DEBS"/*.deb; do dpkg-deb -x "$f" "$MINGW64_ROOT"; done
+fi
+[ -x "$MINGW64_ROOT/usr/bin/x86_64-w64-mingw32-g++-posix" ] || die "MinGW-w64 toolchain incomplete"
+Z_INCLUDE="$MINGW64_ROOT/usr/x86_64-w64-mingw32/include"
+Z_LIB="$MINGW64_ROOT/usr/x86_64-w64-mingw32/lib/libz.a"
+[ -f "$Z_LIB" ] || die "missing Windows libz.a"
+
+# --- 2. libuvcpp Windows release -------------------------------------------
+UVCPP_WIN_ROOT="${UVCPP_WIN_ROOT:-$WIN_DEPS_CACHE/libuvcpp/libuvcpp-${UVCPP_VERSION}-mingw-x64}"
+if [ ! -f "$UVCPP_WIN_ROOT/lib/libuvcpp.dll.a" ]; then
+  mkdir -p "$WIN_DEPS_CACHE"
+  ZIP="$WIN_DEPS_CACHE/libuvcpp.zip"
+  if [ ! -f "$ZIP" ]; then
+    log "downloading libuvcpp ${UVCPP_VERSION} mingw-x64"
+    URL="https://gh-proxy.com/https://github.com/Antruly/libuvcpp/releases/download/v${UVCPP_VERSION}/libuvcpp-${UVCPP_VERSION}-mingw-x64.zip"
+    if ! curl -fL --retry 3 --connect-timeout 20 --max-time 900 -o "$ZIP" "$URL"; then
+      URL="https://github.com/Antruly/libuvcpp/releases/download/v${UVCPP_VERSION}/libuvcpp-${UVCPP_VERSION}-mingw-x64.zip"
+      log "retrying $URL"
+      curl -fL --retry 3 --connect-timeout 20 --max-time 900 -o "$ZIP" "$URL"
+    fi
+  fi
+  unzip -tq "$ZIP" >/dev/null || die "libuvcpp zip is corrupt: $ZIP"
+  mkdir -p "$WIN_DEPS_CACHE/libuvcpp"
+  unzip -q -o "$ZIP" -d "$WIN_DEPS_CACHE/libuvcpp"
+fi
+[ -f "$UVCPP_WIN_ROOT/lib/libuvcpp.dll.a" ] || die "libuvcpp Windows package incomplete"
+
+# --- 3. Cross-compile -------------------------------------------------------
+log "configuring Windows build in $WIN_BUILD"
+mkdir -p "$WIN_BUILD"
+env -u UVCPP_ROOT -u LD_LIBRARY_PATH \
+  PKG_CONFIG_LIBDIR="$UVCPP_WIN_ROOT/lib/pkgconfig" \
+  PKG_CONFIG_PATH="" \
+  cmake -S "$ROOT" -B "$WIN_BUILD" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$SCRIPT_DIR/toolchain-mingw64.cmake" \
+    -DMINGW64_ROOT="$MINGW64_ROOT" \
+    -DUVCPP_ROOT="$UVCPP_WIN_ROOT" \
+    -DZLIB_INCLUDE_DIR="$Z_INCLUDE" \
+    -DZLIB_LIBRARY="$Z_LIB"
+env -u UVCPP_ROOT -u LD_LIBRARY_PATH cmake --build "$WIN_BUILD" -j"$(nproc)"
+[ -f "$WIN_BUILD/uvcat.exe" ] || die "uvcat.exe was not produced"
+
+# --- 4. Stage portable tree -------------------------------------------------
+log "staging into $STAGE"
+rm -rf "$STAGE"
+mkdir -p "$STAGE/bin"
+cp -f "$WIN_BUILD/uvcat.exe" "$STAGE/uvcat.exe"
+[ -f "$WIN_BUILD/uvcat-verify.exe" ] && cp -f "$WIN_BUILD/uvcat-verify.exe" "$STAGE/uvcat-verify.exe"
+cp -f "$SCRIPT_DIR/uvcat-run.bat" "$STAGE/uvcat-run.bat"
+cp -f "$SCRIPT_DIR/WINDOWS-NOTES.txt" "$STAGE/WINDOWS-NOTES.txt"
+cp -a "$ROOT/web" "$STAGE/web"
+cp -f "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$ROOT/LICENSE" "$STAGE/"
+cp -f "$UVCPP_WIN_ROOT/bin/libuvcpp.dll" "$STAGE/libuvcpp.dll"
+WINPTHREAD="$MINGW64_ROOT/usr/x86_64-w64-mingw32/lib/libwinpthread-1.dll"
+[ -f "$WINPTHREAD" ] || WINPTHREAD=$(find "$MINGW64_ROOT" -name libwinpthread-1.dll | head -1)
+[ -f "$WINPTHREAD" ] || die "missing libwinpthread-1.dll in toolchain"
+cp -f "$WINPTHREAD" "$STAGE/libwinpthread-1.dll"
+rmdir "$STAGE/bin" 2>/dev/null || true
+
+# Verify no unexpected non-system DLL imports remain.
+for exe in "$STAGE/uvcat.exe" "$STAGE/uvcat-verify.exe"; do
+  [ -f "$exe" ] || continue
+  while IFS= read -r dll; do
+    case "${dll,,}" in
+      kernel32.dll|user32.dll|gdi32.dll|winspool.drv|shell32.dll|ole32.dll|oleaut32.dll|uuid.dll|comdlg32.dll|advapi32.dll|ws2_32.dll|msvcrt.dll|ucrtbase.dll|api-ms-win-*.dll|ntdll.dll|bcrypt.dll|iphlpapi.dll|crypt32.dll|dbghelp.dll|userenv.dll|rpcrt4.dll|setupapi.dll) ;;
+      *) [ -f "$STAGE/$dll" ] || die "unbundled DLL dependency '$dll' imported by $(basename "$exe")" ;;
+    esac
+  done < <(objdump -p "$exe" | awk '/DLL Name:/ {print $3}')
+done
+
+# --- 5. Portable zip --------------------------------------------------------
+mkdir -p "$DIST_DIR"
+ZIP="$DIST_DIR/uvcat-${VERSION}-windows-x64.zip"
+log "creating $ZIP"
+rm -f "$ZIP"
+(cd "$STAGE" && zip -q -r -9 "$ZIP" .)
+
+# --- 6. Inno Setup installer ------------------------------------------------
+if [ ! -f "$ISCC" ]; then
+  mkdir -p "$INNO_DIR"
+  if [ ! -f "$INNO_INSTALLER_CACHE" ]; then
+    mkdir -p "$WIN_DEPS_CACHE"
+    log "downloading Inno Setup $INNO_VERSION"
+    URL="https://gh-proxy.com/https://github.com/jrsoftware/issrc/releases/download/is-${INNO_VERSION//./_}/innosetup-${INNO_VERSION}.exe"
+    if ! curl -fL --retry 3 --connect-timeout 20 --max-time 600 -o "$INNO_INSTALLER_CACHE" "$URL"; then
+      URL="https://github.com/jrsoftware/issrc/releases/download/is-${INNO_VERSION//./_}/innosetup-${INNO_VERSION}.exe"
+      log "retrying $URL"
+      curl -fL --retry 3 --connect-timeout 20 --max-time 600 -o "$INNO_INSTALLER_CACHE" "$URL"
+    fi
+  fi
+  export WINEPREFIX="${WINEPREFIX:-$HOME/.wine-uvcat}" WINEDEBUG="${WINEDEBUG:--all}"
+  WIN_INNO_DIR=$(to_win_path "$INNO_DIR")
+  log "installing Inno Setup into $INNO_DIR via wine"
+  wine "$INNO_INSTALLER_CACHE" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$WIN_INNO_DIR"
+fi
+[ -f "$ISCC" ] || die "ISCC.exe not found at $ISCC"
+
+SETUP="$DIST_DIR/uvcat-${VERSION}-windows-x64-setup.exe"
+log "compiling installer $SETUP"
+export WINEPREFIX="${WINEPREFIX:-$HOME/.wine-uvcat}" WINEDEBUG="${WINEDEBUG:--all}"
+wine "$ISCC" \
+  "/DAppVersion=$VERSION" \
+  "/DStageDir=$(to_win_path "$STAGE")" \
+  "/DOutputDir=$(to_win_path "$DIST_DIR")" \
+  "$(to_win_path "$SCRIPT_DIR/uvcat.iss")"
+[ -s "$SETUP" ] || die "installer was not produced"
+
+(
+  cd "$DIST_DIR"
+  sha256sum "$(basename "$ZIP")" "$(basename "$SETUP")" > sha256sums-windows.txt
+)
+log "done:"
+ls -lh "$ZIP" "$SETUP" "$DIST_DIR/sha256sums-windows.txt"

@@ -97,10 +97,12 @@
 #include <thread>
 #include <unordered_map>
 
+#ifndef _WIN32
 #include <arpa/inet.h>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#endif
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -11993,11 +11995,15 @@ class UvcatServer::Impl {
   bool exit_requested() const { return exit_flag_->load(); }
 
   static std::string self_exe_path() {
+#ifdef _WIN32
+    return uvcat_win_self_exe();
+#else
     char buf[4096];
     const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n <= 0) return "";
     buf[n] = '\0';
     return std::string(buf, static_cast<size_t>(n));
+#endif
   }
 
   static std::string normalize_bind_text(const std::string& raw) {
@@ -12013,6 +12019,52 @@ class UvcatServer::Impl {
     const std::string host = normalize_bind_text(bind_raw);
     const bool ipv6 = host.find(':') != std::string::npos;
     const int family = ipv6 ? AF_INET6 : AF_INET;
+#ifdef _WIN32
+    uvcat_win_init_sockets();
+    SOCKET fd = ::socket(family, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCKET) {
+      if (err) *err = "socket 创建失败";
+      return false;
+    }
+    BOOL one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
+                 reinterpret_cast<const char*>(&one), sizeof one);
+    int rc = -1;
+    if (ipv6) {
+      struct sockaddr_in6 sa;
+      std::memset(&sa, 0, sizeof sa);
+      sa.sin6_family = AF_INET6;
+      sa.sin6_port = htons(static_cast<uint16_t>(port));
+      if (host.empty() || host == "::") {
+        sa.sin6_addr = in6addr_any;
+      } else if (::inet_pton(AF_INET6, host.c_str(), &sa.sin6_addr) != 1) {
+        ::closesocket(fd);
+        if (err) *err = "非法 IPv6 地址";
+        return false;
+      }
+      rc = ::bind(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof sa);
+    } else {
+      struct sockaddr_in sa;
+      std::memset(&sa, 0, sizeof sa);
+      sa.sin_family = AF_INET;
+      sa.sin_port = htons(static_cast<uint16_t>(port));
+      if (host.empty() || host == "0.0.0.0") {
+        sa.sin_addr.s_addr = htonl(INADDR_ANY);
+      } else if (::inet_pton(AF_INET, host.c_str(), &sa.sin_addr) != 1) {
+        ::closesocket(fd);
+        if (err) *err = "非法 IPv4 地址";
+        return false;
+      }
+      rc = ::bind(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof sa);
+    }
+    const int saved_errno = WSAGetLastError();
+    ::closesocket(fd);
+    if (rc != 0) {
+      if (err) *err = "端口不可用 (WSA " + std::to_string(saved_errno) + ")";
+      return false;
+    }
+    return true;
+#else
     const int fd = ::socket(family, SOCK_STREAM, 0);
     if (fd < 0) {
       if (err) *err = std::strerror(errno);
@@ -12055,6 +12107,7 @@ class UvcatServer::Impl {
       return false;
     }
     return true;
+#endif
   }
 
   static std::string server_url_for(const std::string& bind_raw, int port) {
@@ -12072,6 +12125,14 @@ class UvcatServer::Impl {
                                     const std::vector<std::string>& raw_args,
                                     const std::string& data_dir,
                                     const std::string& bind_raw, int port) {
+#ifdef _WIN32
+    (void)binary;
+    (void)raw_args;
+    (void)data_dir;
+    (void)bind_raw;
+    (void)port;
+    return false;
+#else
     if (binary.empty()) return false;
     const std::string bind = normalize_bind_text(bind_raw);
     std::vector<std::string> filtered;
@@ -12168,6 +12229,7 @@ class UvcatServer::Impl {
     ssize_t wr = ::write(2, msg, sizeof(msg) - 1);
     (void)wr;
     ::_exit(127);
+#endif
   }
 
   /// 服务器监控增强：锁视图 + 指标快照/历史

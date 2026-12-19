@@ -6,6 +6,10 @@
 #include <cstdlib>
 #include <thread>
 #include <chrono>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 std::atomic<bool> g_stop{false};
@@ -13,6 +17,9 @@ void on_signal(int) { g_stop = true; }
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  _set_fmode(_O_BINARY);
+#endif
   uvcat::AppConfig cfg = uvcat::parse_config(argc, argv);
 
   std::printf(

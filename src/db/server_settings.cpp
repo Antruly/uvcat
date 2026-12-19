@@ -1,6 +1,8 @@
 #include "uvcat/server_settings.h"
 
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 #include <cctype>
 #include <cerrno>
 #include <cstdio>

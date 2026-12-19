@@ -12,3 +12,7 @@ tests/fixtures/credentials.env
 # 本地开发客户端库（不入库，CI 使用系统库）
 third_party/mysql-client/
 frontend/node_modules/
+
+# 本地发布打包产物
+dist/
+build-*/

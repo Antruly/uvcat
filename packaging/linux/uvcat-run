@@ -1,0 +1,39 @@
+#!/bin/sh
+# uvcat launcher: resolve own location (following symlinks), point the dynamic
+# loader at the bundled libraries and start the server with the bundled web UI.
+set -eu
+
+SELF="$0"
+while [ -L "$SELF" ]; do
+  LINK=$(readlink "$SELF")
+  case "$LINK" in
+    /*) SELF="$LINK" ;;
+    *) SELF="$(dirname "$SELF")/$LINK" ;;
+  esac
+done
+DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")/.." && pwd)
+
+LIBDIR="$DIR/lib"
+if [ -d "$LIBDIR" ]; then
+  LD_LIBRARY_PATH="$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export LD_LIBRARY_PATH
+fi
+if [ -d "$LIBDIR/mariadb/plugin" ]; then
+  MARIADB_PLUGIN_DIR="$LIBDIR/mariadb/plugin"
+  export MARIADB_PLUGIN_DIR
+fi
+
+# Default the web root to the bundled UI unless the caller passes --web-root.
+WEB_ROOT_ARG="$DIR/web"
+for arg in "$@"; do
+  if [ "$arg" = "--web-root" ]; then
+    WEB_ROOT_ARG=""
+    break
+  fi
+done
+
+if [ -n "$WEB_ROOT_ARG" ]; then
+  exec "$DIR/bin/uvcat" --web-root "$WEB_ROOT_ARG" "$@"
+else
+  exec "$DIR/bin/uvcat" "$@"
+fi

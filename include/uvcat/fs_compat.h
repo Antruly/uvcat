@@ -50,7 +50,31 @@ inline bool file_size(const std::string& p, uint64_t* out) {
 inline bool create_directories(const std::string& p) {
   if (p.empty()) return false;
   if (is_directory(p)) return true;
-
+#ifdef _WIN32
+  std::string path = p;
+  for (size_t k = 0; k < path.size(); ++k)
+    if (path[k] == '\\') path[k] = '/';
+  size_t start = 0;
+  if (path.size() >= 2 && path[1] == ':') {
+    start = 2;
+    if (path.size() > 2 && path[2] == '/') start = 3;
+  } else if (path.size() >= 2 && path[0] == '/' && path[1] == '/') {
+    start = 2;
+  } else if (!path.empty() && path[0] == '/') {
+    start = 1;
+  }
+  for (size_t i = start; i <= path.size(); ++i) {
+    if (i == path.size() || path[i] == '/') {
+      if (i > start) {
+        const std::string cur = path.substr(0, i);
+        if (!is_directory(cur)) {
+          if (::_mkdir(cur.c_str()) != 0 && errno != EEXIST) return false;
+        }
+      }
+    }
+  }
+  return is_directory(path);
+#else
   std::string cur;
   cur.reserve(p.size());
   size_t i = 0;
@@ -70,10 +94,16 @@ inline bool create_directories(const std::string& p) {
     }
   }
   return is_directory(p);
+#endif
 }
 
 inline bool rename(const std::string& from, const std::string& to) {
+#ifdef _WIN32
+  return MoveFileExA(from.c_str(), to.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) != 0;
+#else
   return ::rename(from.c_str(), to.c_str()) == 0;
+#endif
 }
 
 inline bool remove_file(const std::string& p) {

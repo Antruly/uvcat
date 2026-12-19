@@ -31,6 +31,10 @@ void usage() {
 }
 
 std::string home_dir() {
+#ifdef _WIN32
+  const char* up = std::getenv("USERPROFILE");
+  if (up && *up) return up;
+#endif
   const char* h = std::getenv("HOME");
   return h ? h : "";
 }
@@ -59,6 +63,10 @@ void legacy_data_hint(const std::string& current) {
 }  // namespace
 
 std::string default_data_dir() {
+#ifdef _WIN32
+  const char* local = std::getenv("LOCALAPPDATA");
+  if (local && *local) return std::string(local) + "/uvcat-data";
+#endif
   const std::string home = home_dir();
   if (home.empty()) return "./data";
   return home + "/.local/share/uvcat";

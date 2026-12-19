@@ -1,0 +1,22 @@
+name: uvcat
+arch: @ARCH@
+platform: linux
+version: @VERSION@
+release: @RELEASE@
+section: database
+priority: optional
+maintainer: "zhuweiye <61441059+Antruly@users.noreply.github.com>"
+vendor: zhuweiye
+homepage: https://github.com/Antruly/uvcat
+license: MIT
+description: |
+  uvcat database workbench
+  A self-hosted web workbench and HTTP API for SQL and NoSQL databases.
+contents:
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.17)
+  rpm:
+    depends:
+      - glibc
