@@ -147,6 +147,10 @@ export function maskTransfer(body) {
   return apiCall('/api/mask/transfer', { method: 'POST', body: body })
 }
 
+export function fetchSecurityRoles() {
+  return apiCall('/api/security/roles')
+}
+
 export function fetchPrivacy() {
   return apiCall('/api/privacy')
 }
