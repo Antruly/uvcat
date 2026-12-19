@@ -7,23 +7,23 @@ export const BUILTIN_ROLES = ['admin', 'real', 'masked']
 
 export const PERMISSION_GROUPS = [
   {
-    g: '数据访问',
+    g: '数据与查询',
     items: [
-      ['data:real', '真实数据读取'],
-      ['data:edit', '数据编辑（写入 / 修改 / 删除）']
+      ['data:real', '数据读取'],
+      ['data:edit', '数据编辑（插改删）']
     ]
   },
   {
     g: 'DDL 与对象',
     items: [
-      ['ddl:create', 'DDL 新建'],
-      ['ddl:alter', 'DDL 修改'],
-      ['ddl:drop', 'DDL 删除'],
+      ['ddl:create', 'DDL 新建（表/视图/例程）'],
+      ['ddl:alter', 'DDL 修改（设计器/触发器/改名）'],
+      ['ddl:drop', 'DDL 删除（表/库/对象）'],
       ['ddl:maintenance', '表维护 / 表空间 / 索引']
     ]
   },
   {
-    g: '安全与审批',
+    g: '安全与治理',
     items: [
       ['mask:manage', '脱敏模板 / 隐私模式管理'],
       ['security:manage', '用户 / 角色 / 审计 / Skills 管理'],
@@ -81,6 +81,7 @@ export function isBuiltinRole(role) {
 export function normalizeRole(r) {
   r = r || {}
   const name = String(r.name || r.role || '').trim()
+  const rawMask = r.enforce_mask !== undefined ? r.enforce_mask : r.enforceMask
   return {
     name,
     role: name,
@@ -88,8 +89,26 @@ export function normalizeRole(r) {
     permissions: Array.isArray(r.permissions)
       ? r.permissions.filter(p => typeof p === 'string' && p)
       : [],
-    builtin: !!(r.builtin || BUILTIN_ROLES.includes(name))
+    builtin: !!(r.builtin || BUILTIN_ROLES.includes(name)),
+    enforce_mask: rawMask === undefined || rawMask === null ? undefined : !!rawMask
   }
+}
+
+/**
+ * 后端强制脱敏判定：
+ *   - 内置 masked 角色固定强制脱敏；
+ *   - 其他角色没有 data:real 时，后端按「脱敏只读视图」处理（auth_has_perm 无 data:real）；
+ *   - 若后端/参考数据显式给出 enforce_mask / enforceMask，优先采用显式值。
+ */
+export function roleEnforcesMask(role) {
+  if (!role) return false
+  if (role.enforce_mask !== undefined && role.enforce_mask !== null) return !!role.enforce_mask
+  if (role.enforceMask !== undefined && role.enforceMask !== null) return !!role.enforceMask
+  const name = String(role.name || '')
+  if (name === 'masked') return true
+  if (isBuiltinRole(role)) return false
+  const perms = Array.isArray(role.permissions) ? role.permissions : []
+  return !perms.includes('data:real')
 }
 
 export function normalizeUser(u) {
@@ -103,6 +122,8 @@ export function normalizeUser(u) {
       : [],
     custom_permissions: !!u.custom_permissions,
     created_at_ms: Number(u.created_at_ms || 0) || 0,
+    last_login_ms: Number(u.last_login_ms || 0) || 0,
+    last_login: String(u.last_login || u.last || ''),
     has_token: !!u.has_token,
     has_password: !!u.has_password
   }

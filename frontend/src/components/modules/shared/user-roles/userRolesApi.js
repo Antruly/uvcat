@@ -22,7 +22,8 @@ export async function reqJson(path, opts = {}) {
   try {
     j = text ? JSON.parse(text) : {}
   } catch (e) {
-    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
+    const snippet = String(text || '').slice(0, 200)
+    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' + (snippet ? '：' + snippet : '') }
   }
   if (!j || typeof j !== 'object') j = { ok: false, error: '服务端返回非对象 JSON（HTTP ' + r.status + '）' }
   if (!r.ok && j.ok === undefined) j.ok = false
