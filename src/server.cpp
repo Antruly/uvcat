@@ -13684,6 +13684,17 @@ class UvcatServer::Impl {
         resp.status(status).json_str(e.dump());
         resp.end();
       };
+#ifdef _WIN32
+      if (cfg_.service_mode) {
+        fail(501, "unsupported",
+             "Windows 服务模式下不支持从设置页重启服务，请通过服务管理器"
+             "（services.msc）或 sc 命令重启 uvcat 服务");
+        return;
+      }
+      fail(501, "unsupported",
+           "Windows 版不支持从设置页自动重启，请关闭并重新启动 uvcat");
+      return;
+#endif
       const ServerSettings saved = server_settings_.get();
       const std::string bind = normalize_bind_text(saved.bind);
       if (!valid_bind_address(bind) || saved.port < 1 || saved.port > 65535) {

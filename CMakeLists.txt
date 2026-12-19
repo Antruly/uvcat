@@ -133,7 +133,8 @@ target_compile_definitions(uvcat_core PRIVATE UVCAT_REPO_ROOT="${CMAKE_SOURCE_DI
 add_executable(uvcat src/main.cpp)
 target_link_libraries(uvcat PRIVATE uvcat_core)
 if(WIN32)
-  target_sources(uvcat PRIVATE packaging/windows/uvcat.rc)
+  target_sources(uvcat PRIVATE src/winservice.cpp packaging/windows/uvcat.rc)
+  target_link_libraries(uvcat PRIVATE advapi32)
 endif()
 # 老设备上没有新版 libstdc++：把 C++ 运行时静态链进来，只依赖 glibc。
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")

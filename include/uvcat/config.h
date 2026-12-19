@@ -23,6 +23,9 @@ struct AppConfig {
   bool port_explicit = false;
   bool bind_explicit = false;
 
+  /// Windows 服务模式（由 --service-run 设置）；服务模式下不支持设置页自动重启
+  bool service_mode = false;
+
   /// 原始命令行参数（重启时复用，去掉监听相关参数后重新拼装）
   std::vector<std::string> raw_args;
 

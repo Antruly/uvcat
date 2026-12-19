@@ -1,5 +1,8 @@
 #include "uvcat/config.h"
 #include "uvcat/server.h"
+#ifdef _WIN32
+#include "uvcat/winservice.h"
+#endif
 
 #include <cerrno>
 #include <csignal>
@@ -24,6 +27,11 @@ void on_signal(int) { g_stop = true; }
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
+  // Service CLI modes (--service-install / --service-uninstall / --service-run)
+  // must run before std handle setup: a service process has no console handles.
+  if (uvcat::win_service_cli_requested(argc, argv)) {
+    return uvcat::win_service_cli_main(argc, argv);
+  }
   // Put standard streams in binary mode. _set_fmode is missing from the
   // MinGW-w64 GCC 8.1 msvcrt import library, so set the three std handles
   // explicitly with _setmode instead.

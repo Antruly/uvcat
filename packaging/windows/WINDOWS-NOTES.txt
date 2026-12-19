@@ -34,5 +34,38 @@ Not available in this build (an explicit unsupported error is returned):
   - Restart-self from server settings (no fork/exec restart)
   - Job pause/resume signalling for external child processes
 
+Windows service (optional, installer task "安装为 Windows 服务（开机自动启动）")
+-------------------------------------------------------------------------------
+The installer can register uvcat as a real Windows service (automatic start,
+restart after failure). Selecting the task triggers UAC elevation and runs:
+
+  uvcat.exe --service-install --port 8730 --bind 127.0.0.1 ^
+      --web-root "<install dir>\web" --data-dir "%ProgramData%\uvcat"
+
+Manual management (elevated prompt):
+  uvcat.exe --service-install [--port N] [--bind ADDR] [--web-root DIR] [--data-dir DIR]
+  uvcat.exe --service-uninstall [--data-dir DIR]
+  sc query uvcat / sc start uvcat / sc stop uvcat
+
+  - The service is named "uvcat", StartType=AUTO_START, with failure action
+    restart after 5 seconds (counter reset 86400s). It is started by the
+    installer immediately; visit http://127.0.0.1:8730/ when installation ends.
+  - Service data directory: %ProgramData%\uvcat (separate from the per-user
+    %LOCALAPPDATA%\uvcat-data used by console mode).
+  - Service runtime log: %ProgramData%\uvcat\service.log
+    Install/uninstall log: %ProgramData%\uvcat\service-setup.log
+  - --service-run is the SCM entry point (no console window; do not run it
+    manually). Unsupported options/errors are written to service.log.
+  - In service mode the settings page "restart server" API returns 501
+    unsupported; restart via services.msc or `sc stop uvcat` + `sc start uvcat`.
+  - The installer skips the per-user autostart (Run key) and the console launch
+    once the service task is selected; shortcuts open the web UI when the
+    service is running. Select the service task only when port 8730 is free.
+  - Administrator rights are required; non-admin install/uninstall exits
+    non-zero with an explicit message (UAC elevation is used by the installer).
+  - Uninstalling stops and deletes the service (skipped if not installed).
+    Service data under %ProgramData%\uvcat is kept; delete it manually if
+    desired.
+
 Uninstall: use "uvcat" in Windows Settings > Apps, or run unins000.exe in the
 installation directory.
