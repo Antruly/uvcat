@@ -5,7 +5,8 @@ import { S, ensureOpen, toast } from '../../../store'
 import {
   connMeta, engineOf, defArgsOf, incInfoOf, isSqlConn, isMongoConn, isRedisConn,
   loadToolCfg, saveToolCfg, defaultToolPath, stamp, safe, basename, nativeRestoreFmt,
-  fmtLabel, schemaFromItem, defaultSchema, errText, apiErr, errorDetailList,
+  fmtLabel, schemaFromItem, backupSchemaOf, backupEngineLabel, schemaSwitchSql,
+  defaultSchema, errText, apiErr, errorDetailList,
   copyText, triggerBlobDownload
 } from './backup/backupHelpers'
 import {
@@ -54,8 +55,15 @@ const curConn = computed(() => findConn(selectedConnId.value) || conns.value[0] 
 const meta = computed(() => connMeta(curConn.value && curConn.value.db))
 const curEngine = computed(() => engineOf(curConn.value))
 const incInfo = computed(() => incInfoOf(curEngine.value))
-const incNote = computed(() =>
-  '后端当前未实现增量备份（' + incInfo.value.note + '）；备份类型仅全量可用')
+const incNote = computed(() => {
+  const info = incInfo.value
+  if (!info.inc) return info.note + '；备份类型仅全量可用'
+  return '后端当前未实现增量备份（' + info.note + '）；备份类型仅全量可用'
+})
+const incOptionTitle = computed(() => {
+  const info = incInfo.value
+  return info.inc ? ('后端暂未实现增量备份：' + info.note) : (info.note || '该引擎不支持增量备份')
+})
 
 /* ---------- 表单 ---------- */
 const fmt = ref('uvb')
@@ -337,6 +345,15 @@ const cmdPreview = computed(() => {
 })
 
 const effectiveScopeDb = computed(() => String(schemaInput.value || '').trim() || defaultSchema(curConn.value))
+const nativeFormatOptionText = computed(() => '原生工具备份（' + meta.value.dump + '）')
+const fullScopeOptionText = computed(() => '整库（' + effectiveScopeDb.value + '）')
+
+function recentEngine(it) {
+  return backupEngineLabel(it, conns.value, curConn.value)
+}
+function recentSchema(it) {
+  return backupSchemaOf(it) || '—'
+}
 
 /* ---------- 备份结果 ---------- */
 const result = ref(null)
@@ -730,7 +747,7 @@ async function confirmDelete() {
 
 /* ---------- 上传还原 SQL ---------- */
 const filePicker = ref(null)
-const formatNotice = reactive({ open: false, ext: '' })
+const formatNotice = reactive({ open: false, ext: '', kind: 'other' })
 const upload = reactive({
   open: false,
   fileName: '',
@@ -746,6 +763,31 @@ const upload = reactive({
   result: null,
   error: ''
 })
+
+const uploadCmdPreview = computed(() => {
+  if (!upload.fileName) return '—'
+  const c = findConn(upload.targetConnId)
+  const eng = engineOf(c)
+  const db = String(upload.targetSchema || '').trim() || (c && c.dbname) || ''
+  const base = (c ? c.name : '') + '/' + db
+  const dry = upload.dryRun ? ' --dry-run' : ''
+  if (eng === 'mysql' || eng === 'mariadb') {
+    return 'mysql ' + db + ' < ' + upload.fileName + ' --target ' + base + ' --overwrite' + dry
+  }
+  if (eng === 'postgres' || eng === 'postgresql') {
+    return 'psql ' + db + ' < ' + upload.fileName + ' --target ' + base + ' --overwrite' + dry
+  }
+  if (eng === 'sqlserver' || eng === 'mssql') {
+    return 'tsql -d ' + db + ' < ' + upload.fileName + ' --target ' + base + ' --overwrite' + dry
+  }
+  return 'POST /api/import/sql connection_id=' + (c ? c.id : '') +
+    ' schema=' + db + ' dry_run=' + (upload.dryRun ? 'true' : 'false')
+})
+
+function onUploadConnChange() {
+  const c = findConn(upload.targetConnId)
+  upload.targetSchema = defaultSchema(c)
+}
 
 function openRestoreUpload() {
   if (filePicker.value) {
@@ -773,7 +815,8 @@ async function onFilePicked(e) {
   if (!f) return
   const ext = (f.name.split('.').pop() || '').toLowerCase()
   if (ext !== 'sql') {
-    formatNotice.ext = ext
+    formatNotice.ext = ext || '(无扩展名)'
+    formatNotice.kind = (ext === 'uvbak' || ext === 'uvb') ? 'uvb' : 'other'
     formatNotice.open = true
     if (input) input.value = ''
     return
@@ -826,11 +869,17 @@ async function startUploadRestore() {
   try {
     const cidv = await ensureOpen(c)
     if (!alive) return
-    const j = await importSql({
+    const targetSchema = String(upload.targetSchema || '').trim()
+    const prefix = (targetSchema && targetSchema !== defaultSchema(c))
+      ? schemaSwitchSql(c, targetSchema)
+      : ''
+    const payload = {
       connection_id: cidv,
-      sql: upload.sqlText,
+      sql: prefix + upload.sqlText,
       dry_run: !!upload.dryRun
-    })
+    }
+    if (targetSchema) payload.schema = targetSchema
+    const j = await importSql(payload)
     if (!alive) return
     const res = normalizeImportResult(j, !!upload.dryRun)
     upload.result = res
@@ -891,6 +940,7 @@ function onTypeChange(e) {
 }
 
 function onSchemaCommit() {
+  clearSelectedTables()
   if (scope.value === 'tables') loadTables()
 }
 
@@ -963,13 +1013,13 @@ onBeforeUnmount(() => {
                   <label class="field bk-span2">备份格式
                     <select class="inp" id="bkFmt" :value="fmt" :disabled="backupBusy || streamBusy" @change="onFmtChange">
                       <option value="uvb">UVB（.uvbak 自有格式，跨版本可读）</option>
-                      <option value="native">原生工具备份（<span id="bkDumpName">{{ meta.dump }}</span>）</option>
+                      <option value="native">{{ nativeFormatOptionText }}</option>
                       <option value="both">两者都做（UVB + 原生）</option>
                     </select>
                   </label>
                   <label class="field">备份范围
                     <select class="inp" id="bkScope" :value="scope" :disabled="backupBusy" @change="onScopeSelect">
-                      <option value="full">整库（<span id="bkScopeDb">{{ effectiveScopeDb }}</span>）</option>
+                      <option value="full">{{ fullScopeOptionText }}</option>
                       <option value="tables">选定表…</option>
                       <option value="structure">仅结构（无数据）</option>
                     </select>
@@ -977,7 +1027,7 @@ onBeforeUnmount(() => {
                   <label class="field">备份类型
                     <select class="inp" id="bkType" :value="type" :disabled="backupBusy" @change="onTypeChange">
                       <option value="full">全量</option>
-                      <option value="inc" disabled title="后端暂不支持增量备份">增量（暂不支持）</option>
+                      <option value="inc" disabled :title="incOptionTitle">增量（暂不支持）</option>
                     </select>
                   </label>
                   <label class="field">库 / 模式
@@ -1213,7 +1263,10 @@ onBeforeUnmount(() => {
                 </thead>
                 <tbody>
                   <tr v-for="it in recentItems" :key="it.rel || it.name">
-                    <td class="mono" :title="it.abs || it.rel">{{ it.name }}</td>
+                    <td class="mono" :title="it.abs || it.rel">
+                      <div>{{ it.name }}</div>
+                      <div class="muted bk-file-meta">{{ recentEngine(it) }} · {{ recentSchema(it) }}</div>
+                    </td>
                     <td><span class="badge" :class="it.format === 'uvb' ? 'y' : 'n'">{{ fmtLabel(it.format) }}</span></td>
                     <td>全量</td>
                     <td class="mono">{{ fmtSize(it.size) }}</td>
@@ -1241,7 +1294,7 @@ onBeforeUnmount(() => {
     <input
       ref="filePicker"
       type="file"
-      accept=".sql,text/plain"
+      accept=".uvbak,.uvb,.sql,.bak,.dump,.gz,.zip,.rdb,.db,text/plain,application/octet-stream"
       style="display:none"
       @change="onFilePicked"
     >
@@ -1346,7 +1399,11 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div class="modal-b">
-            <div class="muted" style="line-height:1.7">
+            <div v-if="formatNotice.kind === 'uvb'" class="muted" style="line-height:1.7">
+              <b>.uvbak / .uvb</b> 是服务端备份格式（真实接口 <span class="mono">/api/backup/uvb/restore</span> 按服务器文件路径读取），当前上传通道只接受 <b>.sql</b> 文本。<br>
+              请把文件放到服务器备份目录 <span class="mono">{{ backupDir || 'backups/' }}</span> 后刷新「最近备份」，在列表中选择该文件点击「还原」。
+            </div>
+            <div v-else class="muted" style="line-height:1.7">
               当前真实还原通道接受 <b>.sql</b> 文本备份（由「备份数据库」导出或 mysqldump/pg_dump 生成）。<br>
               上传的文件是 <span class="mono">.{{ formatNotice.ext }}</span>。请先用 SQL 工具转换为 .sql 后再还原。
             </div>
@@ -1363,7 +1420,7 @@ onBeforeUnmount(() => {
         <div class="modal" style="width:720px" role="dialog" aria-modal="true">
           <div class="modal-h">
             <span class="cf-ico"><svg class="ic"><use href="#i-refresh"/></svg></span>
-            <span>还原 SQL 备份文件</span>
+            <span>还原备份文件</span>
             <span class="spacer"></span>
             <button class="icon-btn" title="关闭" :disabled="upload.busy" @click="closeUpload">
               <svg class="ic"><use href="#i-x"/></svg>
@@ -1371,20 +1428,30 @@ onBeforeUnmount(() => {
           </div>
           <div class="modal-b" style="max-height:74vh;overflow:auto">
             <div class="cf-target" style="margin-bottom:8px">
-              {{ upload.fileName }} · {{ fmtSize(upload.fileSize) }} · {{ upload.lineCount }} 行
+              {{ upload.fileName }} · {{ fmtSize(upload.fileSize) }} · {{ upload.lineCount }} 行 · SQL 文本
             </div>
             <div class="bk-form bk-modal-form" style="grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:8px">
               <label class="field">目标连接
-                <select class="inp" id="rsConn" v-model="upload.targetConnId" :disabled="upload.busy">
-                  <option v-for="x in sqlConns" :key="x.id" :value="x.id">{{ x.name }}</option>
+                <select class="inp" id="rsConn" v-model="upload.targetConnId" :disabled="upload.busy" @change="onUploadConnChange">
+                  <option v-for="x in sqlConns" :key="x.id" :value="x.id">{{ x.name }} · {{ x.db }}</option>
                 </select>
               </label>
               <label class="field">目标库
                 <input class="inp" id="rsSchema" v-model="upload.targetSchema" :disabled="upload.busy">
               </label>
             </div>
-            <label class="sw"><input type="checkbox" id="rsDry" v-model="upload.dryRun" :disabled="upload.busy">仅校验不写入（dry-run）</label>
-            <div class="du-sec-t" style="margin-top:8px">SQL 预览</div>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;margin:0 0 8px">
+              <label class="sw" title="当前 /api/import/sql 按 SQL 脚本内容执行，覆盖行为由脚本自身决定">
+                <input type="checkbox" id="rsOver" :checked="true" disabled>覆盖已存在对象
+              </label>
+              <label class="sw" title="当前 /api/import/sql 按 SQL 脚本内容执行，数据还原由脚本自身决定">
+                <input type="checkbox" id="rsData" :checked="true" disabled>还原数据
+              </label>
+              <label class="sw"><input type="checkbox" id="rsDry" v-model="upload.dryRun" :disabled="upload.busy">仅校验不写入（dry-run）</label>
+            </div>
+            <div class="du-sec-t">命令预览</div>
+            <pre class="bk-cmd mono">{{ uploadCmdPreview }}</pre>
+            <div class="du-sec-t" style="margin-top:8px">SQL 预览（前 40 行）</div>
             <pre class="bk-cmd mono" style="max-height:160px;overflow:auto">{{ upload.preview }}</pre>
             <div id="rsMsg" class="mono" style="font-size:12px;margin-top:10px">
               <span v-if="upload.running" class="muted">正在还原 {{ upload.fileName }} …</span>
@@ -1403,7 +1470,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="modal-f">
-            <span class="muted" style="font-size:11.5px">真实调用 POST /api/import/sql 执行上传文件</span>
+            <span class="muted" style="font-size:11.5px">真实调用 POST /api/import/sql 执行上传文件（按脚本内容覆盖/写入）；上传的备份文件仅用于目标实例还原</span>
             <span class="spacer"></span>
             <button class="btn ghost" id="rsCancel" :disabled="upload.busy" @click="closeUpload">取消</button>
             <button class="btn run" id="rsGo" :disabled="upload.busy" @click="startUploadRestore">
@@ -1431,6 +1498,11 @@ onBeforeUnmount(() => {
 }
 .bk-modal-form {
   align-items: end;
+}
+.bk-file-meta {
+  font-size: 10.5px;
+  font-weight: 400;
+  margin-top: 2px;
 }
 .bk-result-detail {
   color: var(--danger);
