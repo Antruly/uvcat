@@ -76,6 +76,7 @@ add_library(uvcat_core STATIC
   src/db/mask_runtime.cpp
   src/db/danger_guard.cpp
   src/db/audit_store.cpp
+  src/db/log_store.cpp
   src/db/approval_store.cpp
   src/db/api_key_store.cpp
   src/db/skill_store.cpp

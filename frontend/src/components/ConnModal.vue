@@ -184,7 +184,7 @@ async function save() {
         </div>
         <div class="cm-grid">
           <label class="field">连接名<input id="cmName" ref="nameEl" v-model="form.name" placeholder="例如 local-mysql" autocomplete="off"></label>
-          <label class="field">数据库 / 库名<input id="cmDb" v-model="form.db" :placeholder="placeholders().db" autocomplete="off"></label>
+          <label class="field">{{ isSqlite() ? '数据库文件' : '数据库 / 库名' }}<input id="cmDb" v-model="form.db" :placeholder="placeholders().db" autocomplete="off"></label>
           <label class="field">主机<input id="cmHost" v-model="form.host" placeholder="127.0.0.1" autocomplete="off" :disabled="isSqlite()"></label>
           <label class="field">端口<input id="cmPort" v-model="form.port" type="number" :placeholder="typeInfo(form.type).port || '（无需端口）'" autocomplete="off" :disabled="isSqlite()"></label>
           <label class="field">用户名<input id="cmUser" v-model="form.user" :placeholder="isSqlite() ? '' : (form.type === 'redis' ? 'default（可留空）' : 'root')" autocomplete="off" :disabled="isSqlite()"></label>
@@ -193,6 +193,7 @@ async function save() {
             <input type="checkbox" id="cmRemember" v-model="form.remember" :disabled="isSqlite()"> 记住密码<span class="dim">（保存到本机配置，下次免输）</span>
           </label>
         </div>
+        <div v-if="isSqlite()" class="muted" style="font-size:11.5px;margin-top:6px">SQLite：填写 .db 文件路径（如 <span class="mono">~/data/local.db</span>）；父目录不存在会自动创建，填写目录路径会自动在目录内使用 <span class="mono">local.db</span>。</div>
         <details class="cm-adv">
           <summary>高级选项（SSH 隧道 / 字符集 / 环境）</summary>
           <div class="cm-grid" style="margin-top:10px">

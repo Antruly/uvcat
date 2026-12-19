@@ -81,7 +81,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | 脱敏传输（`/api/mask/transfer`：读源表脱敏后批量写目标表，支持跨库/跨后端、truncate/dry_run/continue_on_error） | ✅ |
 | 整库脱敏（`/api/mask/database`：自动识别敏感列、跨表一致格式保持假名化、JSON/日志内嵌字段脱敏，时间列默认不动） | ✅ |
 | 脱敏模板 / 隐私模式 / 本地 RBAC（`/api/mask/templates*` 扫描/修改/保存/激活，`/api/privacy` 开关，`/api/security/*` 用户/自定义角色/权限/密码登录，`/api/auth/*` 登录登出；强制脱敏只读角色、真实数据权限、DDL 细分权限 data/edit+ddl:create|alter|drop|maintenance；导出/备份支持脱敏） | ✅ |
-| MCP AI 接口 / API Key / 审批 / 审计回放 / Skills / 危险命令拦截（`/mcp` JSON-RPC：tools/list、query、request_approval、resources/read 技能；`/api/api-keys*` 独立 API Key 权限/连接/Schema 范围/过期/轮换；`/api/approvals*` 申请-审核-执行；`/api/audit*` 审计查询与回放；`/api/skills*` 官方技能下载安装启用；DROP DATABASE/无 WHERE DELETE·UPDATE/TRUNCATE/系统设置可配置拦截） | ✅ |
+| MCP AI 接口 / API Key / 审批 / 审计回放 / Skills / 危险命令拦截（`/mcp` JSON-RPC：tools/list、query、request_approval、resources/read 技能；`/api/api-keys*` 独立 API Key 权限/连接/Schema 范围/过期/轮换；`/api/approvals*` 申请-审核-执行；`/api/audit*` 审计查询与回放；`/api/logs*` 日志查询/错误日志/异常日志与保留期设置；`/api/skills*` 官方技能下载安装启用；DROP DATABASE/无 WHERE DELETE·UPDATE/TRUNCATE/系统设置可配置拦截） | ✅ |
 | SQL 代码片段库（`/api/snippets`：39 条内置模板 + 自定义片段，`snippets.json` 0600，可按类型/标签/关键字过滤） | ✅ |
 | 数据生成（`/api/generate/table`：25+ 生成器、自动按列/类型推断、dry_run/seed/事务/批量写入） | ✅ |
 | Profile 持久化（`/api/profiles` 保存脱敏/生成配置，`profile` 字段复用，`profiles.json` 0600） | ✅ |
@@ -219,7 +219,7 @@ OCI 后端在运行时 `dlopen` 本机的 `libclntsh`，没装时该后端返回
 - 备份还原：`/api/backup/{schema,dump_sql,native}`、`/api/backup/restore`、`/api/backup/uvb/*`（`/nb3/*` 为兼容别名）
 - 同步/传输：`/api/sync/{structure,data,smart}`、`/api/transfer`、`/api/transfer/{template,apply,templates,status,cancel,resume,jobs}`
 - 对象与用户：`/api/create/:kind`、`/api/object/op`、`/api/user/alter`
-- 运维：`/api/schedule/*`、`/api/tasks/runs*`、`/api/search`、`/api/health`、`/api/history*`、`/api/admin/slow_queries`、`/api/profile/table`、`/api/dictionary`、`/api/mask/table`、`/api/mask/transfer`、`/api/mask/database`、`/api/mask/templates*`、`/api/privacy`、`/api/security/*`、`/api/auth/*`、`/api/api-keys*`、`/api/approvals*`、`/api/audit*`、`/api/skills*`、`/mcp`、`/api/snippets*`、`/api/generate/table`、`/api/mongo/aggregate`、`/api/redis/{publish,subscribe,channels}`
+- 运维：`/api/schedule/*`、`/api/tasks/runs*`、`/api/search`、`/api/health`、`/api/history*`、`/api/admin/slow_queries`、`/api/profile/table`、`/api/dictionary`、`/api/mask/table`、`/api/mask/transfer`、`/api/mask/database`、`/api/mask/templates*`、`/api/privacy`、`/api/security/*`、`/api/auth/*`、`/api/api-keys*`、`/api/approvals*`、`/api/audit*`、`/api/logs*`、`/api/skills*`、`/mcp`、`/api/snippets*`、`/api/generate/table`、`/api/mongo/aggregate`、`/api/redis/{publish,subscribe,channels}`
 
 逐条参数与返回见 [`docs/`](docs/)。
 

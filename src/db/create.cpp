@@ -13,7 +13,8 @@ std::string q_ident(const std::string& id, ObjectCreator::Dialect d) {
     return o + "]";
   }
   if (d == ObjectCreator::Dialect::PostgreSQL ||
-      d == ObjectCreator::Dialect::Oracle) {
+      d == ObjectCreator::Dialect::Oracle ||
+      d == ObjectCreator::Dialect::SQLite) {
     std::string o = "\"";
     for (char c : id) { if (c == '"') o += "\"\""; else o.push_back(c); }
     return o + "\"";
@@ -65,6 +66,49 @@ std::string ObjectCreator::build_create_table(const CreateTableRequest& r,
   const bool mysql = (d == Dialect::MySQL);
   const bool mssql = (d == Dialect::SQLServer);
   const bool oracle = (d == Dialect::Oracle);
+  const bool sqlite = (d == Dialect::SQLite);
+  if (sqlite) {
+    std::vector<std::string> pk = r.primary_key;
+    if (pk.empty()) {
+      for (const auto& c : r.columns) if (c.primary_key) pk.push_back(c.name);
+    }
+    const bool single_pk = pk.size() == 1;
+    std::ostringstream so;
+    so << "CREATE TABLE " << q_ident(r.name, d) << " (\n";
+    std::vector<std::string> parts;
+    bool inline_pk = false;
+    for (const auto& c : r.columns) {
+      std::ostringstream col;
+      bool auto_inline = c.auto_increment && single_pk && pk[0] == c.name;
+      std::string ctype = c.type;
+      if (auto_inline) {
+        // SQLite 仅支持 INTEGER PRIMARY KEY AUTOINCREMENT 行内写法
+        ctype = "INTEGER";
+        inline_pk = true;
+      }
+      col << "  " << q_ident(c.name, d) << " " << ctype;
+      if (auto_inline) {
+        col << " PRIMARY KEY AUTOINCREMENT";
+      } else {
+        if (c.not_null) col << " NOT NULL";
+        if (!c.default_value.empty()) col << " DEFAULT " << c.default_value;
+      }
+      parts.push_back(col.str());
+    }
+    if (!pk.empty() && !inline_pk) {
+      std::ostringstream p;
+      p << "  PRIMARY KEY (";
+      for (size_t i = 0; i < pk.size(); ++i) { if (i) p << ", "; p << q_ident(pk[i], d); }
+      p << ")";
+      parts.push_back(p.str());
+    }
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (i) so << ",\n";
+      so << parts[i];
+    }
+    so << "\n)";
+    return so.str();
+  }
   std::ostringstream o;
   o << "CREATE TABLE " << q_ident(r.schema, d) << "." << q_ident(r.name, d) << " (\n";
 

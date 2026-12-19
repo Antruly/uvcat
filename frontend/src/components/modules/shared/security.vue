@@ -1,5 +1,6 @@
 <script setup>
 import { reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import LogQuery from './security/LogQuery.vue'
 import { S as ST, ensureOpen, toast, openModuleTab, activeConn, askConfirm } from '../../../store'
 import {
   TABS, GUARD_RULES, DEFAULT_GUARD_CFG,
@@ -1572,7 +1573,7 @@ onBeforeUnmount(() => {
   <div class="pane active" :data-tab="tab && tab.id">
     <div class="pane-body">
       <div id="secBody">
-        <div class="muted" style="font-size:12px;margin-bottom:8px">真实 /api/audit · /api/audit/replay · /api/approvals/* · /api/privacy · /api/skills · /api/security/config</div>
+        <div class="muted" style="font-size:12px;margin-bottom:8px">真实 /api/audit · /api/logs · /api/logs/settings · /api/approvals/* · /api/privacy · /api/skills · /api/security/config</div>
         <div class="tabs2" id="secTabs" role="tablist">
           <button
             v-for="tb in TABS" :key="tb[0]" type="button"
@@ -1580,6 +1581,7 @@ onBeforeUnmount(() => {
             :data-sec-tab="tb[0]" role="tab" @click="switchTab(tb[0])">{{ tb[1] }}</button>
         </div>
         <div id="secTabBody">
+          <LogQuery v-if="state.tab === 'logs'" />
 
           <!-- ===================== 1. 审计日志 ===================== -->
           <template v-if="state.tab === 'audit'">

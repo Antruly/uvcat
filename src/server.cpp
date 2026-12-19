@@ -55,6 +55,8 @@
 #include "uvcat/db/mask_runtime.h"
 #include "uvcat/db/danger_guard.h"
 #include "uvcat/db/audit_store.h"
+#include "uvcat/db/log_store.h"
+#include "uvcat/fs_compat.h"
 #include "uvcat/db/approval_store.h"
 #include "uvcat/db/api_key_store.h"
 #include "uvcat/db/skill_store.h"
@@ -1635,6 +1637,47 @@ nlohmann::json tf_job_status_json(const TransferJob::Snapshot& sn,
 
 }  // namespace
 
+namespace {
+std::string cc_normalize_sqlite_path(std::string p) {
+  size_t a = 0, b = p.size();
+  while (a < b && std::isspace(static_cast<unsigned char>(p[a]))) ++a;
+  while (b > a && std::isspace(static_cast<unsigned char>(p[b - 1]))) --b;
+  p = p.substr(a, b - a);
+  if (p.empty()) return p;
+  if (p == "~" || p.rfind("~/", 0) == 0) {
+    const char* home = std::getenv("HOME");
+    if (home && *home) p = std::string(home) + (p == "~" ? "" : p.substr(1));
+  }
+  if (!p.empty() && (p.back() == '/' || uvcat::fs::is_directory(p))) {
+    if (p.back() != '/') p.push_back('/');
+    p += "local.db";
+  }
+  return p;
+}
+bool cc_prepare_sqlite_file(const std::string& p, std::string* err) {
+  if (p.empty()) { if (err) *err = "SQLite 数据库文件路径不能为空"; return false; }
+  if (uvcat::fs::is_directory(p)) {
+    if (err) *err = "SQLite 路径是目录而不是数据库文件：" + p;
+    return false;
+  }
+  const size_t cut = p.find_last_of('/');
+  if (cut != std::string::npos && cut > 0) {
+    const std::string parent = p.substr(0, cut);
+    if (!uvcat::fs::create_directories(parent)) {
+      if (err) *err = "创建 SQLite 目录失败（" + std::string(std::strerror(errno)) + "）：" + parent;
+      return false;
+    }
+  }
+  const int fd = ::open(p.c_str(), O_RDWR | O_CREAT, 0600);
+  if (fd < 0) {
+    if (err) *err = "创建 SQLite 数据库文件失败（" + std::string(std::strerror(errno)) + "）：" + p;
+    return false;
+  }
+  ::close(fd);
+  return true;
+}
+}  // namespace
+
 class UvcatServer::Impl {
  public:
   explicit Impl(const AppConfig& cfg)
@@ -1654,6 +1697,7 @@ class UvcatServer::Impl {
         api_keys_(cfg.data_dir),
         approvals_(cfg.data_dir),
         audit_(cfg.data_dir),
+        logs_(cfg.data_dir),
         skills_(cfg.data_dir),
         bi_(cfg.data_dir),
         models_(cfg.data_dir),
@@ -2052,6 +2096,47 @@ class UvcatServer::Impl {
     e.elapsed_ms = elapsed_ms;
     e.detail = detail;
     audit_.record(&e);
+    const LogSettings ls = logs_.settings();
+    const bool sql_action = (action == "query" || action == "query_multi" ||
+                             action == "query_page" || action == "mcp_query" ||
+                             action == "approval_execute" || action == "audit_replay");
+    auto record_log = [&](const char* category, const std::string& log_sql,
+                          const std::string& log_detail) {
+      LogEntry le;
+      le.category = category;
+      le.ok = ok;
+      le.sql = log_sql;
+      le.error = error;
+      le.code = code;
+      le.elapsed_ms = elapsed_ms;
+      le.connection_id = cid;
+      le.schema = schema;
+      le.actor = e.actor;
+      le.action = action;
+      le.detail = log_detail;
+      le.source = action;
+      logs_.record(&le);
+    };
+    if (sql_action && !sql.empty()) {
+      if (ls.sql_enabled) record_log("sql", sql, detail);
+      if ((!ok || !error.empty()) && ls.error_enabled) record_log("error", sql, detail);
+    } else if ((!ok || !error.empty()) && ls.error_enabled) {
+      record_log("error", sql, detail);
+    }
+  }
+
+  void log_exception_event(const std::string& source, const std::string& message,
+                           const std::string& detail = "") {
+    if (!logs_.settings().exception_enabled) return;
+    LogEntry le;
+    le.category = "exception";
+    le.ok = false;
+    le.actor = "system";
+    le.action = "exception";
+    le.error = message;
+    le.detail = detail;
+    le.source = source;
+    logs_.record(&le);
   }
 
   nlohmann::json run_single_sql(DbSession& sess, const std::string& sql,
@@ -2287,6 +2372,9 @@ class UvcatServer::Impl {
       if (path.rfind("/api/audit", 0) == 0) {
         if (!require_perm("security:manage")) return;
       }
+      if (path.rfind("/api/logs", 0) == 0) {
+        if (!require_perm("security:manage")) return;
+      }
       if (path.rfind("/api/skills", 0) == 0) {
         const bool write = req.method() != uvcpp::http_method::HTTP_GET &&
                            req.method() != uvcpp::http_method::HTTP_HEAD;
@@ -2410,6 +2498,16 @@ class UvcatServer::Impl {
       spec.user = json_get(body, "user");
       spec.password = json_get(body, "password");
       spec.database = json_get(body, "database");
+      if (spec.kind == DbKind::SQLite) {
+        spec.database = cc_normalize_sqlite_path(spec.database);
+        std::string serr;
+        if (!cc_prepare_sqlite_file(spec.database, &serr)) {
+          resp.status(400).json_str("{\"ok\":false,\"code\":\"sqlite_path\",\"error\":\"" +
+                                    json_escape(serr) + "\"}");
+          resp.end();
+          return;
+        }
+      }
       // 端口既可能是数字也可能带引号
       const uint16_t default_port = (spec.kind == DbKind::PostgreSQL) ? 5432
                                 : (spec.kind == DbKind::MongoDB)    ? 27017
@@ -5420,7 +5518,9 @@ class UvcatServer::Impl {
                               ? ObjectCreator::Dialect::SQLServer
                               : (dk == DbKind::Oracle)
                                 ? ObjectCreator::Dialect::Oracle
-                                : ObjectCreator::Dialect::MySQL;
+                                : (dk == DbKind::SQLite)
+                                  ? ObjectCreator::Dialect::SQLite
+                                  : ObjectCreator::Dialect::MySQL;
       const bool preview = json_get_bool(body, "preview");
 
       run_async(resp, next, [sess, dialect, kind, body, preview](std::string* out) {
@@ -5467,14 +5567,23 @@ class UvcatServer::Impl {
           if (structured_cols) {
             for (const auto& sp : jbody["columns"]) {
               if (!sp.is_object()) continue;
+              auto sval = [&sp](const char* key) -> std::string {
+                auto it = sp.find(key);
+                return (it != sp.end() && it->is_string()) ? it->get<std::string>() : std::string();
+              };
+              auto bval = [&sp](const char* key, bool def) -> bool {
+                auto it = sp.find(key);
+                return (it != sp.end() && it->is_boolean()) ? it->get<bool>() : def;
+              };
               CreateTableColumn c;
-              c.name = sp.value("name", std::string());
-              c.type = sp.value("type", std::string());
-              c.not_null = sp.value("not_null", false);
-              c.auto_increment = sp.value("auto_increment", false);
-              c.default_value = sp.value("default_value", std::string());
-              c.comment = sp.value("comment", std::string());
-              c.primary_key = sp.value("primary_key", false);
+              c.name = sval("name");
+              c.type = sval("type");
+              c.not_null = bval("not_null", false);
+              c.auto_increment = bval("auto_increment", false);
+              c.default_value = sval("default_value");
+              if (c.default_value.empty()) c.default_value = sval("default");
+              c.comment = sval("comment");
+              c.primary_key = bval("primary_key", false);
               if (!c.name.empty()) q.columns.push_back(std::move(c));
             }
           } else {
@@ -5661,6 +5770,9 @@ class UvcatServer::Impl {
     std::string au_err;
     if (!audit_.load(&au_err))
       std::fprintf(stderr, "uvcat: audit.jsonl 读取失败: %s\n", au_err.c_str());
+    std::string log_err;
+    if (!logs_.load(&log_err))
+      std::fprintf(stderr, "uvcat: logs.jsonl 读取失败: %s\n", log_err.c_str());
     std::string sk_err;
     if (!skills_.load(&sk_err))
       std::fprintf(stderr, "uvcat: skills.json 读取失败: %s\n", sk_err.c_str());
@@ -5934,13 +6046,22 @@ class UvcatServer::Impl {
     w->init();
     w->queue_work(
         app_.loop(),
-        [fn, rp](uvcpp_work*) {
+        [this, fn, rp](uvcpp_work*) {
           std::string json;
-          bool ok = fn(&json);
-          if (!ok) {
-            rp->status(500).json_str(json);
-          } else {
-            rp->json_str(json);
+          try {
+            bool ok = fn(&json);
+            if (!ok) {
+              rp->status(500).json_str(json);
+            } else {
+              rp->json_str(json);
+            }
+          } catch (const std::exception& ex) {
+            const std::string msg = ex.what();
+            log_exception_event("async_task", msg, json);
+            rp->status(500).json_str("{\"ok\":false,\"error\":\"" + json_escape(msg) + "\"}");
+          } catch (...) {
+            log_exception_event("async_task", "unknown exception", json);
+            rp->status(500).json_str("{\"ok\":false,\"error\":\"internal exception\"}");
           }
           rp->end();
         },
@@ -5960,11 +6081,21 @@ class UvcatServer::Impl {
     w->init();
     w->queue_work(
         app_.loop(),
-        [fn, rp](uvcpp_work*) {
+        [this, fn, rp](uvcpp_work*) {
           std::string json;
-          int status = fn(&json);
-          if (status <= 0) status = 500;
-          rp->status(status).json_str(json);
+          int status = 1;
+          try {
+            status = fn(&json);
+            if (status <= 0) status = 500;
+            rp->status(status).json_str(json);
+          } catch (const std::exception& ex) {
+            const std::string msg = ex.what();
+            log_exception_event("async_task", msg, json);
+            rp->status(500).json_str("{\"ok\":false,\"error\":\"" + json_escape(msg) + "\"}");
+          } catch (...) {
+            log_exception_event("async_task", "unknown exception", json);
+            rp->status(500).json_str("{\"ok\":false,\"error\":\"internal exception\"}");
+          }
           rp->end();
         },
         [n, w](uvcpp_work*, int) {
@@ -6419,6 +6550,7 @@ class UvcatServer::Impl {
     spec.user = str("user");
     spec.password = str("password");
     spec.database = str("database");
+    if (spec.kind == DbKind::SQLite) spec.database = cc_normalize_sqlite_path(spec.database);
     spec.ssl_mode = str("ssl_mode");
     spec.ssl_ca = str("ssl_ca");
     spec.ssl_cert = str("ssl_cert");
@@ -6644,6 +6776,16 @@ class UvcatServer::Impl {
       }
       if (spec.password.empty()) spec.password = req_password;
       spec.name = name;
+      if (spec.kind == DbKind::SQLite) {
+        spec.database = cc_normalize_sqlite_path(spec.database);
+        std::string serr;
+        if (!cc_prepare_sqlite_file(spec.database, &serr)) {
+          resp.status(400).json_str("{\"ok\":false,\"code\":\"sqlite_path\",\"error\":\"" +
+                                    json_escape(serr) + "\"}");
+          resp.end();
+          return;
+        }
+      }
       // MongoDB 会话可以在打开时指定目标数据库（mongosh 式命令窗口的
       // `use <db>` / `show dbs` 需要 admin 库会话）；只影响本次会话，不改
       // 已保存的连接配置。其他后端忽略该字段，避免误改 SQLite 文件路径等。
@@ -12129,6 +12271,152 @@ class UvcatServer::Impl {
         resp.end(); return;
       }
       resp.json_str("{\"ok\":true,\"cleared\":true}");
+      resp.end();
+    });
+
+    // ---- 日志查询 ----
+    auto log_json = [](const LogEntry& e) -> nlohmann::json {
+      nlohmann::json j;
+      j["id"] = e.id; j["ts"] = e.ts; j["category"] = e.category;
+      j["ok"] = e.ok; j["sql"] = e.sql; j["error"] = e.error;
+      j["code"] = e.code; j["elapsed_ms"] = e.elapsed_ms;
+      j["connection_id"] = e.connection_id; j["schema"] = e.schema;
+      j["actor"] = e.actor; j["action"] = e.action;
+      j["detail"] = e.detail; j["source"] = e.source;
+      return j;
+    };
+    auto log_settings_json = [](const LogSettings& st) -> nlohmann::json {
+      nlohmann::json j;
+      j["sql_enabled"] = st.sql_enabled;
+      j["error_enabled"] = st.error_enabled;
+      j["exception_enabled"] = st.exception_enabled;
+      j["retention_days"] = st.retention_days;
+      return j;
+    };
+    app_.get("/api/logs", [this, log_json, log_settings_json](uvcpp_web_request& req,
+                                                              uvcpp_web_response& resp,
+                                                              uvcpp_web_next) {
+      LogFilter f;
+      const std::string* v = req.query("category"); if (v) f.category = *v;
+      v = req.query("q"); if (!v) v = req.query("keyword"); if (v) f.keyword = *v;
+      v = req.query("connection_id"); if (v) f.connection_id = *v;
+      v = req.query("action"); if (v) f.action = *v;
+      v = req.query("ok");
+      if (v && !v->empty()) {
+        f.has_ok = true;
+        f.ok = (*v == "1" || *v == "true");
+      }
+      v = req.query("sql_only");
+      if (v && !v->empty()) f.sql_only = (*v == "1" || *v == "true");
+      size_t limit = 200;
+      v = req.query("limit");
+      if (v && !v->empty()) {
+        try { limit = static_cast<size_t>(std::stoul(*v)); } catch (...) {}
+      }
+      v = req.query("before_id");
+      if (v && !v->empty()) {
+        try { f.before_id = std::stoll(*v); } catch (...) {}
+      }
+      bool has_more = false;
+      size_t total = 0;
+      auto items = logs_.list(f, limit, &has_more, &total);
+      nlohmann::json arr = nlohmann::json::array();
+      for (size_t i = 0; i < items.size(); ++i) arr.push_back(log_json(items[i]));
+      nlohmann::json r;
+      r["ok"] = true;
+      r["count"] = arr.size();
+      r["total"] = total;
+      r["has_more"] = has_more;
+      if (!items.empty()) r["next_before_id"] = items.back().id;
+      r["storage"] = logs_.path();
+      r["settings"] = log_settings_json(logs_.settings());
+      r["logs"] = std::move(arr);
+      resp.json_str(r.dump());
+      resp.end();
+    });
+    app_.get("/api/logs/settings", [this, log_settings_json](uvcpp_web_request&,
+                                                             uvcpp_web_response& resp,
+                                                             uvcpp_web_next) {
+      nlohmann::json r;
+      r["ok"] = true;
+      r["settings"] = log_settings_json(logs_.settings());
+      r["storage"] = logs_.path();
+      r["size"] = logs_.size();
+      resp.json_str(r.dump());
+      resp.end();
+    });
+    app_.post("/api/logs/settings", [this, log_settings_json](uvcpp_web_request& req,
+                                                              uvcpp_web_response& resp,
+                                                              uvcpp_web_next) {
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc = nlohmann::json::parse(body, nullptr, false);
+      auto bad = [&resp](const std::string& msg) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"" + json_escape(msg) + "\"}");
+        resp.end();
+      };
+      if (doc.is_discarded() || !doc.is_object()) { bad("请求体必须是 JSON 对象"); return; }
+      LogSettings cur = logs_.settings();
+      if (doc.contains("sql_enabled")) {
+        if (!doc["sql_enabled"].is_boolean()) { bad("sql_enabled 必须是布尔值"); return; }
+        cur.sql_enabled = doc["sql_enabled"].get<bool>();
+      }
+      if (doc.contains("error_enabled")) {
+        if (!doc["error_enabled"].is_boolean()) { bad("error_enabled 必须是布尔值"); return; }
+        cur.error_enabled = doc["error_enabled"].get<bool>();
+      }
+      if (doc.contains("exception_enabled")) {
+        if (!doc["exception_enabled"].is_boolean()) { bad("exception_enabled 必须是布尔值"); return; }
+        cur.exception_enabled = doc["exception_enabled"].get<bool>();
+      }
+      if (doc.contains("retention_days")) {
+        if (!doc["retention_days"].is_number_integer()) { bad("retention_days 必须是整数"); return; }
+        const long long d = doc["retention_days"].get<long long>();
+        if (d < 1 || d > 3650) { bad("retention_days 必须在 1-3650 之间"); return; }
+        cur.retention_days = static_cast<int>(d);
+      }
+      std::string err;
+      if (!logs_.set_settings(cur, &err)) {
+        resp.status(500).json_str("{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+        resp.end(); return;
+      }
+      nlohmann::json r;
+      r["ok"] = true;
+      r["settings"] = log_settings_json(logs_.settings());
+      r["storage"] = logs_.path();
+      r["size"] = logs_.size();
+      resp.json_str(r.dump());
+      resp.end();
+    });
+    app_.post("/api/logs/clear", [this](uvcpp_web_request& req,
+                                        uvcpp_web_response& resp,
+                                        uvcpp_web_next) {
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc = nlohmann::json::parse(body, nullptr, false);
+      std::string category;
+      if (doc.is_object() && doc.contains("category") && doc["category"].is_string())
+        category = doc["category"].get<std::string>();
+      std::string err;
+      size_t removed = 0;
+      if (!logs_.clear(category, &err, &removed)) {
+        resp.status(500).json_str("{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}");
+        resp.end(); return;
+      }
+      nlohmann::json r;
+      r["ok"] = true;
+      r["cleared"] = true;
+      r["removed"] = removed;
+      resp.json_str(r.dump());
+      resp.end();
+    });
+    app_.post("/api/logs/prune", [this](uvcpp_web_request&,
+                                        uvcpp_web_response& resp,
+                                        uvcpp_web_next) {
+      const size_t removed = logs_.prune_expired();
+      nlohmann::json r;
+      r["ok"] = true;
+      r["removed"] = removed;
+      r["size"] = logs_.size();
+      resp.json_str(r.dump());
       resp.end();
     });
 
@@ -19330,6 +19618,7 @@ class UvcatServer::Impl {
   ApiKeyStore api_keys_;
   ApprovalStore approvals_;
   AuditStore audit_;
+  LogStore logs_;
   SkillStore skills_;
   BiStore bi_;
   ModelStore models_;

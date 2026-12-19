@@ -89,7 +89,7 @@ struct CreateResult {
 /// 生成 + 执行
 class ObjectCreator {
  public:
-  enum class Dialect { MySQL, PostgreSQL, SQLServer, Oracle };
+  enum class Dialect { MySQL, PostgreSQL, SQLServer, Oracle, SQLite };
 
   ObjectCreator(DbSession& sess, Dialect d) : sess_(sess), dialect_(d) {}
 

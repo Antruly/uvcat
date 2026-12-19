@@ -11,6 +11,7 @@ export const TYPE_NAME = {
 
 export const TABS = [
   ['audit', '审计日志'],
+  ['logs', '日志查询'],
   ['approvals', '危险操作审批'],
   ['privacy', '隐私模式'],
   ['skills', 'Skills'],
