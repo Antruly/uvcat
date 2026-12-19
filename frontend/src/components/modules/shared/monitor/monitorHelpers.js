@@ -91,3 +91,75 @@ export function sparkPoints(pts, h = 90) {
     return x + ',' + y
   }).join(' ')
 }
+
+/** 从指标快照里按候选名依次查找非空值 */
+export function metricValue(metrics, names) {
+  const list = Array.isArray(metrics) ? metrics : []
+  for (const nm of names) {
+    const f = list.find(m => m && txt(m.name).toLowerCase() === String(nm).toLowerCase())
+    if (f && txt(f.value) !== '') return txt(f.value)
+  }
+  return ''
+}
+
+/** 秒数格式化为「N 天 N 小时 / N 小时 N 分钟 / N 分钟 N 秒」 */
+export function formatUptime(value) {
+  const n = Number(value)
+  if (!isFinite(n) || n < 0) return ''
+  const sec = Math.floor(n)
+  const d = Math.floor(sec / 86400)
+  const h = Math.floor((sec % 86400) / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = sec % 60
+  if (d > 0) return d + ' 天 ' + h + ' 小时'
+  if (h > 0) return h + ' 小时 ' + m + ' 分钟'
+  if (m > 0) return m + ' 分钟 ' + s + ' 秒'
+  return s + ' 秒'
+}
+
+/** 参考页「关键指标」六行（按真实指标映射，缺失时为 —） */
+export function keyMetricRows(metrics) {
+  const m = Array.isArray(metrics) ? metrics : []
+  const up = metricValue(m, ['uptime_seconds'])
+  return [
+    { name: 'uptime', value: up !== '' ? formatUptime(up) : '' },
+    { name: 'Threads_connected', value: metricValue(m, ['threads_connected', 'connections_current', 'connections_total', 'connections_active']) },
+    { name: 'Threads_running', value: metricValue(m, ['threads_running', 'connections_active', 'requests_running']) },
+    { name: 'Innodb_buffer_pool_reads', value: metricValue(m, ['innodb_buffer_pool_reads']) },
+    { name: 'Slow_queries', value: metricValue(m, ['slow_queries']) },
+    { name: 'Aborted_connects', value: metricValue(m, ['aborted_connects']) }
+  ]
+}
+
+/** 概览四张 KPI 卡片（QPS / 连接数 / 慢查询 / 锁等待） */
+export function overviewKpis(metrics, locksWaiting) {
+  const m = Array.isArray(metrics) ? metrics : []
+  const qps = metricValue(m, ['qps', 'instantaneous_ops_per_sec', 'ops_per_sec'])
+  const conns = metricValue(m, ['threads_connected', 'connections_current', 'connections_total', 'connections_active'])
+  const slow = metricValue(m, ['slow_queries'])
+  let locks = metricValue(m, ['locks_waiting'])
+  if (locks === '' && locksWaiting != null && String(locksWaiting) !== '') locks = String(locksWaiting)
+  return [
+    { value: qps, label: 'QPS（1m）', cls: '' },
+    { value: conns, label: '连接数', cls: '' },
+    { value: slow, label: '慢查询（24h）', cls: slow !== '' && Number(slow) > 0 ? 'warn' : '' },
+    { value: locks, label: '锁等待', cls: locks !== '' && Number(locks) > 0 ? 'warn' : '' }
+  ]
+}
+
+/** 毫秒转秒（保留 1 位小数），空值/非数字返回 — */
+export function msToSec(v) {
+  if (v == null || v === '') return '—'
+  const n = Number(v)
+  if (!isFinite(n)) return '—'
+  return (n / 1000).toFixed(1)
+}
+
+/** 锁类型展示：lock_type (mode) */
+export function lockTypeText(l) {
+  if (!l) return ''
+  const t = txt(l.lock_type)
+  const m = txt(l.mode)
+  if (t && m) return t + ' (' + m + ')'
+  return t || m
+}
