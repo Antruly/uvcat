@@ -156,18 +156,21 @@ export async function copyText(text) {
       return true
     }
   } catch (e) {}
+  let ta = null
   try {
-    const ta = document.createElement('textarea')
+    ta = document.createElement('textarea')
     ta.value = value
     ta.style.position = 'fixed'
     ta.style.opacity = '0'
     document.body.appendChild(ta)
     ta.focus()
     ta.select()
-    document.execCommand('copy')
-    ta.remove()
-    return true
+    let ok = false
+    try { ok = document.execCommand('copy') === true } catch (e) { ok = false }
+    if (ta && ta.parentNode) ta.parentNode.removeChild(ta)
+    return ok
   } catch (e) {
+    try { if (ta && ta.parentNode) ta.parentNode.removeChild(ta) } catch (e2) {}
     return false
   }
 }
