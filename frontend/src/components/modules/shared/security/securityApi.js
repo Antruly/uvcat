@@ -5,7 +5,7 @@
  * 隐私：GET/POST /api/privacy · GET /api/mask/templates
  * 技能：GET /api/skills · /api/skills/{install,upload,enable,delete,download}
  * 拦截：GET /api/security/status · POST /api/security/config
- * 本地 RBAC：/api/security/{users,users/delete,roles,password} · /api/auth/logout
+ * 本地 RBAC：/api/security/{users,users/delete,roles,roles/delete,password} · /api/auth/logout
  */
 import { authHeaders } from '../../../../api'
 
@@ -180,6 +180,14 @@ export function deleteSecurityUser(username) {
 
 export function fetchSecurityRoles() {
   return apiCall('/api/security/roles', { method: 'GET' })
+}
+
+export function saveSecurityRole(body) {
+  return apiCall('/api/security/roles', { method: 'POST', body })
+}
+
+export function deleteSecurityRole(name) {
+  return apiCall('/api/security/roles/delete', { method: 'POST', body: { name } })
 }
 
 export function changePassword(old_password, new_password) {

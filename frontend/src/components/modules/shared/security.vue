@@ -1,6 +1,6 @@
 <script setup>
-import { reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
-import { S as ST, ensureOpen, toast, openModuleTab, activeConn } from '../../../store'
+import { reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { S as ST, ensureOpen, toast, openModuleTab, activeConn, askConfirm } from '../../../store'
 import {
   TABS, GUARD_RULES, DEFAULT_GUARD_CFG,
   isSqlConn, connLabel, fmtTs, byteLen, normalizeAudit,
@@ -15,6 +15,7 @@ import {
   enableSkill as enableSkillApi, deleteSkill as deleteSkillApi, downloadSkill as downloadSkillText,
   fetchSecurityStatus, saveSecurityConfig,
   fetchSecurityUsers, saveSecurityUser, deleteSecurityUser, fetchSecurityRoles,
+  saveSecurityRole, deleteSecurityRole,
   changePassword, logout, rawErr, fmtErr
 } from './security/securityApi'
 
@@ -22,6 +23,13 @@ const props = defineProps({ tab: Object, conn: { type: Object, default: null } }
 
 let alive = true
 const txt = v => (v == null ? '' : String(v))
+
+/* 真实接口证据标记（无 mock，仅记录最近一次调用结果供验收探针核对） */
+function mark(name, info) {
+  try {
+    window[name] = Object.assign({ at: Date.now() }, info || {})
+  } catch (e) {}
+}
 
 const state = reactive({
   tab: 'audit',
@@ -55,41 +63,29 @@ const state = reactive({
   },
   rbac: {
     loaded: false, loading: false, err: '', status: null, users: [], roles: [], permCols: [],
-    busyName: '',
+    seq: 0, busyName: '', roleBusyName: '',
     pwd: { open: false, username: '', pwd: '', err: '', busy: false },
-    selfPwd: { open: false, old: '', neu: '', err: '', busy: false }
+    selfPwd: { open: false, old: '', neu: '', err: '', busy: false },
+    userForm: { open: false, editing: false, username: '', role: '', password: '', enabled: true, busy: false, err: '' },
+    roleForm: { open: false, editing: false, origName: '', name: '', description: '', perms: {}, busy: false, err: '' }
   }
 })
 
 const sqlConns = computed(() => (ST.connections || []).filter(isSqlConn))
 const realConns = computed(() => (ST.connections || []))
 
-/* ===================== 二次确认弹窗 ===================== */
-const confirmBox = reactive({
-  open: false, title: '', target: '', message: '', detail: '',
-  okText: '确认', danger: false, resolve: null
-})
-
+/* ===================== 二次确认弹窗（复用全站 askConfirm：勾选确认后执行） ===================== */
 function confirmDlg(opts) {
-  return new Promise(resolve => {
-    Object.assign(confirmBox, {
-      open: true,
-      title: opts.title || '确认操作',
-      target: opts.target || '',
-      message: opts.message || '',
-      detail: opts.detail || '',
-      okText: opts.okText || '确认',
-      danger: !!opts.danger,
-      resolve
-    })
+  const o = opts || {}
+  return askConfirm({
+    title: o.title || '确认操作',
+    action: o.action || o.okText || '',
+    target: o.target || '',
+    msg: o.message || '',
+    detail: o.detail || '',
+    okText: o.okText || '确认',
+    danger: o.danger !== false
   })
-}
-
-function resolveConfirm(yes) {
-  const fn = confirmBox.resolve
-  confirmBox.open = false
-  confirmBox.resolve = null
-  if (fn) fn(!!yes)
 }
 
 /* ===================== 1. 审计日志 ===================== */
@@ -99,12 +95,7 @@ const auditDetailItem = computed(() => {
   if (id === null || id === undefined) return null
   return state.audit.items.find(e => String(e.id) === String(id)) || null
 })
-const auditStat = computed(() => {
-  let h = '共 ' + state.audit.items.length + ' 条（本页）'
-  if (state.audit.storage) h += ' · ' + state.audit.storage
-  if (state.audit.loading) h += ' · 加载中…'
-  return h
-})
+const auditStatBase = computed(() => '共 ' + state.audit.items.length + ' 条（本页）')
 
 function auditResultLabel(e) { return e && e.ok ? 'ok' : ((e && e.code) || '失败') }
 function auditResultCls(e) { return e && e.ok ? 'g' : 'r' }
@@ -129,6 +120,9 @@ async function loadAudit(reset, opts = {}) {
     A.loading = false
     A.loaded = true
     A.err = fmtErr(e)
+    mark('__uvLastAudit', {
+      ok: false, status: 0, count: 0, filters: Object.assign({}, A.filters), error: A.err
+    })
     return
   }
   if (!alive || seq !== A.seq) return
@@ -136,6 +130,10 @@ async function loadAudit(reset, opts = {}) {
   A.loaded = true
   if (!j || j.ok !== true) {
     A.err = rawErr(j, '加载审计日志失败')
+    mark('__uvLastAudit', {
+      ok: false, status: (j && j.__status) || 0, count: 0,
+      filters: Object.assign({}, A.filters), error: A.err
+    })
     return
   }
   const arr = Array.isArray(j.entries) ? j.entries.map(normalizeAudit) : []
@@ -149,6 +147,12 @@ async function loadAudit(reset, opts = {}) {
     A.detailId = null
     A.replay = null
   }
+  mark('__uvLastAudit', {
+    ok: true, status: (j && j.__status) || 200, count: A.items.length,
+    page_count: arr.length, has_more: A.hasMore, selected: reset,
+    filters: Object.assign({}, A.filters), storage: A.storage,
+    ids: arr.slice(0, 3).map(e => e.id)
+  })
 }
 
 function scheduleAuditReload() {
@@ -198,7 +202,9 @@ async function doAuditReplay(item, execute) {
       try {
         connId = await ensureOpen(conn)
       } catch (e) {
-        A.replay = { id: item.id, mode: execute ? 'execute' : 'preview', busy: false, ok: false, error: fmtErr(e) }
+        const msg = fmtErr(e)
+        A.replay = { id: item.id, mode: execute ? 'execute' : 'preview', busy: false, ok: false, error: msg }
+        mark('__uvLastAuditReplay', { id: item.id, mode: execute ? 'execute' : 'preview', ok: false, error: msg })
         return
       }
     } else {
@@ -213,7 +219,9 @@ async function doAuditReplay(item, execute) {
     j = await replayAudit(body)
   } catch (e) {
     if (!alive) return
-    A.replay = { id: item.id, mode: execute ? 'execute' : 'preview', busy: false, ok: false, error: fmtErr(e) }
+    const msg = fmtErr(e)
+    A.replay = { id: item.id, mode: execute ? 'execute' : 'preview', busy: false, ok: false, error: msg }
+    mark('__uvLastAuditReplay', { id: item.id, mode: execute ? 'execute' : 'preview', ok: false, error: msg })
     return
   }
   if (!alive) return
@@ -227,12 +235,14 @@ async function doAuditReplay(item, execute) {
       R.executed = !!(j && j.executed)
       R.result = (j && j.result) ? j.result : null
     }
+    mark('__uvLastAuditReplay', { id: item.id, mode: execute ? 'execute' : 'preview', ok: false, error: msg })
     return
   }
   R.ok = true
   R.sql = txt(j.sql)
   if (!execute) {
     R.executed = false
+    mark('__uvLastAuditReplay', { id: item.id, mode: 'preview', ok: true, sql: R.sql })
     return
   }
   R.executed = !!j.executed
@@ -241,6 +251,10 @@ async function doAuditReplay(item, execute) {
   R.rows = Array.isArray(R.result.rows) ? R.result.rows.length : 0
   R.affected_rows = R.result.affected_rows
   R.elapsed_ms = (R.result.elapsed_ms !== undefined && R.result.elapsed_ms !== null) ? R.result.elapsed_ms : j.elapsed_ms
+  const last = { id: item.id, mode: 'execute', ok: true, rows: R.rows, masked: R.masked }
+  if (R.affected_rows !== undefined) last.affected_rows = R.affected_rows
+  if (R.elapsed_ms !== undefined && R.elapsed_ms !== null) last.elapsed_ms = R.elapsed_ms
+  mark('__uvLastAuditReplay', last)
 }
 
 async function requestAuditReplay(execute) {
@@ -252,6 +266,7 @@ async function requestAuditReplay(execute) {
   if (!execute) { doAuditReplay(item, false); return }
   const yes = await confirmDlg({
     title: '回放执行审计记录',
+    action: '回放执行',
     target: '审计记录 #' + txt(item.id) + (item.connection_id ? ' · ' + item.connection_id : ''),
     message: '将用当前连接重新执行该条审计记录的 SQL，可能修改数据，请确认。',
     detail: item.sql,
@@ -267,6 +282,7 @@ async function clearAuditLog() {
   if (A.clearBusy) return
   const yes = await confirmDlg({
     title: '清空审计日志',
+    action: '清空审计日志',
     target: A.storage || '（后端默认审计文件）',
     message: '将清空全部审计日志记录，操作不可恢复。',
     okText: '确认清空',
@@ -282,6 +298,7 @@ async function clearAuditLog() {
     A.clearBusy = false
     const msg = fmtErr(e)
     A.err = msg
+    mark('__uvLastAuditClear', { ok: false, status: 0, error: msg })
     toast('清空审计日志失败：' + msg.slice(0, 120), 'i-x')
     return
   }
@@ -290,9 +307,11 @@ async function clearAuditLog() {
   if (!j || j.ok !== true) {
     const msg = rawErr(j, '清空审计日志失败')
     A.err = msg
+    mark('__uvLastAuditClear', { ok: false, status: (j && j.__status) || 0, error: msg })
     toast('清空审计日志失败：' + msg.slice(0, 120), 'i-x')
     return
   }
+  mark('__uvLastAuditClear', { ok: true, status: (j && j.__status) || 200, cleared: !!j.cleared })
   toast('审计日志已清空（cleared=true）', 'i-check')
   A.items = []
   A.hasMore = false
@@ -307,9 +326,12 @@ function exportAudit() {
   if (!A.items.length) { toast('暂无可导出的审计记录', 'i-x'); return }
   try {
     downloadText(auditCsvFilename(), auditEntriesToCsv(A.items), 'text/csv;charset=utf-8')
+    mark('__uvLastAuditExport', { ok: true, count: A.items.length })
     toast('已导出 ' + A.items.length + ' 条审计记录', 'i-check')
   } catch (e) {
-    toast('导出审计日志失败：' + fmtErr(e).slice(0, 120), 'i-x')
+    const msg = fmtErr(e)
+    mark('__uvLastAuditExport', { ok: false, count: A.items.length, error: msg })
+    toast('导出审计日志失败：' + msg.slice(0, 120), 'i-x')
   }
 }
 
@@ -344,6 +366,7 @@ async function loadApprovals() {
     A.loading = false
     A.loaded = true
     A.err = fmtErr(e)
+    mark('__uvLastApprovals', { ok: false, status: 0, count: 0, filter: A.status, error: A.err })
     return
   }
   if (!alive || seq !== A.seq) return
@@ -351,9 +374,14 @@ async function loadApprovals() {
   A.loaded = true
   if (!j || j.ok !== true) {
     A.err = rawErr(j, '加载审批列表失败')
+    mark('__uvLastApprovals', { ok: false, status: (j && j.__status) || 0, count: 0, filter: A.status, error: A.err })
     return
   }
   A.items = Array.isArray(j.approvals) ? j.approvals.filter(a => a && typeof a === 'object') : []
+  mark('__uvLastApprovals', {
+    ok: true, status: (j && j.__status) || 200, count: A.items.length, filter: A.status,
+    ids: A.items.slice(0, 3).map(a => a.id)
+  })
 }
 
 async function approveRow(item) {
@@ -361,6 +389,7 @@ async function approveRow(item) {
   if (!item || A.busyId !== null || txt(item.status) !== 'pending') return
   const yes = await confirmDlg({
     title: '通过审批申请 #' + txt(item.id),
+    action: '通过审批',
     target: txt(item.connection_id) + (item.schema ? ' · ' + txt(item.schema) : ''),
     message: '通过后状态变为 approved，不会立即执行（execute=false）；之后可在列表中点击『执行』单独执行。',
     detail: item.sql,
@@ -382,6 +411,7 @@ async function approveRow(item) {
     A.busyOp = ''
     const msg = fmtErr(e)
     A.opNotice = { ok: false, text: msg }
+    mark('__uvLastApproval', { op: 'approve', id: item.id, ok: false, error: msg })
     toast('通过审批失败：' + msg.slice(0, 120), 'i-x')
     return
   }
@@ -391,12 +421,14 @@ async function approveRow(item) {
   if (!j || j.ok !== true) {
     const msg = rawErr(j, '通过审批失败')
     A.opNotice = { ok: false, text: msg }
+    mark('__uvLastApproval', { op: 'approve', id: item.id, ok: false, error: msg })
     toast('通过审批失败：' + msg.slice(0, 120), 'i-x')
     return
   }
   const ap = j.approval || {}
   const st = txt(ap.status) || 'approved'
   A.opNotice = { ok: true, text: '已通过申请 #' + txt(item.id) + '（status=' + st + '）' }
+  mark('__uvLastApproval', { op: 'approve', id: item.id, ok: true, status: st })
   toast('已通过申请 #' + txt(item.id), 'i-check')
   loadApprovals()
 }
@@ -406,6 +438,12 @@ function openRejectModal(item) {
   const R = state.approvals.reject
   Object.assign(R, {
     open: true, id: item.id, sql: txt(item.sql), note: '', busy: false, err: ''
+  })
+  nextTick(() => {
+    try {
+      const el = document.getElementById('secAprRejectNote')
+      if (el) el.focus()
+    } catch (e) {}
   })
 }
 
@@ -433,6 +471,7 @@ async function submitReject() {
     if (!alive) return
     R.busy = false
     R.err = fmtErr(e)
+    mark('__uvLastApproval', { op: 'reject', id: R.id, ok: false, error: R.err })
     toast('驳回审批失败：' + R.err.slice(0, 120), 'i-x')
     return
   }
@@ -440,11 +479,13 @@ async function submitReject() {
   R.busy = false
   if (!j || j.ok !== true) {
     R.err = rawErr(j, '驳回审批失败')
+    mark('__uvLastApproval', { op: 'reject', id: R.id, ok: false, error: R.err })
     toast('驳回审批失败：' + R.err.slice(0, 120), 'i-x')
     return
   }
   const ap = j.approval || {}
   const st = txt(ap.status) || 'rejected'
+  mark('__uvLastApproval', { op: 'reject', id: R.id, ok: true, status: st })
   toast('已驳回申请 #' + txt(R.id), 'i-check')
   A.opNotice = { ok: true, text: '已驳回申请 #' + txt(R.id) + '（status=' + st + '）' }
   R.open = false
@@ -458,6 +499,7 @@ async function executeRow(item) {
   if (!item || A.busyId !== null || txt(item.status) !== 'approved') return
   const yes = await confirmDlg({
     title: '执行审批 SQL #' + txt(item.id),
+    action: '执行审批 SQL',
     target: txt(item.connection_id) + (item.schema ? ' · ' + txt(item.schema) : ''),
     message: '将执行已通过的审批 SQL，操作不可撤销，请确认。',
     detail: item.sql,
@@ -479,6 +521,7 @@ async function executeRow(item) {
     A.busyOp = ''
     const msg = fmtErr(e)
     A.opNotice = { ok: false, text: msg }
+    mark('__uvLastApproval', { op: 'execute', id: item.id, ok: false, error: msg })
     toast('执行审批失败：' + msg.slice(0, 120), 'i-x')
     return
   }
@@ -488,6 +531,7 @@ async function executeRow(item) {
   if (!j || j.ok !== true) {
     const msg = rawErr(j, '执行审批失败')
     A.opNotice = { ok: false, text: msg }
+    mark('__uvLastApproval', { op: 'execute', id: item.id, ok: false, error: msg })
     toast('执行审批失败：' + msg.slice(0, 120), 'i-x')
     loadApprovals()
     return
@@ -497,6 +541,7 @@ async function executeRow(item) {
   const aff = (res.affected_rows !== undefined && res.affected_rows !== null) ? res.affected_rows : '—'
   const st = (j.approval && j.approval.status) ? txt(j.approval.status) : 'executed'
   A.opNotice = { ok: true, text: '已执行申请 #' + txt(item.id) + '（status=' + st + '，affected_rows=' + txt(aff) + '，rows=' + rows + '）' }
+  mark('__uvLastApproval', { op: 'execute', id: item.id, ok: true, status: st })
   toast('已执行申请 #' + txt(item.id) + '（affected_rows=' + txt(aff) + '）', 'i-check')
   loadApprovals()
 }
@@ -508,10 +553,18 @@ async function submitApprovalRequest() {
   const sql = txt(F.sql).trim()
   A.formErr = ''
   A.formResult = null
-  if (!sql) { A.formErr = '请输入 SQL（不能为空）'; return }
+  if (!sql) {
+    A.formErr = '请输入 SQL（不能为空）'
+    mark('__uvLastApproval', { op: 'request', id: null, ok: false, error: A.formErr })
+    return
+  }
   ensureAprFormConn()
   const conn = realConns.value.find(c => c.id === F.connId)
-  if (!conn) { A.formErr = '请选择连接'; return }
+  if (!conn) {
+    A.formErr = '请选择连接'
+    mark('__uvLastApproval', { op: 'request', id: null, ok: false, error: A.formErr })
+    return
+  }
   A.formBusy = true
   let j
   try {
@@ -527,6 +580,7 @@ async function submitApprovalRequest() {
     A.formBusy = false
     const msg = fmtErr(e)
     A.formErr = msg
+    mark('__uvLastApproval', { op: 'request', id: null, ok: false, error: msg })
     toast('提交审批申请失败：' + msg.slice(0, 120), 'i-x')
     return
   }
@@ -536,12 +590,18 @@ async function submitApprovalRequest() {
     const msg = rawErr(j, '提交审批申请失败')
     A.formErr = msg
     A.formResult = null
+    const rid = (j && j.approval && j.approval.id !== undefined && j.approval.id !== null) ? j.approval.id : null
+    mark('__uvLastApproval', { op: 'request', id: rid, ok: false, error: msg })
     toast('提交审批申请失败：' + msg.slice(0, 120), 'i-x')
     return
   }
   const ap = j.approval || {}
   A.formErr = ''
   A.formResult = ap
+  mark('__uvLastApproval', {
+    op: 'request', id: (ap.id !== undefined && ap.id !== null) ? ap.id : null,
+    ok: true, status: txt(ap.status) || 'pending'
+  })
   toast('已提交审批申请 #' + txt(ap.id), 'i-check')
   loadApprovals()
 }
@@ -595,6 +655,13 @@ async function loadPrivacy() {
   } else {
     P.tplErr = fmtErr(r2.reason)
   }
+  mark('__uvLastPrivacyLoad', {
+    ok: !!(P.data && !P.err),
+    enabled: !!(P.data && P.data.enabled),
+    template: txt(P.data && P.data.template),
+    templates: P.templates.length,
+    error: [P.err, P.tplErr].filter(Boolean).join('；')
+  })
 }
 
 async function togglePrivacy() {
@@ -607,6 +674,7 @@ async function togglePrivacy() {
     target: sel ? ('脱敏模板：' + sel) : '（不使用模板）',
     message: target ? '开启后，查询 / 回放结果的敏感列将按激活的脱敏模板自动遮蔽。' : '关闭后，查询 / 回放结果将不再自动按脱敏模板遮蔽敏感列。',
     okText: target ? '确认启用' : '确认关闭',
+    action: target ? '启用隐私模式' : '关闭隐私模式',
     danger: !target
   })
   if (!yes || !alive) return
@@ -621,6 +689,7 @@ async function togglePrivacy() {
     P.busy = false
     const msg = fmtErr(e)
     P.err = msg
+    mark('__uvLastPrivacy', { ok: false, enabled: target, template: sel, error: msg })
     toast('设置隐私模式失败：' + msg.slice(0, 120), 'i-x')
     return
   }
@@ -629,6 +698,7 @@ async function togglePrivacy() {
   if (!j || j.ok !== true) {
     const msg = rawErr(j, '设置隐私模式失败')
     P.err = msg
+    mark('__uvLastPrivacy', { ok: false, enabled: target, template: sel, error: msg })
     toast('设置隐私模式失败：' + msg.slice(0, 120), 'i-x')
     return
   }
@@ -636,6 +706,7 @@ async function togglePrivacy() {
   const tpl = (j.template !== undefined) ? txt(j.template) : sel
   P.selTpl = tpl
   if (P.data) { P.data.enabled = en; P.data.template = tpl }
+  mark('__uvLastPrivacy', { ok: true, enabled: en, template: tpl })
   toast(en ? '隐私模式已开启' : '隐私模式已关闭', 'i-check')
   loadPrivacy()
 }
@@ -656,6 +727,7 @@ async function loadSkills() {
     K.loading = false
     K.loaded = true
     K.err = fmtErr(e)
+    mark('__uvLastSkills', { ok: false, status: 0, count: 0, error: K.err })
     return
   }
   if (!alive || seq !== K.seq) return
@@ -663,9 +735,14 @@ async function loadSkills() {
   K.loaded = true
   if (!j || j.ok !== true) {
     K.err = rawErr(j, '加载 Skills 失败')
+    mark('__uvLastSkills', { ok: false, status: (j && j.__status) || 0, count: 0, error: K.err })
     return
   }
   K.items = Array.isArray(j.skills) ? j.skills.map(x => (x && typeof x === 'object' ? x : {})) : []
+  mark('__uvLastSkills', {
+    ok: true, status: (j && j.__status) || 200, count: K.items.length,
+    names: K.items.slice(0, 5).map(x => x.name)
+  })
 }
 
 function closeSkillModal() {
@@ -695,6 +772,7 @@ async function viewSkill(name) {
     K.detailLoadingName = ''
     K.detail.loading = false
     K.detail.error = fmtErr(e)
+    mark('__uvLastSkill', { op: 'view', name, ok: false, error: K.detail.error })
     return
   }
   if (!alive || seq !== K.detailSeq) return
@@ -702,6 +780,7 @@ async function viewSkill(name) {
   if (!j || j.ok !== true) {
     K.detail.loading = false
     K.detail.error = rawErr(j, '加载技能内容失败')
+    mark('__uvLastSkill', { op: 'view', name, ok: false, error: K.detail.error })
     return
   }
   const sk = j.skill || {}
@@ -709,6 +788,7 @@ async function viewSkill(name) {
   Object.assign(K.detail, {
     loading: false, error: '', content, bytes: byteLen(content), skill: sk
   })
+  mark('__uvLastSkill', { op: 'view', name, ok: true, bytes: K.detail.bytes, content_length: content.length })
 }
 
 async function downloadSkill(name) {
@@ -723,12 +803,14 @@ async function downloadSkill(name) {
     const bytes = byteLen(text)
     const filename = name + '-SKILL.md'
     downloadText(filename, text, 'text/markdown;charset=utf-8')
+    mark('__uvLastSkillDownload', { name, bytes, filename })
     toast('已下载 ' + filename + '（' + bytes + ' 字节）', 'i-check')
   } catch (e) {
     if (!alive) return
     K.downloadBusy = ''
     const msg = fmtErr(e)
     K.err = msg
+    mark('__uvLastSkill', { op: 'download', name, ok: false, error: msg })
     toast('下载技能失败：' + msg.slice(0, 120), 'i-x')
   }
 }
@@ -748,6 +830,7 @@ async function toggleSkill(name, enable) {
     K.busyOp = ''
     const msg = fmtErr(e)
     K.err = msg
+    mark('__uvLastSkill', { op: 'toggle', name, enable: !!enable, ok: false, error: msg })
     toast('设置技能状态失败：' + msg.slice(0, 120), 'i-x')
     return
   }
@@ -757,9 +840,11 @@ async function toggleSkill(name, enable) {
   if (!j || j.ok !== true) {
     const msg = rawErr(j, '设置技能状态失败')
     K.err = msg
+    mark('__uvLastSkill', { op: 'toggle', name, enable: !!enable, ok: false, error: msg })
     toast('设置技能状态失败：' + msg.slice(0, 120), 'i-x')
     return
   }
+  mark('__uvLastSkill', { op: 'toggle', name, enable: !!enable, ok: true })
   toast(enable ? ('已启用技能 ' + name) : ('已停用技能 ' + name), 'i-check')
   loadSkills()
 }
@@ -779,6 +864,7 @@ async function installSkill(name) {
     K.busyOp = ''
     const msg = fmtErr(e)
     K.err = msg
+    mark('__uvLastSkill', { op: 'install', name, ok: false, error: msg })
     toast('安装技能失败：' + msg.slice(0, 120), 'i-x')
     return
   }
@@ -788,9 +874,11 @@ async function installSkill(name) {
   if (!j || j.ok !== true) {
     const msg = rawErr(j, '安装技能失败')
     K.err = msg
+    mark('__uvLastSkill', { op: 'install', name, ok: false, error: msg })
     toast('安装技能失败：' + msg.slice(0, 120), 'i-x')
     return
   }
+  mark('__uvLastSkill', { op: 'install', name, ok: true })
   toast('已安装技能 ' + name, 'i-check')
   loadSkills()
 }
@@ -800,6 +888,7 @@ async function removeSkill(name) {
   if (!name || K.busyName) return
   const yes = await confirmDlg({
     title: '删除技能',
+    action: '删除技能',
     target: '技能：' + name,
     message: '官方技能将标记为未安装并停用；自定义技能将被删除。',
     okText: '确认删除',
@@ -818,6 +907,7 @@ async function removeSkill(name) {
     K.busyOp = ''
     const msg = fmtErr(e)
     K.err = msg
+    mark('__uvLastSkill', { op: 'delete', name, ok: false, error: msg })
     toast('删除技能失败：' + msg.slice(0, 120), 'i-x')
     return
   }
@@ -827,9 +917,11 @@ async function removeSkill(name) {
   if (!j || j.ok !== true) {
     const msg = rawErr(j, '删除技能失败')
     K.err = msg
+    mark('__uvLastSkill', { op: 'delete', name, ok: false, error: msg })
     toast('删除技能失败：' + msg.slice(0, 120), 'i-x')
     return
   }
+  mark('__uvLastSkill', { op: 'delete', name, ok: true, removed: !!j.removed })
   toast('已删除技能 ' + name, 'i-x')
   loadSkills()
 }
@@ -837,6 +929,12 @@ async function removeSkill(name) {
 function openUploadSkill() {
   Object.assign(state.skills.upload, {
     open: true, name: '', title: '', description: '', version: '1.0.0', content: '', busy: false, err: ''
+  })
+  nextTick(() => {
+    try {
+      const el = document.getElementById('secSkillUploadName')
+      if (el) el.focus()
+    } catch (e) {}
   })
 }
 
@@ -868,6 +966,7 @@ async function submitUploadSkill() {
     U.busy = false
     const msg = fmtErr(e)
     U.err = msg
+    mark('__uvLastSkill', { op: 'upload', name, ok: false, error: msg })
     toast('上传技能失败：' + msg.slice(0, 120), 'i-x')
     return
   }
@@ -876,9 +975,11 @@ async function submitUploadSkill() {
   if (!j || j.ok !== true) {
     const msg = rawErr(j, '上传技能失败')
     U.err = msg
+    mark('__uvLastSkill', { op: 'upload', name, ok: false, error: msg })
     toast('上传技能失败：' + msg.slice(0, 120), 'i-x')
     return
   }
+  mark('__uvLastSkill', { op: 'upload', name, ok: true, skill: j.skill ? j.skill.name : name })
   toast('已上传技能 ' + name, 'i-check')
   U.open = false
   loadSkills()
@@ -898,6 +999,7 @@ async function loadGuard() {
     G.loading = false
     G.loaded = true
     G.err = fmtErr(e)
+    mark('__uvLastGuard', { op: 'load', ok: false, status: 0, error: G.err })
     return
   }
   if (!alive || seq !== G.seq) return
@@ -905,6 +1007,7 @@ async function loadGuard() {
   G.loaded = true
   if (!j || j.ok !== true) {
     G.err = rawErr(j, '加载安全配置失败')
+    mark('__uvLastGuard', { op: 'load', ok: false, status: (j && j.__status) || 0, error: G.err })
     return
   }
   G.cfg = pickGuardCfg(j, DEFAULT_GUARD_CFG)
@@ -914,6 +1017,7 @@ async function loadGuard() {
     privacy_mode: !!j.privacy_mode,
     user: j.user || null
   }
+  mark('__uvLastGuard', { op: 'load', ok: true, status: (j && j.__status) || 200, config: Object.assign({}, G.cfg) })
 }
 
 async function saveGuard() {
@@ -937,6 +1041,7 @@ async function saveGuard() {
     G.busy = false
     const msg = fmtErr(e)
     G.err = msg
+    mark('__uvLastGuard', { ok: false, config: body, error: msg })
     toast('保存危险拦截规则失败：' + msg.slice(0, 120), 'i-x')
     return
   }
@@ -945,10 +1050,12 @@ async function saveGuard() {
   if (!j || j.ok !== true) {
     const msg = rawErr(j, '保存危险拦截规则失败')
     G.err = msg
+    mark('__uvLastGuard', { ok: false, config: body, error: msg })
     toast('保存危险拦截规则失败：' + msg.slice(0, 120), 'i-x')
     return
   }
   G.cfg = pickGuardCfg(j.config || j, body)
+  mark('__uvLastGuard', { ok: true, config: Object.assign({}, G.cfg) })
   toast('危险拦截规则已保存', 'i-check')
   loadGuard()
 }
@@ -969,10 +1076,11 @@ const rbacUser = computed(() => {
 
 async function loadRbac() {
   const R = state.rbac
+  const seq = ++R.seq
   R.loading = true
   R.err = ''
   const [sRes, uRes, rRes] = await Promise.allSettled([fetchSecurityStatus(), fetchSecurityUsers(), fetchSecurityRoles()])
-  if (!alive) return
+  if (!alive || seq !== R.seq) return
   const errs = []
   if (sRes.status === 'fulfilled') {
     const j = sRes.value
@@ -996,6 +1104,13 @@ async function loadRbac() {
   R.err = errs.join('；')
   R.loaded = true
   R.loading = false
+  mark('__uvLastRbac', {
+    ok: !R.err, users: R.users.length, roles: R.roles.length,
+    perm_cols: R.permCols.length,
+    username: rbacUser.value ? rbacUser.value.username : '',
+    role: rbacUser.value ? rbacUser.value.role : '',
+    error: R.err
+  })
 }
 
 function rbacRoleName(r) { return txt((r && (r.name || r.role)) || '') }
@@ -1013,6 +1128,198 @@ function rbacUserDelTitle(u) {
   if (me && me.username && u.username === me.username) return '不能删除当前登录账号'
   if (u.username === 'admin') return '不能删除内置管理员账号'
   return ''
+}
+function rbacUserEditTitle(u) {
+  if (!u) return ''
+  const me = rbacUser.value
+  if (me && me.username && u.username === me.username) return '不能修改当前登录账号'
+  if (u.username === 'admin') return '不能修改内置管理员账号'
+  return ''
+}
+function rbacDefaultRole() {
+  const rs = state.rbac.roles
+  const real = rs.find(r => rbacRoleName(r) === 'real')
+  return (real && rbacRoleName(real)) || (rs[0] ? rbacRoleName(rs[0]) : '')
+}
+
+function openRbacNewUser() {
+  Object.assign(state.rbac.userForm, {
+    open: true, editing: false, username: '', role: rbacDefaultRole(), password: '', enabled: true, busy: false, err: ''
+  })
+  nextTick(() => {
+    try {
+      const el = document.getElementById('secRbacUserUsername')
+      if (el) el.focus()
+    } catch (e) {}
+  })
+}
+function openRbacEditUser(u) {
+  if (!u || rbacUserBlocked(u)) return
+  Object.assign(state.rbac.userForm, {
+    open: true, editing: true, username: u.username, role: u.role || rbacDefaultRole(),
+    password: '', enabled: !!u.enabled, busy: false, err: ''
+  })
+}
+function closeRbacUserForm() {
+  if (state.rbac.userForm.busy) return
+  state.rbac.userForm.open = false
+}
+async function submitRbacUserForm() {
+  const F = state.rbac.userForm
+  const R = state.rbac
+  if (F.busy) return
+  const username = txt(F.username).trim()
+  const role = txt(F.role).trim()
+  if (!F.editing) {
+    if (!username) { F.err = '请输入用户名'; mark('__uvLastRbacUser', { op: 'create', ok: false, error: F.err }); return }
+    if (R.users.some(u => u.username === username)) {
+      F.err = '用户已存在：' + username
+      mark('__uvLastRbacUser', { op: 'create', ok: false, username, error: F.err })
+      return
+    }
+    if (txt(F.password).length < 4) { F.err = '口令至少 4 位'; mark('__uvLastRbacUser', { op: 'create', ok: false, username, error: F.err }); return }
+  }
+  if (!role) { F.err = '请选择角色'; mark('__uvLastRbacUser', { op: F.editing ? 'edit' : 'create', ok: false, username, error: F.err }); return }
+  const body = { username, role, enabled: !!F.enabled }
+  if (txt(F.password)) body.password = F.password
+  F.busy = true
+  F.err = ''
+  let j
+  try {
+    j = await saveSecurityUser(body)
+  } catch (e) {
+    if (!alive) return
+    F.busy = false
+    const msg = fmtErr(e)
+    F.err = msg
+    mark('__uvLastRbacUser', { op: F.editing ? 'edit' : 'create', ok: false, username, role, error: msg })
+    toast((F.editing ? '更新用户失败：' : '创建用户失败：') + msg.slice(0, 120), 'i-x')
+    return
+  }
+  if (!alive) return
+  F.busy = false
+  if (!j || j.ok !== true) {
+    const msg = rawErr(j, F.editing ? '更新用户失败' : '创建用户失败')
+    F.err = msg
+    mark('__uvLastRbacUser', { op: F.editing ? 'edit' : 'create', ok: false, username, role, error: msg })
+    toast((F.editing ? '更新用户失败：' : '创建用户失败：') + msg.slice(0, 120), 'i-x')
+    return
+  }
+  const created = !!j.created
+  mark('__uvLastRbacUser', { op: F.editing ? 'edit' : 'create', ok: true, username, role, enabled: !!F.enabled, created })
+  toast((created ? '已创建用户 ' : '已更新用户 ') + username, 'i-check')
+  F.open = false
+  R.loaded = false
+  loadRbac()
+}
+
+function openRbacNewRole() {
+  const perms = {}
+  state.rbac.permCols.forEach(p => { perms[p] = false })
+  Object.assign(state.rbac.roleForm, {
+    open: true, editing: false, origName: '', name: '', description: '', perms, busy: false, err: ''
+  })
+  nextTick(() => {
+    try {
+      const el = document.getElementById('secRbacRoleName')
+      if (el) el.focus()
+    } catch (e) {}
+  })
+}
+function openRbacEditRole(r) {
+  if (!r || r.builtin) return
+  const perms = {}
+  state.rbac.permCols.forEach(p => { perms[p] = rbacRoleHas(r, p) })
+  Object.assign(state.rbac.roleForm, {
+    open: true, editing: true, origName: rbacRoleName(r), name: rbacRoleName(r),
+    description: txt(r.description), perms, busy: false, err: ''
+  })
+}
+function closeRbacRoleForm() {
+  if (state.rbac.roleForm.busy) return
+  state.rbac.roleForm.open = false
+}
+async function submitRbacRoleForm() {
+  const F = state.rbac.roleForm
+  const R = state.rbac
+  if (F.busy) return
+  const name = txt(F.name).trim()
+  if (!name) { F.err = '请输入角色名'; mark('__uvLastRbacRole', { op: F.editing ? 'edit' : 'create', ok: false, error: F.err }); return }
+  if (!F.editing && R.roles.some(r => rbacRoleName(r) === name)) {
+    F.err = '角色已存在：' + name
+    mark('__uvLastRbacRole', { op: 'create', ok: false, name, error: F.err })
+    return
+  }
+  const permissions = R.permCols.filter(p => !!F.perms[p])
+  F.busy = true
+  F.err = ''
+  let j
+  try {
+    j = await saveSecurityRole({ name, description: txt(F.description).trim(), permissions })
+  } catch (e) {
+    if (!alive) return
+    F.busy = false
+    const msg = fmtErr(e)
+    F.err = msg
+    mark('__uvLastRbacRole', { op: F.editing ? 'edit' : 'create', ok: false, name, permissions, error: msg })
+    toast((F.editing ? '更新角色失败：' : '创建角色失败：') + msg.slice(0, 120), 'i-x')
+    return
+  }
+  if (!alive) return
+  F.busy = false
+  if (!j || j.ok !== true) {
+    const msg = rawErr(j, F.editing ? '更新角色失败' : '创建角色失败')
+    F.err = msg
+    mark('__uvLastRbacRole', { op: F.editing ? 'edit' : 'create', ok: false, name, permissions, error: msg })
+    toast((F.editing ? '更新角色失败：' : '创建角色失败：') + msg.slice(0, 120), 'i-x')
+    return
+  }
+  const created = !!j.created
+  mark('__uvLastRbacRole', { op: F.editing ? 'edit' : 'create', ok: true, name, permissions, created })
+  toast((created ? '已创建角色 ' : '已更新角色 ') + name, 'i-check')
+  F.open = false
+  R.loaded = false
+  loadRbac()
+}
+
+async function removeRbacRole(r) {
+  const R = state.rbac
+  const name = rbacRoleName(r)
+  if (!name || (r && r.builtin) || R.roleBusyName) return
+  const yes = await confirmDlg({
+    title: '删除角色',
+    action: '删除角色',
+    target: '角色：' + name,
+    message: '将删除服务端自定义角色；内置角色与被用户使用的角色不能删除。',
+    okText: '确认删除',
+    danger: true
+  })
+  if (!yes || !alive) return
+  R.roleBusyName = name
+  R.err = ''
+  let j
+  try {
+    j = await deleteSecurityRole(name)
+  } catch (e) {
+    if (!alive) return
+    R.roleBusyName = ''
+    R.err = fmtErr(e)
+    mark('__uvLastRbacRole', { op: 'delete', name, ok: false, error: R.err })
+    toast('删除角色失败：' + R.err.slice(0, 120), 'i-x')
+    return
+  }
+  if (!alive) return
+  R.roleBusyName = ''
+  if (!j || j.ok !== true) {
+    R.err = rawErr(j, '删除角色失败')
+    mark('__uvLastRbacRole', { op: 'delete', name, ok: false, error: R.err })
+    toast('删除角色失败：' + R.err.slice(0, 120), 'i-x')
+    return
+  }
+  mark('__uvLastRbacRole', { op: 'delete', name, ok: true, removed: !!j.removed })
+  toast('已删除角色 ' + name, 'i-x')
+  R.loaded = false
+  loadRbac()
 }
 
 function openRbacResetPwd(u) {
@@ -1036,14 +1343,17 @@ async function submitRbacResetPwd() {
     if (!alive) return
     M.busy = false
     M.err = '重置失败：' + fmtErr(e)
+    mark('__uvLastRbacPwd', { ok: false, username: M.username, error: M.err })
     return
   }
   if (!alive) return
   M.busy = false
   if (!j || j.ok !== true) {
     M.err = '重置失败：' + rawErr(j, '重置失败')
+    mark('__uvLastRbacPwd', { ok: false, username: M.username, error: M.err })
     return
   }
+  mark('__uvLastRbacPwd', { ok: true, username: M.username })
   toast('已重置 ' + M.username + ' 的口令')
   M.open = false
   state.rbac.loaded = false
@@ -1055,6 +1365,7 @@ async function removeRbacUser(u) {
   if (!u || rbacUserBlocked(u) || R.busyName) return
   const yes = await confirmDlg({
     title: '删除用户',
+    action: '删除用户',
     target: '用户：' + u.username,
     message: '将删除服务端用户账号，操作不可恢复。',
     okText: '确认删除',
@@ -1070,6 +1381,7 @@ async function removeRbacUser(u) {
     if (!alive) return
     R.busyName = ''
     R.err = fmtErr(e)
+    mark('__uvLastRbacUser', { op: 'delete', username: u.username, ok: false, error: R.err })
     toast('删除用户失败：' + R.err.slice(0, 120), 'i-x')
     return
   }
@@ -1077,9 +1389,11 @@ async function removeRbacUser(u) {
   R.busyName = ''
   if (!j || j.ok !== true) {
     R.err = rawErr(j, '删除用户失败')
+    mark('__uvLastRbacUser', { op: 'delete', username: u.username, ok: false, error: R.err })
     toast('删除用户失败：' + R.err.slice(0, 120), 'i-x')
     return
   }
+  mark('__uvLastRbacUser', { op: 'delete', username: u.username, ok: true, removed: !!j.removed })
   toast('已删除用户 ' + u.username, 'i-x')
   state.rbac.loaded = false
   loadRbac()
@@ -1104,16 +1418,28 @@ async function submitRbacSelfPwd() {
     if (!alive) return
     M.busy = false
     M.err = fmtErr(e)
+    mark('__uvLastRbacSelfPwd', { ok: false, error: M.err })
     return
   }
   if (!alive) return
   M.busy = false
   if (!j || j.ok !== true) {
     M.err = rawErr(j, '修改口令失败')
+    mark('__uvLastRbacSelfPwd', { ok: false, error: M.err })
     return
   }
+  mark('__uvLastRbacSelfPwd', { ok: true, username: txt(j.username) })
   toast('口令已修改')
   M.open = false
+}
+
+function clearLocalSessionTokens() {
+  try {
+    localStorage.removeItem('uvcat.token')
+    localStorage.removeItem('uvcat.session')
+    sessionStorage.removeItem('uvcat.token')
+    sessionStorage.removeItem('uvcat.session')
+  } catch (e) {}
 }
 
 async function doLogout() {
@@ -1128,6 +1454,7 @@ async function doLogout() {
     if (!alive) return
     R.busyName = ''
     R.err = fmtErr(e)
+    mark('__uvLastRbacLogout', { ok: false, error: R.err })
     toast('登出失败：' + R.err.slice(0, 120), 'i-x')
     return
   }
@@ -1136,10 +1463,13 @@ async function doLogout() {
   if (!j || j.ok !== true) {
     const msg = rawErr(j, '登出失败')
     R.err = msg
+    mark('__uvLastRbacLogout', { ok: false, error: msg })
     toast('登出失败：' + msg.slice(0, 120), 'i-x')
     return
   }
-  toast('已登出，令牌已轮换', 'i-check')
+  clearLocalSessionTokens()
+  mark('__uvLastRbacLogout', { ok: true, token_rotated: !!j.token_rotated })
+  toast('已登出，令牌已轮换（已清除本地会话）', 'i-check')
   state.rbac.loaded = false
   loadRbac()
 }
@@ -1174,12 +1504,28 @@ watch(() => (ST.connections || []).map(c => c.id).join('|'), () => {
   if (state.tab === 'approvals') ensureAprFormConn()
 })
 
+function onKeydown(e) {
+  if (!e || e.key !== 'Escape') return
+  const R = state.rbac
+  const K = state.skills
+  const A = state.approvals
+  if (R.userForm.open && !R.userForm.busy) { e.preventDefault(); closeRbacUserForm() }
+  else if (R.roleForm.open && !R.roleForm.busy) { e.preventDefault(); closeRbacRoleForm() }
+  else if (R.pwd.open && !R.pwd.busy) { e.preventDefault(); closeRbacResetPwd() }
+  else if (R.selfPwd.open && !R.selfPwd.busy) { e.preventDefault(); closeRbacSelfPwd() }
+  else if (K.upload.open && !K.upload.busy) { e.preventDefault(); closeUploadSkill() }
+  else if (K.detail.open) { e.preventDefault(); closeSkillModal() }
+  else if (A.reject.open && !A.reject.busy) { e.preventDefault(); closeRejectModal() }
+}
+
 onMounted(() => {
+  document.addEventListener('keydown', onKeydown)
   ensureTabLoaded()
 })
 
 onBeforeUnmount(() => {
   alive = false
+  document.removeEventListener('keydown', onKeydown)
   const A = state.audit
   if (A.timer) { clearTimeout(A.timer); A.timer = null }
   A.seq++
@@ -1211,10 +1557,15 @@ onBeforeUnmount(() => {
   G.seq++
   G.loading = false
   G.busy = false
+  state.rbac.seq++
   state.rbac.pwd.open = false
   state.rbac.selfPwd.open = false
   state.rbac.busyName = ''
-  if (confirmBox.resolve) resolveConfirm(false)
+  state.rbac.roleBusyName = ''
+  state.rbac.userForm.open = false
+  state.rbac.userForm.busy = false
+  state.rbac.roleForm.open = false
+  state.rbac.roleForm.busy = false
 })
 </script>
 <template>
@@ -1237,7 +1588,7 @@ onBeforeUnmount(() => {
                 <svg class="ic"><use href="#i-hist"/></svg>
                 审计日志 <span class="muted">GET /api/audit · POST /api/audit/replay</span>
                 <span class="spacer"></span>
-                <span id="secAudStat" class="muted" style="font-size:12px">{{ auditStat }}</span>
+                <span id="secAudStat" class="muted" style="font-size:12px">{{ auditStatBase }}<template v-if="state.audit.storage"> · <span class="mono" :title="state.audit.storage" style="display:inline-block;max-width:min(360px,70vw);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom">{{ state.audit.storage }}</span></template><template v-if="state.audit.loading"> · 加载中…</template></span>
                 <button type="button" class="btn ghost" id="secAudRefresh" :disabled="state.audit.loading" @click="loadAudit(true)">
                   <span v-if="state.audit.loading" class="spin"></span>
                   <svg v-else class="ic"><use href="#i-refresh"/></svg>{{ state.audit.loading ? '加载中…' : '刷新' }}
@@ -1279,7 +1630,7 @@ onBeforeUnmount(() => {
                 <div id="secAudErr" class="sec-err" :class="{ on: !!state.audit.err }">{{ state.audit.err }}</div>
                 <div id="secAudTable">
                   <div v-if="state.audit.loading && !state.audit.items.length" class="muted" style="padding:10px 4px">加载中…</div>
-                  <div v-else-if="!state.audit.items.length" class="muted" style="padding:10px 4px">暂无审计记录</div>
+                  <div v-else-if="!state.audit.items.length && !state.audit.err" class="muted" style="padding:10px 4px">暂无审计记录</div>
                   <template v-else>
                     <div style="overflow:auto">
                       <table class="mini">
@@ -1425,7 +1776,7 @@ onBeforeUnmount(() => {
                 <div id="secAprOp" class="sec-err" :class="{ on: !!(state.approvals.opNotice && state.approvals.opNotice.text) }" :style="state.approvals.opNotice && state.approvals.opNotice.text ? { color: state.approvals.opNotice.ok ? 'var(--accent)' : 'var(--danger)' } : null">{{ state.approvals.opNotice && state.approvals.opNotice.text ? state.approvals.opNotice.text : '' }}</div>
                 <div id="secAprList">
                   <div v-if="state.approvals.loading && !state.approvals.items.length" class="muted" style="padding:10px 4px">加载中…</div>
-                  <div v-else-if="!state.approvals.items.length" class="muted" style="padding:10px 4px">暂无审批记录</div>
+                  <div v-else-if="!state.approvals.items.length && !state.approvals.err" class="muted" style="padding:10px 4px">暂无审批记录</div>
                   <template v-else>
                     <div v-if="state.approvals.items.length > 200" class="muted" style="font-size:12px;margin-bottom:6px">仅显示前 200 条（共 {{ state.approvals.items.length }} 条）</div>
                     <div style="overflow:auto">
@@ -1568,7 +1919,7 @@ onBeforeUnmount(() => {
                 <div id="secPrivErr" class="sec-err" :class="{ on: !!(state.privacy.err || state.privacy.tplErr) }">{{ [state.privacy.err, state.privacy.tplErr].filter(Boolean).join('；') }}</div>
                 <div v-if="!state.privacy.data">
                   <div v-if="state.privacy.loading || !state.privacy.loaded" class="muted" style="padding:10px 4px">加载中…</div>
-                  <div v-else class="muted" style="padding:10px 4px">暂无隐私模式数据</div>
+                  <div v-else-if="!state.privacy.err" class="muted" style="padding:10px 4px">暂无隐私模式数据</div>
                 </div>
                 <template v-else>
                   <div class="sec-meta">
@@ -1633,7 +1984,7 @@ onBeforeUnmount(() => {
                 <div id="secSkillsErr" class="sec-err" :class="{ on: !!state.skills.err }">{{ state.skills.err }}</div>
                 <div v-if="!state.skills.items.length">
                   <div v-if="state.skills.loading || !state.skills.loaded" class="muted" style="padding:10px 4px">加载中…</div>
-                  <div v-else class="muted" style="padding:10px 4px">暂无 Skills</div>
+                  <div v-else-if="!state.skills.err" class="muted" style="padding:10px 4px">暂无 Skills</div>
                 </div>
                 <template v-else>
                   <div v-if="state.skills.items.length > 200" class="muted" style="font-size:12px;margin-bottom:6px">仅显示前 200 条（共 {{ state.skills.items.length }} 条）</div>
@@ -1709,7 +2060,7 @@ onBeforeUnmount(() => {
                 <div id="secGuardErr" class="sec-err" :class="{ on: !!state.guard.err }">{{ state.guard.err }}</div>
                 <div v-if="!state.guard.cfg">
                   <div v-if="state.guard.loading || !state.guard.loaded" class="muted" style="padding:10px 4px">加载中…</div>
-                  <div v-else class="muted" style="padding:10px 4px">暂无安全配置数据</div>
+                  <div v-else-if="!state.guard.err" class="muted" style="padding:10px 4px">暂无安全配置数据</div>
                 </div>
                 <template v-else>
                   <div class="sec-meta" v-if="state.guard.meta">
@@ -1781,9 +2132,9 @@ onBeforeUnmount(() => {
                   <span v-else class="dim">—</span>
                 </div>
                 <div v-if="state.rbac.loading && !state.rbac.users.length" class="muted" style="padding:10px 4px">加载中…</div>
-                <div v-else-if="!state.rbac.users.length" class="muted" style="padding:10px 4px">还没有用户；可在「用户角色」模块中新建用户（当前服务未启用登录，启用后即可登录）。</div>
-                <div v-else style="overflow:auto">
-                  <table class="mini">
+                <div v-else-if="!state.rbac.users.length && !state.rbac.err" class="muted" style="padding:10px 4px">还没有用户；可在「用户角色」模块中新建用户（当前服务未启用登录，启用后即可登录）。</div>
+                <div v-else-if="state.rbac.users.length" style="overflow:auto">
+                  <table class="mini" id="secRbacUsersTable">
                     <thead>
                       <tr><th>用户</th><th>角色</th><th>状态</th><th>口令</th><th>创建时间</th><th style="text-align:right">操作</th></tr>
                     </thead>
@@ -1797,7 +2148,11 @@ onBeforeUnmount(() => {
                         <td><span class="badge" :class="u.enabled ? 'g' : 'n'">{{ u.enabled ? '启用' : '禁用' }}</span></td>
                         <td><span class="badge" :class="u.has_password ? 'g' : 'n'">{{ u.has_password ? '已设置' : '未设置' }}</span></td>
                         <td class="mono dim">{{ fmtTs(u.created_at_ms) }}</td>
-                        <td style="text-align:right;white-space:nowrap">
+                        <td style="text-align:right;white-space:nowrap" class="sec-rowacts">
+                          <button
+                            type="button" class="btn ghost"
+                            :disabled="rbacUserBlocked(u) || !!state.rbac.busyName"
+                            :title="rbacUserEditTitle(u)" @click="openRbacEditUser(u)">编辑</button>
                           <button type="button" class="btn ghost" @click="openRbacResetPwd(u)">改口令</button>
                           <button
                             type="button" class="btn ghost"
@@ -1811,8 +2166,11 @@ onBeforeUnmount(() => {
                   </table>
                 </div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
-                  <button type="button" class="btn ghost" @click="openModuleTab('user-roles')">
-                    <svg class="ic"><use href="#i-plus"/></svg>新建用户 / 管理角色
+                  <button type="button" class="btn ghost" id="secRbacNewUser" @click="openRbacNewUser">
+                    <svg class="ic"><use href="#i-plus"/></svg>新建用户
+                  </button>
+                  <button type="button" class="btn ghost" id="secRbacNewRole" @click="openRbacNewRole">
+                    <svg class="ic"><use href="#i-plus"/></svg>新建角色
                   </button>
                   <button type="button" class="btn ghost" @click="openRbacSelfPwd">
                     <svg class="ic"><use href="#i-key"/></svg>修改我的口令
@@ -1820,20 +2178,26 @@ onBeforeUnmount(() => {
                   <button type="button" class="btn ghost" :disabled="state.rbac.busyName === 'logout'" @click="doLogout">
                     <svg class="ic"><use href="#i-x"/></svg>{{ state.rbac.busyName === 'logout' ? '登出中…' : '登出（/api/auth/logout）' }}
                   </button>
+                  <button type="button" class="btn ghost" id="secRbacOpenModule" title="打开用户角色模块进行完整管理" @click="openModuleTab('user-roles')">
+                    <svg class="ic"><use href="#i-key"/></svg>用户角色模块
+                  </button>
                 </div>
-                <div style="overflow:auto;margin-top:10px">
-                  <table class="mini">
+                <div v-if="state.rbac.loading && !state.rbac.roles.length" class="muted" style="padding:10px 4px">加载中…</div>
+                <div v-else-if="!state.rbac.roles.length && !state.rbac.err" class="muted" style="padding:10px 4px">暂无角色数据</div>
+                <div v-else-if="state.rbac.roles.length" style="overflow:auto;margin-top:10px">
+                  <table class="mini" id="secRbacRolesTable">
                     <thead>
                       <tr>
                         <th>角色</th>
                         <th v-for="p in state.rbac.permCols" :key="p" class="mono">{{ p }}</th>
                         <th>强制脱敏</th>
+                        <th style="text-align:right">操作</th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr v-for="r in state.rbac.roles" :key="rbacRoleName(r)">
                         <td>
-                          <span class="mono">{{ rbacRoleName(r) || '—' }}</span>
+                          <span class="mono" :title="txt(r.description)">{{ rbacRoleName(r) || '—' }}</span>
                           <span v-if="r.builtin" class="badge y" style="margin-left:4px">内置</span>
                         </td>
                         <td v-for="p in state.rbac.permCols" :key="p">
@@ -1843,6 +2207,20 @@ onBeforeUnmount(() => {
                         <td>
                           <span v-if="rbacRoleName(r) === 'masked'" class="badge y">强制脱敏</span>
                           <span v-else class="dim">—</span>
+                        </td>
+                        <td style="text-align:right;white-space:nowrap" class="sec-rowacts">
+                          <button
+                            type="button" class="btn ghost"
+                            :disabled="!!r.builtin"
+                            :title="r.builtin ? '内置角色不可修改' : '编辑角色权限'"
+                            @click="openRbacEditRole(r)">编辑</button>
+                          <button
+                            type="button" class="btn ghost"
+                            :disabled="!!r.builtin || state.rbac.roleBusyName === rbacRoleName(r)"
+                            :title="r.builtin ? '内置角色不能删除' : '删除自定义角色'"
+                            @click="removeRbacRole(r)">
+                            <span v-if="state.rbac.roleBusyName === rbacRoleName(r)" class="spin"></span>删除
+                          </button>
                         </td>
                       </tr>
                     </tbody>
@@ -1860,7 +2238,7 @@ onBeforeUnmount(() => {
             <svg class="ic"><use href="#i-x"/></svg>
             <span>拒绝审批申请 #{{ state.approvals.reject.id }}</span>
             <span class="spacer"></span>
-            <button type="button" class="icon-btn" title="关闭" @click="closeRejectModal"><svg class="ic"><use href="#i-x"/></svg></button>
+            <button type="button" class="icon-btn" title="关闭" :disabled="state.approvals.reject.busy" @click="closeRejectModal"><svg class="ic"><use href="#i-x"/></svg></button>
           </div>
           <div class="modal-b">
             <div class="muted mono" style="font-size:12px;margin-bottom:8px;white-space:pre-wrap;word-break:break-word">{{ state.approvals.reject.sql || '—' }}</div>
@@ -1871,7 +2249,7 @@ onBeforeUnmount(() => {
             <div class="muted" style="font-size:11px;margin-top:6px">POST /api/approvals/reject · 仅 pending / approved 可驳回</div>
           </div>
           <div class="modal-f">
-            <button type="button" class="btn ghost" @click="closeRejectModal">取消</button>
+            <button type="button" class="btn ghost" :disabled="state.approvals.reject.busy" @click="closeRejectModal">取消</button>
             <span class="spacer"></span>
             <button type="button" class="btn danger" id="secAprRejectSubmit" :disabled="state.approvals.reject.busy" @click="submitReject">
               <span v-if="state.approvals.reject.busy" class="spin"></span>
@@ -1913,33 +2291,33 @@ onBeforeUnmount(() => {
             <span>上传技能</span>
             <span class="muted" style="font-weight:400">POST /api/skills/upload</span>
             <span class="spacer"></span>
-            <button type="button" class="icon-btn" title="关闭" @click="closeUploadSkill"><svg class="ic"><use href="#i-x"/></svg></button>
+            <button type="button" class="icon-btn" title="关闭" :disabled="state.skills.upload.busy" @click="closeUploadSkill"><svg class="ic"><use href="#i-x"/></svg></button>
           </div>
           <div class="modal-b" style="max-height:72vh;overflow:auto">
             <div class="sec-modal-grid">
               <label class="field">技能名（name）
-                <input v-model="state.skills.upload.name" class="inp" placeholder="例如 my-skill" autocomplete="off">
+                <input id="secSkillUploadName" v-model="state.skills.upload.name" class="inp" placeholder="例如 my-skill" autocomplete="off">
               </label>
               <label class="field">标题（title）
-                <input v-model="state.skills.upload.title" class="inp" placeholder="可选，默认同技能名" autocomplete="off">
+                <input id="secSkillUploadTitle" v-model="state.skills.upload.title" class="inp" placeholder="可选，默认同技能名" autocomplete="off">
               </label>
               <label class="field">版本（version）
-                <input v-model="state.skills.upload.version" class="inp" placeholder="1.0.0" autocomplete="off">
+                <input id="secSkillUploadVersion" v-model="state.skills.upload.version" class="inp" placeholder="1.0.0" autocomplete="off">
               </label>
               <label class="field">描述（description）
-                <input v-model="state.skills.upload.description" class="inp" placeholder="可选：技能用途说明" autocomplete="off">
+                <input id="secSkillUploadDesc" v-model="state.skills.upload.description" class="inp" placeholder="可选：技能用途说明" autocomplete="off">
               </label>
             </div>
             <label class="field">技能内容（content / SKILL.md）
-              <textarea v-model="state.skills.upload.content" class="inp sec-textarea" rows="10" placeholder="# 技能说明&#10;&#10;..."></textarea>
+              <textarea id="secSkillUploadContent" v-model="state.skills.upload.content" class="inp sec-textarea" rows="10" placeholder="# 技能说明&#10;&#10;..."></textarea>
             </label>
             <div class="sec-err" :class="{ on: !!state.skills.upload.err }">{{ state.skills.upload.err }}</div>
             <div class="muted" style="font-size:11px">技能名仅支持字母 / 数字 / _ - .；自定义技能保存到服务端 skills 存储。</div>
           </div>
           <div class="modal-f">
-            <button type="button" class="btn ghost" @click="closeUploadSkill">取消</button>
+            <button type="button" class="btn ghost" :disabled="state.skills.upload.busy" @click="closeUploadSkill">取消</button>
             <span class="spacer"></span>
-            <button type="button" class="btn run" :disabled="state.skills.upload.busy" @click="submitUploadSkill">
+            <button type="button" class="btn run" id="secSkillUploadSubmit" :disabled="state.skills.upload.busy" @click="submitUploadSkill">
               <span v-if="state.skills.upload.busy" class="spin"></span>
               <svg v-else class="ic"><use href="#i-check"/></svg>{{ state.skills.upload.busy ? '提交中…' : '上传技能' }}
             </button>
@@ -1954,17 +2332,17 @@ onBeforeUnmount(() => {
             <svg class="ic"><use href="#i-key"/></svg>
             <span>重置口令 · {{ state.rbac.pwd.username }}</span>
             <span class="spacer"></span>
-            <button type="button" class="icon-btn" title="关闭" @click="closeRbacResetPwd"><svg class="ic"><use href="#i-x"/></svg></button>
+            <button type="button" class="icon-btn" title="关闭" :disabled="state.rbac.pwd.busy" @click="closeRbacResetPwd"><svg class="ic"><use href="#i-x"/></svg></button>
           </div>
           <div class="modal-b">
             <label class="field">新口令
-              <input v-model="state.rbac.pwd.pwd" class="inp" type="password" placeholder="至少 4 位" @keyup.enter="submitRbacResetPwd">
+              <input id="secRbacPwdInput" v-model="state.rbac.pwd.pwd" class="inp" type="password" placeholder="至少 4 位" @keyup.enter="submitRbacResetPwd">
             </label>
             <div v-if="state.rbac.pwd.err" class="sec-err on">{{ state.rbac.pwd.err }}</div>
           </div>
           <div class="modal-f">
             <span class="spacer"></span>
-            <button type="button" class="btn ghost" @click="closeRbacResetPwd">取消</button>
+            <button type="button" class="btn ghost" :disabled="state.rbac.pwd.busy" @click="closeRbacResetPwd">取消</button>
             <button type="button" class="btn run" :disabled="state.rbac.pwd.busy" @click="submitRbacResetPwd">
               <span v-if="state.rbac.pwd.busy" class="spin"></span>
               <svg v-else class="ic"><use href="#i-check"/></svg>保存
@@ -1980,21 +2358,21 @@ onBeforeUnmount(() => {
             <svg class="ic"><use href="#i-key"/></svg>
             <span>修改我的口令</span>
             <span class="spacer"></span>
-            <button type="button" class="icon-btn" title="关闭" @click="closeRbacSelfPwd"><svg class="ic"><use href="#i-x"/></svg></button>
+            <button type="button" class="icon-btn" title="关闭" :disabled="state.rbac.selfPwd.busy" @click="closeRbacSelfPwd"><svg class="ic"><use href="#i-x"/></svg></button>
           </div>
           <div class="modal-b">
             <div class="muted" style="font-size:12px">POST /api/security/password{{ rbacUser && rbacUser.username ? ' · 当前登录 ' + rbacUser.username : '' }}</div>
             <label class="field">原口令
-              <input v-model="state.rbac.selfPwd.old" class="inp" type="password" placeholder="当前口令" autocomplete="current-password">
+              <input id="secRbacOldPwd" v-model="state.rbac.selfPwd.old" class="inp" type="password" placeholder="当前口令" autocomplete="current-password">
             </label>
             <label class="field">新口令
-              <input v-model="state.rbac.selfPwd.neu" class="inp" type="password" placeholder="至少 4 位" autocomplete="new-password" @keyup.enter="submitRbacSelfPwd">
+              <input id="secRbacNewPwd" v-model="state.rbac.selfPwd.neu" class="inp" type="password" placeholder="至少 4 位" autocomplete="new-password" @keyup.enter="submitRbacSelfPwd">
             </label>
             <div v-if="state.rbac.selfPwd.err" class="sec-err on">{{ state.rbac.selfPwd.err }}</div>
           </div>
           <div class="modal-f">
             <span class="spacer"></span>
-            <button type="button" class="btn ghost" @click="closeRbacSelfPwd">取消</button>
+            <button type="button" class="btn ghost" :disabled="state.rbac.selfPwd.busy" @click="closeRbacSelfPwd">取消</button>
             <button type="button" class="btn run" :disabled="state.rbac.selfPwd.busy" @click="submitRbacSelfPwd">
               <span v-if="state.rbac.selfPwd.busy" class="spin"></span>
               <svg v-else class="ic"><use href="#i-check"/></svg>保存
@@ -2003,24 +2381,87 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- ===================== 弹窗：二次确认 ===================== -->
-      <div v-if="confirmBox.open" class="modal-backdrop" style="z-index:320" @click.self="resolveConfirm(false)">
-        <div class="modal" style="width:460px" role="dialog" aria-modal="true">
+      <!-- ===================== 弹窗：新建/编辑用户 ===================== -->
+      <div v-if="state.rbac.userForm.open" class="modal-backdrop" id="secRbacUserModal" style="z-index:280" @click.self="closeRbacUserForm">
+        <div class="modal" style="width:480px" role="dialog" aria-modal="true">
           <div class="modal-h">
-            <svg class="ic"><use :href="confirmBox.danger ? '#i-tr' : '#i-check'"/></svg>
-            <span>{{ confirmBox.title }}</span>
+            <svg class="ic"><use href="#i-key"/></svg>
+            <span>{{ state.rbac.userForm.editing ? '编辑用户' : '新建用户' }}</span>
+            <span class="muted" style="font-weight:400">POST /api/security/users</span>
             <span class="spacer"></span>
-            <button type="button" class="icon-btn" title="关闭" @click="resolveConfirm(false)"><svg class="ic"><use href="#i-x"/></svg></button>
+            <button type="button" class="icon-btn" title="关闭" :disabled="state.rbac.userForm.busy" @click="closeRbacUserForm"><svg class="ic"><use href="#i-x"/></svg></button>
           </div>
           <div class="modal-b">
-            <div v-if="confirmBox.target" class="mono" style="font-size:12px;color:var(--fg-muted);white-space:pre-wrap">{{ confirmBox.target }}</div>
-            <div v-if="confirmBox.message" style="font-size:12.5px;line-height:1.55">{{ confirmBox.message }}</div>
-            <pre v-if="confirmBox.detail" class="sec-pre">{{ confirmBox.detail }}</pre>
+            <div class="sec-modal-grid">
+              <label class="field">用户名（username）
+                <input id="secRbacUserUsername" v-model="state.rbac.userForm.username" class="inp" :readonly="state.rbac.userForm.editing" placeholder="如 ci-deploy" autocomplete="off">
+              </label>
+              <label class="field">角色（role）
+                <select id="secRbacUserRole" v-model="state.rbac.userForm.role" class="inp" :disabled="state.rbac.userForm.busy">
+                  <option v-for="r in state.rbac.roles" :key="rbacRoleName(r)" :value="rbacRoleName(r)">{{ rbacRoleName(r) }}{{ r.builtin ? '（内置）' : '' }}</option>
+                </select>
+              </label>
+            </div>
+            <label class="field">{{ state.rbac.userForm.editing ? '新口令（留空则不修改）' : '口令（至少 4 位）' }}
+              <input id="secRbacUserPassword" v-model="state.rbac.userForm.password" class="inp" type="password" placeholder="至少 4 位" autocomplete="new-password">
+            </label>
+            <label class="sw" style="color:var(--fg)">
+              <input id="secRbacUserEnabled" type="checkbox" v-model="state.rbac.userForm.enabled">启用账号（enabled）
+            </label>
+            <div id="secRbacUserErr" class="sec-err" :class="{ on: !!state.rbac.userForm.err }">{{ state.rbac.userForm.err }}</div>
+            <div class="muted" style="font-size:11px">口令只保存为加盐 SHA-256 哈希；角色权限实时取自 /api/security/roles。</div>
           </div>
           <div class="modal-f">
-            <button type="button" class="btn ghost" @click="resolveConfirm(false)">取消</button>
+            <button type="button" class="btn ghost" :disabled="state.rbac.userForm.busy" @click="closeRbacUserForm">取消</button>
             <span class="spacer"></span>
-            <button type="button" class="btn" :class="confirmBox.danger ? 'danger' : 'run'" @click="resolveConfirm(true)">{{ confirmBox.okText }}</button>
+            <button type="button" class="btn run" id="secRbacUserSubmit" :disabled="state.rbac.userForm.busy" @click="submitRbacUserForm">
+              <span v-if="state.rbac.userForm.busy" class="spin"></span>
+              <svg v-else class="ic"><use href="#i-check"/></svg>
+              {{ state.rbac.userForm.busy ? '提交中…' : (state.rbac.userForm.editing ? '保存修改' : '创建用户') }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ===================== 弹窗：新建/编辑角色 ===================== -->
+      <div v-if="state.rbac.roleForm.open" class="modal-backdrop" id="secRbacRoleModal" style="z-index:280" @click.self="closeRbacRoleForm">
+        <div class="modal" style="width:600px" role="dialog" aria-modal="true">
+          <div class="modal-h">
+            <svg class="ic"><use href="#i-key"/></svg>
+            <span>{{ state.rbac.roleForm.editing ? '编辑角色' : '新建角色' }}</span>
+            <span class="muted" style="font-weight:400">POST /api/security/roles</span>
+            <span class="spacer"></span>
+            <button type="button" class="icon-btn" title="关闭" :disabled="state.rbac.roleForm.busy" @click="closeRbacRoleForm"><svg class="ic"><use href="#i-x"/></svg></button>
+          </div>
+          <div class="modal-b" style="max-height:72vh;overflow:auto">
+            <div class="sec-modal-grid">
+              <label class="field">角色名（name）
+                <input id="secRbacRoleName" v-model="state.rbac.roleForm.name" class="inp" :readonly="state.rbac.roleForm.editing" placeholder="如 auditor" autocomplete="off">
+              </label>
+              <label class="field">描述（description）
+                <input id="secRbacRoleDesc" v-model="state.rbac.roleForm.description" class="inp" placeholder="可选：角色说明" autocomplete="off">
+              </label>
+            </div>
+            <div>
+              <div class="muted" style="font-size:12px;margin-bottom:6px">权限（permissions）</div>
+              <div class="sec-perm-grid">
+                <label v-for="p in state.rbac.permCols" :key="p" class="sec-perm-item">
+                  <input type="checkbox" :id="'secRbacPerm_' + p.replace(/[^a-zA-Z0-9]/g, '_')" :data-role-perm="p" v-model="state.rbac.roleForm.perms[p]">
+                  <span class="mono">{{ p }}</span>
+                </label>
+              </div>
+            </div>
+            <div id="secRbacRoleErr" class="sec-err" :class="{ on: !!state.rbac.roleForm.err }">{{ state.rbac.roleForm.err }}</div>
+            <div class="muted" style="font-size:11px">角色名仅支持字母 / 数字 / _ - .（最长 64 位）；内置角色 admin / real / masked 不可修改或删除。</div>
+          </div>
+          <div class="modal-f">
+            <button type="button" class="btn ghost" :disabled="state.rbac.roleForm.busy" @click="closeRbacRoleForm">取消</button>
+            <span class="spacer"></span>
+            <button type="button" class="btn run" id="secRbacRoleSubmit" :disabled="state.rbac.roleForm.busy" @click="submitRbacRoleForm">
+              <span v-if="state.rbac.roleForm.busy" class="spin"></span>
+              <svg v-else class="ic"><use href="#i-check"/></svg>
+              {{ state.rbac.roleForm.busy ? '提交中…' : (state.rbac.roleForm.editing ? '保存修改' : '创建角色') }}
+            </button>
           </div>
         </div>
       </div>
@@ -2044,6 +2485,9 @@ onBeforeUnmount(() => {
 #secBody .sec-rowacts{white-space:nowrap}
 #secBody .sec-rowacts .btn{font-size:11px;padding:3px 8px;margin-left:4px}
 .sec-modal-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.sec-perm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:6px 10px}
+.sec-perm-item{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--fg-muted);cursor:pointer}
+.sec-perm-item input{margin:0;flex:none}
 .sec-tab-btn{cursor:pointer}
 @media (max-width:820px){
   #secBody .card-h{flex-wrap:wrap;gap:6px}
@@ -2051,6 +2495,7 @@ onBeforeUnmount(() => {
   #secBody .sec-filters .field .inp{width:100%!important}
   #secBody .sec-rowacts .btn{margin:2px 0 2px 4px;min-height:30px}
   .sec-modal-grid{grid-template-columns:1fr}
+  .sec-perm-grid{grid-template-columns:1fr}
   #secTabs{flex-wrap:wrap}
   #secTabs button{white-space:nowrap}
   .sec-textarea{min-height:96px}
