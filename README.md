@@ -62,7 +62,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | DBF（dBase III）导入导出（`/api/export` format=dbf、`/api/import/dbf` data_base64/file/dry_run） | ✅ |
 | 结构同步 / 数据同步 / 跨库传输（16 种后端组合） | ✅ |
 | 会话级事务：begin / commit / rollback / autocommit 开关（5 个 SQL 后端） | ✅ |
-| 定时任务调度（`/api/schedule/*`，持久化到 `schedules.json`；备份/查询/导出/导入/数据同步/结构同步/搬库） | ✅ |
+| 定时任务调度（`/api/schedule/*`，持久化到 `schedules.json`；备份/查询/导出/导入/数据同步/结构同步/搬库；支持间隔/每周固定时间/指定日期时间、次数上限与执行次数统计） | ✅ |
 | 任务运行历史（`/api/tasks/runs`，`task_runs.jsonl` 0600，`--task-history-size` 默认 500，游标翻页） | ✅ |
 | 对象搜索（跨库按名找表/列） | ✅ |
 | 查询历史（环形缓冲 + 落盘 `history.jsonl`，支持检索 / 游标翻页 / 一键回放） | ✅ |
@@ -222,6 +222,32 @@ OCI 后端在运行时 `dlopen` 本机的 `libclntsh`，没装时该后端返回
 - 同步/传输：`/api/sync/{structure,data,smart}`、`/api/transfer`、`/api/transfer/{template,apply,templates,status,cancel,resume,jobs}`
 - 对象与用户：`/api/create/:kind`、`/api/object/op`、`/api/user/alter`
 - 运维：`/api/schedule/*`、`/api/tasks/runs*`、`/api/search`、`/api/health`、`/api/history*`、`/api/admin/slow_queries`、`/api/profile/table`、`/api/dictionary`、`/api/mask/table`、`/api/mask/transfer`、`/api/mask/database`、`/api/mask/templates*`、`/api/privacy`、`/api/security/*`、`/api/auth/*`、`/api/api-keys*`、`/api/approvals*`、`/api/audit*`、`/api/logs*`、`/api/skills*`、`/mcp`、`/api/snippets*`、`/api/generate/table`、`/api/mongo/aggregate`、`/api/redis/{publish,subscribe,channels}`
+
+### 定时任务调度（`/api/schedule/*`）
+
+`GET /api/schedule/list` 返回任务列表，除原有 `id/name/kind/connection/schema/out_dir/interval_sec/enabled/last_run/last_status/last_error`
+外，还返回结构化调度字段：
+
+| 字段 | 说明 |
+|---|---|
+| `mode` | `interval`（间隔）/ `weekly`（每周固定时间）/ `date`（指定日历日期时间） |
+| `interval_value` / `interval_unit` | 间隔数值与单位（`second` / `minute` / `hour` / `day`，也接受 `s/m/h/d` 等别名）；秒级最小 1 秒，不再受旧 `interval_sec >= 60` 限制 |
+| `weekdays` | 每周模式选中的星期数组，`1`=周一 … `7`=周日 |
+| `time` | `HH:MM:SS`，按**服务器本地时区**解释 |
+| `date` | `YYYY-MM-DD`，按**服务器本地时区**解释 |
+| `max_runs` | 次数上限，`0` = 无限循环；指定日期模式固定为 `1` |
+| `runs_done` | 已执行的定时触发次数（成功/失败都计一次；`/api/schedule/run_now` 手动执行**不消耗**计划次数） |
+| `remaining_runs` | 剩余次数（`max_runs=0` 时为 `null`） |
+| `completed` | 是否已达到次数上限 / 一次性任务已执行 |
+| `next_run` | 下一次定时触发的 UTC ISO8601（`Z`）时间；已完成、停用或无下一次时为 `null` |
+
+`POST /api/schedule/add` 入参支持：
+- 旧请求：只给 `interval_sec`（仍要求 `>= 60`，按秒周期循环），兼容既有任务与脚本；
+- 新结构化请求：`mode=interval` 配 `interval_value` + `interval_unit` + `max_runs`（`0` 循环 / `N` 执行 N 次 / `1` 仅一次）；
+  `mode=weekly` 配 `weekdays`（非空，`1..7`）+ `time` + `max_runs`；`mode=date` 配 `date` + `time`
+  （过去时间返回 400，默认且最多执行一次）。
+- 校验：模式必填项、非法单位/星期/时间、过去日期、次数小于 0 均返回 400；`next_due` 持久化到
+  `schedules.json`，重启后继续生效；到点执行复用现有 `execute()`（schema/native/dump_sql 等）。
 
 逐条参数与返回见 [`docs/`](docs/)。
 

@@ -1,4 +1,5 @@
 #include "schedule.h"
+#include "schedule_time.h"
 #include "uvcat/fs_compat.h"
 
 #include "uvcat/db/backup.h"
@@ -295,6 +296,22 @@ ScheduleTask task_from_json(const JVal& v) {
   if (const JVal* p = v.find("out_dir")) t.out_dir = p->str_or();
   if (const JVal* p = v.find("interval_sec"))
     t.interval_sec = (int)p->num_or(60);
+  if (const JVal* p = v.find("mode")) t.mode = p->str_or();
+  if (const JVal* p = v.find("interval_value"))
+    t.interval_value = p->num_or(0);
+  if (const JVal* p = v.find("interval_unit")) t.interval_unit = p->str_or();
+  if (const JVal* p = v.find("max_runs")) t.max_runs = (int)p->num_or(0);
+  if (const JVal* p = v.find("runs_done")) t.runs_done = (int)p->num_or(0);
+  if (const JVal* p = v.find("weekdays")) {
+    if (p->t == JVal::T::Arr) {
+      for (const auto& w : p->arr) {
+        if (w.t == JVal::T::Num) t.weekdays.push_back((int)w.num);
+      }
+    }
+  }
+  if (const JVal* p = v.find("time")) t.time = p->str_or();
+  if (const JVal* p = v.find("date")) t.date = p->str_or();
+  if (const JVal* p = v.find("next_due")) t.next_due = p->num_or(0);
   if (const JVal* p = v.find("enabled")) t.enabled = p->bool_or(true);
   if (const JVal* p = v.find("format")) t.format = p->str_or();
   if (const JVal* p = v.find("sql")) t.sql = p->str_or();
@@ -332,6 +349,26 @@ ScheduleTask task_from_json(const JVal& v) {
     if (const JVal* p = c->find("database")) t.target.database = p->str_or();
     t.has_target = true;
   }
+  // 历史任务没有 mode/结构化字段：归一化为秒间隔，保持旧 interval_sec 行为。
+  if (t.mode.empty()) {
+    t.mode = kScheduleModeInterval;
+    if (t.interval_value <= 0) {
+      t.interval_value = t.interval_sec > 0 ? t.interval_sec : 60;
+      t.interval_unit = "second";
+    }
+  }
+  if (t.mode == kScheduleModeInterval) {
+    if (t.interval_unit.empty()) t.interval_unit = "second";
+    if (t.interval_value <= 0 && t.interval_sec > 0)
+      t.interval_value = t.interval_sec;
+    long long mult = 0;
+    if (!normalize_interval_unit(t.interval_unit, &mult).empty() && mult > 0 &&
+        t.interval_value > 0)
+      t.interval_sec = (int)(t.interval_value * mult);
+  }
+  if (t.max_runs < 0) t.max_runs = 0;
+  if (t.runs_done < 0) t.runs_done = 0;
+  if (t.mode == kScheduleModeDate && t.max_runs == 0) t.max_runs = 1;
   return t;
 }
 
@@ -344,6 +381,20 @@ std::string task_to_json(const ScheduleTask& t) {
     << ",\"schema\":\"" << json_escape(t.schema) << "\""
     << ",\"out_dir\":\"" << json_escape(t.out_dir) << "\""
     << ",\"interval_sec\":" << t.interval_sec
+    << ",\"mode\":\"" << json_escape(t.mode) << "\""
+    << ",\"interval_value\":" << t.interval_value
+    << ",\"interval_unit\":\"" << json_escape(t.interval_unit) << "\""
+    << ",\"max_runs\":" << t.max_runs
+    << ",\"runs_done\":" << t.runs_done
+    << ",\"weekdays\":[";
+  for (size_t i = 0; i < t.weekdays.size(); ++i) {
+    if (i) o << ',';
+    o << t.weekdays[i];
+  }
+  o << "]"
+    << ",\"time\":\"" << json_escape(t.time) << "\""
+    << ",\"date\":\"" << json_escape(t.date) << "\""
+    << ",\"next_due\":" << t.next_due
     << ",\"enabled\":" << (t.enabled ? "true" : "false")
     << ",\"format\":\"" << json_escape(t.format) << "\""
     << ",\"sql\":\"" << json_escape(t.sql) << "\""
@@ -434,6 +485,21 @@ std::string native_ext(NativeFormat f) {
     case NativeFormat::RedisRdb:     return ".rdb";
     default:                         return ".sql";
   }
+}
+
+ScheduleSpec spec_from_task(const ScheduleTask& t) {
+  ScheduleSpec sp;
+  sp.mode = t.mode.empty() ? std::string(kScheduleModeInterval) : t.mode;
+  sp.interval_value = t.interval_value;
+  sp.interval_unit = t.interval_unit;
+  sp.interval_sec = t.interval_sec;
+  sp.weekdays = t.weekdays;
+  sp.time = t.time;
+  sp.date = t.date;
+  sp.runs_done = t.runs_done;
+  sp.max_runs = t.max_runs;
+  sp.enabled = t.enabled;
+  return sp;
 }
 
 }  // namespace
@@ -609,7 +675,16 @@ std::string ScheduleService::add(const ScheduleTask& task, std::string* err) {
     Entry e;
     e.task = task;
     e.task.id = "s" + std::to_string(++next_id_);
-    e.next_due = now_epoch();  // 新任务立即评估一次
+    if (e.task.next_due == 0) {
+      // 未显式给出首次到期时间：旧间隔任务保留「立即评估一次」的行为，
+      // 结构化任务按当前时间计算下一个触发点。
+      const int64_t now = now_epoch();
+      if (e.task.mode.empty() || e.task.mode == kScheduleModeInterval) {
+        e.task.next_due = now;
+      } else {
+        e.task.next_due = compute_next_due(spec_from_task(e.task), now, false);
+      }
+    }
     id = e.task.id;
     entries_.push_back(std::move(e));
   }
@@ -644,8 +719,21 @@ bool ScheduleService::set_enabled(const std::string& id, bool enabled,
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& e : entries_) {
       if (e.task.id != id) continue;
-      e.task.enabled = enabled;
-      e.next_due = enabled ? now_epoch() : 0;
+      if (enabled) {
+        ScheduleSpec sp = spec_from_task(e.task);
+        if (schedule_completed(sp)) {
+          if (err) *err = "任务已完成，执行次数已用尽";
+          return false;
+        }
+        e.task.enabled = true;
+        e.task.next_due =
+            sp.mode == kScheduleModeInterval
+                ? now_epoch()
+                : compute_next_due(sp, now_epoch(), false);
+      } else {
+        e.task.enabled = false;
+        e.task.next_due = 0;
+      }
       found = true;
       break;
     }
@@ -671,7 +759,12 @@ bool ScheduleService::run_now(const std::string& id, std::string* err) {
       }
       e.running = true;
       e.task.last_status = "running";
-      e.next_due = now_epoch() + e.task.interval_sec;
+      // manual run_now 不消耗计划次数（runs_done 不变）；间隔任务与旧行为一致
+      // 顺延下一次，每周/指定日期任务保持原下一次触发时间。
+      ScheduleSpec sp = spec_from_task(e.task);
+      if (sp.mode == kScheduleModeInterval && !schedule_completed(sp)) {
+        e.task.next_due = now_epoch() + sp.interval_sec;
+      }
       task = e.task;
       found = true;
       break;
@@ -696,30 +789,69 @@ std::vector<ScheduleTask> ScheduleService::list() const {
 void ScheduleService::tick() {
   const int64_t now = now_epoch();
   std::vector<ScheduleTask> due;
+  bool dirty = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& e : entries_) {
-      if (e.next_due == 0) e.next_due = now;
+      ScheduleSpec sp = spec_from_task(e.task);
+
+      // 已达到次数上限：不再调度，标记停用。
+      if (schedule_completed(sp)) {
+        if (e.task.next_due != 0) {
+          e.task.next_due = 0;
+          dirty = true;
+        }
+        if (e.task.enabled) {
+          e.task.enabled = false;
+          dirty = true;
+        }
+        continue;
+      }
       if (!e.task.enabled) continue;
-      if (now < e.next_due) continue;
+
+      if (e.task.next_due == 0) {
+        // 历史文件/刚加载的任务没有 next_due：旧间隔任务立即评估一次；
+        // 每周/指定日期任务按当前时间计算下一次。
+        if (sp.mode == kScheduleModeInterval) {
+          e.task.next_due = now;
+        } else {
+          e.task.next_due = compute_next_due(sp, now, false);
+          if (e.task.next_due == 0) continue;
+        }
+        dirty = true;
+      }
+      if (now < e.task.next_due) continue;
 
       if (e.running) {
-        // 上一次还没跑完：本次跳过，不并发叠加。
+        // 上一次还没跑完：本次跳过，不并发叠加，也不消耗计划次数。
         // 注意**不要**写 last_status —— 那个字段语义是「上一次实际运行的结果」。
         // 手动 run_now 与定时 tick 会撞上（tick 先记 skipped，finish 又因这条判断
         // 丢掉真实结果），验收用例 5.2 就是钉这个。跳过只记在 last_error 里。
         e.task.last_error = "上一次运行尚未结束，跳过本次";
-        e.next_due = now + e.task.interval_sec;
+        if (sp.mode != kScheduleModeDate) {
+          e.task.next_due = compute_next_due(sp, now, true);
+        }
+        dirty = true;
         continue;
       }
 
       e.running = true;
       e.task.last_status = "running";
       e.task.last_error.clear();
-      e.next_due = now + e.task.interval_sec;
+      // 定时触发无论成功/失败都消耗一次计划次数；manual 不经过这里。
+      e.task.runs_done++;
+      sp.runs_done = e.task.runs_done;
+      e.task.next_due = compute_next_due(sp, now, true);
+      if (e.task.next_due == 0 && sp.max_runs > 0 &&
+          e.task.runs_done >= sp.max_runs) {
+        // 达到次数上限（含一次性日期任务）：停用并标记已完成。
+        e.task.enabled = false;
+      }
+      dirty = true;
       due.push_back(e.task);
     }
   }
+  if (dirty) persist_async();
   for (const auto& t : due) dispatch(t);
 }
 

@@ -1187,6 +1187,15 @@ export async function stopQueryTab(tab) {
   toast('已停止查询 · 用时 ' + fmtElapsed(ms))
 }
 
+/* 一次性预填上下文：backup.vue 跳转 schedule 时写入，schedule.vue 挂载后消费一次即清，
+ * 不进入 localStorage/工作区持久化，避免重新从菜单打开时被旧预填污染。 */
+let schedulePrefill = null
+export function takeSchedulePrefill() {
+  const p = schedulePrefill
+  schedulePrefill = null
+  return p
+}
+
 export function openModuleTab(key, opts) {
   const need = MOD_PERM[key]
   if (need && !permCan(need)) { toast(permWhy(need), 'i-x'); return }
@@ -1220,6 +1229,10 @@ export function openModuleTab(key, opts) {
   if (!tab) {
     tab = { id: 'mod-' + key, type: 'module', mod: key, title, closable: true }
     ctx.tabs.push(tab)
+  }
+  if (isSys && key === 'schedule' && opts && opts.prefill) {
+    schedulePrefill = opts.prefill
+    tab.__ctxRev = (tab.__ctxRev || 0) + 1
   }
   if (!isSys && opts && (opts.conn || opts.node || opts.dbName || opts.schema)) {
     tab.__ctxRev = (tab.__ctxRev || 0) + 1

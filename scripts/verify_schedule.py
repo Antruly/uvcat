@@ -21,6 +21,13 @@ API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 ROOT = Path(__file__).resolve().parent.parent
 OUT = "/tmp/uvcat-sched-test"
 OUT_PERSIST = "/tmp/uvcat-sched-test-persist"
+DATA_DIR = os.environ.get("UVCAT_SCHED_DATA_DIR", str(ROOT / "build" / "data"))
+API_PORT = 80
+try:
+    from urllib.parse import urlparse
+    API_PORT = urlparse(API).port or 80
+except Exception:
+    pass
 SCHEMA = "devdb"
 PASSWORD = _vc("UVCAT_MYSQL_PASSWORD")
 MASK = "***"
@@ -130,15 +137,39 @@ SERVICE_ENV_KEYS = ("LD_LIBRARY_PATH", "MARIADB_PLUGIN_DIR",
                     "ODBCSYSINI", "TNS_ADMIN")
 
 
+def _uvcat_pids_for_port():
+    """只匹配监听目标端口的 uvcat 进程，避免误伤其它端口（例如主工作区 8730）。"""
+    out = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            raw = open(f"/proc/{name}/cmdline", "rb").read()
+        except OSError:
+            continue
+        args = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+        if not args or os.path.basename(args[0]) != "uvcat":
+            continue
+        port = 8730
+        for i, a in enumerate(args):
+            if a == "--port" and i + 1 < len(args):
+                try: port = int(args[i + 1])
+                except Exception: pass
+            elif a.startswith("--port="):
+                try: port = int(a.split("=", 1)[1])
+                except Exception: pass
+        if port == API_PORT:
+            out.append(int(name))
+    return out
+
+
 def service_env():
     """重启服务所需的环境：优先沿用当前进程的环境（run-all-tests.sh
     已导出这些变量），再按同一份清单补齐缺失项。"""
     env = dict(os.environ)
 
     # 服务当前进程的环境最可信（含 run-all-tests.sh 选定的 libuvcpp 版本）
-    pids = subprocess.run(["pgrep", "-x", "uvcat"],
-                          capture_output=True, text=True).stdout.split()
-    for pid in pids[:1]:
+    for pid in _uvcat_pids_for_port()[:1]:
         try:
             raw = open(f"/proc/{pid}/environ", "rb").read()
         except OSError:
@@ -155,9 +186,10 @@ def service_env():
                 "/home/zwy/.local/opt/odbc-client/lib",
                 "/home/zwy/.local/opt/mongo-client/lib",
                 "/home/zwy/.local/opt/oracle-client/lib"]
-    parts = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
-    if not any("libuvcpp" in p for p in parts):
-        parts.insert(0, "/home/zwy/.local/opt/libuvcpp/1.15.1/lib")
+    uv_lib = "/home/zwy/.local/opt/libuvcpp/1.15.1/lib"
+    parts = [p for p in env.get("LD_LIBRARY_PATH", "").split(":")
+             if p and p != uv_lib]
+    parts.insert(0, uv_lib)
     for p in lib_dirs:
         if p not in parts:
             parts.append(p)
@@ -171,16 +203,23 @@ def service_env():
 
 
 def restart_server():
-    # 先取旧进程的环境（含运行库路径），再停
+    # 先取旧进程的环境（含运行库路径），再停（只停目标端口的实例）
     env = service_env()
-    subprocess.run(["pkill", "-x", "uvcat"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    import signal
+    for pid in _uvcat_pids_for_port():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
     if not wait_for(lambda: not health_ok(), 15, step=0.3):
         return False
+    cmd = ["./uvcat"]
+    if API_PORT != 8730:
+        cmd += ["--port", str(API_PORT)]
+    cmd += ["--data-dir", DATA_DIR]
     with open("/tmp/uvcat-test.log", "a") as log:
         # 显式 --data-dir：默认目录是 ~/.local/share/uvcat，断言的是 build/data。
-        subprocess.Popen(["./uvcat", "--data-dir", str(ROOT / "build" / "data")],
-                         cwd=str(ROOT / "build"),
+        subprocess.Popen(cmd, cwd=str(ROOT / "build"),
                          stdout=log, stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL, start_new_session=True,
                          env=env)
@@ -211,7 +250,7 @@ for _t in list_tasks():
         except Exception:
             pass
 
-tasks_file = ROOT / "build" / "data" / "schedules.json"
+tasks_file = Path(DATA_DIR) / "schedules.json"
 main_id = None
 persist_id = None
 
@@ -344,8 +383,12 @@ try:
     check("8.1 新增持久化测试任务", st == 200 and bool(persist_id),
           mask(raw[:200]))
 
-    subprocess.run(["pkill", "-x", "uvcat"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    import signal
+    for _pid in _uvcat_pids_for_port():
+        try:
+            os.kill(_pid, signal.SIGTERM)
+        except OSError:
+            pass
     down = wait_for(lambda: not health_ok(), 15, step=0.3)
     check("8.2 服务已停止", bool(down))
 

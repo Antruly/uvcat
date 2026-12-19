@@ -45,7 +45,17 @@ struct ScheduleTask {
   ConnectionSpec connection;
   std::string  schema;         ///< 为空时回落到 connection.database
   std::string  out_dir;
-  int          interval_sec = 60;
+  int          interval_sec = 60;  ///< 旧字段：秒间隔；结构化 interval 同时回显总秒数
+  /// 结构化调度字段（mode 为空的历史任务按 interval_sec 周期执行）
+  std::string  mode;               ///< interval | weekly | date
+  long long    interval_value = 0; ///< 间隔数值
+  std::string  interval_unit;      ///< second | minute | hour | day
+  int          max_runs = 0;       ///< 次数上限，0 = 无限
+  int          runs_done = 0;      ///< 定时触发已执行次数（manual 不计数）
+  std::vector<int> weekdays;       ///< 1=周一 .. 7=周日
+  std::string  time;               ///< "HH:MM:SS"（本地时区）
+  std::string  date;               ///< "YYYY-MM-DD"（本地日期）
+  int64_t      next_due = 0;       ///< 下次到期 epoch 秒；0 = 不再调度
   bool         enabled = true;
   std::string  format;         ///< native 格式，空 = sql_dump；export/import 格式
   std::string  sql;            ///< query / export：要执行的 SQL
@@ -100,7 +110,6 @@ class ScheduleService {
  private:
   struct Entry {
     ScheduleTask task;
-    int64_t      next_due = 0;   ///< epoch 秒；0 = 还没算过
     bool         running = false;
   };
 

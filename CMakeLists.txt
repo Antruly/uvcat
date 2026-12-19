@@ -99,6 +99,7 @@ add_library(uvcat_core STATIC
   src/db/timeout.cpp
   src/db/ssh_tunnel.cpp
   src/schedule.cpp
+  src/schedule_time.cpp
   src/xlsx_writer.cpp
   src/zip_writer.cpp
   src/terminal.cpp
@@ -144,6 +145,14 @@ add_executable(uvcat-history-test tests/unit/query_history_test.cpp)
 target_link_libraries(uvcat-history-test PRIVATE uvcat_core)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   target_link_libraries(uvcat-history-test PRIVATE -static-libstdc++ -static-libgcc)
+endif()
+
+# 调度时间计算单测（间隔/每周/指定日期/时区/校验）：不连库。
+add_executable(uvcat-schedule-test tests/unit/schedule_time_test.cpp)
+target_include_directories(uvcat-schedule-test PRIVATE src)
+target_link_libraries(uvcat-schedule-test PRIVATE uvcat_core)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_link_libraries(uvcat-schedule-test PRIVATE -static-libstdc++ -static-libgcc)
 endif()
 
 # libuvcpp 动态依赖 libmariadb，链接期需要能解析

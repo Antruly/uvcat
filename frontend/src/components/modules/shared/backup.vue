@@ -1,7 +1,8 @@
 <script setup>
 import { computed, reactive, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { fmtSize } from '../../../api'
-import { S, ensureOpen, toast } from '../../../store'
+import { can as permCan, why as permWhy } from '../../../perm'
+import { S, ensureOpen, toast, openModuleTab } from '../../../store'
 import {
   connMeta, engineOf, defArgsOf, incInfoOf, isSqlConn, isMongoConn, isRedisConn,
   loadToolCfg, saveToolCfg, defaultToolPath, stamp, safe, basename, nativeRestoreFmt,
@@ -17,6 +18,31 @@ import {
 } from './backup/backupApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
+
+const canSchedule = computed(() => permCan('schedule'))
+const scheduleDeniedTip = computed(() => canSchedule.value ? '' : permWhy('schedule'))
+
+function openScheduleForBackup(forcedKind) {
+  if (!canSchedule.value) { toast(permWhy('schedule'), 'i-x'); return }
+  const c = curConn.value
+  if (!c) { toast('没有可用的连接', 'i-x'); return }
+  const schema = String(schemaInput.value || '').trim()
+  if (!schema) { toast('请填写库 / 模式名', 'i-x'); return }
+  let kind = forcedKind
+  if (!kind) kind = fmt.value === 'native' ? 'native' : 'schema'
+  const prefill = {
+    kind: kind,
+    connectionId: c.id,
+    connectionName: c.name,
+    schema: schema,
+    outDir: ''
+  }
+  if (kind === 'native') {
+    const f = meta.value && meta.value.fmt
+    if (f) prefill.format = f
+  }
+  openModuleTab('schedule', { prefill: prefill })
+}
 
 let alive = true
 let loadListSeq = 0
@@ -1264,6 +1290,15 @@ onBeforeUnmount(() => {
                 <button class="btn ghost" id="bkRestoreUp" :disabled="backupBusy" @click="openRestoreUpload">
                   <svg class="ic"><use href="#i-refresh"/></svg>还原备份文件（上传）…
                 </button>
+                <button
+                  class="btn ghost"
+                  id="bkSchedule"
+                  :disabled="!canSchedule || backupBusy || streamBusy"
+                  :title="scheduleDeniedTip || '在任务调度中按当前格式/连接/库创建定时备份'"
+                  @click="openScheduleForBackup('')"
+                >
+                  <svg class="ic"><use href="#i-hist"/></svg>定时备份…
+                </button>
               </div>
               <div class="card-b">
                 <div class="bk-form">
@@ -1383,6 +1418,15 @@ onBeforeUnmount(() => {
                     @click="runSqlStream"
                   >
                     <svg class="ic"><use href="#i-down"/></svg>{{ streamBusy ? '流式导出中…' : '导出 SQL（流式）' }}
+                  </button>
+                  <button
+                    class="btn ghost"
+                    id="bkScheduleSql"
+                    :disabled="!canSchedule || backupBusy || streamBusy"
+                    :title="scheduleDeniedTip || '在任务调度中创建流式 SQL 导出定时任务（dump_sql）'"
+                    @click="openScheduleForBackup('dump_sql')"
+                  >
+                    <svg class="ic"><use href="#i-hist"/></svg>定时导出 SQL…
                   </button>
                 </div>
 

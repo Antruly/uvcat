@@ -146,3 +146,91 @@ export function clampLimit(v) {
   if (n > 200) return 200
   return n
 }
+
+
+export const UNIT_OPTIONS = [
+  ['second', '秒'],
+  ['minute', '分钟'],
+  ['hour', '小时'],
+  ['day', '天']
+]
+
+export const WEEKDAY_OPTIONS = [
+  [1, '周一'],
+  [2, '周二'],
+  [3, '周三'],
+  [4, '周四'],
+  [5, '周五'],
+  [6, '周六'],
+  [7, '周日']
+]
+
+export function unitLabel(u) {
+  const hit = UNIT_OPTIONS.find(o => o[0] === String(u || ''))
+  return hit ? hit[1] : String(u || '')
+}
+
+export function weekdayLabel(n) {
+  const hit = WEEKDAY_OPTIONS.find(o => o[0] === Number(n))
+  return hit ? hit[1] : String(n)
+}
+
+/** 任务列表里的调度摘要 */
+export function fmtSchedule(t) {
+  if (!t) return '—'
+  const mode = txt(t.mode) || 'interval'
+  if (mode === 'interval') {
+    const val = Number(t.interval_value)
+    const unit = unitLabel(t.interval_unit)
+    const max = Number(t.max_runs || 0)
+    let s = (isFinite(val) && val > 0 && unit)
+      ? ('每 ' + val + ' ' + unit)
+      : fmtInterval(t.interval_sec)
+    if (max <= 0) s += '，循环'
+    else if (max === 1) s += '，仅一次'
+    else s += '，' + max + ' 次'
+    return s
+  }
+  if (mode === 'weekly') {
+    const wd = Array.isArray(t.weekdays)
+      ? t.weekdays.map(Number).filter(n => n >= 1 && n <= 7).sort((a, b) => a - b)
+      : []
+    const max = Number(t.max_runs || 0)
+    const wdText = wd.length
+      ? wd.map(n => weekdayLabel(n).replace(/^周/, '')).join('/')
+      : '—'
+    let s = '每周' + wdText + ' ' + (txt(t.time) || '—')
+    if (max <= 0) s += '，循环'
+    else s += '，' + max + ' 次'
+    return s
+  }
+  if (mode === 'date') {
+    return (txt(t.date) || '—') + ' ' + (txt(t.time) || '—') + '，一次'
+  }
+  return '—'
+}
+
+export function taskCompleted(t) {
+  if (!t) return false
+  if (t.completed === true) return true
+  const max = Number(t.max_runs || 0)
+  return max > 0 && Number(t.runs_done || 0) >= max
+}
+
+/** 下一次执行时间（本地时间展示；已完成/停用显示对应文案） */
+export function fmtNextRun(t) {
+  if (!t) return '—'
+  if (taskCompleted(t)) return '已完成'
+  if (!t.enabled) return '—'
+  if (!t.next_run) return '—'
+  return fmtLocal(t.next_run)
+}
+
+/** 已执行 / 剩余次数 */
+export function fmtRuns(t) {
+  if (!t) return '—'
+  const done = Number(t.runs_done || 0)
+  const max = Number(t.max_runs || 0)
+  if (max <= 0) return done + ' / 无限'
+  return done + ' / ' + max + '（剩 ' + Math.max(0, max - done) + '）'
+}

@@ -66,6 +66,7 @@
 #include "uvcat/db/model_store.h"
 #include "uvcat/db/model_service.h"
 #include "schedule.h"
+#include "schedule_time.h"
 #include "uvcat/terminal.h"
 
 #include <webapp/uvcpp_web_app.h>
@@ -649,11 +650,27 @@ class SessionRegistry {
 constexpr const char* kNoMetaJson =
     "{\"ok\":false,\"error\":\"该后端暂不支持元数据浏览\"}";
 
+/// 定位 JSON 键本身（`"key":`），避免把字符串值里的 `"key"` 误当成键。
+size_t json_key_pos(const std::string& body, const std::string& key) {
+  const std::string pat = "\"" + key + "\"";
+  size_t start = 0;
+  while (true) {
+    const size_t p = body.find(pat, start);
+    if (p == std::string::npos) return p;
+    size_t q = p + pat.size();
+    while (q < body.size() &&
+           std::isspace(static_cast<unsigned char>(body[q])))
+      ++q;
+    if (q < body.size() && body[q] == ':') return p;
+    start = p + pat.size();
+  }
+}
+
 /// 提取 JSON 布尔字段（容忍 "k":true 与 "k": true）
 bool json_get_bool(const std::string& body, const std::string& key,
                    bool fallback = false) {
   const std::string pat = "\"" + key + "\"";
-  size_t p = body.find(pat);
+  size_t p = json_key_pos(body, key);
   if (p == std::string::npos) return fallback;
   p = body.find(':', p + pat.size());
   if (p == std::string::npos) return fallback;
@@ -668,7 +685,7 @@ bool json_get_bool(const std::string& body, const std::string& key,
 long long json_get_num(const std::string& body, const std::string& key,
                        long long fallback) {
   const std::string pat = "\"" + key + "\"";
-  size_t p = body.find(pat);
+  size_t p = json_key_pos(body, key);
   if (p == std::string::npos) return fallback;
   p = body.find(':', p + pat.size());
   if (p == std::string::npos) return fallback;
@@ -685,7 +702,7 @@ std::vector<std::string> json_get_array(const std::string& body,
                                         const std::string& key) {
   std::vector<std::string> out;
   const std::string pat = "\"" + key + "\"";
-  size_t p = body.find(pat);
+  size_t p = json_key_pos(body, key);
   if (p == std::string::npos) return out;
   p = body.find('[', p + pat.size());
   if (p == std::string::npos) return out;
@@ -748,10 +765,49 @@ std::vector<std::string> json_get_array(const std::string& body,
   return out;
 }
 
+/// 请求体里是否出现某个顶层 JSON 键（用于区分新结构化字段与旧 interval_sec 请求）
+bool json_has_key(const std::string& body, const std::string& key) {
+  return json_key_pos(body, key) != std::string::npos;
+}
+
+/// 提取 JSON 数字数组字段，如 "weekdays":[1,3,5]
+std::vector<long long> json_get_num_array(const std::string& body,
+                                          const std::string& key) {
+  std::vector<long long> out;
+  const std::string pat = "\"" + key + "\"";
+  size_t p = json_key_pos(body, key);
+  if (p == std::string::npos) return out;
+  p = body.find(':', p + pat.size());
+  if (p == std::string::npos) return out;
+  p = body.find('[', p);
+  if (p == std::string::npos) return out;
+  ++p;
+  while (p < body.size()) {
+    while (p < body.size() &&
+           (std::isspace((unsigned char)body[p]) || body[p] == ','))
+      ++p;
+    if (p >= body.size() || body[p] == ']') break;
+    if (body[p] == '"') {
+      ++p;
+      const size_t st = p;
+      while (p < body.size() && body[p] != '"') ++p;
+      try { out.push_back(std::stoll(body.substr(st, p - st))); } catch (...) {}
+      if (p < body.size()) ++p;
+      continue;
+    }
+    const size_t st = p;
+    if (body[p] == '-' || body[p] == '+') ++p;
+    while (p < body.size() && std::isdigit((unsigned char)body[p])) ++p;
+    if (p == st) break;
+    try { out.push_back(std::stoll(body.substr(st, p - st))); } catch (...) {}
+  }
+  return out;
+}
+
 // 简易 JSON 字段提取（仅用于本项目的固定结构请求体）
 std::string json_get(const std::string& body, const std::string& key) {
   const std::string pat = "\"" + key + "\"";
-  size_t p = body.find(pat);
+  size_t p = json_key_pos(body, key);
   if (p == std::string::npos) return {};
   p = body.find(':', p + pat.size());
   if (p == std::string::npos) return {};
@@ -780,7 +836,7 @@ std::string json_get(const std::string& body, const std::string& key) {
 // 提取 JSON 对象子串（用于嵌套的 connection 对象）
 std::string json_get_object(const std::string& body, const std::string& key) {
   const std::string pat = "\"" + key + "\"";
-  size_t p = body.find(pat);
+  size_t p = json_key_pos(body, key);
   if (p == std::string::npos) return {};
   p = body.find(':', p + pat.size());
   if (p == std::string::npos) return {};
@@ -8158,7 +8214,32 @@ class UvcatServer::Impl {
       << ",\"schema\":\"" << json_escape(t.schema) << "\""
       << ",\"out_dir\":\"" << json_escape(t.out_dir) << "\""
       << ",\"interval_sec\":" << t.interval_sec
-      << ",\"enabled\":" << (t.enabled ? "true" : "false")
+      << ",\"mode\":\"" << json_escape(t.mode) << "\""
+      << ",\"interval_value\":" << t.interval_value
+      << ",\"interval_unit\":\"" << json_escape(t.interval_unit) << "\""
+      << ",\"max_runs\":" << t.max_runs
+      << ",\"runs_done\":" << t.runs_done;
+    o << ",\"weekdays\":[";
+    for (size_t i = 0; i < t.weekdays.size(); ++i) {
+      if (i) o << ',';
+      o << t.weekdays[i];
+    }
+    const bool completed = t.max_runs > 0 && t.runs_done >= t.max_runs;
+    o << "]"
+      << ",\"time\":\"" << json_escape(t.time) << "\""
+      << ",\"date\":\"" << json_escape(t.date) << "\""
+      << ",\"completed\":" << (completed ? "true" : "false")
+      << ",\"remaining_runs\":";
+    if (t.max_runs > 0)
+      o << std::max(0, t.max_runs - t.runs_done);
+    else
+      o << "null";
+    o << ",\"next_run\":";
+    if (t.enabled && !completed && t.next_due > 0)
+      o << "\"" << iso8601_utc(t.next_due) << "\"";
+    else
+      o << "null";
+    o << ",\"enabled\":" << (t.enabled ? "true" : "false")
       << ",\"format\":\"" << json_escape(t.format) << "\""
       << ",\"sql\":\"" << json_escape(t.sql) << "\""
       << ",\"table\":\"" << json_escape(t.table) << "\""
@@ -16451,6 +16532,28 @@ class UvcatServer::Impl {
       t.has_header = json_get_bool(body, "has_header", true);
       t.interval_sec = (int)json_get_num(body, "interval_sec", 60);
       t.enabled = json_get_bool(body, "enabled", true);
+      const std::string sched_mode = json_get(body, "mode");
+      const bool has_structured =
+          !sched_mode.empty() || json_has_key(body, "interval_value") ||
+          json_has_key(body, "interval_unit") ||
+          json_has_key(body, "weekdays") || json_has_key(body, "time") ||
+          json_has_key(body, "date") || json_has_key(body, "max_runs");
+      t.mode = sched_mode;
+      if (json_has_key(body, "interval_value"))
+        t.interval_value = json_get_num(body, "interval_value", 0);
+      t.interval_unit = json_get(body, "interval_unit");
+      t.max_runs = (int)json_get_num(body, "max_runs", 0);
+      t.runs_done = 0;
+      if (json_has_key(body, "weekdays")) {
+        const std::vector<long long> wd = json_get_num_array(body, "weekdays");
+        for (size_t i = 0; i < wd.size(); ++i)
+          t.weekdays.push_back((int)wd[i]);
+      }
+      t.time = json_get(body, "time");
+      t.date = json_get(body, "date");
+      if (has_structured && t.mode.empty() &&
+          json_has_key(body, "interval_value"))
+        t.mode = kScheduleModeInterval;
 
       const std::string conn = json_get_object(body, "connection");
       const std::string ck = json_get(conn, "kind");
@@ -16530,30 +16633,73 @@ class UvcatServer::Impl {
           t.kind == "query" || t.kind == "export" || t.kind == "sync_data" ||
           t.kind == "sync_structure" || t.kind == "transfer" ||
           t.kind == "transfer_template" || t.kind == "import";
-      if (!known_kind)
+      const int64_t sched_now = schedule_now_epoch();
+      if (!known_kind) {
         err = "kind 必须是 schema / dump_sql / native / query / export / "
               "sync_data / sync_structure / transfer / transfer_template / import";
-      else if (t.interval_sec < 60)
-        err = "interval_sec 不能小于 60";
-      else if (t.schema.empty() && t.kind != "transfer_template")
-        err = "缺少 schema（或 connection.database）";
-      else if ((t.kind == "query" || t.kind == "export") && t.sql.empty())
-        err = t.kind + " 任务需要 sql";
-      else if (t.kind == "export" && t.format == "sql" && t.table.empty())
-        err = "export format=sql 需要 table";
-      else if (t.kind == "sync_data" || t.kind == "sync_structure" ||
-               t.kind == "transfer" || t.kind == "transfer_template") {
-        if (!t.has_target)
-          err = t.kind + " 任务需要 target 连接";
-        else if (t.kind == "transfer_template") {
-          if (t.template_name.empty())
-            err = "transfer_template 任务需要 template_name";
-        } else if (t.target_schema.empty())
-          err = t.kind + " 任务需要 target_schema 或 target.database";
-      } else if (t.kind == "import") {
-        if (t.file.empty()) err = "import 任务需要 file";
-        else if (t.format != "sql" && t.table.empty())
-          err = "import 任务需要 table";
+      } else if (!has_structured) {
+        // 旧请求：只给 interval_sec，保持 >=60 秒周期语义。
+        if (t.interval_sec < 60) {
+          err = "interval_sec 不能小于 60";
+        } else {
+          t.mode = kScheduleModeInterval;
+          t.interval_value = t.interval_sec;
+          t.interval_unit = "second";
+          t.max_runs = 0;
+          t.runs_done = 0;
+          t.next_due = sched_now;  // 与旧行为一致：新增后立即评估一次
+        }
+      } else {
+        ScheduleSpec sp;
+        sp.mode = t.mode;
+        sp.interval_value = t.interval_value;
+        sp.interval_unit = t.interval_unit;
+        sp.interval_sec = t.interval_sec;
+        sp.weekdays = t.weekdays;
+        sp.time = t.time;
+        sp.date = t.date;
+        sp.runs_done = 0;
+        sp.max_runs = t.max_runs;
+        std::string serr;
+        if (!validate_schedule_spec(&sp, sched_now, &serr)) {
+          err = serr;
+        } else {
+          t.mode = sp.mode;
+          t.interval_value = sp.interval_value;
+          t.interval_unit = sp.interval_unit;
+          t.interval_sec = sp.interval_sec > 2147483647LL
+                              ? 2147483647
+                              : (int)sp.interval_sec;
+          t.weekdays = sp.weekdays;
+          t.time = sp.time;
+          t.date = sp.date;
+          t.max_runs = sp.max_runs;
+          t.runs_done = 0;
+          t.next_due = compute_next_due(sp, sched_now, false);
+          if (t.next_due == 0) err = "无法计算下一次执行时间";
+        }
+      }
+      if (err.empty()) {
+        if (t.schema.empty() && t.kind != "transfer_template")
+          err = "缺少 schema（或 connection.database）";
+        else if ((t.kind == "query" || t.kind == "export") && t.sql.empty())
+          err = t.kind + " 任务需要 sql";
+        else if (t.kind == "export" && t.format == "sql" && t.table.empty())
+          err = "export format=sql 需要 table";
+        else if (t.kind == "sync_data" || t.kind == "sync_structure" ||
+                 t.kind == "transfer" || t.kind == "transfer_template") {
+          if (!t.has_target)
+            err = t.kind + " 任务需要 target 连接";
+          else if (t.kind == "transfer_template") {
+            if (t.template_name.empty())
+              err = "transfer_template 任务需要 template_name";
+          } else if (t.target_schema.empty())
+            err = t.kind + " 任务需要 target_schema 或 target.database";
+        } else if (t.kind == "import") {
+          if (t.file.empty()) err = "import 任务需要 file";
+          else if (t.format != "sql" && t.table.empty())
+            err = "import 任务需要 table";
+        }
       }
       if (err.empty() && t.out_dir.empty()) {
         if (t.kind == "schema" || t.kind == "dump_sql" || t.kind == "native")

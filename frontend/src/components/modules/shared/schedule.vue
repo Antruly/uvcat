@@ -1,13 +1,14 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { S, ensureOpen, toast } from '../../../store'
+import { S, ensureOpen, toast, takeSchedulePrefill } from '../../../store'
 import {
   txt, rawErr, fmtErr, listSchedules, addSchedule, removeSchedule, enableSchedule,
   runScheduleNow, listTaskRuns, clearTaskRuns, fetchSchemasRaw, fetchTransferTemplates
 } from './schedule/scheduleApi'
 import {
   isSqlConn, KIND_INFO, KIND_OPTIONS, KIND_SUPPORT_TEXT, kindLabel, fmtLocal, fmtInterval, apiName,
-  connOptionLabel, findTaskConn, taskConnText, nativeHintFor, clampLimit
+  connOptionLabel, findTaskConn, taskConnText, nativeHintFor, clampLimit,
+  fmtSchedule, fmtNextRun, fmtRuns, UNIT_OPTIONS, WEEKDAY_OPTIONS
 } from './schedule/scheduleHelpers'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
@@ -320,7 +321,16 @@ const newForm = reactive({
   schemaOptions: [],
   schemaLoading: false,
   schemaHint: '',
-  interval: '60',
+  scheduleMode: 'interval',
+  intervalValue: '60',
+  intervalUnit: 'second',
+  runLimitMode: 'loop',
+  runLimitCount: '3',
+  weekdays: [1, 2, 3, 4, 5],
+  weeklyTime: '03:00:00',
+  weeklyMaxRuns: '',
+  dateValue: '',
+  dateTime: '03:00:00',
   enabled: true,
   outDir: '',
   formErr: '',
@@ -374,15 +384,16 @@ function syncTargetConn() {
   }
 }
 
-async function loadNewSchemas(conn) {
+async function loadNewSchemas(conn, preferredSchema) {
   const my = ++newSchemaSeq
   const isSqlite = !!conn && String(conn.db || '').toLowerCase() === 'sqlite'
   const dbDefault = conn ? txt(conn.dbname || '') : ''
+  const preferred = String(preferredSchema || '').trim()
   if (!conn) {
     newForm.schemaMode = 'input'
     newForm.schemaOptions = []
     newForm.schemaLoading = false
-    newForm.schema = ''
+    newForm.schema = preferred
     newForm.schemaHint = ''
     return
   }
@@ -406,14 +417,28 @@ async function loadNewSchemas(conn) {
       newForm.schemaMode = 'input'
       newForm.schemaOptions = []
       newForm.schemaLoading = false
-      newForm.schema = dbDefault
+      newForm.schema = preferred || dbDefault
       newForm.schemaHint = ''
       return
     }
     let pick = ''
-    if (isSqlite && names.indexOf('main') >= 0) pick = 'main'
-    else if (dbDefault && names.indexOf(dbDefault) >= 0) pick = dbDefault
-    else pick = names[0]
+    if (preferred) {
+      if (names.indexOf(preferred) >= 0) pick = preferred
+      else {
+        // 预填的库/模式不在服务端列表里时保留用户值，允许手工输入
+        newForm.schemaMode = 'input'
+        newForm.schemaOptions = names
+        newForm.schemaLoading = false
+        newForm.schema = preferred
+        newForm.schemaHint = ''
+        return
+      }
+    }
+    if (!pick) {
+      if (isSqlite && names.indexOf('main') >= 0) pick = 'main'
+      else if (dbDefault && names.indexOf(dbDefault) >= 0) pick = dbDefault
+      else pick = names[0]
+    }
     newForm.schemaMode = 'select'
     newForm.schemaOptions = names
     newForm.schemaLoading = false
@@ -424,7 +449,7 @@ async function loadNewSchemas(conn) {
     newForm.schemaMode = 'input'
     newForm.schemaOptions = []
     newForm.schemaLoading = false
-    newForm.schema = dbDefault
+    newForm.schema = preferred || dbDefault
     newForm.schemaHint = fmtErr(e)
   }
 }
@@ -501,6 +526,85 @@ function onKindChange(e) {
   if (newForm.kind === 'transfer_template') loadTemplates()
 }
 
+function normalizeTimeInput(raw) {
+  const s = String(raw == null ? '' : raw).trim()
+  const m = /^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(s)
+  if (!m) return null
+  const hh = Number(m[1]), mm = Number(m[2]), ss = m[3] == null ? 0 : Number(m[3])
+  if (!(hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59)) return null
+  const p2 = n => (n < 10 ? '0' : '') + n
+  return p2(hh) + ':' + p2(mm) + ':' + p2(ss)
+}
+
+function isValidDateInput(raw) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(raw || '').trim())
+  if (!m) return false
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3])
+  if (y < 1970 || mo < 1 || mo > 12 || d < 1) return false
+  const dt = new Date(y, mo - 1, d)
+  return dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === d
+}
+
+function validateScheduleFields() {
+  const mode = newForm.scheduleMode
+  if (mode === 'interval') {
+    const raw = String(newForm.intervalValue == null ? '' : newForm.intervalValue).trim()
+    const n = Number(raw)
+    if (!/^\d+$/.test(raw) || !isFinite(n) || n < 1) return '间隔数值必须大于 0'
+    if (!UNIT_OPTIONS.some(o => o[0] === newForm.intervalUnit)) return '间隔单位必须是 second / minute / hour / day'
+    if (newForm.runLimitMode === 'count') {
+      const c = String(newForm.runLimitCount == null ? '' : newForm.runLimitCount).trim()
+      if (!/^\d+$/.test(c) || Number(c) < 1) return '执行次数必须为大于等于 1 的整数'
+    }
+    return ''
+  }
+  if (mode === 'weekly') {
+    const wd = (Array.isArray(newForm.weekdays) ? newForm.weekdays : []).map(Number).filter(n => n >= 1 && n <= 7)
+    if (!wd.length) return '每周模式至少选择一个星期'
+    if (!normalizeTimeInput(newForm.weeklyTime)) return '时间格式必须为 HH:MM:SS（时 0-23，分/秒 0-59）'
+    const m = String(newForm.weeklyMaxRuns == null ? '' : newForm.weeklyMaxRuns).trim()
+    if (m !== '' && (!/^\d+$/.test(m) || Number(m) < 0)) return '执行次数不能小于 0'
+    return ''
+  }
+  if (mode === 'date') {
+    if (!isValidDateInput(newForm.dateValue)) return '日期格式必须为 YYYY-MM-DD 且日期合法'
+    const tn = normalizeTimeInput(newForm.dateTime)
+    if (!tn) return '时间格式必须为 HH:MM:SS（时 0-23，分/秒 0-59）'
+    const p = String(newForm.dateValue).split('-').map(Number)
+    const t = tn.split(':').map(Number)
+    const dt = new Date(p[0], p[1] - 1, p[2], t[0], t[1], t[2])
+    if (isNaN(dt.getTime())) return '日期时间无效'
+    if (dt.getTime() <= Date.now()) return '指定日期时间不能早于当前时间（本地时区）'
+    return ''
+  }
+  return 'mode 必须是 interval / weekly / date'
+}
+
+function applySchedulePayload(payload) {
+  const mode = newForm.scheduleMode
+  if (mode === 'interval') {
+    payload.mode = 'interval'
+    payload.interval_value = Number(String(newForm.intervalValue).trim())
+    payload.interval_unit = newForm.intervalUnit
+    if (newForm.runLimitMode === 'once') payload.max_runs = 1
+    else if (newForm.runLimitMode === 'count') payload.max_runs = Number(String(newForm.runLimitCount).trim())
+    else payload.max_runs = 0
+    payload.interval_sec = payload.interval_value *
+      ({ second: 1, minute: 60, hour: 3600, day: 86400 })[payload.interval_unit]
+  } else if (mode === 'weekly') {
+    payload.mode = 'weekly'
+    payload.weekdays = Array.from(new Set(newForm.weekdays.map(Number).filter(n => n >= 1 && n <= 7))).sort((a, b) => a - b)
+    payload.time = normalizeTimeInput(newForm.weeklyTime)
+    const m = String(newForm.weeklyMaxRuns == null ? '' : newForm.weeklyMaxRuns).trim()
+    payload.max_runs = m === '' ? 0 : Number(m)
+  } else {
+    payload.mode = 'date'
+    payload.date = String(newForm.dateValue || '').trim()
+    payload.time = normalizeTimeInput(newForm.dateTime)
+    payload.max_runs = 1
+  }
+}
+
 function buildPayload() {
   const kind = newForm.kind
   const conn = selectedSourceConn.value
@@ -509,9 +613,9 @@ function buildPayload() {
     kind: kind,
     connection_id: apiName(conn),
     schema: String(newForm.schema || '').trim(),
-    interval_sec: Number(newForm.interval),
     enabled: !!newForm.enabled
   }
+  applySchedulePayload(payload)
   const outDir = String(newForm.outDir || '').trim()
   if (outDir) payload.out_dir = outDir
   if (kind === 'query' || kind === 'export') {
@@ -555,15 +659,13 @@ function buildPayload() {
 async function submitAdd() {
   if (newForm.adding) return
   newForm.formErr = ''
-  const ivRaw = String(newForm.interval == null ? '' : newForm.interval).trim()
-  const iv = Number(ivRaw)
-  if (ivRaw === '' || !isFinite(iv) || iv < 60) {
-    newForm.formErr = 'interval_sec 不能小于 60'
+  const schedErr = validateScheduleFields()
+  if (schedErr) {
+    newForm.formErr = schedErr
     try { if (intervalInput.value) intervalInput.value.focus() } catch (e) {}
     return
   }
   const payload = buildPayload()
-  payload.interval_sec = iv
   newForm.adding = true
   try {
     const j = await addSchedule(payload)
@@ -574,7 +676,10 @@ async function submitAdd() {
     mark('__uvLastScheduleAdd', {
       ok: true, id: txt(j && j.id), name: payload.name, kind: payload.kind,
       schema: payload.schema, connection_id: payload.connection_id,
-      interval_sec: payload.interval_sec, enabled: payload.enabled,
+      mode: payload.mode, interval_sec: payload.interval_sec,
+      interval_value: payload.interval_value, interval_unit: payload.interval_unit,
+      max_runs: payload.max_runs, weekdays: payload.weekdays, time: payload.time,
+      date: payload.date, enabled: payload.enabled,
       status: j && j.__status
     })
     toast('已创建任务：' + (nm || txt(j.id)))
@@ -593,16 +698,73 @@ async function submitAdd() {
   }
 }
 
+function resetScheduleFields() {
+  newForm.scheduleMode = 'interval'
+  newForm.intervalValue = '60'
+  newForm.intervalUnit = 'second'
+  newForm.runLimitMode = 'loop'
+  newForm.runLimitCount = '3'
+  newForm.weekdays = [1, 2, 3, 4, 5]
+  newForm.weeklyTime = '03:00:00'
+  newForm.weeklyMaxRuns = ''
+  newForm.dateValue = ''
+  newForm.dateTime = '03:00:00'
+}
+
 function resetForm() {
   if (newForm.adding) return
   newForm.name = ''
   newForm.kind = 'schema'
-  newForm.interval = '60'
   newForm.enabled = true
   newForm.outDir = ''
   newForm.formErr = ''
+  resetScheduleFields()
   applyKindDefaults('schema')
   loadNewSchemas(selectedSourceConn.value)
+}
+
+/* ---------- 预填上下文（从备份页跳转进入，仅消费一次） ---------- */
+let pendingPrefill = null
+
+function resetKindForPrefill(kind) {
+  newForm.kind = ['schema', 'native', 'dump_sql'].includes(kind) ? kind : 'schema'
+  applyKindDefaults(newForm.kind)
+  resetScheduleFields()
+  newForm.formErr = ''
+  newForm.enabled = true
+}
+
+function applyPrefill(p) {
+  if (!p) return false
+  const wantConn = txt(p.connectionId || p.connectionName || '').trim()
+  if (wantConn && !sqlConns.value.length) {
+    pendingPrefill = p
+    return false
+  }
+  newLoaded.value = true
+  activeTab.value = 'new'
+  resetKindForPrefill(p.kind)
+  if (newForm.kind === 'native' && p.format) newForm.format = txt(p.format)
+  let cid = ''
+  if (p.connectionId && sqlConns.value.some(c => c.id === p.connectionId)) {
+    cid = p.connectionId
+  } else if (p.connectionName) {
+    const hit = sqlConns.value.find(c => txt(c.name) === txt(p.connectionName))
+    if (hit) cid = hit.id
+  }
+  if (cid) newForm.connId = cid
+  if (p.outDir) newForm.outDir = txt(p.outDir)
+  const targetSchema = txt(p.schema || p.dbName || '').trim()
+  newForm.schema = targetSchema
+  loadNewSchemas(selectedSourceConn.value, targetSchema)
+  syncTargetConn()
+  return true
+}
+
+function tryConsumePrefill() {
+  const p = takeSchedulePrefill()
+  if (!p) return false
+  return applyPrefill(p)
 }
 
 /* ---------- 运行历史 ---------- */
@@ -879,6 +1041,12 @@ function onKey(e) {
 
 /* ---------- 监听与生命周期 ---------- */
 watch(() => sqlConns.value.map(c => c.id).join('\u0001'), () => {
+  if (pendingPrefill && sqlConns.value.length) {
+    const p = pendingPrefill
+    pendingPrefill = null
+    applyPrefill(p)
+    return
+  }
   if (!newLoaded.value) return
   const list = sqlConns.value
   if (!list.length) {
@@ -899,11 +1067,13 @@ watch(() => sqlConns.value.map(c => c.id).join('\u0001'), () => {
 
 onMounted(() => {
   window.addEventListener('keydown', onKey, true)
-  switchTab('tasks')
+  const consumed = tryConsumePrefill()
+  if (!consumed && !pendingPrefill && activeTab.value !== 'new') switchTab('tasks')
 })
 
 onBeforeUnmount(() => {
   alive = false
+  pendingPrefill = null
   window.removeEventListener('keydown', onKey, true)
   stopPoll(false)
   if (runFilterTimer) { clearTimeout(runFilterTimer); runFilterTimer = null }
@@ -948,7 +1118,7 @@ onBeforeUnmount(() => {
         <div class="card">
           <div class="card-h">
             <svg class="ic" aria-hidden="true"><use href="#i-hist"/></svg><span class="sch-ttl">定时任务</span>
-            <span class="muted">GET /api/schedule/list · {{ KIND_SUPPORT_TEXT }} · 按 interval_sec 周期调度</span>
+            <span class="muted">GET /api/schedule/list · {{ KIND_SUPPORT_TEXT }} · 支持间隔 / 每周固定时间 / 指定日期时间（服务器本地时区）</span>
           </div>
           <div class="card-b">
             <div id="schTaskStat" class="muted" style="font-size:12px;margin-bottom:8px">{{ taskStatText }}</div>
@@ -963,7 +1133,7 @@ onBeforeUnmount(() => {
                   <table class="mini sch-table">
                     <thead>
                       <tr>
-                        <th>id</th><th>名称</th><th>类型</th><th>连接</th><th>schema</th><th>间隔</th><th>启用</th><th>上次运行</th><th>上次结果</th><th>操作</th>
+                        <th>id</th><th>名称</th><th>类型</th><th>连接</th><th>schema</th><th>调度</th><th>下次执行</th><th>执行次数</th><th>启用</th><th>上次运行</th><th>上次结果</th><th>操作</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -983,10 +1153,15 @@ onBeforeUnmount(() => {
                           <span v-else class="mono">{{ taskConnText(x && x.connection) }}</span>
                         </td>
                         <td class="mono">{{ txt(x && x.schema) || '—' }}</td>
-                        <td class="mono">{{ fmtInterval(x && x.interval_sec) }}</td>
+                        <td class="sch-wrap mono" :title="fmtSchedule(x)">{{ fmtSchedule(x) }}</td>
+                        <td class="mono">{{ fmtNextRun(x) }}</td>
+                        <td class="mono">
+                          {{ fmtRuns(x) }}
+                          <span v-if="x && x.completed" class="badge g" style="margin-left:4px">已完成</span>
+                        </td>
                         <td>
                           <span v-if="x && x.enabled" class="badge g">启用</span>
-                          <span v-else class="badge n">停用</span>
+                          <span v-else class="badge n">{{ x && x.completed ? '已完成' : '停用' }}</span>
                         </td>
                         <td class="mono">{{ fmtLocal(x && x.last_run) }}</td>
                         <td>
@@ -1073,10 +1248,58 @@ onBeforeUnmount(() => {
                 </div>
                 <div id="schSchemaHint" style="color:var(--fg-muted);font-size:11px;white-space:pre-wrap">{{ newForm.schemaHint }}</div>
               </div>
-              <label class="field">间隔(秒)
-                <input class="inp" id="schInterval" ref="intervalInput" type="number" min="60" step="60" v-model="newForm.interval">
-                <span class="muted" style="font-size:11px">最小 60 秒，后端按 interval_sec 周期执行（真实后端不支持 cron 表达式）</span>
+              <label class="field">调度方式
+                <select class="inp" id="schMode" v-model="newForm.scheduleMode">
+                  <option value="interval">间隔</option>
+                  <option value="weekly">每周固定时间</option>
+                  <option value="date">指定日期时间</option>
+                </select>
               </label>
+              <template v-if="newForm.scheduleMode === 'interval'">
+                <label class="field">间隔
+                  <div style="display:flex;gap:6px">
+                    <input class="inp" id="schInterval" ref="intervalInput" type="number" min="1" step="1" v-model="newForm.intervalValue" style="flex:1;min-width:0">
+                    <select class="inp" id="schIntervalUnit" v-model="newForm.intervalUnit" style="width:96px">
+                      <option v-for="u in UNIT_OPTIONS" :key="u[0]" :value="u[0]">{{ u[1] }}</option>
+                    </select>
+                  </div>
+                </label>
+                <label class="field">执行方式
+                  <select class="inp" id="schRunLimit" v-model="newForm.runLimitMode">
+                    <option value="loop">循环（无限）</option>
+                    <option value="count">执行 N 次</option>
+                    <option value="once">仅一次</option>
+                  </select>
+                </label>
+                <label v-if="newForm.runLimitMode === 'count'" class="field">执行次数
+                  <input class="inp" id="schRunLimitCount" type="number" min="1" step="1" v-model="newForm.runLimitCount">
+                </label>
+              </template>
+              <template v-else-if="newForm.scheduleMode === 'weekly'">
+                <div class="field" style="grid-column:1/-1">星期（可多选）
+                  <div id="schWeekdays" style="display:flex;gap:10px;flex-wrap:wrap;padding:4px 0">
+                    <label v-for="d in WEEKDAY_OPTIONS" :key="d[0]" class="sw" style="gap:4px">
+                      <input type="checkbox" :id="'schWeekday' + d[0]" :value="d[0]" v-model="newForm.weekdays"> {{ d[1] }}
+                    </label>
+                  </div>
+                </div>
+                <label class="field">时间（时:分:秒）
+                  <input class="inp" id="schWeeklyTime" v-model="newForm.weeklyTime" placeholder="03:30:00">
+                </label>
+                <label class="field">次数上限（留空 = 循环）
+                  <input class="inp" id="schWeeklyMaxRuns" type="number" min="0" step="1" v-model="newForm.weeklyMaxRuns" placeholder="留空/0 = 无限">
+                </label>
+              </template>
+              <template v-else>
+                <label class="field">日期（年-月-日）
+                  <input class="inp" id="schDate" type="date" v-model="newForm.dateValue">
+                </label>
+                <label class="field">时间（时:分:秒）
+                  <input class="inp" id="schDateTime" v-model="newForm.dateTime" placeholder="08:00:00">
+                </label>
+                <div class="muted" style="grid-column:1/-1;font-size:11px">一次性执行：到点执行一次后标记已完成并停用，不再调度。</div>
+              </template>
+              <div class="muted" style="grid-column:1/-1;font-size:11px">时间按服务器本地时区解释；定时触发成功/失败均消耗一次计划次数，「立即执行」不消耗计划次数。</div>
               <div class="field">立即启用
                 <div style="height:28px;display:flex;align-items:center">
                   <label class="sw"><input type="checkbox" id="schEnabled" v-model="newForm.enabled"> 启用（取消勾选即停用）</label>
