@@ -9,13 +9,13 @@ namespace {
 std::string q_ident(const std::string& id, ObjectCreator::Dialect d) {
   if (d == ObjectCreator::Dialect::SQLServer) {
     std::string o = "[";
-    for (char c : id) { if (c == ']') o += "]]"; o.push_back(c); }
+    for (char c : id) { if (c == ']') o += "]]"; else o.push_back(c); }
     return o + "]";
   }
   if (d == ObjectCreator::Dialect::PostgreSQL ||
       d == ObjectCreator::Dialect::Oracle) {
     std::string o = "\"";
-    for (char c : id) { if (c == '"') o += "\"\""; o.push_back(c); }
+    for (char c : id) { if (c == '"') o += "\"\""; else o.push_back(c); }
     return o + "\"";
   }
   std::string o = "`";
@@ -200,14 +200,81 @@ CreateResult ObjectCreator::create_event(const CreateEventRequest& r) {
   return execute_ddl(o.str());
 }
 
+std::string ObjectCreator::build_create_tablespace_mysql(
+    const std::string& name, const std::string& path) {
+  return "CREATE TABLESPACE " + q_ident(name, Dialect::MySQL) +
+         " ADD DATAFILE " + q_str_lit(path, Dialect::MySQL);
+}
+
+std::string ObjectCreator::build_create_tablespace_oracle(
+    const std::string& name, const std::string& path) {
+  return "CREATE TABLESPACE " + q_ident(name, Dialect::Oracle) +
+         " DATAFILE " + q_str_lit(path, Dialect::Oracle) +
+         " SIZE 16M AUTOEXTEND ON NEXT 16M MAXSIZE UNLIMITED";
+}
+
+std::string ObjectCreator::build_create_tablespace_mssql(
+    const std::string& db_name, const std::string& name,
+    const std::string& path) {
+  const std::string db = q_ident(db_name, Dialect::SQLServer);
+  const std::string fg = q_ident(name, Dialect::SQLServer);
+  return "ALTER DATABASE " + db + " ADD FILEGROUP " + fg + ";\n" +
+         "ALTER DATABASE " + db + " ADD FILE (NAME = " +
+         q_str_lit(name, Dialect::SQLServer) + ", FILENAME = " +
+         q_str_lit(path, Dialect::SQLServer) +
+         ", SIZE = 16MB, FILEGROWTH = 16MB) TO FILEGROUP " + fg;
+}
+
 CreateResult ObjectCreator::create_tablespace(const std::string& name,
                                               const std::string& path) {
-  if (dialect_ != Dialect::MySQL)
-    return {false, "", "表空间语法是 MySQL 专有形式"};
   if (name.empty() || path.empty())
     return {false, "", "表空间名和路径不能为空"};
-  return execute_ddl("CREATE TABLESPACE " + q_ident(name, dialect_) +
-                     " ADD DATAFILE " + q_str_lit(path, dialect_));
+  if (dialect_ == Dialect::MySQL) {
+    return execute_ddl(build_create_tablespace_mysql(name, path));
+  }
+  if (dialect_ == Dialect::Oracle) {
+    return execute_ddl(build_create_tablespace_oracle(name, path));
+  }
+  if (dialect_ == Dialect::SQLServer) {
+    ResultSet db = sess_.query("SELECT DB_NAME()");
+    if (!db.ok) return {false, "", db.error};
+    std::string db_name;
+    if (!db.rows.empty() && !db.rows[0].empty())
+      db_name = db.rows[0][0] == "\\N" ? "" : db.rows[0][0];
+    if (db_name.empty())
+      return {false, "", "无法获取 SQL Server 当前数据库名"};
+    const std::string full =
+        build_create_tablespace_mssql(db_name, name, path);
+    const std::string dbq = q_ident(db_name, Dialect::SQLServer);
+    const std::string fgq = q_ident(name, Dialect::SQLServer);
+    const std::string s1 = "ALTER DATABASE " + dbq +
+                           " ADD FILEGROUP " + fgq;
+    const std::string s2 = "ALTER DATABASE " + dbq +
+                           " ADD FILE (NAME = " +
+                           q_str_lit(name, Dialect::SQLServer) +
+                           ", FILENAME = " +
+                           q_str_lit(path, Dialect::SQLServer) +
+                           ", SIZE = 16MB, FILEGROWTH = 16MB) TO FILEGROUP " +
+                           fgq;
+    ResultSet r1 = sess_.query(s1);
+    if (!r1.ok) return {false, full, r1.error};
+    ResultSet r2 = sess_.query(s2);
+    if (!r2.ok) {
+      // 第二条失败时尝试回滚刚创建的空文件组，避免留下残留对象；
+      // 无论回滚是否成功，错误信息里都保留数据库原始报错。
+      std::string err = r2.error;
+      ResultSet rb = sess_.query("ALTER DATABASE " + dbq +
+                                 " REMOVE FILEGROUP " + fgq);
+      if (rb.ok)
+        err += "（已回滚文件组 " + name + "）";
+      else
+        err += "（文件组 " + name + " 可能遗留，回滚失败：" + rb.error + "）";
+      return {false, full, err};
+    }
+    return {true, full, ""};
+  }
+  return {false, "",
+          "当前后端不支持表空间创建（仅支持 MySQL / Oracle / SQL Server）"};
 }
 
 }  // namespace uvcat
