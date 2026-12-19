@@ -182,11 +182,119 @@ export function deleteProfile(name) {
   })
 }
 
-/** 将 /api/meta/columns 返回映射为参考页列状态 */
+/** 解析 MySQL ENUM('a','b') 列类型里的枚举值（失败返回空数组） */
+export function parseEnumValues(columnType) {
+  const m = /^enum\((.*)\)$/i.exec(txt(columnType).trim())
+  if (!m) return []
+  const body = m[1]
+  const out = []
+  let i = 0
+  while (i < body.length) {
+    while (i < body.length && /[\s,]/.test(body[i])) i++
+    if (i >= body.length) break
+    const q = body[i]
+    if (q !== "'" && q !== '"') return []
+    i++
+    let val = ''
+    let closed = false
+    while (i < body.length) {
+      const ch = body[i]
+      if (ch === '\\' && i + 1 < body.length) { val += body[i + 1]; i += 2; continue }
+      if (ch === q) {
+        if (body[i + 1] === q) { val += q; i += 2; continue }
+        i++
+        closed = true
+        break
+      }
+      val += ch
+      i++
+    }
+    if (!closed) return []
+    out.push(val)
+  }
+  return out
+}
+
+/**
+ * 按后端 resolve_auto 的同一套规则推断列默认生成器与参数，
+ * 让参考页的「生成器 / 参数 / 唯一」列一打开就有真实默认值（仍可改成 auto）。
+ */
+export function inferColumn(col) {
+  const c = col || {}
+  const dt = txt(c.data_type || c.type || '').toLowerCase().trim()
+  const ct = txt(c.type || c.column_type || c.data_type || '').toLowerCase().trim()
+  const name = txt(c.name).toLowerCase().trim()
+  const pk = !!c.pk
+  if (dt.indexOf('bool') >= 0 || dt === 'bit' || ct.indexOf('tinyint(1)') === 0 ||
+      name.indexOf('is_') === 0 || name.indexOf('has_') === 0) {
+    return { generator: 'boolean', params: { style: 'int' }, unique: false }
+  }
+  const scaleM = /\((\d+)\s*,\s*(\d+)\)/.exec(ct)
+  const scale = scaleM ? Number(scaleM[2]) : 0
+  const isInt = dt.indexOf('int') >= 0 || dt.indexOf('serial') >= 0 ||
+    (dt === 'number' && scale <= 0)
+  const isNum = dt.indexOf('decimal') >= 0 || dt.indexOf('numeric') >= 0 ||
+    dt.indexOf('float') >= 0 || dt.indexOf('double') >= 0 ||
+    dt.indexOf('real') >= 0 || dt.indexOf('money') >= 0 || dt === 'number'
+  if (isInt) {
+    if (pk) return { generator: 'sequence', params: { start: 1, step: 1 }, unique: true }
+    return { generator: 'number', params: { min: 1, max: 10000, decimals: 0 }, unique: false }
+  }
+  if (isNum) {
+    return {
+      generator: 'decimal',
+      params: { min: 1, max: 1000, decimals: scale > 0 ? Math.min(scale, 10) : 2 },
+      unique: false
+    }
+  }
+  if (dt === 'date') return { generator: 'date', params: {}, unique: false }
+  if (dt === 'time') return { generator: 'time', params: {}, unique: false }
+  if (dt.indexOf('timestamp') >= 0 || dt.indexOf('datetime') >= 0) {
+    return { generator: 'datetime', params: {}, unique: false }
+  }
+  if (dt === 'enum') {
+    const values = parseEnumValues(c.type || c.column_type || '')
+    if (values.length) return { generator: 'enum', params: { values: values }, unique: false }
+  }
+  if (name === 'email' || name.indexOf('email') >= 0) {
+    return { generator: 'email', params: {}, unique: name === 'email' || pk }
+  }
+  if (name.indexOf('phone') >= 0 || name.indexOf('mobile') >= 0) {
+    return { generator: 'phone', params: {}, unique: pk }
+  }
+  if (name === 'first_name' || name === 'firstname') {
+    return { generator: 'first_name', params: {}, unique: pk }
+  }
+  if (name === 'last_name' || name === 'lastname') {
+    return { generator: 'last_name', params: {}, unique: pk }
+  }
+  if (name === 'name' || name === 'full_name' || name === 'fullname') {
+    return { generator: 'full_name', params: {}, unique: pk }
+  }
+  if (name === 'city') return { generator: 'city', params: {}, unique: pk }
+  if (name === 'country') return { generator: 'country', params: {}, unique: pk }
+  if (name === 'company') return { generator: 'company', params: {}, unique: pk }
+  if (name === 'ip' || name === 'ip_addr' || name === 'ipv4') {
+    return { generator: 'ip', params: {}, unique: pk }
+  }
+  if (name === 'mac' || name === 'mac_addr') {
+    return { generator: 'mac', params: {}, unique: pk }
+  }
+  if (name === 'uuid') return { generator: 'uuid', params: {}, unique: pk }
+  if (name === 'status' || name === 'state') {
+    return { generator: 'string', params: { length: 8, charset: 'lower' }, unique: pk }
+  }
+  const wm = /\((\d+)/.exec(ct)
+  const width = wm ? Number(wm[1]) : 0
+  const len = (width > 0 && width <= 64) ? Math.min(width, 16) : 12
+  return { generator: 'string', params: { length: len, charset: 'alnum' }, unique: pk }
+}
+
+/** 将 /api/meta/columns 返回映射为参考页列状态（默认生成器按列名/类型推断） */
 export function mapColumns(raw) {
   return (Array.isArray(raw) ? raw : []).map(c => {
     c = c || {}
-    return {
+    const item = {
       name: txt(c.name),
       type: txt(c.column_type || c.data_type || c.type || ''),
       data_type: txt(c.data_type || ''),
@@ -197,7 +305,13 @@ export function mapColumns(raw) {
       unique: false,
       nullPercent: '0'
     }
-  }).filter(c => !!c.name)
+    if (!item.name) return null
+    const inf = inferColumn(item)
+    item.generator = inf.generator
+    item.params = JSON.stringify(inf.params || {})
+    item.unique = !!inf.unique
+    return item
+  }).filter(Boolean)
 }
 
 /** Profile 中的 columns 规格应用到当前列配置 */
