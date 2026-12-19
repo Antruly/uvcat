@@ -14,10 +14,12 @@ import {
   fetchBackupList, fetchBackupTools, writeUvb, writeNative, restoreUvb, restoreDir,
   importSql, deleteBackup, downloadBackupFetch, sqlStreamFetch, fetchSchemas,
   fetchTables, fetchMongoCollections, startBackupJob, fetchBackupJobs,
-  fetchBackupJob, pauseBackupJob, resumeBackupJob, stopBackupJob, compressBackup
+  fetchBackupJob, pauseBackupJob, resumeBackupJob, stopBackupJob, compressBackup,
+  fetchUploads, uploadBackupFile, deleteUpload
 } from './backup/backupApi'
 import JobPanel from './jobs/JobPanel.vue'
-import { startJob, uploadJob } from './jobs/jobApi'
+import { t } from '../../../i18n'
+import { startJob } from './jobs/jobApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
 const restoreJobsRef = ref(null)
@@ -1045,53 +1047,75 @@ async function confirmDelete() {
   }
 }
 
-/* ---------- 上传还原 SQL ---------- */
+/* ---------- 已上传文件（先上传到服务器，再选择还原） ---------- */
 const filePicker = ref(null)
 const formatNotice = reactive({ open: false, ext: '', kind: 'other' })
-const upload = reactive({
+const uploads = ref([])
+const uploadsLoading = ref(false)
+const uploadsLoaded = ref(false)
+const uploadsError = ref('')
+let loadUploadsSeq = 0
+const uploadBusy = ref(false)
+const uploadingName = ref('')
+
+const upRestore = reactive({
   open: false,
-  file: null,
-  submitted: '',
-  fileName: '',
-  fileSize: 0,
-  lineCount: 0,
-  sqlText: '',
-  preview: '',
+  item: null,
   targetConnId: '',
   targetSchema: '',
   dryRun: false,
+  overwrite: true,
   busy: false,
-  running: false,
-  result: null,
   error: ''
 })
 
-const uploadCmdPreview = computed(() => {
-  if (!upload.fileName) return '—'
-  const c = findConn(upload.targetConnId)
-  const eng = engineOf(c)
-  const db = String(upload.targetSchema || '').trim() || (c && defaultSchema(c, S.treeCurDb)) || ''
+const upDel = reactive({ open: false, item: null, busy: false, error: '' })
+
+const uploadRestoreCmdPreview = computed(() => {
+  const it = upRestore.item
+  if (!it) return '—'
+  const c = findConn(upRestore.targetConnId)
+  const db = String(upRestore.targetSchema || '').trim() || '—'
   const base = (c ? c.name : '') + '/' + db
-  const dry = upload.dryRun ? ' --dry-run' : ''
-  if (eng === 'mysql' || eng === 'mariadb') {
-    return 'mysql ' + db + ' < ' + upload.fileName + ' --target ' + base + ' --overwrite' + dry
-  }
-  if (eng === 'postgres' || eng === 'postgresql') {
-    return 'psql ' + db + ' < ' + upload.fileName + ' --target ' + base + ' --overwrite' + dry
-  }
-  if (eng === 'sqlserver' || eng === 'mssql') {
-    return 'tsql -d ' + db + ' < ' + upload.fileName + ' --target ' + base + ' --overwrite' + dry
-  }
-  return 'POST /api/import/sql connection_id=' + (c ? c.id : '') +
-    ' schema=' + db + ' dry_run=' + (upload.dryRun ? 'true' : 'false')
+  const dry = upRestore.dryRun ? ' --dry-run' : ''
+  return 'POST /api/jobs/start kind=restore subtype=sql upload_id=' + it.id +
+    ' target=' + base + dry
 })
 
-function onUploadConnChange() {
-  const c = findConn(upload.targetConnId)
-  upload.targetSchema = defaultSchema(c, S.treeCurDb)
+async function loadUploads() {
+  if (!alive) return
+  const seq = ++loadUploadsSeq
+  uploadsLoading.value = true
+  try {
+    const j = await fetchUploads()
+    if (!alive || seq !== loadUploadsSeq) return
+    if (!j || j.ok === false) throw new Error((j && j.error) || '读取已上传文件失败')
+    uploads.value = Array.isArray(j.uploads) ? j.uploads : []
+    uploadsError.value = ''
+    uploadsLoaded.value = true
+  } catch (e) {
+    if (!alive || seq !== loadUploadsSeq) return
+    uploadsError.value = '读取已上传文件失败：' + errText(e)
+  } finally {
+    if (alive && seq === loadUploadsSeq) uploadsLoading.value = false
+  }
+}
+
+function fmtUploadTime(it) {
+  const ms = Number(it && (it.created_at_ms || 0))
+  if (ms > 0) {
+    try {
+      const d = new Date(ms)
+      const p = n => (n < 10 ? '0' : '') + n
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
+        ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds())
+    } catch (e) {}
+  }
+  return (it && it.created_at) || '—'
 }
 
 function openRestoreUpload() {
+  if (uploadBusy.value) return
   if (filePicker.value) {
     filePicker.value.value = ''
     filePicker.value.click()
@@ -1102,16 +1126,6 @@ function closeFormatNotice() {
   formatNotice.open = false
 }
 
-function closeUpload() {
-  if (upload.busy) return
-  upload.open = false
-  upload.result = null
-  upload.submitted = ''
-  upload.error = ''
-  upload.sqlText = ''
-  upload.preview = ''
-}
-
 async function onFilePicked(e) {
   const input = e && e.target
   const f = input && input.files && input.files[0]
@@ -1119,106 +1133,138 @@ async function onFilePicked(e) {
   const ext = (f.name.split('.').pop() || '').toLowerCase()
   if (ext !== 'sql') {
     formatNotice.ext = ext || '(无扩展名)'
-    formatNotice.kind = (ext === 'uvbak' || ext === 'uvb') ? 'uvb' : 'other'
+    formatNotice.kind = (ext === 'uvbak' || ext === 'uvb' || ext === 'nb3') ? 'uvb' : 'other'
     formatNotice.open = true
     if (input) input.value = ''
     return
   }
+  uploadBusy.value = true
+  uploadingName.value = f.name
   try {
-    const text = await f.text()
+    const j = await uploadBackupFile(f, 'sql')
     if (!alive) return
-    const list = sqlConns.value
-    const cur = curConn.value
-    const target = (cur && list.some(c => c.id === cur.id)) ? cur : (list[0] || null)
-    if (!target) { toast('没有可用的 SQL 连接', 'i-x'); return }
-    upload.file = f
-    upload.submitted = ''
-    upload.fileName = f.name
-    upload.fileSize = f.size || 0
-    upload.lineCount = text.split(/\r?\n/).length
-    upload.sqlText = text
-    upload.preview = text.split(/\r?\n/).slice(0, 40).join('\n')
-    upload.targetConnId = target.id
-    upload.targetSchema = defaultSchema(target, S.treeCurDb) || target.dbname || ''
-    upload.dryRun = false
-    upload.busy = false
-    upload.running = false
-    upload.result = null
-    upload.error = ''
-    upload.open = true
+    if (!j || j.ok === false || !j.upload) throw new Error(apiErr(j, '上传失败'))
+    toast('已上传到服务器：' + (j.upload.name || f.name))
+    await loadUploads()
   } catch (err) {
-    if (alive) toast('读取文件失败：' + errText(err), 'i-x')
+    if (alive) toast('上传失败：' + errText(err), 'i-x')
   } finally {
+    if (alive) {
+      uploadBusy.value = false
+      uploadingName.value = ''
+    }
     if (input) input.value = ''
   }
 }
 
-function normalizeImportResult(j, dry) {
-  if (!j) return { ok: false, dry, summary: [], errors: ['无响应'] }
-  const ok = !!j.ok
-  const summary = []
-  for (const k of ['executed', 'rows', 'skipped', 'failed', 'elapsed_ms']) {
-    if (j[k] !== undefined && j[k] !== null) summary.push(k + '=' + j[k])
-  }
-  return { ok, dry, summary, errors: errorDetailList(j) }
+function openUploadRestore(it) {
+  if (!it) return
+  const list = sqlConns.value
+  const cur = curConn.value
+  const target = (cur && list.some(c => c.id === cur.id)) ? cur : (list[0] || null)
+  if (!target) { toast('没有可用的 SQL 连接', 'i-x'); return }
+  upRestore.item = it
+  upRestore.targetConnId = target.id
+  upRestore.targetSchema = defaultSchema(target, S.treeCurDb) || target.dbname || ''
+  upRestore.dryRun = false
+  upRestore.overwrite = true
+  upRestore.busy = false
+  upRestore.error = ''
+  upRestore.open = true
 }
 
-async function startUploadRestore() {
-  if (upload.busy) return
-  const c = findConn(upload.targetConnId)
-  if (!c) { upload.error = '请选择连接'; return }
-  upload.busy = true
-  upload.running = true
-  upload.result = null
-  upload.submitted = ''
-  upload.error = ''
+function onUploadRestoreConnChange() {
+  const c = findConn(upRestore.targetConnId)
+  upRestore.targetSchema = defaultSchema(c, S.treeCurDb) || (c && c.dbname) || ''
+}
+
+function closeUploadRestore() {
+  if (upRestore.busy) return
+  upRestore.open = false
+  upRestore.item = null
+  upRestore.error = ''
+}
+
+async function submitUploadRestore() {
+  if (upRestore.busy || !upRestore.item) return
+  const target = findConn(upRestore.targetConnId)
+  const schema = String(upRestore.targetSchema || '').trim()
+  if (!target || !schema) {
+    upRestore.error = '请选择连接并填写目标库'
+    return
+  }
+  upRestore.busy = true
+  upRestore.error = ''
   try {
-    const cidv = await ensureOpen(c)
+    const cidv = await ensureOpen(target)
     if (!alive) return
-    const targetSchema = String(upload.targetSchema || '').trim()
-    let j
-    if (upload.file) {
-      const q = {
-        kind: 'restore',
-        subtype: 'sql',
-        connection_id: cidv,
-        target_schema: targetSchema,
-        dry_run: upload.dryRun ? 'true' : 'false',
-        filename: upload.fileName || upload.file.name
-      }
-      j = await uploadJob(q, upload.file)
-    } else {
-      const prefix = (targetSchema && targetSchema !== defaultSchema(c))
-        ? schemaSwitchSql(c, targetSchema)
-        : ''
-      j = await startJob({
-        kind: 'restore',
-        subtype: 'sql',
-        connection_id: cidv,
-        target_schema: targetSchema,
-        sql: prefix + upload.sqlText,
-        filename: upload.fileName || 'inline.sql',
-        dry_run: !!upload.dryRun
-      })
-    }
+    const j = await startJob({
+      kind: 'restore',
+      subtype: 'sql',
+      connection_id: cidv,
+      target_schema: schema,
+      upload_id: upRestore.item.id,
+      dry_run: !!upRestore.dryRun,
+      overwrite: !!upRestore.overwrite
+    })
     if (!alive) return
     if (!j || j.ok === false || !j.job_id) {
       throw new Error(apiErr(j, '启动还原任务失败'))
     }
-    upload.running = false
-    upload.submitted = j.job_id
-    upload.result = { ok: true, dry: !!upload.dryRun, submitted: true, summary: ['job_id=' + j.job_id], errors: [] }
     toast('已提交还原任务：' + j.job_id)
+    upRestore.open = false
+    upRestore.item = null
     await nextTick()
     if (restoreJobsRef.value) restoreJobsRef.value.refreshNow()
+    loadUploads()
   } catch (e) {
     if (!alive) return
-    upload.running = false
-    upload.error = '还原失败：' + errText(e)
+    upRestore.error = '还原失败：' + errText(e)
     toast('还原失败：' + errText(e), 'i-x')
   } finally {
-    if (alive) upload.busy = false
+    if (alive) upRestore.busy = false
   }
+}
+
+function openUploadDelete(it) {
+  if (!it) return
+  upDel.item = it
+  upDel.busy = false
+  upDel.error = ''
+  upDel.open = true
+}
+
+function closeUploadDelete() {
+  if (upDel.busy) return
+  upDel.open = false
+  upDel.item = null
+  upDel.error = ''
+}
+
+async function confirmUploadDelete() {
+  if (upDel.busy || !upDel.item) return
+  const it = upDel.item
+  upDel.busy = true
+  upDel.error = ''
+  try {
+    const j = await deleteUpload(it.id)
+    if (!j || j.ok === false) throw new Error(apiErr(j, '删除失败'))
+    toast('已删除上传文件：' + (it.name || it.id))
+    upDel.open = false
+    upDel.item = null
+    await loadUploads()
+  } catch (e) {
+    if (!alive) return
+    const msg = '删除失败：' + errText(e)
+    upDel.error = msg
+    toast(msg, 'i-x')
+  } finally {
+    if (alive) upDel.busy = false
+  }
+}
+
+function onRestoreJobFinished() {
+  if (alive) loadUploads()
 }
 
 /* ---------- 事件 ---------- */
@@ -1302,6 +1348,7 @@ watch(() => conns.value.map(c => c.id).join('|'), () => {
 onMounted(() => {
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange)
   loadJobs()
+  loadUploads()
   if (!conns.value.length) return
   if (!selectedConnId.value) selectedConnId.value = conns.value[0].id
   applyToolConfig()
@@ -1347,9 +1394,10 @@ onBeforeUnmount(() => {
                   </select>
                 </label>
                 <span class="spacer"></span>
-                <button class="btn ghost" id="bkRestoreUp" :disabled="backupBusy" @click="openRestoreUpload">
-                  <svg class="ic"><use href="#i-refresh"/></svg>还原备份文件（上传）…
+                <button class="btn ghost" id="bkRestoreUp" :disabled="backupBusy || uploadBusy" @click="openRestoreUpload">
+                  <svg class="ic"><use href="#i-refresh"/></svg>{{ uploadBusy ? t('上传中…', 'Uploading…') : t('上传备份/SQL 文件', 'Upload backup / SQL file') }}
                 </button>
+                <span v-if="uploadBusy" class="muted" id="bkUploading" style="font-size:11.5px">{{ t('正在上传', 'Uploading') }} {{ uploadingName }}…</span>
                 <button
                   class="btn ghost"
                   id="bkSchedule"
@@ -1668,7 +1716,51 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <JobPanel ref="restoreJobsRef" kind="restore" title="还原任务记录" />
+          <JobPanel ref="restoreJobsRef" kind="restore" title="还原任务记录" @finished="onRestoreJobFinished" />
+
+          <div class="card bk-uploads" id="bkUploads">
+            <div class="card-h bk-recent-head">
+              <svg class="ic"><use href="#i-hist"/></svg>
+              <span class="bk-ttl">{{ t('已上传文件', 'Uploaded files') }}</span>
+              <span class="muted" id="bkUploadsSub">{{ uploads.length ? (uploads.length + t(' 个文件', ' files') + ' · ' + t('上传后选择文件还原', 'choose a file to restore')) : t('上传后在此选择还原', 'Choose a file here to restore') }}</span>
+              <span class="spacer"></span>
+              <button class="btn ghost" id="bkUploadsRefresh" :disabled="uploadsLoading" :title="t('刷新已上传文件', 'Refresh uploaded files')" @click="loadUploads()">
+                <svg class="ic"><use href="#i-refresh"/></svg>{{ uploadsLoading ? t('刷新中…', 'Refreshing…') : t('刷新', 'Refresh') }}
+              </button>
+            </div>
+            <div class="card-b" style="overflow-x:auto" id="bkUploadsBody">
+              <div v-if="uploadsLoading && !uploadsLoaded" class="muted">{{ t('加载中…', 'Loading…') }}</div>
+              <span v-else-if="uploadsError" style="color:var(--danger)">{{ uploadsError }}</span>
+              <span v-else-if="!uploads.length" class="muted" id="bkUploadsEmpty">{{ t('请先上传备份文件到服务器，再选择还原（仅支持 .sql；上传只保存，不会自动开始还原）', 'Upload a backup file to the server first, then choose it to restore (only .sql; uploading only saves the file and does not start a restore)') }}</span>
+              <table v-else class="mini">
+                <thead>
+                  <tr>
+                    <th>{{ t('文件', 'File') }}</th><th>{{ t('格式', 'Format') }}</th><th>{{ t('大小', 'Size') }}</th><th>{{ t('上传时间', 'Uploaded at') }}</th><th>{{ t('状态', 'Status') }}</th>
+                    <th style="text-align:right">{{ t('操作', 'Actions') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="up in uploads" :key="up.id" class="bk-upload-row" :data-upload-id="up.id">
+                    <td class="mono">
+                      <div>{{ up.name }}</div>
+                      <div class="muted bk-file-meta">{{ up.id }}</div>
+                    </td>
+                    <td><span class="badge n">SQL</span></td>
+                    <td class="mono">{{ fmtSize(up.size) }}</td>
+                    <td class="mono dim">{{ fmtUploadTime(up) }}</td>
+                    <td>
+                      <span v-if="up.in_use" class="badge y">{{ t('还原中', 'Restoring') }}</span>
+                      <span v-else class="badge g">{{ t('已上传', 'Uploaded') }}</span>
+                    </td>
+                    <td style="text-align:right;white-space:nowrap">
+                      <button class="btn ghost bk-up-restore" :disabled="!sqlConns.length" @click="openUploadRestore(up)">{{ t('还原', 'Restore') }}</button>
+                      <button class="btn ghost bk-up-delete" @click="openUploadDelete(up)">{{ t('删除', 'Delete') }}</button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
 
           <div class="card bk-recent">
             <div class="card-h bk-recent-head">
@@ -1738,7 +1830,7 @@ onBeforeUnmount(() => {
       id="bkFilePicker"
       ref="filePicker"
       type="file"
-      accept=".uvbak,.uvb,.sql,.bak,.dump,.gz,.zip,.rdb,.db,text/plain,application/octet-stream"
+      accept=".sql,text/plain"
       style="display:none"
       @change="onFilePicked"
     >
@@ -1761,12 +1853,12 @@ onBeforeUnmount(() => {
               {{ fmtSize(restore.item && restore.item.size) }} · {{ restore.item && restore.item.mtime }}
             </div>
             <div class="bk-form bk-modal-form" style="grid-template-columns:repeat(2,minmax(0,1fr))">
-              <label class="field">目标连接
+              <label class="field">{{ t('目标连接', 'Target connection') }}
                 <select class="inp" id="brConn" v-model="restore.targetConnId" :disabled="restore.busy">
                   <option v-for="x in conns" :key="x.id" :value="x.id">{{ x.name }}</option>
                 </select>
               </label>
-              <label class="field">目标库 / 模式
+              <label class="field">{{ t('目标库 / 模式', 'Target schema / database') }}
                 <input class="inp" id="brSchema" v-model="restore.targetSchema" :disabled="restore.busy">
               </label>
             </div>
@@ -1845,7 +1937,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="modal-b">
             <div v-if="formatNotice.kind === 'uvb'" class="muted" style="line-height:1.7">
-              <b>.uvbak / .uvb</b> 是服务端备份格式（真实接口 <span class="mono">/api/backup/uvb/restore</span> 按服务器文件路径读取），当前上传通道只接受 <b>.sql</b> 文本。<br>
+              <b>.uvbak / .uvb / .nb3</b> 是服务端备份格式，当前「上传备份/SQL 文件」只接受 <b>.sql</b> 文本。<br>
               请把文件放到服务器备份目录 <span class="mono">{{ backupDir || 'backups/' }}</span> 后刷新「最近备份」，在列表中选择该文件点击「还原」。
             </div>
             <div v-else class="muted" style="line-height:1.7">
@@ -1860,67 +1952,76 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 上传 SQL 还原弹窗 -->
-      <div v-if="upload.open" class="modal-backdrop" style="z-index:280" @click.self="closeUpload">
-        <div class="modal" style="width:720px" role="dialog" aria-modal="true">
+      <!-- 还原已上传文件弹窗 -->
+      <div v-if="upRestore.open" class="modal-backdrop" style="z-index:280" @click.self="closeUploadRestore">
+        <div class="modal" style="width:680px" role="dialog" aria-modal="true">
           <div class="modal-h">
             <span class="cf-ico"><svg class="ic"><use href="#i-refresh"/></svg></span>
-            <span>还原备份文件</span>
+            <span>{{ t('还原已上传文件', 'Restore uploaded file') }}</span>
             <span class="spacer"></span>
-            <button class="icon-btn" title="关闭" :disabled="upload.busy" @click="closeUpload">
+            <button class="icon-btn" :title="t('关闭', 'Close')" :disabled="upRestore.busy" @click="closeUploadRestore">
               <svg class="ic"><use href="#i-x"/></svg>
             </button>
           </div>
           <div class="modal-b" style="max-height:74vh;overflow:auto">
             <div class="cf-target" style="margin-bottom:8px">
-              {{ upload.fileName }} · {{ fmtSize(upload.fileSize) }} · {{ upload.lineCount }} 行 · SQL 文本
+              {{ upRestore.item && upRestore.item.name }} · {{ fmtSize(upRestore.item && upRestore.item.size) }} · {{ t('服务器端已上传文件', 'server-side uploaded file') }} · SQL
             </div>
             <div class="bk-form bk-modal-form" style="grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:8px">
               <label class="field">目标连接
-                <select class="inp" id="rsConn" v-model="upload.targetConnId" :disabled="upload.busy" @change="onUploadConnChange">
+                <select class="inp" id="bkUpRsConn" v-model="upRestore.targetConnId" :disabled="upRestore.busy" @change="onUploadRestoreConnChange">
                   <option v-for="x in sqlConns" :key="x.id" :value="x.id">{{ x.name }} · {{ x.db }}</option>
                 </select>
               </label>
-              <label class="field">目标库
-                <input class="inp" id="rsSchema" v-model="upload.targetSchema" :disabled="upload.busy">
+              <label class="field">目标库 / 模式
+                <input class="inp" id="bkUpRsSchema" v-model="upRestore.targetSchema" :disabled="upRestore.busy">
               </label>
             </div>
             <div style="display:flex;gap:12px;flex-wrap:wrap;margin:0 0 8px">
-              <label class="sw" title="当前 /api/import/sql 按 SQL 脚本内容执行，覆盖行为由脚本自身决定">
-                <input type="checkbox" id="rsOver" :checked="true" disabled>覆盖已存在对象
-              </label>
-              <label class="sw" title="当前 /api/import/sql 按 SQL 脚本内容执行，数据还原由脚本自身决定">
-                <input type="checkbox" id="rsData" :checked="true" disabled>还原数据
-              </label>
-              <label class="sw"><input type="checkbox" id="rsDry" v-model="upload.dryRun" :disabled="upload.busy">仅校验不写入（dry-run）</label>
+              <label class="sw"><input type="checkbox" id="bkUpRsOver" v-model="upRestore.overwrite" :disabled="upRestore.busy">{{ t('覆盖已存在对象', 'Overwrite existing objects') }}</label>
+              <label class="sw"><input type="checkbox" id="bkUpRsDry" v-model="upRestore.dryRun" :disabled="upRestore.busy">{{ t('仅校验不写入（dry-run）', 'Validate only (dry-run)') }}</label>
             </div>
-            <div class="du-sec-t">命令预览</div>
-            <pre class="bk-cmd mono">{{ uploadCmdPreview }}</pre>
-            <div class="du-sec-t" style="margin-top:8px">SQL 预览（前 40 行）</div>
-            <pre class="bk-cmd mono" style="max-height:160px;overflow:auto">{{ upload.preview }}</pre>
-            <div id="rsMsg" class="mono" style="font-size:12px;margin-top:10px">
-              <span v-if="upload.running" class="muted">正在提交还原任务 {{ upload.fileName }} …</span>
-              <span v-else-if="upload.submitted" style="color:var(--accent)">已提交还原任务：{{ upload.submitted }}（后台执行中，进度与记录见页面「还原任务记录」，刷新页面不会丢失）</span>
-              <template v-else-if="upload.result">
-                <span :style="{ color: upload.result.ok ? 'var(--accent)' : 'var(--danger)' }">
-                  {{ upload.result.ok ? (upload.result.dry ? '校验通过（dry-run，未写入）' : '还原完成') : '还原失败' }}
-                </span>
-                <span class="mono" style="margin-left:6px"> {{ upload.result.summary.join(' ') }}</span>
-                <div
-                  v-for="(line, idx) in upload.result.errors"
-                  :key="idx"
-                  style="color:var(--danger);font-size:11.5px;word-break:break-word;margin-top:3px"
-                >{{ line }}</div>
-              </template>
-              <span v-else-if="upload.error" style="color:var(--danger)">{{ upload.error }}</span>
+            <div class="du-sec-t">{{ t('命令预览', 'Command preview') }}</div>
+            <pre class="bk-cmd mono">{{ uploadRestoreCmdPreview }}</pre>
+            <div id="bkUpRsMsg" class="mono" style="font-size:12px;margin-top:10px">
+              <span v-if="upRestore.error" style="color:var(--danger)">{{ upRestore.error }}</span>
+              <span v-else class="muted">{{ t('服务器将直接读取已上传文件执行持久化还原任务（后台执行，可暂停/停止，刷新不丢）。', 'The server reads the uploaded file directly and runs a persistent restore job in the background (pausable/stoppable, survives refresh).') }}</span>
             </div>
           </div>
           <div class="modal-f">
-            <span class="muted" style="font-size:11.5px">通过 POST /api/jobs/upload 提交持久化 SQL 还原任务（后台执行，可暂停/停止，刷新不丢）</span>
+            <span class="muted" style="font-size:11.5px">通过 POST /api/jobs/start 提交：kind=restore、subtype=sql、upload_id</span>
             <span class="spacer"></span>
-            <button class="btn ghost" id="rsCancel" :disabled="upload.busy" @click="closeUpload">取消</button>
-            <button class="btn run" id="rsGo" :disabled="upload.busy" @click="startUploadRestore">
-              <svg class="ic"><use href="#i-play"/></svg>{{ upload.busy ? '还原中…' : '开始还原' }}
+            <button class="btn ghost" id="bkUpRsCancel" :disabled="upRestore.busy" @click="closeUploadRestore">{{ t('取消', 'Cancel') }}</button>
+            <button class="btn run" id="bkUpRsGo" :disabled="upRestore.busy" @click="submitUploadRestore">
+              <svg class="ic"><use href="#i-play"/></svg>{{ upRestore.busy ? t('提交中…', 'Submitting…') : t('开始还原', 'Start restore') }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 删除已上传文件确认 -->
+      <div v-if="upDel.open" class="modal-backdrop" style="z-index:280" @click.self="closeUploadDelete">
+        <div class="modal" style="width:460px" role="dialog" aria-modal="true">
+          <div class="modal-h">
+            <span class="cf-ico"><svg class="ic"><use href="#i-tr"/></svg></span>
+            <span>{{ t('删除已上传文件', 'Delete uploaded file') }}</span>
+            <span class="spacer"></span>
+            <button class="icon-btn" :title="t('关闭', 'Close')" :disabled="upDel.busy" @click="closeUploadDelete">
+              <svg class="ic"><use href="#i-x"/></svg>
+            </button>
+          </div>
+          <div class="modal-b">
+            <div>{{ t('确认删除服务器上的已上传文件', 'Delete the uploaded file on the server') }} <b class="mono">{{ upDel.item && upDel.item.name }}</b>？</div>
+            <div class="muted" style="margin-top:8px;font-size:12px">{{ t('删除后不可恢复；历史还原任务记录仍会保留。', 'This cannot be undone; restore job history is kept.') }}</div>
+            <div id="bkUpDelMsg" class="mono" style="font-size:12px;margin-top:8px">
+              <span v-if="upDel.error" style="color:var(--danger)">{{ upDel.error }}</span>
+            </div>
+          </div>
+          <div class="modal-f">
+            <span class="spacer"></span>
+            <button class="btn ghost" id="bkUpDelCancel" :disabled="upDel.busy" @click="closeUploadDelete">{{ t('取消', 'Cancel') }}</button>
+            <button class="btn run" id="bkUpDelGo" :disabled="upDel.busy" @click="confirmUploadDelete">
+              <svg class="ic"><use href="#i-tr"/></svg>{{ upDel.busy ? t('删除中…', 'Deleting…') : t('确认删除', 'Confirm delete') }}
             </button>
           </div>
         </div>

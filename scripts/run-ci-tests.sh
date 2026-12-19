@@ -51,6 +51,7 @@ for s in \
   scripts/verify_extras.py \
   scripts/verify_charset.py \
   scripts/verify_favorites.py \
+  scripts/verify_upload_first_restore.py \
   scripts/verify_alter.py ; do
   [ -f "$s" ] || { echo "跳过（不存在）：$s"; continue; }
   echo

@@ -106,6 +106,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifndef _WIN32
+#include <sys/statvfs.h>
+#endif
 
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -2697,6 +2700,7 @@ class UvcatServer::Impl {
         "/api/mongo/delete", "/api/mongo/collection", "/api/mongo/index",
         "/api/mask/table", "/api/mask/transfer", "/api/mask/database",
         "/api/backup/restore", "/api/backup/native", "/api/backup/delete",
+        "/api/uploads/",
         "/api/backup/uvb/restore", "/api/backup/job/start",
         "/api/backup/job/pause", "/api/backup/job/resume",
         "/api/backup/job/stop", "/api/backup/compress",
@@ -18230,6 +18234,218 @@ class UvcatServer::Impl {
     return out;
   }
 
+  // ---- 上传文件（先上传到服务器，再选择文件还原）----
+  // 文件落在 <data_dir>/uploads/<id>__<安全文件名>，元数据在同目录 <id>.json；
+  // 上传只保存文件，不创建任何还原任务。
+  static bool upload_id_valid(const std::string& id) {
+    if (id.empty() || id.size() > 80) return false;
+    for (size_t i = 0; i < id.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(id[i]);
+      if (!(std::isalnum(c) || c == '-' || c == '_')) return false;
+    }
+    return true;
+  }
+
+  static uint64_t upload_max_bytes() {
+    const char* p = std::getenv("UVCAT_UPLOAD_MAX_BYTES");
+    if (p && *p) {
+      char* end = nullptr;
+      const unsigned long long v = std::strtoull(p, &end, 10);
+      if (end != p && v > 0) return static_cast<uint64_t>(v);
+    }
+    return 4ULL * 1024ULL * 1024ULL * 1024ULL;
+  }
+
+  static std::string upload_iso_utc(uint64_t ms) {
+    const time_t tt = static_cast<time_t>(ms / 1000);
+    struct tm tmv;
+#ifdef _WIN32
+    gmtime_s(&tmv, &tt);
+#else
+    gmtime_r(&tt, &tmv);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%SZ", &tmv);
+    return std::string(buf);
+  }
+
+  static std::string upload_safe_stored_name(const std::string& name) {
+    std::string base = name;
+    const size_t dot = name.rfind('.');
+    if (dot != std::string::npos) base = name.substr(0, dot);
+    std::string safe = unified_safe_name(base);
+    if (safe.size() > 64) safe = safe.substr(0, 64);
+    if (safe.empty()) safe = "upload";
+    return safe + ".sql";
+  }
+
+  std::string uploads_root() const { return cfg_.data_dir + "/uploads"; }
+
+  static bool upload_visible_to(const AuthInfo& a, const std::string& owner) {
+    if (a.role == "admin" || auth_has_perm(a, "security:manage")) return true;
+    return !owner.empty() && owner == a.username;
+  }
+
+  bool upload_meta_load(const std::string& id, nlohmann::json* meta,
+                        std::string* abs_out, std::string* err) {
+    if (err) err->clear();
+    if (!upload_id_valid(id)) {
+      if (err) *err = "非法上传文件 ID";
+      return false;
+    }
+    const std::string root = uploads_root();
+    bk_mkdir_p(root);
+    const std::string meta_path = root + "/" + id + ".json";
+    std::string raw;
+    if (!tf_read_file(meta_path, &raw)) {
+      if (err) *err = "上传文件不存在";
+      return false;
+    }
+    nlohmann::json m;
+    try { m = nlohmann::json::parse(raw); } catch (...) {
+      if (err) *err = "上传文件元数据损坏";
+      return false;
+    }
+    if (!m.is_object() || tf_str(m, "id", "") != id) {
+      if (err) *err = "上传文件元数据损坏";
+      return false;
+    }
+    const std::string stored = tf_str(m, "file_name", "");
+    if (stored.empty() || stored.find('/') != std::string::npos ||
+        stored.find('\\') != std::string::npos ||
+        stored.find("..") != std::string::npos ||
+        stored.size() <= id.size() + 1 ||
+        stored.compare(0, id.size() + 2, id + "__") != 0) {
+      if (err) *err = "上传文件路径非法";
+      return false;
+    }
+    const std::string abs = root + "/" + stored;
+    char rbuf[PATH_MAX], dbuf[PATH_MAX];
+    if (!realpath(abs.c_str(), rbuf) || !realpath(root.c_str(), dbuf)) {
+      if (err) *err = "上传文件不存在";
+      return false;
+    }
+    const std::string rp = rbuf;
+    const std::string rd = dbuf;
+    if (rp.compare(0, rd.size() + 1, rd + "/") != 0) {
+      if (err) *err = "上传文件路径非法";
+      return false;
+    }
+    struct stat st;
+    if (::stat(rp.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+      if (err) *err = "上传文件不存在";
+      return false;
+    }
+    if (meta) *meta = m;
+    if (abs_out) *abs_out = rp;
+    return true;
+  }
+
+  bool upload_in_use(const std::string& abs, std::string* job_id_out) {
+    ensure_backup_jobs_loaded();
+    std::vector<std::shared_ptr<BackupJob>> jobs;
+    {
+      std::lock_guard<std::mutex> lk(backup_jobs_mu_);
+      for (auto it = backup_jobs_.begin(); it != backup_jobs_.end(); ++it)
+        if (it->second) jobs.push_back(it->second);
+    }
+    for (size_t i = 0; i < jobs.size(); ++i) {
+      nlohmann::json j = jobs[i]->to_json(false);
+      const std::string st = tf_str(j, "state", "");
+      if (st != "running" && st != "paused") continue;
+      if (tf_str(j, "input_path", "") == abs) {
+        if (job_id_out) *job_id_out = tf_str(j, "id", "");
+        return true;
+      }
+    }
+    return false;
+  }
+
+  nlohmann::json upload_item_json(const nlohmann::json& m,
+                                  const std::string& abs, bool in_use) {
+    uint64_t size = static_cast<uint64_t>(
+        std::max<long long>(0, tf_num(m, "size", 0)));
+    struct stat st;
+    if (::stat(abs.c_str(), &st) == 0)
+      size = static_cast<uint64_t>(std::max<long long>(0, st.st_size));
+    const int64_t now_ms = tf_num(m, "created_at_ms", 0);
+    nlohmann::json it;
+    it["id"] = tf_str(m, "id", "");
+    it["name"] = tf_str(m, "name", tf_str(m, "file_name", ""));
+    it["file_name"] = tf_str(m, "file_name", "");
+    it["size"] = static_cast<long long>(size);
+    it["created_at_ms"] = now_ms;
+    it["created_at"] = tf_str(m, "created_at", "");
+    it["kind"] = tf_str(m, "kind", "sql");
+    it["format"] = tf_str(m, "format", "sql");
+    it["owner"] = tf_str(m, "owner", "");
+    it["in_use"] = in_use;
+    return it;
+  }
+
+  nlohmann::json upload_list_json(const AuthInfo& auth,
+                                  const std::string& kind_filter) {
+    ensure_backup_jobs_loaded();
+    const std::string root = uploads_root();
+    bk_mkdir_p(root);
+    struct Row {
+      nlohmann::json j;
+      int64_t created;
+      std::string id;
+    };
+    std::vector<Row> rows;
+    DIR* d = opendir(root.c_str());
+    if (d) {
+      struct dirent* e;
+      while ((e = readdir(d)) != nullptr) {
+        const std::string name = e->d_name;
+        if (name.size() <= 5 ||
+            name.compare(name.size() - 5, 5, ".json") != 0)
+          continue;
+        const std::string id = name.substr(0, name.size() - 5);
+        if (!upload_id_valid(id)) continue;
+        nlohmann::json m;
+        std::string abs, err;
+        if (!upload_meta_load(id, &m, &abs, &err)) continue;
+        if (!kind_filter.empty() &&
+            tf_str(m, "kind", "sql") != kind_filter)
+          continue;
+        const std::string owner = tf_str(m, "owner", "");
+        if (!upload_visible_to(auth, owner)) continue;
+        std::string jid;
+        const bool in_use = upload_in_use(abs, &jid);
+        Row r;
+        r.j = upload_item_json(m, abs, in_use);
+        r.created = tf_num(m, "created_at_ms", 0);
+        r.id = id;
+        rows.push_back(r);
+      }
+      closedir(d);
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+      if (a.created != b.created) return a.created > b.created;
+      return a.id > b.id;
+    });
+    nlohmann::json arr = nlohmann::json::array();
+    for (size_t i = 0; i < rows.size(); ++i) arr.push_back(rows[i].j);
+    return arr;
+  }
+
+  static std::string upload_new_id(const std::string& root) {
+    static std::atomic<uint64_t> seq(0);
+    for (int tries = 0; tries < 50; ++tries) {
+      const uint64_t n = ++seq;
+      const std::string id = "up" + std::to_string(tf_wall_ms()) + "-" +
+                             std::to_string(n) + "-" +
+                             std::to_string(static_cast<unsigned>(std::rand() & 0xffff));
+      struct stat st;
+      if (::stat((root + "/" + id + ".json").c_str(), &st) != 0 &&
+          ::stat((root + "/" + id + "__x").c_str(), &st) != 0)
+        return id;
+    }
+    return std::string();
+  }
+
   static int unified_output_path(const std::string& data_dir,
                                  const std::string& requested,
                                  const std::string& default_name,
@@ -19456,7 +19672,7 @@ class UvcatServer::Impl {
     MaskRuntime mask_rt;
     bool do_mask = false;
     std::vector<std::string> mask_tables;
-    const std::string uploaded_file = doc_str("_uploaded_file", "");
+    std::string uploaded_file = doc_str("_uploaded_file", "");
 
     if (kind == "restore") {
       if (subtype == "uvb") {
@@ -19493,9 +19709,34 @@ class UvcatServer::Impl {
         file_name = bk_basename(resolved);
         resource_key = "db:" + cid + ":" + schema;
       } else {
+        const std::string upload_id = doc_str("upload_id", "");
         std::string file = doc_str("file", "");
         std::string text = doc_str("sql", "");
-        if (!file.empty()) {
+        if (!upload_id.empty()) {
+          if (!upload_id_valid(upload_id))
+            return fail(400, "invalid_upload_id", "非法上传文件 ID");
+          nlohmann::json um;
+          std::string uabs, uerr;
+          if (!upload_meta_load(upload_id, &um, &uabs, &uerr))
+            return fail(404, "upload_not_found",
+                        uerr.empty() ? "上传文件不存在" : uerr);
+          const std::string owner = tf_str(um, "owner", "");
+          if (!upload_visible_to(auth, owner))
+            return fail(404, "upload_not_found", "上传文件不存在或无权访问");
+          input_path = uabs;
+          file_name = tf_str(um, "name", bk_basename(uabs));
+          struct stat st;
+          if (::stat(uabs.c_str(), &st) == 0)
+            file_size = static_cast<uint64_t>(st.st_size);
+          // 文件归上传目录所有：只传 file 路径给工作线程，不设置
+          // _uploaded_file，避免任务结束后自动删除服务器上的上传文件。
+          wdoc["file"] = uabs;
+          wdoc["filename"] = file_name;
+          wdoc["upload_id"] = upload_id;
+          wdoc.erase("sql");
+          wdoc.erase("_uploaded_file");
+          uploaded_file.clear();
+        } else if (!file.empty()) {
           std::string ferr;
           if (!validate_import_file(file, &ferr))
             return fail(400, "invalid_file", ferr);
@@ -19508,7 +19749,7 @@ class UvcatServer::Impl {
           file_name = doc_str("filename", "inline.sql");
           file_size = text.size();
         } else {
-          return fail(400, "missing_input", "缺少 sql 或 file");
+          return fail(400, "missing_input", "缺少 sql、file 或 upload_id");
         }
         resource_key = "db:" + cid + ":" +
             (schema.empty() ? std::string("*") : schema) + ":sql:" + file_name;
@@ -20376,6 +20617,292 @@ class UvcatServer::Impl {
       r["count"] = arr.size();
       r["items"] = arr;
       resp.json_str(r.dump());
+      resp.end();
+    });
+
+    // ---- 仅上传文件到服务器（不启动还原任务）----
+    app_.post_stream("/api/uploads/upload", [this](
+        uvcpp_web_request& req, uvcpp_web_response& resp,
+        uvcpp_web_next) {
+      uvcpp_web_response* rp = &resp;
+      auto send_err = [rp](int status, const std::string& code,
+                           const std::string& msg) {
+        nlohmann::json e;
+        e["ok"] = false;
+        if (!code.empty()) e["code"] = code;
+        e["error"] = msg;
+        rp->status(status).json_str(e.dump(
+            -1, ' ', false, nlohmann::json::error_handler_t::replace));
+        rp->end();
+      };
+      const AuthInfo auth = auth_for(req);
+      if (!auth_has_perm(auth, "data:edit")) {
+        send_err(403, "read_only", "需要 data:edit 权限");
+        return;
+      }
+      if (!auth_has_perm(auth, "ddl:create")) {
+        send_err(403, "forbidden", "需要 ddl:create 权限");
+        return;
+      }
+      auto qs = [&req](const char* name) -> std::string {
+        const std::string* v = req.query(name);
+        return v ? *v : std::string();
+      };
+      const std::string filename = qs("filename");
+      if (filename.empty()) {
+        send_err(400, "missing_filename", "缺少 filename");
+        return;
+      }
+      if (filename.size() > 255) {
+        send_err(400, "invalid_filename", "文件名过长");
+        return;
+      }
+      if (filename.find('/') != std::string::npos ||
+          filename.find('\\') != std::string::npos ||
+          filename.find("..") != std::string::npos) {
+        send_err(400, "forbidden_path",
+                 "文件名非法（不允许路径分隔符或 ..）");
+        return;
+      }
+      for (size_t i = 0; i < filename.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(filename[i]);
+        if (c < 0x20 || c == 0x7f) {
+          send_err(400, "invalid_filename", "文件名包含控制字符");
+          return;
+        }
+      }
+      std::string kind = qs("kind");
+      if (kind.empty()) kind = "sql";
+      for (size_t i = 0; i < kind.size(); ++i)
+        kind[i] = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(kind[i])));
+      if (kind != "sql") {
+        send_err(400, "unsupported_kind", "目前仅支持上传 .sql 文件");
+        return;
+      }
+      const size_t dot = filename.rfind('.');
+      std::string ext = dot == std::string::npos ? std::string()
+                                                 : filename.substr(dot + 1);
+      for (size_t i = 0; i < ext.size(); ++i)
+        ext[i] = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(ext[i])));
+      if (ext != "sql") {
+        send_err(400, "unsupported_file_type",
+                 "仅支持上传 .sql 文件；.uvb/.nb3 请放入服务器备份目录后从「最近备份」还原");
+        return;
+      }
+      const std::string root = uploads_root();
+      bk_mkdir_p(root);
+      char rbuf[PATH_MAX];
+      if (!realpath(root.c_str(), rbuf)) {
+        send_err(500, "storage_unavailable", "上传目录不可用");
+        return;
+      }
+#ifndef _WIN32
+      {
+        struct statvfs sv;
+        if (::statvfs(rbuf, &sv) == 0) {
+          const uint64_t freeb =
+              static_cast<uint64_t>(sv.f_bavail) *
+              static_cast<uint64_t>(sv.f_frsize);
+          if (freeb < 1024ULL * 1024ULL) {
+            send_err(507, "insufficient_storage",
+                     "服务器磁盘可用空间不足");
+            return;
+          }
+        }
+      }
+#endif
+      const std::string id = upload_new_id(root);
+      if (id.empty()) {
+        send_err(500, "upload_id_failed", "生成上传文件 ID 失败");
+        return;
+      }
+      const std::string stored = id + "__" + upload_safe_stored_name(filename);
+      const std::string tmp = root + "/.part-" + id;
+      const std::string final_path = root + "/" + stored;
+      const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+      if (fd < 0) {
+        send_err(500, "storage_write_failed", "无法创建上传临时文件");
+        return;
+      }
+      const uint64_t limit = upload_max_bytes();
+      std::shared_ptr<uint64_t> received = std::make_shared<uint64_t>(0);
+      std::shared_ptr<bool> over = std::make_shared<bool>(false);
+      std::shared_ptr<bool> write_failed = std::make_shared<bool>(false);
+      auto on_chunk = [fd, limit, received, over, write_failed](
+                          const char* d, size_t n) -> bool {
+        if (*write_failed) return true;
+        if (limit > 0 && *received + n > limit) {
+          *over = true;
+          return true;
+        }
+        *received += n;
+        size_t off = 0;
+        while (off < n) {
+          const ssize_t w = ::write(fd, d + off, n - off);
+          if (w <= 0) { *write_failed = true; break; }
+          off += static_cast<size_t>(w);
+        }
+        return true;
+      };
+      auto finish_and_respond =
+          [this, id, filename, stored, root, final_path, tmp, auth, limit,
+           received, over, write_failed, rp, send_err]() {
+        if (*over) {
+          ::unlink(tmp.c_str());
+          send_err(413, "upload_too_large",
+                   "文件超过上传大小上限（" + std::to_string(limit) +
+                       " 字节）");
+          return;
+        }
+        if (*write_failed) {
+          ::unlink(tmp.c_str());
+          send_err(500, "storage_write_failed", "写入上传文件失败");
+          return;
+        }
+        if (*received == 0) {
+          ::unlink(tmp.c_str());
+          send_err(400, "empty_file", "上传文件为空");
+          return;
+        }
+        if (::rename(tmp.c_str(), final_path.c_str()) != 0) {
+          ::unlink(tmp.c_str());
+          send_err(500, "storage_write_failed", "保存上传文件失败");
+          return;
+        }
+        const uint64_t now_ms = tf_wall_ms();
+        nlohmann::json meta;
+        meta["id"] = id;
+        meta["name"] = filename;
+        meta["file_name"] = stored;
+        meta["size"] = *received;
+        meta["created_at_ms"] = now_ms;
+        meta["created_at"] = upload_iso_utc(now_ms);
+        meta["kind"] = "sql";
+        meta["format"] = "sql";
+        meta["owner"] = auth.username;
+        const std::string meta_path = root + "/" + id + ".json";
+        if (!tf_write_atomic_file(
+                meta_path,
+                meta.dump(-1, ' ', false,
+                          nlohmann::json::error_handler_t::replace))) {
+          ::unlink(final_path.c_str());
+          send_err(500, "storage_write_failed", "写入上传元数据失败");
+          return;
+        }
+        nlohmann::json out;
+        out["ok"] = true;
+        out["upload"] = upload_item_json(meta, final_path, false);
+        rp->status(200).json_str(out.dump(
+            -1, ' ', false, nlohmann::json::error_handler_t::replace));
+        rp->end();
+      };
+      uvcpp_web_stream* s = req.stream();
+      if (!s) {
+        std::string raw(req.body_data(), req.body_size());
+        if (!raw.empty()) on_chunk(raw.data(), raw.size());
+        ::close(fd);
+        finish_and_respond();
+        return;
+      }
+      s->on_data(on_chunk);
+      s->on_end([fd, finish_and_respond]() {
+        ::close(fd);
+        finish_and_respond();
+      });
+    });
+
+    app_.get("/api/uploads", [this](uvcpp_web_request& req,
+                                    uvcpp_web_response& resp,
+                                    uvcpp_web_next) {
+      const AuthInfo auth = auth_for(req);
+      const std::string kind = qparam(req, "kind");
+      nlohmann::json arr = upload_list_json(auth, kind);
+      nlohmann::json out;
+      out["ok"] = true;
+      out["count"] = arr.size();
+      out["uploads"] = arr;
+      resp.json_str(out.dump(-1, ' ', false,
+                             nlohmann::json::error_handler_t::replace));
+      resp.end();
+    });
+
+    app_.post("/api/uploads/delete", [this](uvcpp_web_request& req,
+                                            uvcpp_web_response& resp,
+                                            uvcpp_web_next) {
+      auto send_err = [&resp](int status, const std::string& code,
+                              const std::string& msg) {
+        nlohmann::json e;
+        e["ok"] = false;
+        if (!code.empty()) e["code"] = code;
+        e["error"] = msg;
+        resp.status(status).json_str(e.dump(
+            -1, ' ', false, nlohmann::json::error_handler_t::replace));
+        resp.end();
+      };
+      const AuthInfo auth = auth_for(req);
+      if (!auth_has_perm(auth, "data:edit")) {
+        send_err(403, "read_only", "需要 data:edit 权限");
+        return;
+      }
+      if (!auth_has_perm(auth, "ddl:create")) {
+        send_err(403, "forbidden", "需要 ddl:create 权限");
+        return;
+      }
+      const std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc = nlohmann::json::object();
+      if (!body.empty()) {
+        try { doc = nlohmann::json::parse(body); }
+        catch (...) {
+          send_err(400, "invalid_json", "请求体不是合法 JSON");
+          return;
+        }
+      }
+      std::string id;
+      if (doc.is_object() && doc.contains("id") && doc["id"].is_string())
+        id = doc["id"].get<std::string>();
+      if (id.empty()) id = qparam(req, "id");
+      if (id.empty()) {
+        send_err(400, "missing_id", "缺少上传文件 id");
+        return;
+      }
+      if (!upload_id_valid(id)) {
+        send_err(400, "invalid_upload_id", "非法上传文件 ID");
+        return;
+      }
+      nlohmann::json meta;
+      std::string abs, uerr;
+      if (!upload_meta_load(id, &meta, &abs, &uerr)) {
+        send_err(404, "upload_not_found",
+                 uerr.empty() ? "上传文件不存在" : uerr);
+        return;
+      }
+      if (!upload_visible_to(auth, tf_str(meta, "owner", ""))) {
+        send_err(404, "upload_not_found", "上传文件不存在或无权访问");
+        return;
+      }
+      std::string jid;
+      if (upload_in_use(abs, &jid)) {
+        send_err(409, "upload_in_use",
+                 "该上传文件正在被还原任务使用" +
+                     (jid.empty() ? std::string()
+                                  : std::string("（job_id=") + jid + "）") +
+                     "，请先等待任务结束或停止任务后再删除");
+        return;
+      }
+      const std::string meta_path = uploads_root() + "/" + id + ".json";
+      if (::unlink(abs.c_str()) != 0 && errno != ENOENT) {
+        send_err(500, "storage_delete_failed", "删除上传文件失败");
+        return;
+      }
+      ::unlink(meta_path.c_str());
+      nlohmann::json out;
+      out["ok"] = true;
+      out["deleted"] = true;
+      out["id"] = id;
+      resp.json_str(out.dump(-1, ' ', false,
+                             nlohmann::json::error_handler_t::replace));
       resp.end();
     });
 
