@@ -100,6 +100,8 @@ cp -f "$WIN7_BUILD/uvcat-verify.exe" "$STAGE/uvcat-verify.exe"
 cp -f "$SCRIPT_DIR/uvcat-run.bat" "$STAGE/uvcat-run.bat"
 cp -f "$SCRIPT_DIR/WINDOWS-NOTES-win7.txt" "$STAGE/WINDOWS-NOTES.txt"
 cp -a "$ROOT/web" "$STAGE/web"
+# 效果参考页不进入发布包
+rm -f "$STAGE/web/reference.html"
 cp -f "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$ROOT/LICENSE" "$STAGE/"
 cp -f "$UVCPP_WIN7_ROOT/bin/libuvcpp.dll" "$STAGE/libuvcpp.dll"
 cp -f "$UVCPP_WIN7_ROOT/bin/libuv.dll" "$STAGE/libuv.dll"

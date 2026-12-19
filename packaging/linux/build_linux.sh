@@ -45,6 +45,8 @@ cp -f "$BUILD_DIR/uvcat" "$STAGE/bin/uvcat"
 cp -f "$BUILD_DIR/uvcat-verify" "$STAGE/bin/uvcat-verify"
 install -m 0755 "$SCRIPT_DIR/uvcat-run" "$STAGE/bin/uvcat-run"
 cp -a "$ROOT/web/." "$STAGE/web/"
+# 效果参考页不进入发布包
+rm -f "$STAGE/web/reference.html"
 cp -f "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$ROOT/LICENSE" "$STAGE/"
 
 LIB_SEARCH=""

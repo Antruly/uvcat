@@ -97,6 +97,8 @@ cp -f "$WIN_BUILD/uvcat.exe" "$STAGE/uvcat.exe"
 cp -f "$SCRIPT_DIR/uvcat-run.bat" "$STAGE/uvcat-run.bat"
 cp -f "$SCRIPT_DIR/WINDOWS-NOTES.txt" "$STAGE/WINDOWS-NOTES.txt"
 cp -a "$ROOT/web" "$STAGE/web"
+# 效果参考页不进入发布包
+rm -f "$STAGE/web/reference.html"
 cp -f "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$ROOT/LICENSE" "$STAGE/"
 cp -f "$UVCPP_WIN_ROOT/bin/libuvcpp.dll" "$STAGE/libuvcpp.dll"
 WINPTHREAD="$MINGW64_ROOT/usr/x86_64-w64-mingw32/lib/libwinpthread-1.dll"
