@@ -8,7 +8,7 @@ import {
 } from './user-roles/userRolesApi'
 import {
   ALL_PERMISSIONS, orderedPermissions, permissionGroups, isBuiltinRole,
-  normalizeRole, normalizeUser, fmtTs
+  normalizeRole, normalizeUser, fmtTs, roleEnforcesMask
 } from './user-roles/userRolesHelpers'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
@@ -48,6 +48,24 @@ const groups = computed(() => permissionGroups(allPerms.value))
 const permTotal = computed(() => orderedPermKeys.value.length)
 const checkedPermCount = computed(() => orderedPermKeys.value.filter(k => !!editPerms[k]).length)
 const selectedIsBuiltin = computed(() => isBuiltinRole(selectedRole.value))
+const selectedAllPerms = computed(() => permTotal.value > 0 && checkedPermCount.value === permTotal.value)
+const selectedEnforceMask = computed(() => {
+  const r = selectedRole.value
+  if (!r) return false
+  if (isBuiltinRole(r)) return roleEnforcesMask(r)
+  return !editPerms['data:real']
+})
+const maskTitle = computed(() => {
+  if (selectedIsBuiltin.value) {
+    if (roleEnforcesMask(selectedRole.value)) return '内置 masked 角色强制脱敏，权限固定'
+    return '内置角色权限固定'
+  }
+  return '强制脱敏：该角色无 data:real 权限；勾选将移除 data:real / data:edit / ddl:*，取消勾选将恢复 data:real；保存权限后生效'
+})
+const usersEmptyHint = computed(() => {
+  if (me.value && !me.value.auth_enabled) return '还没有用户；在下方新建用户（当前服务未启用登录，启用后即可登录）。'
+  return '还没有用户；在下方新建用户。'
+})
 
 function syncEditPerms() {
   const r = selectedRole.value
@@ -62,6 +80,28 @@ function setMsg(text, ok) {
 
 function roleCount(name) {
   return users.value.filter(u => u.role === name).length
+}
+
+function lastLoginText(u) {
+  if (!u) return '—'
+  if (u.last_login_ms) return fmtTs(u.last_login_ms)
+  if (u.last_login) return String(u.last_login)
+  return '—'
+}
+
+function lastLoginTitle(u) {
+  if (!u) return ''
+  if (u.last_login_ms || u.last_login) return ''
+  if (u.created_at_ms) return '后端 /api/security/users 未记录上次登录时间；创建时间：' + fmtTs(u.created_at_ms)
+  return '后端 /api/security/users 未记录上次登录时间'
+}
+
+function markState(info) {
+  try { window.__uvLastUserRolesState = Object.assign({ at: Date.now() }, info || {}) } catch (e) {}
+}
+
+function markAction(info) {
+  try { window.__uvLastUserRoles = Object.assign({ at: Date.now() }, info || {}) } catch (e) {}
 }
 
 function isCurrentUser(u) {
@@ -152,6 +192,11 @@ async function loadAll(opts = {}) {
   syncEditPerms()
   loaded.value = true
   busy.load = false
+  markState({
+    op: 'load', ok: !loadErr.value && !rolesErr.value && !usersErr.value,
+    users: users.value.length, roles: roles.value.length,
+    error: loadErr.value || rolesErr.value || usersErr.value
+  })
 }
 
 async function addUser() {
@@ -172,18 +217,21 @@ async function addUser() {
       const m = rawErr(j, '创建失败')
       setMsg('创建失败：' + m, false)
       toast('创建用户失败：' + m.slice(0, 120), 'i-x')
+      markAction({ op: 'addUser', ok: false, username: name, role, error: m })
       return
     }
-    setMsg('已创建用户 ' + name + '（角色 ' + role + '）', true)
+    setMsg('已创建用户：' + name + '（角色 ' + role + '）', true)
     UI.nname = ''
     UI.npwd = ''
-    toast('已创建登录用户：' + name + '（角色 ' + role + '）')
+    toast('已创建用户：' + name + '（角色 ' + role + '）')
+    markAction({ op: 'addUser', ok: true, username: name, role })
     await loadAll({ preserveRole: UI.role })
   } catch (e) {
     if (!alive) return
     const m = fmtErr(e)
     setMsg('创建失败：' + m, false)
     toast('创建用户失败：' + m.slice(0, 120), 'i-x')
+    markAction({ op: 'addUser', ok: false, username: name, role, error: m })
   } finally {
     busy.addUser = false
   }
@@ -203,9 +251,11 @@ async function onRoleChange(u, ev) {
     } else {
       toast('已变更 ' + u.username + ' 的角色 → ' + newRole)
     }
+    markAction({ op: 'setUserRole', ok: !err, username: u.username, role: newRole, error: err })
   } catch (e) {
     err = fmtErr(e)
     toast('修改角色失败：' + err.slice(0, 120), 'i-x')
+    markAction({ op: 'setUserRole', ok: false, username: u.username, role: newRole, error: err })
   }
   busy.userAction = ''
   if (!alive) return
@@ -227,9 +277,11 @@ async function toggleUser(u) {
     } else {
       toast('已' + (willEnable ? '启用' : '禁用') + '用户 ' + u.username)
     }
+    markAction({ op: 'toggleUser', ok: !err, username: u.username, enabled: willEnable, error: err })
   } catch (e) {
     err = fmtErr(e)
     toast('更新状态失败：' + err.slice(0, 120), 'i-x')
+    markAction({ op: 'toggleUser', ok: false, username: u.username, enabled: willEnable, error: err })
   }
   busy.userAction = ''
   if (!alive) return
@@ -246,6 +298,7 @@ async function removeUser(u) {
     title: '删除用户',
     target: '用户：' + u.username,
     message: '将删除服务端用户账号，操作不可恢复。',
+    detail: 'POST /api/security/users/delete\n' + JSON.stringify({ username: u.username }),
     okText: '确认删除',
     danger: true
   })
@@ -259,11 +312,13 @@ async function removeUser(u) {
       err = rawErr(j, '删除用户失败')
       toast('删除用户失败：' + err.slice(0, 120), 'i-x')
     } else {
-      toast('已删除用户 ' + u.username, 'i-x')
+      toast('已删除用户：' + u.username, 'i-x')
     }
+    markAction({ op: 'deleteUser', ok: !err, username: u.username, error: err })
   } catch (e) {
     err = fmtErr(e)
     toast('删除用户失败：' + err.slice(0, 120), 'i-x')
+    markAction({ op: 'deleteUser', ok: false, username: u.username, error: err })
   }
   busy.userAction = ''
   if (!alive) return
@@ -289,6 +344,8 @@ function openResetPwd(u) {
 function closePwdModal() {
   if (pwdModal.busy) return
   pwdModal.open = false
+  pwdModal.pwd = ''
+  pwdModal.err = ''
 }
 
 async function submitResetPwd() {
@@ -299,18 +356,26 @@ async function submitResetPwd() {
   }
   pwdModal.busy = true
   pwdModal.err = ''
+  const target = pwdModal.username
+  const pwd = pwdModal.pwd
   try {
-    const j = await saveUser({ username: pwdModal.username, password: pwdModal.pwd })
+    const j = await saveUser({ username: target, password: pwd })
     if (!alive) return
     if (!j || j.ok !== true) {
-      pwdModal.err = '重置失败：' + rawErr(j, '重置失败')
+      const m = rawErr(j, '重置失败')
+      pwdModal.err = '重置失败：' + m
+      markAction({ op: 'resetPassword', ok: false, username: target, error: m })
       return
     }
-    toast('已重置 ' + pwdModal.username + ' 的口令')
+    toast('已重置 ' + target + ' 的口令')
     pwdModal.open = false
+    pwdModal.pwd = ''
+    markAction({ op: 'resetPassword', ok: true, username: target })
     await loadAll({ preserveRole: UI.role })
   } catch (e) {
-    pwdModal.err = '重置失败：' + fmtErr(e)
+    const m = fmtErr(e)
+    pwdModal.err = '重置失败：' + m
+    markAction({ op: 'resetPassword', ok: false, username: target, error: m })
   } finally {
     pwdModal.busy = false
   }
@@ -330,6 +395,9 @@ function openSelfPwd() {
 function closeSelfPwd() {
   if (selfPwd.busy) return
   selfPwd.open = false
+  selfPwd.old = ''
+  selfPwd.neu = ''
+  selfPwd.err = ''
 }
 
 async function submitSelfPwd() {
@@ -340,13 +408,20 @@ async function submitSelfPwd() {
     const j = await changePassword(selfPwd.old, selfPwd.neu)
     if (!alive) return
     if (!j || j.ok !== true) {
-      selfPwd.err = rawErr(j, '修改口令失败')
+      const m = rawErr(j, '修改口令失败')
+      selfPwd.err = m
+      markAction({ op: 'changePassword', ok: false, error: m })
       return
     }
     toast('口令已修改')
     selfPwd.open = false
+    selfPwd.old = ''
+    selfPwd.neu = ''
+    markAction({ op: 'changePassword', ok: true })
   } catch (e) {
-    selfPwd.err = fmtErr(e)
+    const m = fmtErr(e)
+    selfPwd.err = m
+    markAction({ op: 'changePassword', ok: false, error: m })
   } finally {
     selfPwd.busy = false
   }
@@ -374,9 +449,11 @@ async function persistSelectedRole(successText) {
       const m = rawErr(j, '保存权限失败')
       rolesErr.value = m
       toast('保存权限失败：' + m.slice(0, 120), 'i-x')
+      markAction({ op: 'saveRole', ok: false, name: r.name, permissions: perms, error: m })
       return false
     }
     toast(successText || ('角色 ' + r.name + ' 权限已保存（/api/security/roles）'))
+    markAction({ op: 'saveRole', ok: true, name: r.name, permissions: perms })
     await loadAll({ preserveRole: r.name })
     return true
   } catch (e) {
@@ -384,6 +461,7 @@ async function persistSelectedRole(successText) {
     const m = fmtErr(e)
     rolesErr.value = m
     toast('保存权限失败：' + m.slice(0, 120), 'i-x')
+    markAction({ op: 'saveRole', ok: false, name: r.name, permissions: perms, error: m })
     return false
   } finally {
     busy.saveRole = false
@@ -415,6 +493,22 @@ function clearDdlPerms() {
   persistSelectedRole('已清空 ' + r.name + ' 的 DDL 权限')
 }
 
+function toggleEnforceMask(ev) {
+  const r = selectedRole.value
+  if (!r || isBuiltinRole(r)) return
+  const on = !!(ev && ev.target ? ev.target.checked : ev)
+  if (on) {
+    editPerms['data:real'] = false
+    editPerms['data:edit'] = false
+    editPerms['ddl:create'] = false
+    editPerms['ddl:alter'] = false
+    editPerms['ddl:drop'] = false
+    editPerms['ddl:maintenance'] = false
+  } else {
+    editPerms['data:real'] = true
+  }
+}
+
 async function addRole() {
   if (busy.addRole) return
   const n = UI.rnew.trim()
@@ -429,18 +523,21 @@ async function addRole() {
       const m = rawErr(j, '创建角色失败')
       rolesErr.value = m
       toast('创建角色失败：' + m.slice(0, 120), 'i-x')
+      markAction({ op: 'addRole', ok: false, name: n, error: m })
       return
     }
     const savedName = (j.role && (j.role.name || j.role.role)) || n
     UI.rnew = ''
     UI.role = savedName
     toast('已创建角色：' + savedName)
+    markAction({ op: 'addRole', ok: true, name: savedName })
     await loadAll({ preserveRole: savedName })
   } catch (e) {
     if (!alive) return
     const m = fmtErr(e)
     rolesErr.value = m
     toast('创建角色失败：' + m.slice(0, 120), 'i-x')
+    markAction({ op: 'addRole', ok: false, name: n, error: m })
   } finally {
     busy.addRole = false
   }
@@ -453,6 +550,7 @@ async function removeSelectedRole() {
     title: '删除角色',
     target: '角色：' + r.name,
     message: '将删除服务端 RBAC 角色；仍有用户使用该角色时后端会拒绝删除。',
+    detail: 'POST /api/security/roles/delete\n' + JSON.stringify({ name: r.name }),
     okText: '确认删除',
     danger: true
   })
@@ -468,9 +566,11 @@ async function removeSelectedRole() {
     } else {
       toast('已删除角色：' + r.name, 'i-x')
     }
+    markAction({ op: 'deleteRole', ok: !err, name: r.name, error: err })
   } catch (e) {
     err = fmtErr(e)
     toast('删除角色失败：' + err.slice(0, 120), 'i-x')
+    markAction({ op: 'deleteRole', ok: false, name: r.name, error: err })
   }
   busy.delRole = false
   if (!alive) return
@@ -560,30 +660,30 @@ onBeforeUnmount(() => {
             </div>
             <div class="card-b" style="overflow-x:auto">
               <div v-if="usersErr" id="urListErr" class="ur-err">{{ usersErr }}</div>
-              <div v-if="busy.load && !users.length" class="muted" style="padding:10px 4px">加载中…</div>
-              <div v-else-if="!users.length" class="muted" style="padding:10px 4px">还没有用户；在下方新建用户（当前服务未启用登录，启用后即可登录）。</div>
-              <table v-else class="mini ur-table">
+              <div v-if="busy.load && !users.length" class="muted" style="padding:10px 4px"><span class="spin"></span> 加载中…</div>
+              <div v-else-if="!users.length && !usersErr" class="muted" style="padding:10px 4px">{{ usersEmptyHint }}</div>
+              <table v-else-if="users.length" class="mini ur-table">
                 <thead>
                   <tr>
-                    <th>用户</th><th>角色</th><th>状态</th><th>口令</th><th>创建时间</th><th style="text-align:right">操作</th>
+                    <th>用户</th><th>角色</th><th>状态</th><th>上次登录</th><th>口令</th><th style="text-align:right">操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="u in users" :key="u.username">
+                  <tr v-for="(u, i) in users" :key="u.username">
                     <td>
                       <b>{{ u.username }}</b>
                       <span v-if="isCurrentUser(u)" class="badge y" style="margin-left:4px">当前登录</span>
                     </td>
                     <td>
-                      <select class="inp ur-role" :value="u.role" :disabled="!!busy.userAction" @change="onRoleChange(u, $event)">
+                      <select class="inp ur-role" :data-i="i" :value="u.role" :disabled="!!busy.userAction" @change="onRoleChange(u, $event)">
                         <option v-for="r in roles" :key="r.name" :value="r.name">{{ r.name }}</option>
                       </select>
                     </td>
                     <td><span class="badge" :class="u.enabled ? 'g' : 'n'">{{ u.enabled ? '启用' : '禁用' }}</span></td>
-                    <td><span class="badge" :class="u.has_password ? 'g' : 'n'">{{ u.has_password ? '已设置' : '未设置' }}</span></td>
-                    <td class="mono dim">{{ fmtTs(u.created_at_ms) }}</td>
+                    <td class="mono dim" :title="lastLoginTitle(u)">{{ lastLoginText(u) }}</td>
+                    <td>{{ u.has_password ? '已设置' : '未设置' }}</td>
                     <td style="text-align:right;white-space:nowrap">
-                      <button type="button" class="btn ghost ur-pwd" @click="openResetPwd(u)">
+                      <button type="button" class="btn ghost um-pwd ur-pwd" :data-i="i" :disabled="!!busy.userAction" @click="openResetPwd(u)">
                         <svg class="ic"><use href="#i-refresh"/></svg>重置口令
                       </button>
                       <button type="button" class="btn ghost ur-toggle" :disabled="!!busy.userAction" @click="toggleUser(u)">
@@ -591,7 +691,8 @@ onBeforeUnmount(() => {
                         <svg v-else class="ic"><use href="#i-check"/></svg>{{ u.enabled ? '禁用' : '启用' }}
                       </button>
                       <button
-                        type="button" class="btn ghost ur-del"
+                        type="button" class="btn ghost um-del ur-del"
+                        :data-i="i"
                         :disabled="deleteBlocked(u) || !!busy.userAction"
                         :title="deleteTitle(u)" @click="removeUser(u)">
                         <svg class="ic"><use href="#i-tr"/></svg>删除
@@ -606,7 +707,7 @@ onBeforeUnmount(() => {
             <div class="card-h">
               <svg class="ic"><use href="#i-plus-tab"/></svg>
               <span class="bk-ttl">新建用户</span>
-              <span class="muted">角色由 /api/security/roles 提供</span>
+              <span class="muted">分配角色后即可登录</span>
             </div>
             <div class="card-b">
               <div class="ur-form">
@@ -615,9 +716,7 @@ onBeforeUnmount(() => {
                 </label>
                 <label class="field">角色
                   <select id="umNewRole" v-model="UI.nrole" class="inp">
-                    <option v-for="r in roles" :key="r.name" :value="r.name">
-                      {{ r.name }}{{ r.builtin ? '（内置）' : '' }}
-                    </option>
+                    <option v-for="r in roles" :key="r.name" :value="r.name">{{ r.name }}</option>
                   </select>
                 </label>
                 <label class="field">初始口令
@@ -628,7 +727,7 @@ onBeforeUnmount(() => {
                   <svg v-else class="ic"><use href="#i-plus-tab"/></svg>创建用户
                 </button>
               </div>
-              <div class="muted" style="font-size:12px;margin-top:8px">写入服务端 RBAC 存储（security store），不再仅保存在浏览器 localStorage。</div>
+              <div class="muted" style="font-size:12px;margin-top:8px">写入服务端 RBAC 存储（security store），不再仅保存在浏览器 localStorage；创建后该用户可凭用户名 + 口令登录（需在服务端启用登录认证）。</div>
               <div id="urMsg" class="ur-msg" :class="msg.ok ? 'ok' : 'err'" v-show="msg.text">{{ msg.text }}</div>
             </div>
           </div>
@@ -644,7 +743,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="card-b">
                 <div v-if="rolesErr" id="urRolesErr" class="ur-err">{{ rolesErr }}</div>
-                <div v-if="busy.load && !roles.length" class="muted" style="padding:10px 4px">加载中…</div>
+                <div v-if="busy.load && !roles.length" class="muted" style="padding:10px 4px"><span class="spin"></span> 加载中…</div>
                 <div v-else id="umRoleList" class="ur-roles">
                   <button
                     v-for="r in roles" :key="r.name" type="button"
@@ -652,10 +751,11 @@ onBeforeUnmount(() => {
                     :data-r="r.name" @click="selectRole(r.name)">
                     <span class="ur-rolename">{{ r.name }}</span>
                     <span class="badge" :class="isBuiltinRole(r) ? 'y' : 'n'">{{ isBuiltinRole(r) ? '内置' : '自定义' }}</span>
-                    <span v-if="r.name === 'masked'" class="badge n">强制脱敏</span>
+                    <span v-if="roleEnforcesMask(r)" class="badge n">强制脱敏</span>
                     <span class="spacer"></span>
                     <span class="muted" style="font-size:11.5px">{{ roleCount(r.name) }} 用户</span>
                   </button>
+                  <div v-if="!roles.length && !rolesErr" class="muted" style="padding:10px 4px">还没有角色；在下方新增角色。</div>
                 </div>
                 <div class="ur-newrole">
                   <input id="umNewRoleName" v-model="UI.rnew" class="inp" placeholder="新角色名，例如 data_reader" autocomplete="off" @keyup.enter="addRole">
@@ -673,12 +773,12 @@ onBeforeUnmount(() => {
                 <span class="bk-ttl">{{ selectedRole.name }}</span>
                 <span class="badge" :class="selectedIsBuiltin ? 'y' : 'n'">{{ selectedIsBuiltin ? '内置角色' : '自定义角色' }}</span>
                 <span class="spacer"></span>
-                <span v-if="selectedRole.description" class="muted">{{ selectedRole.description }}</span>
+                <span v-if="selectedRole.description" class="muted ur-desc">{{ selectedRole.description }}</span>
               </div>
               <div class="card-b">
                 <div class="du-sec-t">
                   功能权限（{{ checkedPermCount }} / {{ permTotal }}）
-                  <template v-if="selectedIsBuiltin"> · 内置角色权限固定</template>
+                  <template v-if="selectedIsBuiltin"> · {{ selectedAllPerms ? '内置角色固定拥有全部权限' : '内置角色权限固定' }}</template>
                 </div>
                 <div class="ur-pgroups">
                   <div v-for="gr in groups" :key="gr.g" class="ur-pg">
@@ -693,14 +793,18 @@ onBeforeUnmount(() => {
                     </div>
                   </div>
                 </div>
-                <label class="ur-check" title="强制脱敏由内置 masked 角色控制">
-                  <input type="checkbox" id="umMask" :checked="selectedRole.name === 'masked'" disabled>
+                <label class="ur-check" :title="maskTitle">
+                  <input
+                    type="checkbox" id="umMask"
+                    :checked="selectedEnforceMask" :disabled="selectedIsBuiltin"
+                    @change="toggleEnforceMask">
                   强制脱敏（该角色查询敏感列时自动执行脱敏模板）
                 </label>
                 <div class="ur-actions">
                   <button
                     type="button" class="btn run" id="umSaveRole"
-                    :disabled="selectedIsBuiltin || busy.saveRole" @click="saveSelectedRole">
+                    :disabled="selectedIsBuiltin || busy.saveRole"
+                    :title="selectedIsBuiltin ? '内置角色权限固定' : ''" @click="saveSelectedRole">
                     <span v-if="busy.saveRole" class="spin"></span>
                     <svg v-else class="ic"><use href="#i-check"/></svg>保存权限
                   </button>
@@ -722,18 +826,22 @@ onBeforeUnmount(() => {
                     <svg v-else class="ic"><use href="#i-tr"/></svg>删除角色
                   </button>
                 </div>
-                <div class="muted ur-note" style="margin-top:8px">角色权限通过 POST /api/security/roles 保存到服务端 security store。</div>
+                <div class="muted ur-note" style="margin-top:8px">角色权限通过 POST /api/security/roles 保存到服务端 security store，修改立即生效。</div>
               </div>
             </div>
             <div v-else class="card">
-              <div class="card-b muted">暂无角色数据</div>
+              <div class="card-b muted" style="padding:10px 4px">
+                <template v-if="busy.load">加载中…</template>
+                <template v-else-if="rolesErr">角色加载失败，详见左侧错误。</template>
+                <template v-else>暂无角色数据</template>
+              </div>
             </div>
           </div>
         </template>
       </div>
 
       <!-- 重置口令 -->
-      <div v-if="pwdModal.open" class="modal-backdrop" style="z-index:280" @click.self="closePwdModal">
+      <div v-if="pwdModal.open" id="urPwdModal" class="modal-backdrop" style="z-index:280" @click.self="closePwdModal">
         <div class="modal" style="width:460px" role="dialog" aria-modal="true">
           <div class="modal-h">
             <svg class="ic"><use href="#i-key"/></svg>
@@ -742,15 +850,16 @@ onBeforeUnmount(() => {
             <button type="button" class="icon-btn" title="关闭" @click="closePwdModal"><svg class="ic"><use href="#i-x"/></svg></button>
           </div>
           <div class="modal-b">
+            <div class="muted" style="font-size:12px">目标用户：<b class="mono">{{ pwdModal.username }}</b> · POST /api/security/users（仅提交 username + password，口令不会记录到页面日志）</div>
             <label class="field">新口令
-              <input v-model="pwdModal.pwd" class="inp" type="password" placeholder="至少 4 位" @keyup.enter="submitResetPwd">
+              <input id="urPwdNew" v-model="pwdModal.pwd" class="inp" type="password" placeholder="至少 4 位" autocomplete="new-password" @keyup.enter="submitResetPwd">
             </label>
-            <div v-if="pwdModal.err" class="ur-err">{{ pwdModal.err }}</div>
+            <div v-if="pwdModal.err" id="urPwdMsg" class="ur-err">{{ pwdModal.err }}</div>
           </div>
           <div class="modal-f">
             <span class="spacer"></span>
-            <button type="button" class="btn ghost" @click="closePwdModal">取消</button>
-            <button type="button" class="btn run" :disabled="pwdModal.busy" @click="submitResetPwd">
+            <button type="button" id="urPwdCancel" class="btn ghost" @click="closePwdModal">取消</button>
+            <button type="button" id="urPwdSave" class="btn run" :disabled="pwdModal.busy" @click="submitResetPwd">
               <span v-if="pwdModal.busy" class="spin"></span>
               <svg v-else class="ic"><use href="#i-check"/></svg>保存
             </button>
@@ -759,7 +868,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 修改当前登录用户口令 -->
-      <div v-if="selfPwd.open" class="modal-backdrop" style="z-index:280" @click.self="closeSelfPwd">
+      <div v-if="selfPwd.open" id="urSelfPwdModal" class="modal-backdrop" style="z-index:280" @click.self="closeSelfPwd">
         <div class="modal" style="width:460px" role="dialog" aria-modal="true">
           <div class="modal-h">
             <svg class="ic"><use href="#i-key"/></svg>
@@ -768,19 +877,19 @@ onBeforeUnmount(() => {
             <button type="button" class="icon-btn" title="关闭" @click="closeSelfPwd"><svg class="ic"><use href="#i-x"/></svg></button>
           </div>
           <div class="modal-b">
-            <div class="muted" style="font-size:12px">当前登录：<span class="mono">{{ meUsername || '—' }}</span> · POST /api/security/password</div>
+            <div class="muted" style="font-size:12px">当前登录：<span class="mono">{{ meUsername || '—' }}</span> · POST /api/security/password（原口令由服务端校验，口令不会记录到页面日志）</div>
             <label class="field">原口令
-              <input v-model="selfPwd.old" class="inp" type="password" placeholder="当前口令" autocomplete="current-password">
+              <input id="urSelfOld" v-model="selfPwd.old" class="inp" type="password" placeholder="当前口令" autocomplete="current-password">
             </label>
             <label class="field">新口令
-              <input v-model="selfPwd.neu" class="inp" type="password" placeholder="至少 4 位" autocomplete="new-password" @keyup.enter="submitSelfPwd">
+              <input id="urSelfNew" v-model="selfPwd.neu" class="inp" type="password" placeholder="至少 4 位" autocomplete="new-password" @keyup.enter="submitSelfPwd">
             </label>
-            <div v-if="selfPwd.err" class="ur-err">{{ selfPwd.err }}</div>
+            <div v-if="selfPwd.err" id="urSelfPwdMsg" class="ur-err">{{ selfPwd.err }}</div>
           </div>
           <div class="modal-f">
             <span class="spacer"></span>
-            <button type="button" class="btn ghost" @click="closeSelfPwd">取消</button>
-            <button type="button" class="btn run" :disabled="selfPwd.busy" @click="submitSelfPwd">
+            <button type="button" id="urSelfCancel" class="btn ghost" @click="closeSelfPwd">取消</button>
+            <button type="button" id="urSelfSave" class="btn run" :disabled="selfPwd.busy" @click="submitSelfPwd">
               <span v-if="selfPwd.busy" class="spin"></span>
               <svg v-else class="ic"><use href="#i-check"/></svg>保存
             </button>
@@ -789,7 +898,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 二次确认 -->
-      <div v-if="confirmBox.open" class="modal-backdrop" style="z-index:280" @click.self="resolveConfirm(false)">
+      <div v-if="confirmBox.open" id="urConfirmModal" class="modal-backdrop" style="z-index:280" @click.self="resolveConfirm(false)">
         <div class="modal" style="width:460px" role="dialog" aria-modal="true">
           <div class="modal-h">
             <svg class="ic"><use :href="confirmBox.danger ? '#i-tr' : '#i-check'"/></svg>
@@ -803,9 +912,9 @@ onBeforeUnmount(() => {
             <pre v-if="confirmBox.detail" class="ur-pre">{{ confirmBox.detail }}</pre>
           </div>
           <div class="modal-f">
-            <button type="button" class="btn ghost" @click="resolveConfirm(false)">取消</button>
+            <button type="button" id="urConfirmCancel" class="btn ghost" @click="resolveConfirm(false)">取消</button>
             <span class="spacer"></span>
-            <button type="button" class="btn" :class="confirmBox.danger ? 'danger' : 'run'" @click="resolveConfirm(true)">{{ confirmBox.okText }}</button>
+            <button type="button" id="urConfirmOk" class="btn" :class="confirmBox.danger ? 'danger' : 'run'" @click="resolveConfirm(true)">{{ confirmBox.okText }}</button>
           </div>
         </div>
       </div>
@@ -814,11 +923,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style>
-#urWrap .ur-me{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
-#urWrap .ur-err{color:var(--danger);font-size:12px;white-space:pre-wrap;word-break:break-word;margin:8px 0;line-height:1.55}
+#urWrap{max-width:100%;min-width:0}
+#urWrap .ur-me{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+#urWrap .ur-err,.modal .ur-err{color:var(--danger);font-size:12px;white-space:pre-wrap;word-break:break-word;margin:8px 0;line-height:1.55}
 #urWrap .ur-msg{font-family:var(--font-mono);font-size:12px;margin-top:10px;line-height:1.55;word-break:break-word}
 #urWrap .ur-msg.ok{color:var(--ok,var(--accent))}
 #urWrap .ur-msg.err{color:var(--danger)}
+#urWrap .ur-desc{font-size:11.5px;min-width:0;overflow-wrap:anywhere}
+#urWrap .ur-grid>.card{min-width:0}
 .ur-pre{margin:0;white-space:pre-wrap;word-break:break-word;font-size:12px;background:var(--bg);border:1px solid var(--border-soft);border-radius:8px;padding:8px;font-family:var(--font-mono)}
 @media (max-width:1000px){
   .ur-grid{grid-template-columns:1fr}
@@ -831,6 +943,11 @@ onBeforeUnmount(() => {
   #urWrap .ur-form{grid-template-columns:1fr}
   #urWrap .ur-form .btn.run{min-height:38px;justify-content:center}
   #urWrap .ur-actions .btn{min-height:34px}
+  #urWrap .card-h{flex-wrap:wrap}
+  #urWrap .ur-roleitem{flex-wrap:wrap;min-width:0}
+  #urWrap .ur-rolename{min-width:0;overflow-wrap:anywhere}
+  #urWrap .ur-newrole .inp{min-width:0}
+  #urWrap .ur-perms label{min-width:0}
   .ur-grid .um-perm.ur-perms{grid-template-columns:1fr!important}
 }
 </style>
