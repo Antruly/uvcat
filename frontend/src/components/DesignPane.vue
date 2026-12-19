@@ -12,6 +12,7 @@ import { sqliteCanonicalIndexMethod, sqliteNeedsRebuild, sqliteStripSchema } fro
 const props = defineProps({ tab: Object })
 const emit = defineEmits(['close'])
 const tab = props.tab
+const isNewTable = computed(() => !!tab._newTable)
 const loading = ref(true)
 const loadError = ref('')
 const engine = ref(D.normDesignEngine(tab.engine || 'mysql'))
@@ -50,7 +51,7 @@ let previewTimer = null
 let previewSeq = 0
 
 const conn = computed(() => connById(tab.connId))
-const stateKey = computed(() => D.designStateKey(engine.value, schema.value || '', tab.name))
+const stateKey = computed(() => isNewTable.value ? ('new-' + tab.id) : D.designStateKey(engine.value, schema.value || '', tab.name))
 const cols = computed(() => (colState.value ? colState.value.current : []))
 const idxs = computed(() => (idxState.value ? idxState.value.current.filter(x => !x.primary) : []))
 const fks = computed(() => (fkState.value ? fkState.value.current : []))
@@ -59,7 +60,13 @@ const methods = computed(() => {
   return (t.length ? t : (D.DESIGN_INDEX_METHODS[engine.value] || ['BTREE'])).slice()
 })
 const pkCols = computed(() => cols.value.filter(c => c.pk).map(c => c.name))
-const primaryName = computed(() => initialPkName.value || (engine.value === 'mongo' ? '_id_' : (engine.value === 'postgres' ? tab.name + '_pkey' : (engine.value === 'oracle' ? oraclePrimaryName(tab.name) : 'PRIMARY'))))
+const primaryName = computed(() => {
+  if (isNewTable.value) {
+    const tn = String(tab.name || '').trim() || 'new_table'
+    return engine.value === 'mongo' ? '_id_' : (engine.value === 'postgres' ? tn + '_pkey' : (engine.value === 'oracle' ? oraclePrimaryName(tn) : 'PRIMARY'))
+  }
+  return initialPkName.value || (engine.value === 'mongo' ? '_id_' : (engine.value === 'postgres' ? tab.name + '_pkey' : (engine.value === 'oracle' ? oraclePrimaryName(tab.name) : 'PRIMARY')))
+})
 const draftTypeFull = computed(() => {
   const base = String(editDraft.typeBase || '').trim()
   const len = String(editDraft.typeLen || '').trim()
@@ -284,12 +291,45 @@ function initFromMeta(rawCols, rawIdx, rawFks, extrasMap, force) {
   D.designMeta[key] = { primaryName: initialPkName.value || '', ddl: initialDdl.value || '', ddlError: ddlError.value || '' }
 }
 
+function newTableDefaultRawCols() {
+  const eng = D.normDesignEngine(engine.value)
+  const idType = eng === 'postgres' ? 'integer' : (eng === 'sqlserver' ? 'int' : (eng === 'oracle' ? 'NUMBER' : (eng === 'sqlite' ? 'INTEGER' : 'int')))
+  const nameType = eng === 'postgres' ? 'character varying(64)' : (eng === 'sqlserver' ? 'nvarchar(64)' : (eng === 'oracle' ? 'VARCHAR2(64)' : (eng === 'sqlite' ? 'TEXT' : 'varchar(64)')))
+  const autoExtra = (eng === 'mysql' || eng === 'mariadb') ? 'auto_increment' : 'generated'
+  return [
+    { name: 'id', column_type: idType, key: 'PRI', nullable: 'NO', default: '', extra: autoExtra, comment: '' },
+    { name: 'name', column_type: nameType, key: '', nullable: 'YES', default: '', extra: '', comment: '' }
+  ]
+}
+async function initNewTableDesign() {
+  const c0 = conn.value
+  if (!c0) throw new Error('连接不存在')
+  engine.value = D.normDesignEngine(tab.engine || c0.db)
+  const treeDb = (S.treeCurDb && S.treeCurDb.connId === c0.id) ? S.treeCurDb.name : ''
+  let sch0 = tab.dbName || ''
+  if (engine.value === 'postgres') {
+    if (!sch0 || sch0 === c0.dbname) sch0 = treeDb || 'public'
+  } else if (engine.value === 'sqlite') {
+    if (!sch0 || sch0 === c0.dbname) sch0 = treeDb || 'main'
+  } else if (!sch0) {
+    sch0 = treeDb || c0.dbname || ''
+  }
+  schema.value = sch0
+  initialDdl.value = ''
+  ddlError.value = ''
+  initialPkName.value = ''
+  initFromMeta(newTableDefaultRawCols(), [], [], null, true)
+  const cid = await ensureOpen(c0)
+  await loadCharsets(cid)
+}
+
 async function loadMeta(force) {
   loading.value = true; loadError.value = ''; applyError.value = ''; appliedMsg.value = ''
   columnExtrasError.value = ''; pgIdxConstraints.value = {}
   const c0 = conn.value
   try {
     if (!c0) throw new Error('连接不存在')
+    if (isNewTable.value) { await initNewTableDesign(); return }
     const eng0 = D.normDesignEngine(tab.engine || c0.db)
     engine.value = eng0
     const treeDb = (S.treeCurDb && S.treeCurDb.connId === c0.id) ? S.treeCurDb.name : ''
@@ -704,7 +744,32 @@ function deleteFk(fk) {
 }
 
 /* ---------- 计划 / 预览 / 应用 ---------- */
+const newTableErrors = computed(() => {
+  const errs = []
+  const tn = String(tab.name || '').trim()
+  const seen = new Set()
+  if (!tn) errs.push('请输入表名')
+  else if (/[;`'"\s]/.test(tn)) errs.push('表名不能包含空格、引号、反引号或分号')
+  else if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tn)) errs.push('表名需以字母或下划线开头，只能包含字母、数字、下划线')
+  const list = cols.value
+  if (!list.length) errs.push('至少需要一个字段')
+  list.forEach(c => {
+    const n = String(c.name || '').trim()
+    if (!n) errs.push('字段名不能为空')
+    else {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(n)) errs.push('字段名需以字母或下划线开头：' + n)
+      if (seen.has(n.toLowerCase())) errs.push('字段名重复：' + n)
+      seen.add(n.toLowerCase())
+    }
+    if (!String(c.type || '').trim()) errs.push('字段 ' + (n || '(未命名)') + ' 缺少类型')
+  })
+  return Array.from(new Set(errs))
+})
 const planInfo = computed(() => {
+  if (isNewTable.value) {
+    const n = cols.value.length + idxs.value.length + fks.value.length
+    return { plan: {}, renameSql: [], newComments: [], postSql: [], errors: newTableErrors.value, count: n }
+  }
   if (!colState.value || !idxState.value || !fkState.value) return { plan: {}, renameSql: [], newComments: [], postSql: [], errors: [], count: 0 }
   return D.buildAlterPlan(engine.value, schema.value || '', tab.name, colState.value.initial, colState.value.current, idxState.value.initial, idxState.value.current, fkState.value.initial, fkState.value.current, { renames: Object.assign({}, renames), primaryName: primaryName.value })
 })
@@ -786,6 +851,13 @@ function mysqlPlanBatches(info, basePlan) {
   return out
 }
 const previewText = computed(() => {
+  if (isNewTable.value) {
+    if (previewState.loading) return '// 正在生成 CREATE TABLE 预览…'
+    const errs = planInfo.value.errors || []
+    const base = previewState.error ? ('-- 预览失败：' + previewState.error) : (previewState.sql || '-- 填写表名并添加字段后自动生成 CREATE TABLE 预览（后台 /api/create/table）')
+    if (errs.length) return '-- 校验错误：\n-- ' + errs.join('\n-- ') + '\n\n' + base
+    return base
+  }
   if (previewState.loading) return '// 正在请求 /api/alter/table/preview …'
   const lines = []
   if (planInfo.value.count === 0) {
@@ -1163,11 +1235,63 @@ function remapComments(comments, map) {
   return comments.map(x => Object.assign({}, x, { name: m(x.name) }))
 }
 
+function newTableColumnSpecs() {
+  return cols.value.map(c => ({
+    name: String(c.name || '').trim(),
+    type: D.colEffectiveType(engine.value, c),
+    not_null: !!c.notNull || !!c.pk,
+    auto_increment: !!c.autoInc,
+    default_value: c.autoInc ? '' : String(c.def || '').trim(),
+    comment: String(c.comment || '').trim(),
+    primary_key: !!c.pk
+  }))
+}
+function newTableBody(cid, preview) {
+  const pk = cols.value.filter(c => c.pk).map(c => String(c.name || '').trim()).filter(Boolean)
+  return {
+    connection_id: cid, schema: schema.value, name: String(tab.name || '').trim(),
+    engine: 'InnoDB', charset: 'utf8mb4', comment: '',
+    columns: newTableColumnSpecs(), primary_key: pk, preview: !!preview
+  }
+}
+
 async function runPreview() {
   const info = planInfo.value
   if (!colState.value) return
   const my = ++previewSeq
   previewState.loading = true; previewState.error = ''; previewState.warnings = []; previewState.rebuilt = false
+  if (isNewTable.value) {
+    try {
+      const nm = String(tab.name || '').trim()
+      if (!nm || !cols.value.length || info.errors.length) { previewState.sql = ''; return }
+      const c0 = conn.value
+      if (!c0) throw new Error('连接不存在')
+      const cid = await ensureOpen(c0)
+      const j = await api('/api/create/table', { method: 'POST', body: newTableBody(cid, true) })
+      if (my !== previewSeq) return
+      if (!j || j.ok === false) {
+        previewState.error = ((j && j.code) ? '[' + j.code + '] ' : '') + ((j && (j.error || j.message)) || '预览失败')
+        previewState.sql = ''
+        return
+      }
+      const lines = []
+      const base = Array.isArray(j.sql) ? j.sql.join('\n') : String(j.sql || '')
+      if (base) lines.push(base)
+      idxs.value.forEach(ix => {
+        lines.push(D.indexCreateSQL(engine.value, schema.value, nm, { name: ix.name, cols: ix.cols || [], unique: !!ix.unique, method: ix.method || '' }))
+      })
+      fks.value.forEach(fk => {
+        lines.push(D.foreignKeyAddSQL(engine.value, schema.value, nm, fk))
+      })
+      previewState.sql = lines.map(withSemicolon).join('\n')
+      previewState.error = ''
+    } catch (e) {
+      if (my === previewSeq) { previewState.error = e.message || String(e); previewState.sql = '' }
+    } finally {
+      if (my === previewSeq) previewState.loading = false
+    }
+    return
+  }
   try {
     if (isMy.value) {
       if (my !== previewSeq) return
@@ -1290,7 +1414,7 @@ async function runPreview() {
   }
 }
 watch(() => {
-  const base = [planInfo.value.count, JSON.stringify(planInfo.value.plan), JSON.stringify(planInfo.value.renameSql), JSON.stringify(planInfo.value.postSql || []), planInfo.value.errors.join('|')]
+  const base = [planInfo.value.count, JSON.stringify(planInfo.value.plan), JSON.stringify(planInfo.value.renameSql), JSON.stringify(planInfo.value.postSql || []), planInfo.value.errors.join('|'), isNewTable.value ? String(tab.name || '') : '']
   base.push(JSON.stringify(planInfo.value.newComments || []),
     JSON.stringify(colState.value ? colState.value.current : []),
     JSON.stringify(idxState.value ? idxState.value.current : []),
@@ -1317,8 +1441,42 @@ function copySql() {
   } catch (e) { fallback() }
 }
 
+async function applyNewTable() {
+  if (applying.value) return
+  const info = planInfo.value
+  if (info.errors.length) { applyError.value = info.errors.join('\n'); toast('创建表失败：' + applyError.value, 'i-x'); return }
+  const c0 = conn.value
+  if (!c0) { applyError.value = '连接不存在'; return }
+  applyError.value = ''; appliedMsg.value = ''
+  applying.value = true
+  try {
+    const cid = await ensureOpen(c0)
+    const name = String(tab.name || '').trim()
+    const j = await api('/api/create/table', { method: 'POST', body: newTableBody(cid, false) })
+    if (!j || j.ok === false) throw new Error(((j && j.code) ? '[' + j.code + '] ' : '') + ((j && (j.error || j.message)) || '创建表失败'))
+    const plan = D.buildAlterPlan(engine.value, schema.value, name, cols.value, cols.value, [], (idxState.value ? idxState.value.current : []), [], (fkState.value ? fkState.value.current : []), { primaryName: primaryName.value })
+    const extra = { add_indexes: plan.plan.add_indexes || [], add_foreign_keys: plan.plan.add_foreign_keys || [] }
+    if (extra.add_indexes.length || extra.add_foreign_keys.length) {
+      const aj = await api('/api/alter/table', { method: 'POST', body: { connection_id: cid, schema: schema.value, table: name, plan: extra } })
+      if (!aj || aj.ok === false) throw new Error('表已创建，但索引/外键创建失败：' + ((aj && (aj.error || aj.message)) || '未知错误'))
+    }
+    const msg = '已创建表：' + name + '（' + cols.value.length + ' 列' + ((extra.add_indexes.length || extra.add_foreign_keys.length) ? '，索引/外键已应用' : '') + '）'
+    tab._newTable = false
+    tab.title = '设计表 · ' + name
+    S.tabRev = (S.tabRev || 0) + 1
+    await refreshConnTree(c0, schema.value, { forceOpen: true, expandObject: name })
+    await loadMeta(true)
+    appliedMsg.value = msg
+    toast(msg, 'i-check')
+  } catch (e) {
+    applyError.value = e.message || String(e)
+    toast('创建表失败：' + applyError.value, 'i-x')
+  } finally { applying.value = false }
+}
+
 async function applyChanges() {
   if (applying.value) return
+  if (isNewTable.value) { await applyNewTable(); return }
   const info = planInfo.value
   if (info.errors.length) { applyError.value = info.errors.join('\n'); toast('应用失败：' + applyError.value, 'i-x'); return }
   if (info.count === 0) { toast('没有需要应用的变更', 'i-info'); return }
@@ -1433,9 +1591,9 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
       <div class="card">
         <div class="card-h idx-head">
           <svg class="ic" style="color:var(--warn)"><use href="#i-edit"/></svg>设计表
-          <span class="muted dsg-sum">{{ tab.name }} · {{ cols.length }} 列 · {{ idxCount }} 索引 · {{ fkCount }} 外键</span>
+          <span class="muted dsg-sum">{{ isNewTable ? '新建表（尚未创建）' : tab.name }} · {{ cols.length }} 列 · {{ idxCount }} 索引 · {{ fkCount }} 外键</span>
           <span class="spacer"></span>
-          <button class="btn ghost" id="dsgReload" type="button" title="重新读取表结构（丢弃草稿）" @click="loadMeta(true)"><svg class="ic"><use href="#i-refresh"/></svg>重新读取</button>
+          <button v-if="!isNewTable" class="btn ghost" id="dsgReload" type="button" title="重新读取表结构（丢弃草稿）" @click="loadMeta(true)"><svg class="ic"><use href="#i-refresh"/></svg>重新读取</button>
           <button class="btn ghost" id="dsgAddCol" type="button" data-cact="add" @click="startAddCol">
             <svg class="ic"><use href="#i-plus"/></svg>添加字段
           </button>
@@ -1446,6 +1604,12 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
           </span>
         </div>
         <div class="card-b" style="padding:0">
+          <div v-if="isNewTable" class="dsg-new-name" style="display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid var(--border-soft);flex-wrap:wrap">
+            <label style="display:inline-flex;align-items:center;gap:8px"><span style="font-weight:600;font-size:12px">表名</span>
+              <input class="inp mono" id="dsgNewTableName" v-model="tab.name" placeholder="例如 new_table" autocomplete="off" spellcheck="false" style="width:240px;max-width:60vw">
+            </label>
+            <span class="muted" style="font-size:11.5px">新建表与设计表共用同一页面；字段类型 / 可空 / 主键 / 自增可在字段行中选择或勾选</span>
+          </div>
           <div class="col-defs-wrap">
             <div class="col-defs design-cols" id="dsgColDefs">
               <template v-if="loading"><div class="col-err">正在读取表结构…</div></template>
@@ -1637,8 +1801,8 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
 
       <div class="card">
         <div class="card-h">
-          <svg class="ic"><use href="#i-flask"/></svg>ALTER SQL 预览
-          <span class="muted">保存前先看{{ isMy ? '将执行的 ALTER' : '后台真实生成的' }} SQL · 按 {{ engName }} 方言</span>
+          <svg class="ic"><use href="#i-flask"/></svg>{{ isNewTable ? 'CREATE TABLE 预览' : 'ALTER SQL 预览' }}
+          <span class="muted">{{ isNewTable ? '创建前先看将执行的 CREATE TABLE 与索引/外键 SQL' : ('保存前先看' + (isMy ? '将执行的 ALTER' : '后台真实生成的') + ' SQL') }} · 按 {{ engName }} 方言</span>
           <span class="spacer"></span>
           <span v-if="previewState.loading" class="muted"><span class="spin" style="display:inline-block;vertical-align:-2px"></span> 预览生成中…</span>
         </div>
@@ -1646,7 +1810,7 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
           <div v-if="previewState.error" class="idx-error-box" id="dsgPreviewError">后端预览失败：{{ previewState.error }}</div>
           <pre class="sql-preview" id="dsgSqlPreview" v-html="previewHtml"></pre>
         </div>
-        <div v-if="applyError" class="idx-error-box" id="dsgApplyError" style="margin:0 12px 10px">应用失败：{{ applyError }}</div>
+        <div v-if="applyError" class="idx-error-box" id="dsgApplyError" style="margin:0 12px 10px">{{ isNewTable ? '创建失败' : '应用失败' }}：{{ applyError }}</div>
         <div v-if="appliedMsg" class="idx-ok-box" id="dsgApplied">{{ appliedMsg }}</div>
         <div class="preview-actions">
           <span class="muted" style="margin-right:auto;font-size:11.5px">
@@ -1656,7 +1820,7 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
           <button class="btn ghost" id="dsgCancel" @click="discardAndClose">取消</button>
           <button class="btn ghost" id="dsgCopy" @click="copySql"><svg class="ic"><use href="#i-copy"/></svg>复制 SQL</button>
           <button class="btn run" id="dsgApply" :disabled="applying || loading || !!loadError || planInfo.errors.length > 0" :class="{ 'is-running': applying }" @click="applyChanges">
-            <svg class="ic"><use href="#i-check"/></svg>{{ applying ? '正在应用…' : '应用更改' }}<template v-if="totalOps">（{{ totalOps }} 项）</template>
+            <svg class="ic"><use href="#i-check"/></svg>{{ applying ? (isNewTable ? '正在创建…' : '正在应用…') : (isNewTable ? '创建表' : '应用更改') }}<template v-if="totalOps && !isNewTable">（{{ totalOps }} 项）</template><template v-if="isNewTable && cols.length">（{{ cols.length }} 列）</template>
           </button>
         </div>
       </div>

@@ -5458,34 +5458,55 @@ class UvcatServer::Impl {
             ty.erase(pos, flag.size());
             return true;
           };
-          for (const auto& spec : arr) {
-            std::istringstream is(spec);
-            CreateTableColumn c;
-            is >> c.name;
-            std::string ty;
-            std::getline(is, ty);
-            if (!ty.empty() && ty[0] == ' ') ty.erase(0, 1);
+          // 结构化列对象（设计表新建页使用）：支持默认值 / 注释 / 自增 / 主键
+          nlohmann::json jbody = nlohmann::json::parse(body, nullptr, false);
+          bool structured_cols = false;
+          if (!jbody.is_discarded() && jbody.find("columns") != jbody.end() && jbody["columns"].is_array()) {
+            for (const auto& sp : jbody["columns"]) if (sp.is_object()) { structured_cols = true; break; }
+          }
+          if (structured_cols) {
+            for (const auto& sp : jbody["columns"]) {
+              if (!sp.is_object()) continue;
+              CreateTableColumn c;
+              c.name = sp.value("name", std::string());
+              c.type = sp.value("type", std::string());
+              c.not_null = sp.value("not_null", false);
+              c.auto_increment = sp.value("auto_increment", false);
+              c.default_value = sp.value("default_value", std::string());
+              c.comment = sp.value("comment", std::string());
+              c.primary_key = sp.value("primary_key", false);
+              if (!c.name.empty()) q.columns.push_back(std::move(c));
+            }
+          } else {
+            for (const auto& spec : arr) {
+              std::istringstream is(spec);
+              CreateTableColumn c;
+              is >> c.name;
+              std::string ty;
+              std::getline(is, ty);
+              if (!ty.empty() && ty[0] == ' ') ty.erase(0, 1);
 
-            auto upper = [](std::string s) {
-              for (char& ch : s) ch = (char)std::toupper((unsigned char)ch);
-              return s;
-            };
-            std::string tyU = upper(ty);
-            auto has = [&](const char* f) { return tyU.find(f) != std::string::npos; };
-            if (has("PRIMARY KEY")) c.primary_key = true;
-            if (has("AUTO_INCREMENT") || has("IDENTITY")) c.auto_increment = true;
-            if (has("NOT NULL")) c.not_null = true;
+              auto upper = [](std::string s) {
+                for (char& ch : s) ch = (char)std::toupper((unsigned char)ch);
+                return s;
+              };
+              std::string tyU = upper(ty);
+              auto has = [&](const char* f) { return tyU.find(f) != std::string::npos; };
+              if (has("PRIMARY KEY")) c.primary_key = true;
+              if (has("AUTO_INCREMENT") || has("IDENTITY")) c.auto_increment = true;
+              if (has("NOT NULL")) c.not_null = true;
 
-            // 从类型串里剥掉修饰符，只留类型本体
-            strip_flags(ty, "PRIMARY KEY");
-            strip_flags(ty, "AUTO_INCREMENT");
-            strip_flags(ty, "NOT NULL");
-            strip_flags(ty, "IDENTITY");
-            // 去掉遗留的多余空格
-            while (!ty.empty() && (ty.back() == ' ' || ty.back() == '\t')) ty.pop_back();
-            while (!ty.empty() && (ty.front() == ' ' || ty.front() == '\t')) ty.erase(0,1);
-            c.type = ty;
-            q.columns.push_back(std::move(c));
+              // 从类型串里剥掉修饰符，只留类型本体
+              strip_flags(ty, "PRIMARY KEY");
+              strip_flags(ty, "AUTO_INCREMENT");
+              strip_flags(ty, "NOT NULL");
+              strip_flags(ty, "IDENTITY");
+              // 去掉遗留的多余空格
+              while (!ty.empty() && (ty.back() == ' ' || ty.back() == '\t')) ty.pop_back();
+              while (!ty.empty() && (ty.front() == ' ' || ty.front() == '\t')) ty.erase(0,1);
+              c.type = ty;
+              q.columns.push_back(std::move(c));
+            }
           }
           if (preview) { r.ok = true; r.sql = ObjectCreator::build_create_table(q, dialect); }
           else r = oc.create_table(q);

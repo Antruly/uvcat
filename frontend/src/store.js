@@ -659,26 +659,31 @@ export function openTableTab(conn, dbName, name, kind, opts) {
   return tab
 }
 
-/** 设计表标签：{type:'design', name, title:'设计 · name', connId, engine, dbName} */
+/** 设计表标签：{type:'design', name, title:'设计表 · name', connId, engine, dbName} */
 function newDesignTab(conn, dbName, name) {
   return {
     id: 'dsg-' + conn.id + '-' + (dbName ? dbName + '-' : '') + name + '-' + Date.now(),
-    type: 'design', title: '设计 · ' + name, name,
+    type: 'design', title: '设计表 · ' + name, name,
     connId: conn.id, engine: conn.db, dbName: dbName || conn.dbname || ''
   }
 }
 
-export function openDesignTab(conn, dbName, name) {
+export function openDesignTab(conn, dbName, name, opts) {
   const w = curWs(); if (!w) return
   if (!conn) conn = activeConn()
   if (!conn) { toast('请先打开一个数据库连接', 'i-x'); return }
   if (conn.db === 'redis') { toast('Redis 键没有表设计', 'i-x'); return }
   const schema = dbName || (S.treeCurDb && S.treeCurDb.connId === conn.id ? S.treeCurDb.name : '') || conn.dbname || ''
-  const same = t => t.type === 'design' && t.name === name && t.connId === conn.id && (t.dbName || '') === schema
+  const creating = !!(opts && opts.create)
+  const same = t => creating
+    ? (t.type === 'design' && t._newTable && t.connId === conn.id && (t.dbName || '') === schema)
+    : (t.type === 'design' && !t._newTable && t.name === name && t.connId === conn.id && (t.dbName || '') === schema)
   const ensureTab = ctx => {
     let tab = ctx.tabs.find(same)
     if (!tab) {
-      tab = newDesignTab(conn, schema, name)
+      tab = creating
+        ? { id: 'dsg-new-' + conn.id + '-' + Date.now(), type: 'design', title: '设计表 · 新建', name: '', connId: conn.id, engine: conn.db, dbName: schema, _newTable: true }
+        : newDesignTab(conn, schema, name)
       if (S.connBarHidden) tab.__owner = conn.id
       ctx.tabs.push(tab)
     }
@@ -700,6 +705,10 @@ export function openDesignTab(conn, dbName, name) {
   const tab = ensureTab(ctx)
   S.tabRev = (S.tabRev || 0) + 1; wsSave()
   return tab
+}
+
+export function openNewTableTab(conn, dbName) {
+  return openDesignTab(conn, dbName, '', { create: true })
 }
 
 /** ER 图标签：按连接+schema 打开，真实读取 /api/meta/relations */

@@ -2,7 +2,7 @@
 import { computed, nextTick, reactive, onMounted, onBeforeUnmount } from 'vue'
 import {
   S, toggleConnTree, toggleDbNode, toggleGroup, selectTreeNode, openTableTab, openConnTab, openQueryTab, openModuleTab,
-  openDesignTab, openErTab, openSqlExport, openDdlModal, openCreateModal, openObjectDesign, askConfirm, refreshConnTree,
+  openDesignTab, openNewTableTab, openErTab, openSqlExport, openDdlModal, openCreateModal, openObjectDesign, askConfirm, refreshConnTree,
   connById, deleteConnection, loadConnections, toast, curWs, SYS_ID, ensureOpen
 } from '../store'
 import { api, enc } from '../api'
@@ -133,8 +133,10 @@ async function clickRow(row, ev) {
   }
   if (node.type === 'connection') {
     if (ev && ev.target.closest && ev.target.closest('.row-act')) { S.connModal.open = true; S.connModal.conn = conn; return }
+    const wasOpen = !!conn.open
     openConnTab(conn)
-    if (!conn.open) await toggleConnTree(conn)
+    if (wasOpen) { conn.open = false; return }
+    await toggleConnTree(conn)
     toast('当前连接：' + conn.name)
     if (conn.db === 'redis') openModuleTab('redis')
     else if (conn.db === 'mongo') openModuleTab('mongo')
@@ -160,6 +162,10 @@ function dblclickRow(row) {
   if (node.type === 'table' || node.type === 'view') {
     if (conn.db === 'redis') return
     openTableTab(conn, dbName, node.name, node.type)
+  } else if (node.type === 'fn') {
+    openObjectDesign(conn, dbName, 'fn', node.name)
+  } else if (node.type === 'tr') {
+    openObjectDesign(conn, dbName, 'tr', node.name)
   }
 }
 
@@ -327,7 +333,7 @@ async function doRename() {
     if (w) {
       (w.connTabs || []).forEach(ctx => (ctx.tabs || []).forEach(t => {
         if ((t.type === 'table' || t.type === 'design') && t.name === old && t.connId === conn.id && ((t.db || t.dbName || '') === schema || !schema)) {
-          t.name = nv; t.title = (t.type === 'design' ? '设计 · ' : '') + nv
+          t.name = nv; t.title = (t.type === 'design' ? '设计表 · ' : '') + nv
           if (t.type === 'table') { t._metaCols = null }
         }
       }))
@@ -539,7 +545,7 @@ function menuItems() {
       act('删除数据库…', 'i-x', () => doDropDb({ name: db }, conn), false, { danger: true })
       return items
     }
-    act('新建表…', 'i-tb', () => openCreateModal(conn, db, 'table'), !caps.sql)
+    act('新建表…', 'i-tb', () => openNewTableTab(conn, db), !caps.sql)
     act('新建视图…', 'i-vw', () => openCreateModal(conn, db, 'view'), !caps.views)
     act('新建存储过程…', 'i-fn', () => openCreateModal(conn, db, 'routine'), !caps.procedures)
     act('新建触发器…', 'i-tr', () => openCreateModal(conn, db, 'trigger'), !caps.triggers)
@@ -565,7 +571,7 @@ function menuItems() {
   } else if (node.type === 'group') {
     const g = node.name
     const gtype = groupIconType(g)
-    if (gtype === 'table') act('新建表…', 'i-tb', () => openCreateModal(conn, schema, 'table'), !caps.tables || caps.redis)
+    if (gtype === 'table') act('新建表…', 'i-tb', () => openNewTableTab(conn, schema), !caps.tables || caps.redis)
     else if (gtype === 'view') act('新建视图…', 'i-vw', () => openCreateModal(conn, schema, 'view'), !caps.views)
     else if (gtype === 'fn') act('新建存储过程…', 'i-fn', () => openCreateModal(conn, schema, 'routine'), !caps.procedures)
     else if (gtype === 'tr') act('新建触发器…', 'i-tr', () => openCreateModal(conn, schema, 'trigger'), !caps.triggers)
