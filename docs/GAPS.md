@@ -100,11 +100,11 @@ MySQL / PostgreSQL 可用；SQLite / ODBC / Redis / MongoDB 显式请求超时�
 | `/api/transfer` | 两个 MySQL 库之间搬表；`dry_run=true` 目标表不存在，`dry_run=false` 目标行数与内容一致 |
 | `/api/cancel` | 异步 `SLEEP(30)` → 取消 → 原请求返回「Query execution was interrupted」→ 后续 `SELECT 1` 成功（MySQL / PG 各一遍；其余后端按能力位 SKIP） |
 
-### 13. 备份扩展名对外统一 `.uvb` —— ✅ 已完成
+### 13. 备份扩展名对外统一 `.uvbak` —— ✅ 已完成
 
 | 项 | 内容 |
 |---|---|
-| 结果 | 产物默认后缀 `.uvb`；路由 `/api/backup/uvb/{read,data,verify,write}`，旧 `/api/backup/nb3/*` 保留为别名（响应带 `"format":"uvb"`）；读取按内容判断，两种扩展名都接受 |
+| 结果 | 产物默认后缀 `.uvbak`；路由 `/api/backup/uvb/{read,data,verify,write}`，旧 `/api/backup/nb3/*` 保留为别名（响应带 `"format":"uvb"`）；读取按内容判断，两种扩展名都接受 |
 | 验收 | `scripts/verify_uvb.py`（含 `PASS 兼容读取 .nb3`）、`scripts/verify_uvb_multi.py` |
 
 ### 14. `verify_backup.py` 的探测用例指向不存在的路由 —— ✅ 已修
@@ -462,7 +462,7 @@ MySQL / PostgreSQL 可用；SQLite / ODBC / Redis / MongoDB 显式请求超时�
 
 | 说法 | 事实 | 判据 |
 |---|---|---|
-| 「`.nb3` 解析待样本/逆向中」 | ✅ 读写均已实现并验收（对外格式名 `.uvb`，与 `.nb3` 同构） | `src/db/nb3.cpp`、`nb3_writer.cpp`、`uvb_archive.cpp`；`verify_uvb`、`verify_uvb_multi` |
+| 「`.nb3` 解析待样本/逆向中」 | ✅ 读写均已实现并验收（对外格式名 `.uvbak`，与 `.nb3` 同构） | `src/db/nb3.cpp`、`nb3_writer.cpp`、`uvb_archive.cpp`；`verify_uvb`、`verify_uvb_multi` |
 | 「备份校验只能靠服务端 `/api/backup/uvb/verify`」 | ❌ 已有离线命令行 `uvcat-verify`（`--json` / `--deep`，退出码 0/1/2，不连服务） | `src/tools/verify_main.cpp`；`verify_backup.py` F5/F6 |
 | 「出问题是因为 libuvcpp 不支持参数化」 | 事实相反：参数化是 uvcat 在 `DbSession` 上自己实现的 | `include/uvcat/db/session.h:75-78` 的纯虚 `query(sql, params)` |
 | 「`verify_objects.py` 没跑 = 对象操作没实现」 | 该脚本存在且能跑，只是**没被 `run-all-tests.sh` 收录** | `grep -n verify_objects scripts/run-all-tests.sh` 无输出；`verify_mssql`/`verify_oracle` 已覆盖 rename/truncate/drop |

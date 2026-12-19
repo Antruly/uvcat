@@ -4698,9 +4698,9 @@ var MODULE_RENDER={
   /* ---------- 备份与还原 ---------- */
   "backup"(){
     const files=[
-      ["devdb_20261217_0200.uvb","uvb v2","12.4 MB","2 小时前"],
-      ["devdb_20261216_0200.uvb","uvb v2","12.3 MB","昨天 02:00"],
-      ["devdb_legacy_v1.uvb","uvb v1","11.8 MB","3 天前"],
+      ["devdb_20261217_0200.uvbak","uvbak v2","12.4 MB","2 小时前"],
+      ["devdb_20261216_0200.uvbak","uvbak v2","12.3 MB","昨天 02:00"],
+      ["devdb_legacy_v1.uvbak","uvbak v1","11.8 MB","3 天前"],
       ["devdb_20261215.sql","SQL dump","48.2 MB","3 天前"],
     ];
     const p=paneWrap(`
@@ -4710,7 +4710,7 @@ var MODULE_RENDER={
       <div class="card">
         <div class="card-h">${ico("i-down")}备份文件<span class="spacer"></span>
           <button class="btn ghost" data-a>${ico("i-plus")}上传备份</button>
-          <button class="btn run" data-a>${ico("i-down")}立即备份（.uvb）</button></div>
+          <button class="btn run" data-a>${ico("i-down")}立即备份（.uvbak）</button></div>
         <div class="card-b">
           <table class="mini"><thead><tr><th>文件</th><th>格式</th><th>大小</th><th>时间</th><th>校验</th><th></th></tr></thead><tbody>
           ${files.map(f=>`<tr><td class="mono">${esc(f[0])}</td><td>${bdg(f[1],"n")}</td><td class="mono">${f[2]}</td><td class="dim">${f[3]}</td>
@@ -5584,7 +5584,7 @@ function objectMenuItems(node, conn){
     items.push(act("导出 CSV…", "i-down", ()=>{ openModule("export"); }));
     items.push(act("导出 SQL 文件…", "i-down", ()=>{ if(window.__uvOpenSqlExport) window.__uvOpenSqlExport({ connId: conn && conn.id, engine: conn && conn.db, dbName: _dbn, table: tb }); }));
     items.push(act("导入数据到表…", "i-plus", ()=>{ openModule("import"); }));
-    items.push(act("备份表…", "i-down", ()=>toast("备份表 " + tb + " → .uvb")));
+    items.push(act("备份表…", "i-down", ()=>toast("备份表 " + tb + " → .uvbak")));
     items.push(sepItem());
     items.push(act("重命名…", "i-edit", ()=>{ if(window.__uvTreeRename) window.__uvTreeRename(node, conn); }));
     items.push(act("清空表 TRUNCATE", "i-tr", ()=>toast("TRUNCATE TABLE `"+tb+"`（模拟）","i-x")));
@@ -8423,11 +8423,11 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       var restPath = saved.rpath != null ? saved.rpath : tl.rpath;
       var extra = saved.args != null ? saved.args : tl.args;
       var nativeCmd = tl.dump + " " + extra;
-      var uvbCmd = "uvcat backup write --format uvb --connection " + c.name + " --out out/backup/" + c.name + "_20261218.uvb" + (BS.type === "inc" ? " --incremental" : "");
+      var uvbCmd = "uvcat backup write --format uvb --connection " + c.name + " --out out/backup/" + c.name + "_20261218.uvbak" + (BS.type === "inc" ? " --incremental" : "");
       var list = [
-        [c.name + "_20261218.uvb", "uvb", BS.type === "inc" ? "增量" : "全量", "186 MB", "2026-12-18 00:14:02", "成功"],
+        [c.name + "_20261218.uvbak", "uvb", BS.type === "inc" ? "增量" : "全量", "186 MB", "2026-12-18 00:14:02", "成功"],
         [c.name + "_20261217_native." + (eng === "sqlite" ? "db" : eng === "oracle" ? "dmp" : "sql"), "native", "全量", "204 MB", "2026-12-17 02:00:11", "成功"],
-        [c.name + "_20261216.uvb", "uvb", "全量", "181 MB", "2026-12-16 02:00:07", "成功"]
+        [c.name + "_20261216.uvbak", "uvb", "全量", "181 MB", "2026-12-16 02:00:07", "成功"]
       ];
       wrap.innerHTML =
         '<div class="bk-row">' +
@@ -8437,7 +8437,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
             '</select></label><span class="spacer"></span><button class="btn ghost" id="bkRestoreUp">' + ico("i-refresh") + '还原备份文件（上传）…</button></div><div class="card-b">' +
             '<div class="bk-form">' +
               '<label class="field bk-span2">备份格式<select class="inp" id="bkFmt">' +
-                '<option value="uvb"' + (BS.fmt === "uvb" ? " selected" : "") + '>UVB（.uvb 自有格式，跨版本可读）</option>' +
+                '<option value="uvb"' + (BS.fmt === "uvb" ? " selected" : "") + '>UVB（.uvbak 自有格式，跨版本可读）</option>' +
                 '<option value="native"' + (BS.fmt === "native" ? " selected" : "") + '>原生工具备份（' + esc(tl.dump) + '）</option>' +
                 '<option value="both"' + (BS.fmt === "both" ? " selected" : "") + '>两者都做（UVB + 原生）</option>' +
               '</select></label>' +
@@ -8463,7 +8463,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         '<div class="card bk-recent"><div class="card-h">' + ico("i-hist") + '<span class="bk-ttl">最近备份</span><span class="muted">' + esc(c.name) + ' · 模板按 ' + esc(TYPE_NAME[eng] || eng) + ' 引擎共享，实例归当前连接</span></div><div class="card-b" style="overflow-x:auto">' +
           '<table class="mini"><thead><tr><th>文件</th><th>格式</th><th>类型</th><th>大小</th><th>时间</th><th>状态</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
           list.map(function(r){
-            return '<tr><td class="mono">' + esc(r[0]) + '</td><td>' + bdg(r[1] === "uvb" ? ".uvb" : "native", r[1] === "uvb" ? "y" : "n") + '</td><td>' + esc(r[2]) + '</td><td class="mono">' + r[3] + '</td><td class="mono dim">' + r[4] + '</td><td>' + bdg(r[5], "g") + '</td><td style="text-align:right;white-space:nowrap"><button class="btn ghost" data-restore>还原</button><button class="btn ghost" data-a>下载</button><button class="btn ghost" data-a>删除</button></td></tr>';
+            return '<tr><td class="mono">' + esc(r[0]) + '</td><td>' + bdg(r[1] === "uvb" ? ".uvbak" : "native", r[1] === "uvb" ? "y" : "n") + '</td><td>' + esc(r[2]) + '</td><td class="mono">' + r[3] + '</td><td class="mono dim">' + r[4] + '</td><td>' + bdg(r[5], "g") + '</td><td style="text-align:right;white-space:nowrap"><button class="btn ghost" data-restore>还原</button><button class="btn ghost" data-a>下载</button><button class="btn ghost" data-a>删除</button></td></tr>';
           }).join("") + '</tbody></table>' +
         '</div></div>';
       function updateCmd(){
@@ -10819,11 +10819,11 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
   /* 还原：选择备份文件上传 → 校验 → 还原进度 → 结果 */
   window.__uvRestoreFile = function(conn){
     var c = conn || (typeof CUUR_CONN !== "undefined" && CUUR_CONN) || TREE.connections[0];
-    pickFile(".uvb,.sql,.bak,.dump,.gz,.zip,.rdb,.db,application/octet-stream").then(function(f){
+    pickFile(".uvbak,.uvb,.sql,.bak,.dump,.gz,.zip,.rdb,.db,application/octet-stream").then(function(f){
       if(!f) return;
       if(f.size > 64 * 1024 * 1024){ toast("备份文件过大（" + fmtSize(f.size) + "），演示上限 64 MB", "i-x"); return; }
       var ext = (f.name.split(".").pop() || "").toLowerCase();
-      var fmtName = ext === "uvb" ? "UVB 自有格式" : ext === "rdb" ? "Redis RDB" : ext === "sql" ? "SQL 文本" : ext === "db" ? "SQLite 文件" : "原生备份（" + ext + "）";
+      var fmtName = (ext === "uvb" || ext === "uvbak") ? "UVB 自有格式" : ext === "rdb" ? "Redis RDB" : ext === "sql" ? "SQL 文本" : ext === "db" ? "SQLite 文件" : "原生备份（" + ext + "）";
       var targetDb = (c && c.dbname) || (c && c.children && c.children[0] ? c.children[0].name : "devdb");
       var m = openModal("还原备份文件", "i-refresh", 720);
       m.body.innerHTML =
@@ -36274,7 +36274,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     if(ext === "archive") return "mongo_archive";
     return "";
   }
-  function fmtLabel(f){ return f === "uvb" ? ".uvb" : (f === "native" ? "native" : (f === "sql" ? ".sql" : "目录")); }
+  function fmtLabel(f){ return f === "uvb" ? ".uvbak" : (f === "native" ? "native" : (f === "sql" ? ".sql" : "目录")); }
   function schemaFromItem(it){ var a = String((it && it.name) || "").split("__"); return a.length >= 2 ? a[1] : ""; }
   function defaultSchema(c){
     if(!c) return "";
@@ -36316,7 +36316,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
           '</select></label><span class="spacer"></span><button class="btn ghost" id="bkRestoreUp">' + ico("i-refresh") + '还原备份文件（上传）…</button></div><div class="card-b">' +
           '<div class="bk-form">' +
             '<label class="field bk-span2">备份格式<select class="inp" id="bkFmt">' +
-              '<option value="uvb"' + (st.fmt === "uvb" ? " selected" : "") + '>UVB（.uvb 自有格式，跨版本可读）</option>' +
+              '<option value="uvb"' + (st.fmt === "uvb" ? " selected" : "") + '>UVB（.uvbak 自有格式，跨版本可读）</option>' +
               '<option value="native"' + (st.fmt === "native" ? " selected" : "") + '>原生工具备份（<span id="bkDumpName">mysqldump</span>）</option>' +
               '<option value="both"' + (st.fmt === "both" ? " selected" : "") + '>两者都做（UVB + 原生）</option>' +
             '</select></label>' +
@@ -36369,7 +36369,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
     function updateCmd(){
       var c = curConn(), m = curMeta(), dir = st.backupDir || "服务端 backups/", schema = (elSchema.value || "").trim();
       var ext = m.ext, ts = stamp();
-      var uvbPath = dir.replace(/\/$/, "") + "/" + safe(c.name) + "__" + safe(schema) + "__uvb__" + ts + ".uvb";
+      var uvbPath = dir.replace(/\/$/, "") + "/" + safe(c.name) + "__" + safe(schema) + "__uvb__" + ts + ".uvbak";
       var natPath = dir.replace(/\/$/, "") + "/" + safe(c.name) + "__" + safe(schema) + "__native__" + ts + "." + ext;
       var dumpPath = (wrap.querySelector("#bkPath").value || defaultToolPath(m, m.dump)).trim();
       var args = (wrap.querySelector("#bkArgs").value || "").trim();
@@ -36508,7 +36508,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
       var m = curMeta(), dir = st.backupDir.replace(/\/$/, ""), ts = stamp();
       var connSafe = safe(c.name), schemaSafe = safe(schema), args = (wrap.querySelector("#bkArgs").value || "").trim();
       if(fmt === "uvb"){
-        var path = dir + "/" + connSafe + "__" + schemaSafe + "__uvb__" + ts + ".uvb";
+        var path = dir + "/" + connSafe + "__" + schemaSafe + "__uvb__" + ts + ".uvbak";
         var body = { connection_id:cidv, schema:schema, output_path:path, include_data:(scope !== "structure"), include_routines:true, tables:(scope === "tables" ? selected : []) };
         return API("/api/backup/uvb/write", { method:"POST", body:body }).then(function(j){
           if(!j || !j.ok) throw new Error((j && j.error) || "UVB 备份失败");
@@ -36593,7 +36593,7 @@ window.addEventListener("scroll", ()=>closeTreeMenu(), true);
         '</div>' +
         '<div style="display:flex;gap:12px;flex-wrap:wrap;margin:8px 0"><label class="sw"><input type="checkbox" id="brDry">仅校验（dry-run）</label><label class="sw"><input type="checkbox" id="brOver" checked>覆盖同名对象</label></div>' +
         '<div id="brMsg" class="mono" style="font-size:12px;margin-top:8px"></div>';
-      m.foot.innerHTML = '<span class="muted" style="font-size:11.5px">调用真实还原接口（.uvb → /api/backup/uvb/restore，native → /api/backup/native，.sql → /api/import/sql）</span><span class="spacer"></span><button class="btn ghost" id="brCancel">取消</button><button class="btn run" id="brGo">' + ico("i-play") + '开始还原</button>';
+      m.foot.innerHTML = '<span class="muted" style="font-size:11.5px">调用真实还原接口（.uvbak → /api/backup/uvb/restore，native → /api/backup/native，.sql → /api/import/sql）</span><span class="spacer"></span><button class="btn ghost" id="brCancel">取消</button><button class="btn run" id="brGo">' + ico("i-play") + '开始还原</button>';
       m.foot.querySelector("#brCancel").onclick = m.close;
       m.foot.querySelector("#brGo").onclick = function(){
         var btn = this, target = getConn(m.body.querySelector("#brConn").value), schema = (m.body.querySelector("#brSchema").value || "").trim();

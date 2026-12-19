@@ -15740,7 +15740,7 @@ class UvcatServer::Impl {
             for (char& c : low) c = (char)std::tolower((unsigned char)c);
             size_t dot = low.rfind('.');
             std::string ext = dot == std::string::npos ? std::string() : low.substr(dot + 1);
-            if (ext == "uvb") fmt = "uvb";
+            if (ext == "uvb" || ext == "uvbak") fmt = "uvb";
             else if (ext == "sql" && name.find("__native__") != std::string::npos) fmt = "native";
             else if (ext == "sql") fmt = "sql";
             else fmt = "native";
@@ -16001,8 +16001,8 @@ class UvcatServer::Impl {
 
     // ---- `.uvb` 备份读写 ----
     //
-    // `.uvb` 与 `.nb3` 同构：同一套 tar + gzip + JSON 归档，本工具对外产出的
-    // 扩展名是 `.uvb`（类似 war 与 zip 的关系）；`.nb3` 只是兼容的协议名。
+    // `.uvbak` / `.uvb` 与 `.nb3` 同构：同一套 tar + gzip + JSON 归档，本工具对外产出的
+    // 扩展名是 `.uvbak`（`.uvb` 为历史后缀、`.nb3` 为兼容协议名，均可读取）。
     // `/api/backup/uvb/*` 是正式路由；`/api/backup/nb3/*` 保留为历史别名，
     // 转发到同一处理函数。读取只按内容判断，不校验扩展名（两种都接受）。
     auto uvb_read = [](uvcpp_web_request& req, uvcpp_web_response& resp,
@@ -16083,7 +16083,7 @@ class UvcatServer::Impl {
       resp.end();
     };
 
-    // 生成 `.uvb`（与 `.nb3` 同构，可被同类工具读取）。
+    // 生成 `.uvbak`（与 `.uvb` / `.nb3` 同构，可被同类工具读取）。
     auto uvb_write = [this](uvcpp_web_request& req, uvcpp_web_response& resp,
                             uvcpp_web_next next) {
       std::string body(req.body_data(), req.body_size());
@@ -16092,8 +16092,8 @@ class UvcatServer::Impl {
       std::string out_path = json_get(body, "output_path");
       const bool req_masked = json_get_bool(body, "masked", false);
       const std::string req_mask_template = json_get(body, "mask_template");
-      // 默认产物落到 `<schema>.uvb`；显式给出的 output_path 原样使用。
-      if (out_path.empty()) out_path = cfg_.data_dir + "/" + schema + ".uvb";
+      // 默认产物落到 `<schema>.uvbak`；显式给出的 output_path 原样使用。
+      if (out_path.empty()) out_path = cfg_.data_dir + "/" + schema + ".uvbak";
       bool no_routines = !json_get_bool(body, "include_routines", true);
       bool include_data = json_get_bool(body, "include_data", true);
       auto want_tables = json_get_array(body, "tables");

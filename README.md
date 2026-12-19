@@ -54,7 +54,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | 备份：自有格式、SQL 导出、`mysqldump`/`pg_dump`/`mongodump`、SQL Server `.bak` | ✅ |
 | 表级 SQL 导出（`/api/table/export_sql`：结构 / 结构+数据 / 仅数据，按 MySQL/PostgreSQL/Oracle/SQL Server/SQLite 方言生成，可选 DROP，预览每表 12 行） | ✅ |
 | 还原：自有格式（dry-run、冲突检测）、官方工具还原 | ✅ |
-| 备份格式 `.uvb`：写、读、SHA1 校验（与 `.nb3` 同构，可被同类工具直接读取） | ✅ |
+| 备份格式 `.uvbak`：写、读、SHA1 校验（与 `.nb3` 同构，可被同类工具直接读取） | ✅ |
 | 离线校验命令行 `uvcat-verify`（`--json` / `--deep`，不连服务） | ✅ |
 | 导入：CSV / SQL / JSON（按块流式读，5 000 000 行 / 307 MB 峰值内存 37 MB；坏行跳过并报行号；`/api/import/status` 看进度、可取消；JSON 支持数组/NDJSON/文件流） | ✅ |
 | 导出：CSV / JSON / SQL INSERT / XLSX / XML / TXT（自定义分隔符） | ✅ |
@@ -170,8 +170,8 @@ curl -s -X POST http://127.0.0.1:8730/api/query \
 
 ## 备份格式
 
-备份产物是 **`.uvb`** 文件：tar + gzip + JSON 归档，带 SHA1 校验，可被同类桌面工具直接读取。
-`.uvb` 与 `.nb3` 同构（类似 war 与 zip），`.nb3` 只是兼容的协议名；
+备份产物是 **`.uvbak`** 文件：tar + gzip + JSON 归档，带 SHA1 校验，可被同类桌面工具直接读取。
+`.uvbak` 与 `.nb3` 同构（类似 war 与 zip），`.nb3` 只是兼容的协议名；
 读取只按内容判断，两种扩展名都接受，还原既支持本工具产出的文件，也支持现成的 `.nb3`。
 
 ### 离线校验 `uvcat-verify`
@@ -179,9 +179,9 @@ curl -s -X POST http://127.0.0.1:8730/api/query \
 `uvcat-verify` 是不连服务、不联网的命令行工具，适合在归档服务器或 CI 里验备份：
 
 ```bash
-./build/uvcat-verify backup.uvb                # 一行结论，退出码 0/1/2
+./build/uvcat-verify backup.uvbak                # 一行结论，退出码 0/1/2
 ./build/uvcat-verify backup.nb3 --json         # 机器可读结果
-./build/uvcat-verify backup.uvb --json --deep  # 再逐对象、逐数据分片校验 SHA1
+./build/uvcat-verify backup.uvbak --json --deep  # 再逐对象、逐数据分片校验 SHA1
 ```
 
 - 默认校验 tar 结构（含头部校验和与结束块）、每个 `.gz` 成员的 gzip 完整性、
@@ -235,7 +235,7 @@ OCI 后端在运行时 `dlopen` 本机的 `libclntsh`，没装时该后端返回
 
 ```bash
 ./scripts/run-all-tests.sh      # 全量套件（需要本机起好 MySQL/PG/Redis/Mongo/SQL Server/Oracle）
-./build/uvcat-verify file.uvb   # 单独验一个备份，无需服务
+./build/uvcat-verify file.uvbak   # 单独验一个备份，无需服务
 ./scripts/run-ci-tests.sh       # CI 子集（只需 MySQL/PG/SQLite/Redis/Mongo）
 python3 tests/tools/check_routes_docs.py   # README 的 API 清单与源码路由一致
 ```

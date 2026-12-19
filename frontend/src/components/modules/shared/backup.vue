@@ -325,7 +325,7 @@ const cmdPreview = computed(() => {
   const dir = String(backupDir.value || '服务端 backups/').replace(/\/$/, '')
   const schema = String(schemaInput.value || '').trim()
   const ts = stamp()
-  const uvbPath = dir + '/' + safe(c.name) + '__' + safe(schema) + '__uvb__' + ts + '.uvb'
+  const uvbPath = dir + '/' + safe(c.name) + '__' + safe(schema) + '__uvb__' + ts + '.uvbak'
   const natPath = dir + '/' + safe(c.name) + '__' + safe(schema) + '__native__' + ts + '.' + m.ext
   const dumpPath = String(pathInput.value || '').trim() || defaultToolPath(tools.value, m.dump)
   const args = String(argsInput.value || '').trim()
@@ -358,7 +358,7 @@ async function backupOne(kind, c, cidv, schema, scopeVal, selected) {
   const args = String(argsInput.value || '').trim()
   const t0 = Date.now()
   if (kind === 'uvb') {
-    const path = dir + '/' + connSafe + '__' + schemaSafe + '__uvb__' + ts + '.uvb'
+    const path = dir + '/' + connSafe + '__' + schemaSafe + '__uvb__' + ts + '.uvbak'
     const body = {
       connection_id: cidv,
       schema,
@@ -962,7 +962,7 @@ onBeforeUnmount(() => {
                 <div class="bk-form">
                   <label class="field bk-span2">备份格式
                     <select class="inp" id="bkFmt" :value="fmt" :disabled="backupBusy || streamBusy" @change="onFmtChange">
-                      <option value="uvb">UVB（.uvb 自有格式，跨版本可读）</option>
+                      <option value="uvb">UVB（.uvbak 自有格式，跨版本可读）</option>
                       <option value="native">原生工具备份（<span id="bkDumpName">{{ meta.dump }}</span>）</option>
                       <option value="both">两者都做（UVB + 原生）</option>
                     </select>
@@ -1295,7 +1295,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="modal-f">
             <span class="muted" style="font-size:11.5px">
-              调用真实还原接口（.uvb → /api/backup/uvb/restore，native → /api/backup/native，.sql → /api/import/sql）
+              调用真实还原接口（.uvbak → /api/backup/uvb/restore，native → /api/backup/native，.sql → /api/import/sql）
             </span>
             <span class="spacer"></span>
             <button class="btn ghost" id="brCancel" :disabled="restore.busy" @click="closeRestore">取消</button>

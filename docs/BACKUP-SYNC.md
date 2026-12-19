@@ -13,9 +13,9 @@
 
 ---
 
-## 二、备份格式：`.uvb` 与兼容协议 `.nb3`
+## 二、备份格式：`.uvbak` 与兼容协议 `.nb3`
 
-我们产出的备份文件是 **`.uvb`**；归档结构与 `.nb3` 完全一致（同构），
+我们产出的备份文件是 **`.uvbak`**；归档结构与 `.nb3` 完全一致（同构），
 `.nb3` 只是兼容的协议名（类似 war 与 zip）。格式细节见 `docs/uvb-format.md`。
 
 早期从 `libcc.so` 提取到的线索曾让我们以为 `.nb3` 是加密私有格式：
@@ -68,13 +68,13 @@ backup-2026-12-11T05-30-00/
 
 ### 与 `.nb3`（兼容格式）的关系
 
-`.uvb` 是本工具产出的备份格式，归档结构与 `.nb3` 完全一致（同构）；
+`.uvbak` 是本工具产出的备份格式，归档结构与 `.nb3` 完全一致（同构）；
 `.nb3` 只是兼容协议名，读取按内容判断，两种扩展名都接受。
 
 | 格式 | 读 | 写 |
 |---|---|---|
 | uvcat 自有格式 | ✅ `BackupService::backup_schema` | ✅ 同左 |
-| `.uvb`（与 `.nb3` 同构） | ✅ `Nb3Reader::read_metadata`（`src/db/nb3.cpp:232`） | ✅ `Nb3Writer::write_schema`（`src/db/nb3_writer.cpp:180`） |
+| `.uvbak`（与 `.nb3` 同构） | ✅ `Nb3Reader::read_metadata`（`src/db/nb3.cpp:232`） | ✅ `Nb3Writer::write_schema`（`src/db/nb3_writer.cpp:180`） |
 | SQL 转储 | ✅ `BackupService::dump_sql` | ✅ 同左 |
 | CSV | ✅ `POST /api/export` | ✅ 同左 |
 
@@ -138,7 +138,7 @@ class DataSyncService {
 3. `StructSyncService`：基于 `MetadataProvider` 对比表/列/索引/外键
 4. `DataSyncService`：基于主键对比行数据
 5. SQL 转储导入/导出
-6. `.uvb` 读写（与 `.nb3` 同构，兼容读取现成 `.nb3`）
+6. `.uvbak` 读写（与 `.nb3` 同构，兼容读取现成 `.nb3`）
 
 ---
 

@@ -10,7 +10,7 @@ from pathlib import Path
 import os as _uvc_os
 API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 ROOT = Path(__file__).resolve().parent.parent
-OUT = str(ROOT / "data" / "test.uvb")
+OUT = str(ROOT / "data" / "test.uvbak")
 # 真实的 `.nb3` 样本（参考实现自己生成），保持原后缀、不改名：
 # 用来证明读取按内容判断，而不是按扩展名。
 LEGACY = str(ROOT / "tests" / "fixtures" / "compat" / "legacy_mysql.nb3")
@@ -46,13 +46,13 @@ r = post("/api/backup/uvb/write", {
 check("U1 生成 uvb", r["ok"], f"objects={r['objects']} rows={r['rows']}")
 check("U1 响应 format=uvb", r.get("format") == "uvb", str(r.get("format")))
 check("U1 文件存在", os.path.exists(OUT), f"{r['bytes']} 字节")
-check("U1 后缀 .uvb", OUT.endswith(".uvb"), OUT)
+check("U1 后缀 .uvbak", OUT.endswith(".uvbak"), OUT)
 check("U1 无警告", r["warnings"] == [], str(r["warnings"]))
 
 # 默认路径（不给 output_path）也必须落在 .uvb
 r = post("/api/backup/uvb/write", {
     "connection_id": CONN, "schema": "nb3_routines"})
-check("U1 默认路径 .uvb", r["ok"] and r["output_path"].endswith(".uvb"),
+check("U1 默认路径 .uvbak", r["ok"] and r["output_path"].endswith(".uvbak"),
       r.get("output_path", ""))
 check("U1 响应 path 与 output_path 一致",
       r.get("path") == r.get("output_path"), str(r.get("path")))
@@ -148,7 +148,7 @@ r = post("/api/connect", {"kind":"mysql","host":"127.0.0.1","port":3306,
                           "user":"dev","password":_vc("UVCAT_MYSQL_PASSWORD"),
                           "database":"nb3_encodings"})
 CONN2 = r["connection_id"]
-OUT2 = str(ROOT / "data" / "test_enc.uvb")
+OUT2 = str(ROOT / "data" / "test_enc.uvbak")
 if os.path.exists(OUT2): os.remove(OUT2)
 r = post("/api/backup/uvb/write", {
     "connection_id": CONN2, "schema": "nb3_encodings", "output_path": OUT2})

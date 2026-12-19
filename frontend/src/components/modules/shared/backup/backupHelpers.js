@@ -114,7 +114,7 @@ export function nativeRestoreFmt(name) {
 }
 
 export function fmtLabel(f) {
-  if (f === 'uvb') return '.uvb'
+  if (f === 'uvb') return '.uvbak'
   if (f === 'native') return 'native'
   if (f === 'sql') return '.sql'
   return '目录'

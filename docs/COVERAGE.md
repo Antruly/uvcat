@@ -125,10 +125,10 @@ $ ./scripts/run-all-tests.sh
 | F01 | 备份 | 自有格式备份（schema + 数据） | ✅ verify_backup F1–F2 | `server.cpp:3364` 的 `register_backup_routes()` → `BackupService::backup_schema`（`backup.cpp:314`）；verify_backup F1–F2 |
 | F02 | 备份 | SQL 文本导出 | ✅ verify_backup F3 | `server.cpp:3364` 的 `register_backup_routes()` → `BackupService::dump_sql`（`backup.cpp:777`） |
 | F03 | 备份 | 自有格式还原 | ✅ verify_restore 41 项 | `POST /api/backup/restore`（`server.cpp:3364` 的 `register_backup_routes()`）→ `BackupService::restore`（`backup.cpp:478`）。支持 `target_schema` / `overwrite` / `dry_run`，逐对象返回状态；冲突 409 |
-| F04 | 备份 | `.uvb` 读取（兼容 `.nb3`） | ✅ verify_uvb U8–U9、兼容 `.nb3` / verify_uvb_multi | `register_backup_routes()` 的 `uvb_read`/`uvb_data` → `Nb3Reader::read_metadata/read_object_data`（`nb3.cpp:30/129`） |
-| F05 | 备份 | `.uvb` 生成（与 `.nb3` 同构） | ✅ verify_uvb U1–U6 / verify_uvb_multi | 同上的 `uvb_write` → `Nb3Writer::write_schema`（`nb3_writer.cpp:183`）；MySQL/MariaDB/PostgreSQL/SQLite 四后端经 参考实现还原 |
-| F06 | 备份 | `.uvb` SHA1 校验 | ✅ verify_uvb U7 / verify_uvb_multi | 同上的 `uvb_verify` → `Nb3Reader::verify_checksums`（`nb3.cpp:169`） |
-| F06b | 备份 | `.uvb` 离线校验命令行 `uvcat-verify` | ✅ verify_backup F5–F6 | `src/tools/verify_main.cpp`（`--json` / `--deep`，退出码 0/1/2）复用 `uvb_archive.cpp` 的 tar/gzip/SHA1 层；格式按内容判断，`.nb3` 只标 `compat` |
+| F04 | 备份 | `.uvbak` 读取（兼容 `.nb3`） | ✅ verify_uvb U8–U9、兼容 `.nb3` / verify_uvb_multi | `register_backup_routes()` 的 `uvb_read`/`uvb_data` → `Nb3Reader::read_metadata/read_object_data`（`nb3.cpp:30/129`） |
+| F05 | 备份 | `.uvbak` 生成（与 `.nb3` 同构） | ✅ verify_uvb U1–U6 / verify_uvb_multi | 同上的 `uvb_write` → `Nb3Writer::write_schema`（`nb3_writer.cpp:183`）；MySQL/MariaDB/PostgreSQL/SQLite 四后端经 参考实现还原 |
+| F06 | 备份 | `.uvbak` SHA1 校验 | ✅ verify_uvb U7 / verify_uvb_multi | 同上的 `uvb_verify` → `Nb3Reader::verify_checksums`（`nb3.cpp:169`） |
+| F06b | 备份 | `.uvbak` 离线校验命令行 `uvcat-verify` | ✅ verify_backup F5–F6 | `src/tools/verify_main.cpp`（`--json` / `--deep`，退出码 0/1/2）复用 `uvb_archive.cpp` 的 tar/gzip/SHA1 层；格式按内容判断，`.nb3` 只标 `compat` |
 | F07 | 备份 | 官方格式备份（mysqldump / pg_dump / mongodump / .bak） | ✅ verify_native_backup M1–M5/P1–P6/G1–G2 / verify_mssql bak_* | `server.cpp:1781` → `NativeBackupService::backup`（`native_backup.cpp:315`） |
 | F08 | 备份 | 官方格式还原（mysql / pg_restore / mongorestore / .bak） | ✅ verify_native_backup M6/P7–P8 / verify_mssql bak_restore* | 同一路由的 `restore_from` 分支（`server.cpp:1789`）→ `NativeBackupService::restore`（`native_backup.cpp:465`） |
 | F09 | 备份 | 定时备份 | ✅ verify_schedule 34 项 | `GET /api/schedule/list`、`POST /api/schedule/{add,remove,enable,run_now}`（`server.cpp:3232-3350` 的 `register_schedule_routes()`）→ `ScheduleService`（`src/schedule.cpp`：`start_timer` 520、`tick` 638、`execute` 703；`schedule.h` 的 `ScheduleTask`）。到点在 `uvcpp_work` 工作线程上跑 `/api/backup/*` 同一套服务；持久化 `<data-dir>/schedules.json`（0600、写 `.tmp` 再 rename）。`kind` 取 `schema`/`dump_sql`/`native`。验收 `scripts/verify_schedule.py`（定时真落文件、60s 后自动再跑、重启后任务仍在、remove 后不再跑） |
