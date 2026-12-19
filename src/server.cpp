@@ -63,6 +63,7 @@
 #include "uvcat/db/model_store.h"
 #include "uvcat/db/model_service.h"
 #include "schedule.h"
+#include "uvcat/terminal.h"
 
 #include <webapp/uvcpp_web_app.h>
 #include <webapp/uvcpp_web_request.h>
@@ -2160,6 +2161,15 @@ class UvcatServer::Impl {
             deny(403, "api_key_forbidden", "API Key 无权访问该 Schema");
             return;
           }
+        }
+      }
+      if (path == "/api/terminal/exec") {
+        if (!auth_has_perm(a, "terminal.execute")) {
+          audit_event(a, "terminal_exec", "", "", "", false, "forbidden",
+                      "需要 终端命令窗口（terminal.execute）权限");
+          deny(403, "forbidden",
+               "需要 终端命令窗口（terminal.execute）权限");
+          return;
         }
       }
       const bool masked_view = a.authenticated && !auth_has_perm(a, "data:real");
@@ -5534,6 +5544,7 @@ class UvcatServer::Impl {
     register_profile_routes();
     register_security_routes();
     register_auth_routes();
+    register_terminal_routes();
     register_meta_extra_routes();
     register_mask_template_routes();
     register_governance_routes();
@@ -11122,6 +11133,114 @@ class UvcatServer::Impl {
       }
       resp.json_str("{\"ok\":true,\"username\":\"" + json_escape(u.username) + "\"}");
       resp.end();
+    });
+  }
+
+  // 终端命令窗口：真实本机 shell 执行（带权限校验与审计）
+  void register_terminal_routes() {
+    app_.post("/api/terminal/exec", [this](uvcpp_web_request& req,
+                                           uvcpp_web_response& resp,
+                                           uvcpp_web_next next) {
+      auto fail = [&resp](int status, const std::string& code,
+                          const std::string& msg) {
+        nlohmann::json e;
+        e["ok"] = false;
+        if (!code.empty()) e["code"] = code;
+        e["error"] = msg;
+        resp.status(status).json_str(e.dump());
+        resp.end();
+      };
+      AuthInfo a = auth_for(req);
+      if (!auth_has_perm(a, "terminal.execute")) {
+        audit_event(a, "terminal_exec", "", "", "", false, "forbidden",
+                    "需要 终端命令窗口（terminal.execute）权限");
+        fail(403, "forbidden", "需要 终端命令窗口（terminal.execute）权限");
+        return;
+      }
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc;
+      try {
+        doc = nlohmann::json::parse(body);
+      } catch (const std::exception& e) {
+        fail(400, "bad_request",
+             std::string("请求体不是合法 JSON: ") + e.what());
+        return;
+      }
+      if (!doc.is_object()) {
+        fail(400, "bad_request", "请求体必须是 JSON 对象");
+        return;
+      }
+      auto cit = doc.find("command");
+      if (cit == doc.end() || !cit->is_string()) {
+        fail(400, "bad_request", "缺少 command（字符串）");
+        return;
+      }
+      const std::string cmd = trim_ws2(cit->get<std::string>());
+      if (cmd.empty()) {
+        fail(400, "empty_command", "command 不能为空");
+        return;
+      }
+      std::string cwd;
+      auto cwdit = doc.find("cwd");
+      if (cwdit != doc.end() && !cwdit->is_null()) {
+        if (!cwdit->is_string()) {
+          fail(400, "bad_request", "cwd 必须是字符串");
+          return;
+        }
+        cwd = trim_ws2(cwdit->get<std::string>());
+      }
+      long long timeout_ms = 30000;
+      auto tit = doc.find("timeout_ms");
+      if (tit != doc.end() && !tit->is_null()) {
+        if (!tit->is_number_integer()) {
+          fail(400, "bad_request", "timeout_ms 必须是正整数");
+          return;
+        }
+        timeout_ms = tit->get<long long>();
+        if (timeout_ms <= 0 || timeout_ms > 300000) {
+          fail(400, "bad_request", "timeout_ms 必须在 1..300000 之间");
+          return;
+        }
+      }
+      std::string resolved_cwd, cwd_err;
+      if (!terminal_resolve_cwd(cwd, &resolved_cwd, &cwd_err)) {
+        fail(400, "invalid_cwd", cwd_err);
+        return;
+      }
+      run_async_status(resp, next,
+                       [this, a, cmd, resolved_cwd, timeout_ms](
+                           std::string* out) -> int {
+        TerminalExecResult r =
+            run_terminal_command(cmd, resolved_cwd, timeout_ms);
+        nlohmann::json j;
+        j["ok"] = r.ok;
+        j["stdout"] = r.stdout_text;
+        j["stderr"] = r.stderr_text;
+        j["exit_code"] = r.exit_code;
+        j["duration_ms"] = r.duration_ms;
+        j["cwd"] = r.cwd;
+        if (r.stdout_truncated) j["stdout_truncated"] = true;
+        if (r.stderr_truncated) j["stderr_truncated"] = true;
+        if (r.timed_out) {
+          j["code"] = "timeout";
+          j["error"] = r.error;
+        } else if (!r.code.empty()) {
+          j["code"] = r.code;
+          j["error"] = r.error;
+        }
+        std::string audit_err = r.error;
+        if (audit_err.empty() && r.exit_code != 0)
+          audit_err = "exit_code=" + std::to_string(r.exit_code);
+        const std::string acode =
+            r.timed_out ? "timeout"
+                        : (r.ok ? "" : (r.code.empty() ? "nonzero_exit" : r.code));
+        audit_event(a, "terminal_exec", "", "", cmd, r.ok, acode, audit_err,
+                    r.duration_ms,
+                    "cwd=" + r.cwd + ";timeout_ms=" + std::to_string(timeout_ms));
+        *out = j.dump(-1, ' ', false,
+                      nlohmann::json::error_handler_t::replace);
+        return 200;
+      });
     });
   }
 

@@ -86,6 +86,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | 数据生成（`/api/generate/table`：25+ 生成器、自动按列/类型推断、dry_run/seed/事务/批量写入） | ✅ |
 | Profile 持久化（`/api/profiles` 保存脱敏/生成配置，`profile` 字段复用，`profiles.json` 0600） | ✅ |
 | 服务器监控增强（`/api/admin/locks` 锁/事务视图、`/api/admin/monitor` 指标快照、`/api/admin/monitor/history` 采样历史） | ✅ |
+| 终端命令窗口（`POST /api/terminal/exec`：本机 shell 真实执行，分别返回 stdout/stderr/退出码/耗时；认证开启时仅管理员或具 `terminal.execute` 权限可用，命令截断写入审计，超时终止进程组） | ✅ |
 | 表维护（`/api/maintenance`：ANALYZE / CHECK / OPTIMIZE / REPAIR / VACUUM / REINDEX，按方言映射） | ✅ |
 | 存储过程 / 函数调用与 Debugger 能力探测（`/api/routine/execute` 参数化 CALL/SELECT，`/api/debug/capabilities` 探测 DBMS_DEBUG / pldbgapi） | ✅ |
 | 数据同步 / 传输 WHERE 过滤（`/api/sync/data` 与 `/api/transfer` 的 `where` 选项） | ✅ |
