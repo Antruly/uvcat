@@ -344,6 +344,29 @@ export function parseAggregateRows(rows) {
   return docs
 }
 
+function fallbackCopyText(value) {
+  let ta = null
+  try {
+    ta = document.createElement('textarea')
+    ta.value = value
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.left = '-9999px'
+    ta.style.top = '0'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.focus()
+    ta.select()
+    try { ta.setSelectionRange(0, ta.value.length) } catch (e) {}
+    const ok = document.execCommand('copy')
+    return !!ok
+  } catch (e) {
+    return false
+  } finally {
+    if (ta && ta.parentNode) ta.remove()
+  }
+}
+
 export async function copyText(text) {
   const value = txt(text)
   try {
@@ -352,20 +375,7 @@ export async function copyText(text) {
       return true
     }
   } catch (e) {}
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = value
-    ta.style.position = 'fixed'
-    ta.style.opacity = '0'
-    document.body.appendChild(ta)
-    ta.focus()
-    ta.select()
-    document.execCommand('copy')
-    ta.remove()
-    return true
-  } catch (e) {
-    return false
-  }
+  return fallbackCopyText(value)
 }
 
 export { enc }

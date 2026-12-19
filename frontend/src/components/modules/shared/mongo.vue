@@ -196,6 +196,7 @@ const del = reactive({
   multi: false,
   source: '',
   docIndex: -1,
+  idxName: '',
   db: '',
   coll: ''
 })
@@ -232,6 +233,18 @@ const aggSelectedDoc = computed(() => {
   const arr = agg.docs
   if (!arr.length || agg.selectedIdx < 0 || agg.selectedIdx >= arr.length) return null
   return arr[agg.selectedIdx]
+})
+
+const delIsIndex = computed(() => del.source === 'index')
+const delTitle = computed(() => (delIsIndex.value ? '确认删除索引？' : '确认删除文档？'))
+const delAckText = computed(() => (delIsIndex.value ? '删除索引' : '删除文档'))
+const connHost = computed(() => {
+  const c = conn.value || {}
+  return c.host ? (c.host + (c.port ? ':' + c.port : '')) : ''
+})
+const connSummary = computed(() => {
+  const c = conn.value || {}
+  return [c.name || '', connHost.value].filter(Boolean).join(' · ')
 })
 
 const canPrev = computed(() => find.loaded && find.skip > 0)
@@ -430,6 +443,7 @@ function resetForConn() {
   del.multi = false
   del.source = ''
   del.docIndex = -1
+  del.idxName = ''
   del.db = ''
   del.coll = ''
   pendingCollOnce = ''
@@ -471,6 +485,10 @@ function clearTabOutputs() {
   del.busy = false
   del.ack = false
   del.err = ''
+  del.source = ''
+  del.docIndex = -1
+  del.idxName = ''
+  del.filter = null
 }
 
 async function loadDatabases() {
@@ -559,6 +577,9 @@ async function loadCollectionsSeq(seq, autoSelect) {
     st.coll = ''
     st.collError = errMsg(e, '读取集合失败')
     st.collLoaded = true
+    st.totalCount = null
+    st.countError = ''
+    st.counts = {}
     find.loading = false
     find.loaded = false
     find.docs = []
@@ -600,6 +621,7 @@ function onDbChange() {
   idx.loaded = false
   idx.loading = false
   idx.error = ''
+  seqFind++
   seqIdx++
   seqTotal++
   seqCounts++
@@ -636,8 +658,8 @@ function selectCollection(c) {
   if (st.tab === 'idx') loadIndexes()
 }
 
-function onCollSelect() {
-  selectCollection(st.coll)
+function onCollSelect(c) {
+  if (c != null) selectCollection(String(c))
 }
 
 /* ---------- 计数 ---------- */
@@ -939,6 +961,10 @@ async function doCrudUpdate() {
 function askDeleteDoc(index) {
   const doc = find.docs[index]
   if (!doc) return
+  if (doc._id == null) {
+    toast('该文档缺少 _id，无法按 _id 删除', 'i-x')
+    return
+  }
   const db = st.db
   const coll = st.coll
   const filter = { _id: idFilterValue(doc._id) }
@@ -948,6 +974,7 @@ function askDeleteDoc(index) {
   del.err = ''
   del.source = 'doc'
   del.docIndex = index
+  del.idxName = ''
   del.db = db
   del.coll = coll
   del.filter = filter
@@ -983,6 +1010,7 @@ function askDeleteCrud() {
   del.err = ''
   del.source = 'crud'
   del.docIndex = -1
+  del.idxName = ''
   del.db = db
   del.coll = coll
   del.filter = filter
@@ -991,6 +1019,33 @@ function askDeleteCrud() {
   del.message = '将从集合 ' + db + '.' + coll + ' 删除' +
     (multi ? '所有匹配 filter 的文档' : '匹配 filter 的 1 个文档') + '，操作不可恢复。'
   del.detail = 'POST /api/mongo/delete · filter = ' + JSON.stringify(filter) + ' · multi = ' + (multi ? 'true' : 'false')
+}
+
+function askDeleteIndex(ix) {
+  if (!ix || !ix.name || ix.name === '_id_') return
+  if (!st.coll) {
+    idx.actionErr = '请选择集合'
+    toast('请选择集合', 'i-x')
+    return
+  }
+  idx.actionErr = ''
+  idx.out = ''
+  const db = st.db
+  const coll = st.coll
+  del.open = true
+  del.busy = false
+  del.ack = false
+  del.err = ''
+  del.source = 'index'
+  del.docIndex = -1
+  del.idxName = ix.name
+  del.db = db
+  del.coll = coll
+  del.filter = null
+  del.multi = false
+  del.target = db + '.' + coll + ' · 索引 ' + ix.name
+  del.message = '将从集合 ' + db + '.' + coll + ' 删除索引 ' + ix.name + '，操作不可恢复。'
+  del.detail = 'POST /api/mongo/index · action = "drop" · name = ' + JSON.stringify(ix.name)
 }
 
 function closeDel() {
@@ -1008,8 +1063,29 @@ async function confirmDelete() {
   const src = del.source
   const filter = del.filter
   const multi = !!del.multi
+  const idxName = del.idxName
   try {
     const cid = await cidFor(db)
+    if (src === 'index') {
+      const j = await apiCall('/api/mongo/index', {
+        method: 'POST',
+        body: {
+          connection_id: cid, database: db, collection: coll,
+          action: 'drop', name: idxName
+        }
+      })
+      if (!j || j.ok === false) throw new Error(rawErr(j, '删除索引失败'))
+      const dropped = j.dropped || idxName
+      if (st.db === db && st.coll === coll) {
+        idx.out = '已删除索引：' + dropped
+        idx.actionErr = ''
+      }
+      toast('索引已删除：' + dropped)
+      del.open = false
+      del.busy = false
+      if (alive && st.db === db && st.coll === coll) await loadIndexes()
+      return
+    }
     const j = await apiCall('/api/mongo/delete', {
       method: 'POST',
       body: { connection_id: cid, database: db, collection: coll, filter, multi }
@@ -1025,7 +1101,7 @@ async function confirmDelete() {
   } catch (e) {
     const msg = errMsg(e, '删除失败')
     del.err = msg
-    toast('删除失败：' + msg, 'i-x')
+    toast((src === 'index' ? '删除索引失败：' : '删除失败：') + msg, 'i-x')
   } finally {
     del.busy = false
   }
@@ -1062,6 +1138,7 @@ async function saveEdit() {
   const coll = edit.coll
   const orig = edit.orig
   try {
+    if (!orig || orig._id == null) throw new Error('原文档缺少 _id，无法按 _id 更新')
     let edited
     try {
       edited = JSON.parse(edit.text)
@@ -1254,40 +1331,6 @@ async function createIndex() {
     const msg = errMsg(e, '创建索引失败')
     idx.formErr = msg
     toast('创建索引失败：' + msg, 'i-x')
-  } finally {
-    idx.busy = false
-  }
-}
-
-async function dropIndex(name) {
-  if (!name || idx.busy) return
-  idx.actionErr = ''
-  idx.out = ''
-  const db = st.db
-  const coll = st.coll
-  idx.busy = true
-  try {
-    const cid = await cidFor(db)
-    const j = await apiCall('/api/mongo/index', {
-      method: 'POST',
-      body: {
-        connection_id: cid, database: db, collection: coll,
-        action: 'drop', name
-      }
-    })
-    if (!j || j.ok === false) {
-      const msg = rawErr(j, '删除索引失败')
-      idx.actionErr = msg
-      toast('删除索引失败：' + msg, 'i-x')
-      return
-    }
-    idx.out = '已删除索引：' + (j.dropped || name)
-    toast('索引已删除：' + (j.dropped || name))
-    await loadIndexes()
-  } catch (e) {
-    const msg = errMsg(e, '删除索引失败')
-    idx.actionErr = msg
-    toast('删除索引失败：' + msg, 'i-x')
   } finally {
     idx.busy = false
   }
@@ -1496,7 +1539,7 @@ onBeforeUnmount(() => {
             <b class="mg-title">MongoDB 工作台</b>
             <span class="muted mg-db-label">数据库 {{ st.db }}</span>
             <label class="field mg-inline">集合
-              <select id="mgColl" class="inp" v-model="st.coll" :disabled="!st.collections.length" @change="onCollSelect">
+              <select id="mgColl" class="inp" :value="st.coll" :disabled="!st.collections.length" @change="onCollSelect($event.target.value)">
                 <option v-if="!st.collections.length" value="">没有集合</option>
                 <option v-for="c in st.collections" :key="c" :value="c">{{ c }}</option>
               </select>
@@ -1523,11 +1566,17 @@ onBeforeUnmount(() => {
               <span class="badge n">{{ filteredCollections.length }} / {{ st.collections.length }}</span>
             </div>
             <div class="card-b mg-side-b">
+              <div class="muted mg-conn-summary" :title="connSummary">
+                <svg class="ic" aria-hidden="true"><use href="#i-db"/></svg>
+                <span>连接 <b class="mono">{{ conn ? conn.name : '—' }}</b></span>
+                <span v-if="connHost" class="mono mg-conn-host">{{ connHost }}</span>
+              </div>
               <label class="field">数据库
                 <select id="mgDb" class="inp" v-model="st.db" :disabled="st.dbLoading && !dbOptions.length" @change="onDbChange">
                   <option v-for="d in dbOptions" :key="d" :value="d">{{ d }}</option>
                 </select>
               </label>
+              <div v-if="st.dbLoading" class="muted mg-empty-mini">正在读取数据库列表…</div>
               <div v-if="st.dbError" class="err-box mg-err-box">{{ st.dbError }}</div>
               <label class="field">搜索集合
                 <span class="mg-search-wrap">
@@ -1622,17 +1671,16 @@ onBeforeUnmount(() => {
                         返回 {{ find.docs.length }} 条<span v-if="find.truncated">（已截断）</span> · 数据库 {{ st.db }} · 集合 {{ st.coll }}
                         <template v-if="find.filteredCount != null"> · 匹配 {{ find.filteredCount }} 条</template>
                       </div>
-                      <div v-if="!find.docs.length" class="muted" style="font-size:12px;padding:6px 0">没有匹配的文档</div>
-                      <template v-else>
-                        <div class="mg-result-bar">
-                          <span>点击行查看文档 JSON</span>
-                          <span class="spacer"></span>
-                          <div class="mg-pager">
-                            <button class="btn ghost" type="button" :disabled="!canPrev || find.loading" @click="prevPage">上一页</button>
-                            <span class="mono">第 {{ pageNo }} 页 · skip = {{ find.skip }} · limit = {{ find.limit }}</span>
-                            <button class="btn ghost" type="button" :disabled="!canNext || find.loading" @click="nextPage">下一页</button>
-                          </div>
+                      <div class="mg-result-bar">
+                        <span>{{ find.docs.length ? '点击行查看文档 JSON' : '当前页没有匹配的文档' }}</span>
+                        <span class="spacer"></span>
+                        <div class="mg-pager">
+                          <button class="btn ghost mg-mini-btn" type="button" :disabled="!canPrev || find.loading" @click="prevPage">上一页</button>
+                          <span class="mono">第 {{ pageNo }} 页 · skip = {{ find.skip }} · limit = {{ find.limit }}</span>
+                          <button class="btn ghost mg-mini-btn" type="button" :disabled="!canNext || find.loading" @click="nextPage">下一页</button>
                         </div>
+                      </div>
+                      <template v-if="find.docs.length">
                         <div class="grid-scroll mg-grid-scroll">
                           <table class="grid mg-grid">
                             <thead>
@@ -1820,6 +1868,7 @@ onBeforeUnmount(() => {
                       <tbody>
                         <tr v-if="idx.loading"><td colspan="4" class="muted">正在读取索引…</td></tr>
                         <tr v-else-if="!st.coll"><td colspan="4" class="muted">请选择集合</td></tr>
+                        <tr v-else-if="idx.error"><td colspan="4" class="muted">读取索引失败 · <button class="btn ghost mg-mini-btn" type="button" @click="loadIndexes">重试</button></td></tr>
                         <tr v-else-if="!idx.loaded || !idx.items.length"><td colspan="4" class="muted">该集合暂无索引</td></tr>
                         <template v-else>
                           <tr v-for="ix in idx.items" :key="ix.name">
@@ -1830,7 +1879,7 @@ onBeforeUnmount(() => {
                               <span v-else class="dim">—</span>
                             </td>
                             <td class="right">
-                              <button v-if="ix.name !== '_id_'" class="btn ghost mg-mini-btn" type="button" :disabled="idx.busy" @click="dropIndex(ix.name)">删除</button>
+                              <button v-if="ix.name !== '_id_'" class="btn ghost mg-mini-btn" type="button" :disabled="idx.busy" @click="askDeleteIndex(ix)">删除</button>
                             </td>
                           </tr>
                         </template>
@@ -1955,13 +2004,13 @@ onBeforeUnmount(() => {
       </div>
     </Teleport>
 
-    <!-- 删除文档二次确认 -->
+    <!-- 删除文档/索引二次确认 -->
     <Teleport to="body">
       <div v-if="del.open" id="confirmModal" class="modal-backdrop" style="z-index:260" @click.self="closeDel">
         <div class="modal" style="width:450px" role="alertdialog" aria-modal="true" :aria-label="del.target">
           <div class="modal-h">
             <span class="cf-ico danger"><svg class="ic" aria-hidden="true"><use href="#i-tr"/></svg></span>
-            <span>确认删除文档？</span>
+            <span>{{ delTitle }}</span>
             <span class="spacer"></span>
             <button class="icon-btn" id="cfX" title="关闭" type="button" @click="closeDel">
               <svg class="ic"><use href="#i-x"/></svg>
@@ -1974,7 +2023,7 @@ onBeforeUnmount(() => {
             <div v-if="del.err" class="err-box mg-err-box">{{ del.err }}</div>
             <label class="cf-ack">
               <input id="cfAck" v-model="del.ack" type="checkbox">
-              <span>我已确认要对以上对象执行「删除文档」，并了解其影响</span>
+              <span>我已确认要对以上对象执行「{{ delAckText }}」，并了解其影响</span>
             </label>
           </div>
           <div class="modal-f">
@@ -1995,9 +2044,13 @@ onBeforeUnmount(() => {
 .mg-headbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:9px 12px}
 .mg-title{font-size:12.5px}
 .mg-db-label{font-size:11.5px}
-.mg-inline{flex-direction:row;align-items:center;gap:6px;margin:0}
-.mg-inline .inp{height:28px}
-.mg-inline select{min-width:150px;max-width:220px}
+.mg-inline{flex-direction:row;align-items:center;gap:6px;margin:0;white-space:nowrap}
+.mg-inline .inp{height:28px;flex:0 1 auto;min-width:0}
+.mg-inline select{min-width:150px;max-width:220px;flex:0 1 220px;width:auto}
+.mg-headbar .mg-inline{min-width:0}
+.mg-conn-summary{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;line-height:1.5}
+.mg-conn-summary .ic{width:13px;height:13px;color:var(--fg-dim)}
+.mg-conn-host{font-size:10.5px;color:var(--fg-dim)}
 .mg-layout{display:grid;grid-template-columns:minmax(210px,240px) minmax(0,1fr);gap:12px;align-items:start}
 .mg-side{min-width:0}
 .mg-side-b{display:flex;flex-direction:column;gap:8px;min-width:0}
@@ -2064,9 +2117,9 @@ table.mg-grid td,table.mg-grid th{white-space:nowrap}
 @media (max-width: 820px){
   .mg-layout{gap:8px}
   .mg-headbar{gap:6px}
-  .mg-inline{flex:1 1 130px;min-width:0}
-  .mg-inline select{min-width:0;max-width:none;width:100%}
-  .mg-inline .inp{width:100%;min-width:0;max-width:none;box-sizing:border-box}
+  .mg-inline{flex:1 1 140px;min-width:0;white-space:nowrap}
+  .mg-inline select{min-width:0;max-width:none;width:auto;flex:1 1 80px}
+  .mg-inline .inp{width:auto;min-width:0;max-width:none;flex:1 1 80px;box-sizing:border-box}
   .mg-query-grid .field,
   .mg-query-grid .mg-filter-field{flex:1 1 100%;min-width:0;width:100%}
   .mg-query-grid textarea.inp{min-height:70px}
