@@ -35,6 +35,12 @@ std::vector<Stmt> split_words(const std::string& sql) {
     }
     if (c == '#') { while (i < n && sql[i] != '\n') ++i; continue; }
     if (c == '/' && i + 1 < n && sql[i + 1] == '*') {
+      // MySQL 可执行注释 /*!50000 ... */ 的内容会被数据库执行，必须按 SQL 词法解析
+      if (i + 2 < n && sql[i + 2] == '!') {
+        i += 3;
+        while (i < n && std::isdigit(static_cast<unsigned char>(sql[i]))) ++i;
+        continue;
+      }
       i += 2;
       while (i + 1 < n && !(sql[i] == '*' && sql[i + 1] == '/')) ++i;
       i = (i + 1 < n) ? i + 2 : n; continue;

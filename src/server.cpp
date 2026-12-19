@@ -2548,12 +2548,19 @@ class UvcatServer::Impl {
           deny(403, "api_key_forbidden", "API Key 无权访问该数据库 / Schema");
           return;
         }
-        if (req_schema.empty() && req_database.empty() && !req_cid.empty()) {
+        if (!req_cid.empty()) {
+          // 无论请求是否显式传 schema/database，实际执行上下文是会话当前库；
+          // 受限 Key 必须对该默认 Schema 也有权限，避免用允许的 schema 参数
+          // 掩护默认库上的未限定 SQL。
           DbSession* ks = sessions_.get(req_cid);
-          if (ks && ks->backend() != "sqlite" &&
-              !api_key_schema_allowed(a, ks->database_name())) {
-            deny(403, "api_key_forbidden", "API Key 无权访问该 Schema");
-            return;
+          if (ks) {
+            const std::string def = ks->backend() == "sqlite"
+                                        ? std::string("main")
+                                        : ks->database_name();
+            if (!api_key_schema_allowed(a, def)) {
+              deny(403, "api_key_forbidden", "API Key 无权访问该 Schema");
+              return;
+            }
           }
         }
         if (has_reqdoc && reqdoc.contains("actions") && reqdoc["actions"].is_array()) {
@@ -12254,12 +12261,32 @@ class UvcatServer::Impl {
             "{\"ok\":false,\"code\":\"api_key_forbidden\",\"error\":\"API Key 无权访问该连接\"}");
         resp.end(); return;
       }
+      const std::string def_schema = sess->backend() == "sqlite"
+                                         ? std::string("main")
+                                         : sess->database_name();
+      if (!api_key_schema_allowed(a, def_schema)) {
+        resp.status(403).json_str(
+            "{\"ok\":false,\"code\":\"api_key_forbidden\",\"error\":\"API Key 无权访问该 Schema\"}");
+        resp.end(); return;
+      }
       std::string schema = doc.value("schema", "");
-      if (schema.empty() && sess->backend() != "sqlite") schema = sess->database_name();
+      if (schema.empty()) schema = def_schema;
       if (!api_key_schema_allowed(a, schema)) {
         resp.status(403).json_str(
             "{\"ok\":false,\"code\":\"api_key_forbidden\",\"error\":\"API Key 无权访问该 Schema\"}");
         resp.end(); return;
+      }
+      if (a.is_api_key) {
+        const std::string bads = sql_schema_violation(a, sql);
+        if (!bads.empty()) {
+          const std::string sm = bads == "<dynamic-sql>"
+              ? "API Key 限制了可访问 Schema，禁止执行存储过程/动态 SQL"
+              : "API Key 无权访问 Schema: " + bads;
+          resp.status(403).json_str(
+              std::string("{\"ok\":false,\"code\":\"api_key_forbidden\",\"error\":\"") +
+              json_escape(sm) + "\"}");
+          resp.end(); return;
+        }
       }
       const GuardConfig gcfg = guard_config_of(security_.config());
       GuardVerdict gv = analyze_dangerous_sql(sql, gcfg, false);
@@ -13479,10 +13506,25 @@ class UvcatServer::Impl {
             return make_reply(tool_err("bad_request", err));
           if (sql.empty()) return make_reply(tool_err("bad_request", "缺少 sql"));
           const DbKind k = sessions_.kind_of(cid);
+          const std::string def = default_schema(*ss, k);
+          if (!api_key_schema_allowed(a, def))
+            return make_reply(tool_err("api_key_forbidden", "API Key 无权访问该 Schema"));
           std::string schema = arg_str("schema");
-          if (schema.empty()) schema = default_schema(*ss, k);
+          if (schema.empty()) schema = def;
           if (!api_key_schema_allowed(a, schema))
             return make_reply(tool_err("api_key_forbidden", "API Key 无权访问该 Schema"));
+          if (a.is_api_key) {
+            const std::string bads = sql_schema_violation(a, sql);
+            if (!bads.empty()) {
+              const std::string sm = bads == "<dynamic-sql>"
+                  ? "API Key 限制了可访问 Schema，禁止执行存储过程/动态 SQL"
+                  : "API Key 无权访问 Schema: " + bads;
+              audit_event(a, "approval_request", cid, schema, sql, false,
+                          "api_key_forbidden", sm, 0,
+                          "tool=uvcat_request_approval");
+              return make_reply(tool_err("api_key_forbidden", sm));
+            }
+          }
           const GuardConfig gcfg = guard_config_of(security_.config());
           GuardVerdict gv = analyze_dangerous_sql(sql, gcfg, false);
           ApprovalRequest ar;
@@ -13526,9 +13568,17 @@ class UvcatServer::Impl {
           if (id <= 0 || !approvals_.get(id, &ar)) {
             return make_reply(tool_err("not_found", "审批记录不存在"));
           }
-          if (!auth_has_perm(a, "security:manage") &&
-              ar.api_key_name != a.api_key_name && ar.requester != a.username)
-            return make_reply(tool_err("forbidden", "无权查看该审批"));
+          if (!auth_has_perm(a, "security:manage")) {
+            bool own = false;
+            if (a.is_api_key) {
+              own = !ar.api_key_name.empty() &&
+                    ar.api_key_name == a.api_key_name;
+            } else {
+              own = ar.api_key_name.empty() && ar.requester == a.username;
+            }
+            if (!own)
+              return make_reply(tool_err("forbidden", "无权查看该审批"));
+          }
           nlohmann::json p;
           p["ok"] = true;
           p["id"] = ar.id;
@@ -13555,7 +13605,8 @@ class UvcatServer::Impl {
             o["source"] = items[i].source;
             o["installed"] = items[i].installed;
             o["enabled"] = items[i].enabled;
-            if (with_content) o["content"] = items[i].content;
+            if (with_content && items[i].installed && items[i].enabled)
+              o["content"] = items[i].content;
             arr.push_back(std::move(o));
           }
           nlohmann::json p;
