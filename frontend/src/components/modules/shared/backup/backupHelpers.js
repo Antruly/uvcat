@@ -5,16 +5,20 @@ export const TOOL_CFG_KEY = 'uvcat.toolPaths'
 export const DEF_ARGS = {
   mysql: '--single-transaction --routines --triggers',
   mariadb: '--single-transaction --routines --triggers',
-  postgres: '-Fc --no-owner'
+  postgres: '-Fc --no-owner',
+  postgresql: '-Fc --no-owner'
 }
 
 export const INC_INFO = {
   mysql: { inc: true, note: 'binlog（--flush-logs + 定期归档 binlog）' },
   mariadb: { inc: true, note: 'binlog（--flush-logs + 归档 binlog）' },
   postgres: { inc: true, note: 'WAL 归档 / pg_basebackup 增量备份' },
+  postgresql: { inc: true, note: 'WAL 归档 / pg_basebackup 增量备份' },
   oracle: { inc: true, note: 'RMAN LEVEL 1 增量备份' },
   sqlserver: { inc: true, note: 'BACKUP DATABASE … WITH DIFFERENTIAL / LOG（差异 / 事务日志）' },
+  mssql: { inc: true, note: 'BACKUP DATABASE … WITH DIFFERENTIAL / LOG（差异 / 事务日志）' },
   mongo: { inc: true, note: '--oplog / 变更流（change stream）' },
+  mongodb: { inc: true, note: '--oplog / 变更流（change stream）' },
   redis: { inc: false, note: '仅快照备份（RDB / AOF 由服务端配置决定，不支持增量）' },
   sqlite: { inc: false, note: '文件型数据库：仅全量文件快照，不支持增量' }
 }
@@ -120,9 +124,50 @@ export function fmtLabel(f) {
   return '目录'
 }
 
+export function backupNameParts(name) {
+  const s = String(name || '')
+  const a = s.split('__')
+  if (a.length >= 4) {
+    return { conn: a[0], schema: a[1], kind: a[2], rest: a.slice(3).join('__') }
+  }
+  return { conn: '', schema: '', kind: '', rest: '' }
+}
+
+export function backupSchemaOf(it) {
+  const p = backupNameParts(it && it.name)
+  return p.schema || ''
+}
+
+export function backupEngineLabel(it, conns, fallbackConn) {
+  const p = backupNameParts(it && it.name)
+  if (!p.conn) return fallbackConn ? connMeta(fallbackConn.db).label : '—'
+  if (fallbackConn && safe(fallbackConn.name) === p.conn) return connMeta(fallbackConn.db).label
+  const hit = (conns || []).find(c => c && safe(c.name) === p.conn)
+  return hit ? connMeta(hit.db).label : '—'
+}
+
 export function schemaFromItem(it) {
+  const p = backupNameParts(it && it.name)
+  if (p.schema) return p.schema
   const a = String((it && it.name) || '').split('__')
   return a.length >= 2 ? a[1] : ''
+}
+
+/** 上传 SQL 还原时切换到目标库（后端 /api/import/sql 按当前会话库执行） */
+export function schemaSwitchSql(conn, schema) {
+  const s = String(schema || '').trim()
+  if (!s) return ''
+  const k = engineOf(conn)
+  if (k === 'mysql' || k === 'mariadb') {
+    return 'USE `' + s.replace(/`/g, '``') + '`;\n'
+  }
+  if (k === 'postgres' || k === 'postgresql') {
+    return 'SET search_path TO "' + s.replace(/"/g, '""') + '";\n'
+  }
+  if (k === 'sqlserver' || k === 'mssql') {
+    return 'USE [' + s.replace(/]/g, ']]') + '];\n'
+  }
+  return ''
 }
 
 export function defaultSchema(c) {
