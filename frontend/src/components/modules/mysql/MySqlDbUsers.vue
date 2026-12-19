@@ -1,12 +1,13 @@
 <script setup>
 import { computed, reactive, ref, watch, onBeforeUnmount } from 'vue'
-import { api, enc } from '../../../api'
+import { enc } from '../../../api'
 import { S, ensureOpen, toast } from '../../../store'
+import { errText, apiErr, reqJson } from './mysqlObjects'
 import {
   GLOBAL_PRIVS, SCHEMA_PRIVS, AUTH_PLUGINS, REQUIRE_OPTIONS, PASSWORD_EXPIRE_OPTIONS, DEFAULT_ACCOUNT,
   normalizeUser, userKey, formatUserHost, parseDetailAttributes, buildPrivilegeMap, collectSchemaObjects,
   dbLabelOfObject, summarizeGrants, buildPrivDraft, diffPrivDraft, hasSchemaPriv,
-  buildAccountAttributes, buildSqlPreview, quoteSqlLiteral, revokeObjectSql
+  buildAccountAttributes, buildSqlPreview, quoteSqlLiteral, revokeObjectSql, buildGrantSql
 } from './mysqlUsers'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
@@ -197,13 +198,13 @@ async function loadData(opts = {}) {
     if (!alive || seq !== loadSeq) return
     const schema = c.dbname || ''
     const [uR, pR, dR] = await Promise.all([
-      api('/api/meta/users?' + enc({ connection_id: cid })),
-      api('/api/meta/privileges?' + enc({ connection_id: cid, schema })),
-      api('/api/meta/user_details?' + enc({ connection_id: cid }))
+      reqJson('/api/meta/users?' + enc({ connection_id: cid })),
+      reqJson('/api/meta/privileges?' + enc({ connection_id: cid, schema })),
+      reqJson('/api/meta/user_details?' + enc({ connection_id: cid }))
     ])
     if (!alive || seq !== loadSeq) return
     if (!uR || uR.ok === false) {
-      const err = (uR && uR.error) || '读取用户列表失败'
+      const err = apiErr(uR, '读取用户列表失败')
       users.value = []
       privilegesRaw.value = []
       detailsRaw.value = []
@@ -219,13 +220,13 @@ async function loadData(opts = {}) {
       privilegesRaw.value = Array.isArray(pR.privileges) ? pR.privileges : []
     } else {
       privilegesRaw.value = []
-      privError.value = (pR && pR.error) || '读取权限失败'
+      privError.value = apiErr(pR, '读取权限失败')
     }
     if (dR && dR.ok) {
       detailsRaw.value = Array.isArray(dR.users) ? dR.users : []
     } else {
       detailsRaw.value = []
-      detailsError.value = (dR && dR.error) || '读取用户详情失败'
+      detailsError.value = apiErr(dR, '读取用户详情失败')
     }
     const norm = normalizedUsers.value
     if (opts.selectKey && norm.some(u => u.key === opts.selectKey)) {
@@ -242,7 +243,7 @@ async function loadData(opts = {}) {
     privError.value = ''
     detailsError.value = ''
     selectedKey.value = ''
-    listError.value = (e && e.message) || String(e)
+    listError.value = errText(e)
     syncDraft()
   } finally {
     if (alive && seq === loadSeq) loading.value = false
@@ -251,6 +252,8 @@ async function loadData(opts = {}) {
 
 function refresh() {
   if (loading.value || busyAction.value) return
+  createError.value = ''
+  actionError.value = ''
   loadData()
 }
 
@@ -306,7 +309,7 @@ async function createUser() {
   const executed = []
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/create/user', {
+    const j = await reqJson('/api/create/user', {
       method: 'POST',
       body: {
         connection_id: cid,
@@ -318,19 +321,20 @@ async function createUser() {
     })
     if (j && j.sql) executed.push(j.sql)
     if (!j || j.ok === false) {
-      createError.value = (j && j.error) || '创建用户失败'
+      createError.value = apiErr(j, '创建用户失败')
       if (!alive) return
       return
     }
     let pluginErr = ''
-    if (createForm.plugin && createForm.plugin !== 'caching_sha2_password') {
-      const attrs = 'IDENTIFIED WITH ' + createForm.plugin + ' BY ' + quoteSqlLiteral(createForm.password)
-      const a = await api('/api/user/alter', {
+    const plugin = AUTH_PLUGINS.includes(createForm.plugin) ? createForm.plugin : ''
+    if (plugin) {
+      const attrs = 'IDENTIFIED WITH ' + plugin + ' BY ' + quoteSqlLiteral(createForm.password)
+      const a = await reqJson('/api/user/alter', {
         method: 'POST',
         body: { connection_id: cid, user: name, host, attributes: attrs }
       })
       if (a && a.sql) executed.push(a.sql)
-      if (!a || a.ok === false) pluginErr = (a && a.error) || '设置认证插件失败'
+      if (!a || a.ok === false) pluginErr = apiErr(a, '设置认证插件失败')
     }
     createForm.name = ''
     createForm.password = ''
@@ -348,7 +352,7 @@ async function createUser() {
     }
   } catch (e) {
     if (!alive) return
-    createError.value = (e && e.message) || String(e)
+    createError.value = errText(e)
   } finally {
     if (alive) busyAction.value = ''
   }
@@ -376,28 +380,35 @@ async function applyChanges() {
   try {
     const cid = await ensureOpen(c)
     for (const op of ops) {
-      const grantee = (su.host === '%' || !su.host) ? su.user : (su.user + '@' + su.host)
-      const body = {
-        connection_id: cid,
-        grantee,
-        privileges: op.privileges,
-        object: op.revoke ? revokeObjectSql(op.object) : op.object,
-        revoke: !!op.revoke,
-        with_grant_option: !!op.with_grant_option
+      const customHost = !!(su.host && su.host !== '%')
+      let j
+      if (customHost) {
+        const sql = buildGrantSql(su.user, su.host, op.privileges, op.object, !!op.revoke, !!op.with_grant_option)
+        j = await reqJson('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+        executed.push(sql)
+      } else {
+        const body = {
+          connection_id: cid,
+          grantee: su.user,
+          privileges: op.privileges,
+          object: op.revoke ? revokeObjectSql(op.object) : op.object,
+          revoke: !!op.revoke,
+          with_grant_option: !!op.with_grant_option
+        }
+        j = await reqJson('/api/meta/grant', { method: 'POST', body })
+        if (j && j.sql) executed.push(j.sql)
       }
-      const j = await api('/api/meta/grant', { method: 'POST', body })
-      if (j && j.sql) executed.push(j.sql)
-      if (!j || j.ok === false) errors.push((j && j.error) || '授权操作失败')
+      if (!j || j.ok === false) errors.push(apiErr(j, '授权操作失败'))
       else okCount++
     }
     if (doAccount) {
-      const j = await api('/api/user/alter', {
+      const j = await reqJson('/api/user/alter', {
         method: 'POST',
         body: { connection_id: cid, user: su.user, host: su.host, attributes: accountSql.value }
       })
       if (j && j.sql) executed.push(j.sql)
       if (!j || j.ok === false) {
-        errors.push((j && j.error) || '修改账号属性失败')
+        errors.push(apiErr(j, '修改账号属性失败'))
       } else {
         okCount++
         accountDirty.value = false
@@ -415,7 +426,7 @@ async function applyChanges() {
     if (total > 0 && okCount > 0) await loadData()
   } catch (e) {
     if (!alive) return
-    actionError.value = (e && e.message) || String(e)
+    actionError.value = errText(e)
   } finally {
     if (alive) busyAction.value = ''
   }
@@ -444,14 +455,14 @@ async function submitPwd() {
   busyAction.value = 'pwd'
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/user/alter', {
+    const j = await reqJson('/api/user/alter', {
       method: 'POST',
       body: { connection_id: cid, user: su.user, host: su.host, password: pwdModal.password }
     })
     if (!alive) return
     if (j && j.sql) lastSql.value = [j.sql]
     if (!j || j.ok === false) {
-      pwdModal.error = (j && j.error) || '修改口令失败'
+      pwdModal.error = apiErr(j, '修改口令失败')
       return
     }
     pwdModal.open = false
@@ -461,7 +472,7 @@ async function submitPwd() {
     await loadData()
   } catch (e) {
     if (!alive) return
-    pwdModal.error = (e && e.message) || String(e)
+    pwdModal.error = errText(e)
   } finally {
     if (alive) busyAction.value = ''
   }
@@ -478,14 +489,14 @@ async function toggleLock() {
   busyAction.value = 'lock'
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/user/alter', {
+    const j = await reqJson('/api/user/alter', {
       method: 'POST',
       body: { connection_id: cid, user: su.user, host: su.host, attributes }
     })
     if (!alive) return
     if (j && j.sql) lastSql.value = [j.sql]
     if (!j || j.ok === false) {
-      actionError.value = (j && j.error) || '修改账号锁定状态失败'
+      actionError.value = apiErr(j, '修改账号锁定状态失败')
       toast('操作失败，请查看错误信息', 'i-x')
       return
     }
@@ -493,7 +504,7 @@ async function toggleLock() {
     await loadData()
   } catch (e) {
     if (!alive) return
-    actionError.value = (e && e.message) || String(e)
+    actionError.value = errText(e)
   } finally {
     if (alive) busyAction.value = ''
   }
@@ -520,13 +531,13 @@ async function confirmDel() {
   busyAction.value = 'delete'
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/user/alter', {
+    const j = await reqJson('/api/user/alter', {
       method: 'POST',
       body: { connection_id: cid, user: delModal.user, host: delModal.host, drop: true }
     })
     if (!alive) return
     if (!j || j.ok === false) {
-      delModal.error = (j && j.error) || '删除用户失败'
+      delModal.error = apiErr(j, '删除用户失败')
       return
     }
     const display = formatUserHost(delModal.user, delModal.host)
@@ -537,7 +548,7 @@ async function confirmDel() {
     await loadData()
   } catch (e) {
     if (!alive) return
-    delModal.error = (e && e.message) || String(e)
+    delModal.error = errText(e)
   } finally {
     if (alive) busyAction.value = ''
   }

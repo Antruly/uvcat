@@ -272,6 +272,15 @@ export function quoteSqlLiteral(value) {
   return "'" + String(value == null ? '' : value).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'"
 }
 
+/** 自定义主机（非 %）用户的 GRANT / REVOKE SQL；后端 /api/meta/grant 对带 @host 的 grantee 会丢失 @，这里走 /api/query 精确执行。 */
+export function buildGrantSql(user, host, privileges, object, revoke, withGrantOption) {
+  const who = quoteSqlLiteral(user) + '@' + quoteSqlLiteral(host || '%')
+  const obj = formatObjectForDisplay(object)
+  if (revoke) return 'REVOKE ' + privileges + ' ON ' + obj + ' FROM ' + who
+  return 'GRANT ' + privileges + ' ON ' + obj + ' TO ' + who +
+    (withGrantOption ? ' WITH GRANT OPTION' : '')
+}
+
 export function buildAccountAttributes(account) {
   const a = account || DEFAULT_ACCOUNT
   const req = a.require === 'REQUIRE SSL'
