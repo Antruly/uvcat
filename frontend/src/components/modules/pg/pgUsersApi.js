@@ -1,24 +1,47 @@
 /** PostgreSQL 数据库用户模块：真实后端调用与数据整理（无 mock） */
-import { api, enc } from '../../../api'
+import { rawFetch, enc } from '../../../api'
 
 export const ATTR_KEYS = ['LOGIN', 'SUPERUSER', 'CREATEDB', 'CREATEROLE', 'INHERIT', 'REPLICATION', 'BYPASSRLS']
 export const DB_PRIVS = ['CONNECT', 'CREATE', 'TEMPORARY']
 export const SCHEMA_PRIVS = ['USAGE', 'CREATE']
 export const TABLE_PRIVS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']
 
+/** 与参考页 __uvApiCall 一致：解析 JSON 并保留 HTTP 状态供错误原文展示 */
+export async function apiCall(path, opts = {}) {
+  const r = await rawFetch(path, opts)
+  const text = await r.text()
+  let j
+  try {
+    j = text ? JSON.parse(text) : {}
+  } catch (e) {
+    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
+  }
+  if (!r.ok && j && j.ok === undefined) j.ok = false
+  if (j && typeof j === 'object') j.__status = r.status
+  return j
+}
+
 export function errText(e) {
   if (e == null) return '操作失败'
   if (typeof e === 'string') return e
+  if (e.__status && (e.error || e.message)) return apiErr(e)
   if (e.message) return String(e.message)
   if (e.error) return String(e.error)
   return String(e)
 }
 
-/** 从 api() 返回体中提取原始错误（优先后端 error 原文） */
+/** 从 apiCall() 返回体中提取原始错误（优先后端 error 原文，保留 HTTP 状态） */
 export function apiErr(j, fallback) {
-  if (j && j.error) return String(j.error)
-  if (j && j.message) return String(j.message)
-  return fallback || '后端返回失败'
+  const status = (j && j.__status) ? j.__status : 0
+  const withStatus = (msg) => {
+    let e = String(msg)
+    if (status >= 400 && e.indexOf('HTTP') < 0) e += '（HTTP ' + status + '）'
+    return e
+  }
+  if (j && j.error) return withStatus(j.error)
+  if (j && j.message) return withStatus(j.message)
+  const base = fallback || '后端返回失败'
+  return status >= 400 ? withStatus(base) : base
 }
 
 export function parseBool(v) {
@@ -88,7 +111,7 @@ export function attrsToSql(a) {
 
 /** 执行真实 SQL（用于角色成员关系、默认权限等 PostgreSQL 专用语句） */
 export async function runSql(cid, sql) {
-  const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+  const j = await apiCall('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
   if (!j || j.ok === false) throw new Error(apiErr(j, '执行 SQL 失败'))
   return j
 }
@@ -140,9 +163,9 @@ export async function fetchRoles(cid) {
     "rolreplication, rolbypassrls, rolconnlimit " +
     "FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY rolname"
   const jobs = [
-    api('/api/meta/users?' + enc({ connection_id: cid })),
-    api('/api/meta/user_details?' + enc({ connection_id: cid })),
-    api('/api/meta/schemas?' + enc({ connection_id: cid })),
+    apiCall('/api/meta/users?' + enc({ connection_id: cid })),
+    apiCall('/api/meta/user_details?' + enc({ connection_id: cid })),
+    apiCall('/api/meta/schemas?' + enc({ connection_id: cid })),
     runSql(cid, sqlRoles),
     runSql(cid, 'SELECT current_database() AS db')
   ]
@@ -269,8 +292,8 @@ export async function fetchSchemaData(cid, role, schema) {
     "AND e.grantee = (SELECT oid FROM pg_roles WHERE rolname = " + roleLit + ") " +
     "AND e.privilege_type = 'SELECT') AS default_select"
   const settled = await Promise.allSettled([
-    api('/api/meta/tables?' + enc({ connection_id: cid, schema: schemaName })),
-    api('/api/meta/privileges?' + enc({ connection_id: cid, schema: schemaName })),
+    apiCall('/api/meta/tables?' + enc({ connection_id: cid, schema: schemaName })),
+    apiCall('/api/meta/privileges?' + enc({ connection_id: cid, schema: schemaName })),
     runSql(cid, flagSql)
   ])
   const [tablesR, privsR, flagR] = settled
@@ -361,15 +384,15 @@ export async function fetchSchemaData(cid, role, schema) {
 }
 
 export async function createPgUser(cid, name, password) {
-  return api('/api/create/user', { method: 'POST', body: { connection_id: cid, name, password } })
+  return apiCall('/api/create/user', { method: 'POST', body: { connection_id: cid, name, password } })
 }
 
 export async function alterPgUser(cid, user, payload) {
-  return api('/api/user/alter', { method: 'POST', body: Object.assign({ connection_id: cid, user }, payload || {}) })
+  return apiCall('/api/user/alter', { method: 'POST', body: Object.assign({ connection_id: cid, user }, payload || {}) })
 }
 
 export async function grantPgPrivilege(cid, grantee, privileges, object, revoke) {
   const body = { connection_id: cid, grantee, privileges, object }
   if (revoke) body.revoke = true
-  return api('/api/meta/grant', { method: 'POST', body })
+  return apiCall('/api/meta/grant', { method: 'POST', body })
 }

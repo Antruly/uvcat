@@ -3,7 +3,7 @@ import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { S, ensureOpen, toast } from '../../../store'
 import {
   errText, apiErr, formatBytes, isPgConn, copyText, runSql,
-  fetchTablespaces, createTablespace,
+  fetchTablespaces, fetchTablespaceMeta, createTablespace,
   pgTablespaceCreateSql, pgTablespaceRowSql,
   pgTablespaceDefaultSql, pgTablespaceDropSql
 } from './pgEngineApi'
@@ -33,6 +33,7 @@ const loadError = ref('')
 const actionError = ref('')
 const actionMsg = ref('')
 const notice = ref('')
+const metaWarning = ref('')
 
 const formOpen = ref(false)
 const creating = ref(false)
@@ -47,7 +48,7 @@ const modal = reactive({ open: false, kind: '', target: '', sql: '', error: '', 
 
 let reqSeq = 0
 
-function normalizeRow(r) {
+function normalizeRow(r, extra) {
   const name = String((r && r.name) || '')
   const size = Number((r && r.size_bytes) || 0)
   const hasUsed = r && r.used_bytes !== undefined && r.used_bytes !== null && r.used_bytes !== ''
@@ -55,10 +56,15 @@ function normalizeRow(r) {
   const pct = hasUsed && size > 0 ? Math.max(0, Math.min(100, Math.round((used / size) * 100))) : null
   const type = (r && r.type) ? String(r.type) : (name === 'pg_global' ? '系统' : '用户')
   const auto = r && typeof r.autoextend === 'boolean' ? (r.autoextend ? '是' : '否') : '—'
+  const ex = extra || {}
+  const loc = (r && (r.location || r.path || r.file)) || ex.location || ''
+  const owner = (r && (r.owner || r.owner_name || r.user)) || ex.owner || ''
   return {
     name,
     type,
-    file: (r && (r.location || r.path || r.file)) || '—',
+    owner: String(owner || ''),
+    location: String(loc || ''),
+    file: loc ? String(loc) : '—',
     sizeBytes: size,
     sizeText: formatBytes(size),
     usedText: hasUsed ? formatBytes(used) : '—',
@@ -98,6 +104,7 @@ async function load(opts = {}) {
     notice.value = ''
   }
   loadError.value = ''
+  metaWarning.value = ''
   if (!c) {
     rows.value = []
     loadError.value = '没有可用的数据库连接'
@@ -116,16 +123,23 @@ async function load(opts = {}) {
     const cid = await ensureOpen(c)
     if (seq !== reqSeq) return
     currentCid.value = cid
-    const j = await fetchTablespaces(cid)
+    const [j, meta] = await Promise.all([
+      fetchTablespaces(cid),
+      fetchTablespaceMeta(cid)
+    ])
     if (seq !== reqSeq) return
     if (!j || j.ok === false) throw new Error(apiErr(j, '读取表空间失败'))
-    rows.value = (Array.isArray(j.tablespaces) ? j.tablespaces : []).map(normalizeRow)
+    const infoMap = (meta && meta.map) || {}
+    rows.value = (Array.isArray(j.tablespaces) ? j.tablespaces : [])
+      .map(r => normalizeRow(r, infoMap[String((r && r.name) || '')]))
     source.value = j.source || ''
+    metaWarning.value = meta && meta.error ? ('表空间属主 / 位置读取失败：' + meta.error) : ''
     if (previewIndex.value >= rows.value.length) previewIndex.value = -1
   } catch (e) {
     if (seq !== reqSeq) return
     rows.value = []
     source.value = ''
+    metaWarning.value = ''
     loadError.value = errText(e)
   } finally {
     if (seq === reqSeq) loading.value = false
@@ -403,7 +417,10 @@ onBeforeUnmount(() => {
                 </tr>
                 <template v-else>
                   <tr v-for="(r, idx) in rows" :key="r.name">
-                    <td><b class="mono">{{ r.name }}</b></td>
+                    <td>
+                      <b class="mono">{{ r.name }}</b>
+                      <div v-if="r.owner" class="du-cell-sub du-wrap ts-owner">owner {{ r.owner }}</div>
+                    </td>
                     <td>
                       <span class="badge" :class="r.type === '系统' ? 'y' : r.type === '临时' ? 'n' : 'g'">{{ r.type }}</span>
                     </td>
@@ -435,6 +452,7 @@ onBeforeUnmount(() => {
               引擎：PostgreSQL · 新建 / 扩展数据文件会自动生成对应方言的 SQL 并在下方预览；「删除」会先弹二次确认。
             </div>
             <div v-if="source" class="du-note ts-source">数据来源：{{ source }}</div>
+            <div v-if="metaWarning" class="du-warn">{{ metaWarning }}</div>
             <div v-if="notice" class="du-warn">{{ notice }}</div>
             <div v-if="actionMsg" class="du-ok">{{ actionMsg }}</div>
             <div v-if="actionError" class="du-error">{{ actionError }}</div>
@@ -506,6 +524,8 @@ onBeforeUnmount(() => {
 .ts-table { min-width: 760px; }
 .ts-table td, .ts-table th { white-space: nowrap; padding-left: 5px; padding-right: 5px; }
 .ts-table .ts-path { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
+.du-cell-sub { font-size: 11px; color: var(--fg-dim); line-height: 1.35; margin-top: 2px; max-width: 240px; }
+.ts-owner { font-size: 10.5px; }
 .ts-usage { display: flex; align-items: center; gap: 6px; }
 .ts-pct { font-size: 10.5px; }
 .ts-actions { text-align: right; white-space: nowrap; }

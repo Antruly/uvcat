@@ -54,16 +54,22 @@ function normalizeRow(r, map) {
   const key = table + '.' + name
   const st = (map && map[key]) || ''
   const ddl = String((r && (r.ddl || r.statement)) || '')
+  const lv = /FOR\s+EACH\s+(ROW|STATEMENT)/i.exec(ddl)
   return {
     name,
     table,
     timing: String((r && r.timing) || ''),
     event: String((r && r.event) || ''),
+    level: lv ? lv[1].toUpperCase() : 'ROW',
     statement: String((r && r.statement) || ''),
     ddl,
     status: st || '—',
     raw: r || {}
   }
+}
+
+function isEnabledStatus(st) {
+  return st === 'ENABLE' || st === 'ALWAYS' || st === 'REPLICA'
 }
 
 function defPreview(ddl) {
@@ -543,14 +549,17 @@ onBeforeUnmount(() => {
                   <tr v-for="(r, idx) in rows" :key="r.name + '@' + r.table">
                     <td><b class="mono">{{ r.name }}</b></td>
                     <td class="mono">{{ r.table }}</td>
-                    <td>{{ r.timing }} <span class="dim">FOR EACH ROW</span></td>
+                    <td>{{ r.timing }} <span class="dim">FOR EACH {{ r.level }}</span></td>
                     <td class="mono">{{ r.event }}</td>
                     <td>
-                      <span class="badge" :class="r.status === 'ENABLE' ? 'g' : 'n'">{{ r.status }}</span>
+                      <span class="badge" :class="isEnabledStatus(r.status) ? 'g' : 'n'">{{ r.status }}</span>
                     </td>
                     <td class="mono dim trg-def-cell" :title="r.ddl">{{ defPreview(r.ddl) }}</td>
                     <td class="trg-actions">
-                      <button class="btn ghost" type="button" :disabled="!!busyAction" @click="toggleTrigger(r)">
+                      <button class="btn ghost" type="button"
+                              :disabled="!!busyAction || r.status === '—'"
+                              :title="r.status === '—' ? '触发器启停状态未读取，暂不可切换' : ''"
+                              @click="toggleTrigger(r)">
                         {{ r.status === 'DISABLE' ? '启用' : '禁用' }}
                       </button>
                       <button class="btn ghost" type="button" @click="viewDef(idx)">查看定义</button>
