@@ -26,24 +26,32 @@ async function checkUpdate() {
   update.cls = ''
   update.html = UPDATE_LOADING_TEXT
   try {
-    let done = false
+    let relErr = null
     try {
       const rel = await fetchLatestRelease(7000)
       const r = buildReleaseStatus(rel, cur)
+      if (!alive) return
       update.cls = r.cls
       update.html = r.html
-      done = true
-    } catch (e) {}
-    if (done) return
+      return
+    } catch (e) {
+      relErr = e
+    }
+    if (!alive) return
+    let tagErr = null
     try {
       const tags = await fetchLatestTags(6000)
       const r = buildTagStatus(tags, cur)
+      if (!alive) return
       update.cls = r.cls
       update.html = r.html
-      done = true
-    } catch (e) {}
-    if (done) return
-    const r = buildUpdateErrorStatus(cur)
+      return
+    } catch (e) {
+      tagErr = e
+    }
+    if (!alive) return
+    const detail = (tagErr && tagErr.message) || (relErr && relErr.message) || ''
+    const r = buildUpdateErrorStatus(cur, detail)
     update.cls = r.cls
     update.html = r.html
   } finally {
@@ -55,7 +63,7 @@ onMounted(() => {
   curVer.value = readVersion()
   fetchGitHubRepo(6000).then(repo => {
     if (!alive) return
-    if (repo) starsText.value = formatRepoStats(repo)
+    starsText.value = repo ? formatRepoStats(repo) : STATS_OFFLINE_TEXT
   }).catch(() => {
     if (!alive) return
     starsText.value = STATS_OFFLINE_TEXT

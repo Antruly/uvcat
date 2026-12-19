@@ -105,10 +105,14 @@ export function buildTagStatus(tags, cur) {
   }
 }
 
-export function buildUpdateErrorStatus(cur) {
+export function buildUpdateErrorStatus(cur, errDetail) {
+  const detail = String(errDetail == null ? '' : errDetail).trim().slice(0, 240)
+  const tail = detail
+    ? ' · 错误详情：<span style="font-family:var(--font-mono)">' + escH(detail) + '</span>'
+    : ''
   return {
     cls: 'err',
     html: '无法连接 GitHub 检查更新（当前网络未访问到 api.github.com）· 当前版本 <b>' +
-      escH(cur) + '</b> · ' + accentLink(RELEASES_URL, '手动打开 GitHub Releases')
+      escH(cur) + '</b> · ' + accentLink(RELEASES_URL, '手动打开 GitHub Releases') + tail
   }
 }
