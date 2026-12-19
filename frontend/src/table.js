@@ -84,10 +84,11 @@ export function selectList(tab, conn) {
 }
 
 /* ---------- 筛选条件树 -> SQL ---------- */
-export function quoteSqlVal(v, col) {
+export function quoteSqlVal(v, col, eng) {
   const s = String(v == null ? '' : v).trim()
   if (isNumCol(col) && /^-?\d+(\.\d+)?$/.test(s)) return s
-  return "'" + s.replace(/'/g, "''") + "'"
+  const q = s.replace(/'/g, "''")
+  return (eng === 'sqlserver' ? "N'" : "'") + q + "'"
 }
 function likePattern(raw, op) {
   const s = String(raw == null ? '' : raw).trim()
@@ -106,20 +107,20 @@ export function condSQL(c, cols, eng) {
   if (op === 'IN' || op === 'NOT IN') {
     const parts = String(c.value || '').split(',').map(s => s.trim()).filter(Boolean)
     if (!parts.length) return null
-    return f + ' ' + op + ' (' + parts.map(p => quoteSqlVal(p, col)).join(', ') + ')'
+    return f + ' ' + op + ' (' + parts.map(p => quoteSqlVal(p, col, eng)).join(', ') + ')'
   }
   if (op === 'BETWEEN') {
     const p = String(c.value || '').split(',').map(s => s.trim())
     if (p.length < 2) return null
-    return f + ' BETWEEN ' + quoteSqlVal(p[0], col) + ' AND ' + quoteSqlVal(p[1], col)
+    return f + ' BETWEEN ' + quoteSqlVal(p[0], col, eng) + ' AND ' + quoteSqlVal(p[1], col, eng)
   }
   if (c.value === undefined || c.value === null || String(c.value).trim() === '') return null
   if (op === 'LIKE' || op === 'NOT LIKE' || op === '从开始包含' || op === '从结束包含') {
     const pat = likePattern(c.value, op)
     const sqlOp = (op === '从开始包含' || op === '从结束包含') ? 'LIKE' : op
-    return f + ' ' + sqlOp + ' ' + quoteSqlVal(pat, { name: col.name, type: 'VARCHAR' })
+    return f + ' ' + sqlOp + ' ' + quoteSqlVal(pat, { name: col.name, type: 'VARCHAR' }, eng)
   }
-  return f + ' ' + op + ' ' + quoteSqlVal(c.value, col)
+  return f + ' ' + op + ' ' + quoteSqlVal(c.value, col, eng)
 }
 export function whereSQL(node, cols, eng) {
   const parts = []
@@ -200,9 +201,75 @@ function sortClause(tab, conn) {
   if (!c) return ''
   return qi(eng, c.name) + ' ' + (tab._sortDir || 'ASC')
 }
+function mongoScalar(raw, col) {
+  const s = String(raw == null ? '' : raw).trim()
+  const ty = String((col && col.type) || '')
+  if (/Bool/i.test(ty)) return s === 'true' || s === '1' || s === 'True'
+  if (/Int|Long|Double|Decimal|Number/i.test(ty) && s !== '' && !isNaN(Number(s))) return Number(s)
+  if (/^[\[{]/.test(s)) { try { return JSON.parse(s) } catch (e) {} }
+  return s
+}
+function mongoRegexFromLike(pat) {
+  let out = ''
+  for (const ch of String(pat == null ? '' : pat)) {
+    if (ch === '%') out += '.*'
+    else if (ch === '_') out += '.'
+    else if (/[.*+?^${}()|[\]\\]/.test(ch)) out += '\\' + ch
+    else out += ch
+  }
+  return '^' + out + '$'
+}
+function mongoCond(c, cols) {
+  const col = (cols || []).find(x => x.name === c.field) || { name: c.field, type: '' }
+  const f = String(c.field || '')
+  if (!f) return null
+  const op = String(c.op || '=').toUpperCase()
+  if (op === 'IS NULL') return { [f]: null }
+  if (op === 'IS NOT NULL') return { [f]: { $exists: true, $ne: null } }
+  if (op === 'IN' || op === 'NOT IN') {
+    const parts = String(c.value || '').split(',').map(s => s.trim()).filter(Boolean)
+    if (!parts.length) return null
+    const vals = parts.map(p => mongoScalar(p, col))
+    return { [f]: op === 'IN' ? { $in: vals } : { $nin: vals } }
+  }
+  if (op === 'BETWEEN') {
+    const p = String(c.value || '').split(',').map(s => s.trim())
+    if (p.length < 2) return null
+    return { [f]: { $gte: mongoScalar(p[0], col), $lte: mongoScalar(p[1], col) } }
+  }
+  if (c.value === undefined || c.value === null || String(c.value).trim() === '') return null
+  if (op === 'LIKE' || op === 'NOT LIKE' || op === '从开始包含' || op === '从结束包含') {
+    const pat = likePattern(c.value, op)
+    const rx = mongoRegexFromLike(pat)
+    return { [f]: op === 'NOT LIKE' ? { $not: { $regex: rx, $options: 'i' } } : { $regex: rx, $options: 'i' } }
+  }
+  const v = mongoScalar(c.value, col)
+  const M = { '=': '$eq', '<>': '$ne', '!=': '$ne', '<': '$lt', '<=': '$lte', '>': '$gt', '>=': '$gte' }
+  if (M[op]) return { [f]: { [M[op]]: v } }
+  return { [f]: v }
+}
+export function mongoFilter(node, cols) {
+  const items = []
+  for (const it of ((node && node.items) || [])) {
+    if (it.enabled === false) continue
+    let doc = null
+    if (it.kind === 'cond') doc = mongoCond(it, cols)
+    else { const inner = mongoFilter(it, cols); if (inner && Object.keys(inner).length) doc = inner }
+    if (!doc) continue
+    items.push({ conn: String(it.conn || 'AND').toUpperCase(), doc })
+  }
+  if (!items.length) return {}
+  let acc = items[0].doc
+  for (let i = 1; i < items.length; i++) {
+    acc = items[i].conn === 'OR' ? { $or: [acc, items[i].doc] } : { $and: [acc, items[i].doc] }
+  }
+  return acc
+}
 export function mongoCommand(tab, conn) {
   const lim = Number(tab.limit)
-  let q = mongoColl(tab, conn) + '.find({})'
+  const filter = mongoFilter(tab.filter, tab.columns || [])
+  const fstr = JSON.stringify(filter)
+  let q = mongoColl(tab, conn) + '.find(' + (fstr === '{}' ? '{}' : fstr) + ')'
   if (tab._sortJ !== undefined && tab._sortJ !== null && (tab.columns || [])[tab._sortJ]) {
     q += '.sort({ ' + JSON.stringify(tab.columns[tab._sortJ].name) + ': ' + (String(tab._sortDir || 'ASC').toUpperCase() === 'DESC' ? -1 : 1) + ' })'
   }

@@ -858,7 +858,13 @@ export async function loadTableTab(tab, opts = {}) {
     const cid = await ensureOpen(conn)
     const eng = TB.tableEngine(tab, conn)
     if (eng === 'mongo') {
-      const j = await api('/api/mongo/find', { method: 'POST', body: { connection_id: cid, collection: tab.name, limit: 200 } })
+      const mf = TB.mongoFilter(tab.filter, tab.columns || [])
+      const mbody = { connection_id: cid, collection: tab.name, limit: 200 }
+      if (mf && Object.keys(mf).length) mbody.filter = mf
+      if (tab._sortJ !== undefined && tab._sortJ !== null && (tab.columns || [])[tab._sortJ]) {
+        mbody.sort = { [tab.columns[tab._sortJ].name]: String(tab._sortDir || 'ASC').toUpperCase() === 'DESC' ? -1 : 1 }
+      }
+      const j = await api('/api/mongo/find', { method: 'POST', body: mbody })
       if (!j || j.ok === false) throw new Error((j && j.error) || '查询集合失败')
       const docs = j.documents || j.docs || []
       if (tab._loadToken !== myToken) return
