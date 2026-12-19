@@ -353,12 +353,16 @@ export function writeKey(connectionId, op) {
 }
 
 export function openDerivedRedis(conn, db) {
+  let storedPass = ''
+  try {
+    if (conn && conn.name) storedPass = localStorage.getItem('uvcat.pass.' + conn.name) || ''
+  } catch (e) {}
   const body = {
     kind: 'redis',
     host: (conn && conn.host) || '127.0.0.1',
     port: Number(conn && conn.port) || 6379,
     user: (conn && conn.user) || '',
-    password: (conn && (conn._password || conn.password)) || '',
+    password: (conn && (conn._password || conn.password)) || storedPass,
     database: String(normalizeDbValue(db))
   }
   return apiCall('/api/connect', { method: 'POST', body: body })
