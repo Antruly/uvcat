@@ -468,6 +468,24 @@ std::string win_augment_client_library_error(const std::string& msg) {
         "指向 oci.dll 的完整路径；如使用 tnsnames.ora，请设置 TNS_ADMIN 指向其所在目录，重启 uvcat 或服务后生效。"
         "程序会自动搜索 ORACLE_HOME\\bin、C:\\oracle\\*\\bin、C:\\instantclient* 等目录。"
         "官方下载：https://www.oracle.com/database/technologies/instant-client/downloads.html 。");
+  } else if (contains(msg, "OracleODBC") || contains(msg, "Oracle") ||
+             contains(msg, "ODBC 连接失败")) {
+    if (contains(msg, "SQL Server") || contains(msg, "sqlsrv") ||
+        contains(msg, "msodbcsql")) {
+      append_guidance(&out,
+          "SQL Server 通过 Windows 系统 ODBC 驱动访问，Windows 安装包不随附驱动。"
+          "请安装 Microsoft ODBC Driver 18 或 17 for SQL Server，并在 Windows「ODBC 数据源管理器」中确认驱动已注册；"
+          "安装后重启 uvcat 或服务。下载：https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server 。"
+          "如需使用其他 ODBC 驱动管理器，可设置环境变量 UVCPP_DB_ODBC_LIBRARY 指向其 DLL。");
+    } else {
+      append_guidance(&out,
+          "Oracle 在 Windows 上通过系统 ODBC 驱动访问，Windows 安装包不随附 Oracle 客户端或 ODBC 驱动。"
+          "请安装 Oracle Instant Client（Basic 或 Basic Light，并安装对应版本的 ODBC 补充包 / Oracle ODBC Driver），"
+          "在 Windows「ODBC 数据源管理器」中确认驱动已注册（连接串默认 Driver=OracleODBC23 对应 Instant Client 23，"
+          "也可在连接配置中把驱动名改为已安装版本，例如 OracleODBC19 / OracleODBC21）。"
+          "也可以把 Oracle Instant Client 解压到 C:\\oracle\\instantclient* 并加入 PATH；安装后重启 uvcat 或服务。"
+          "官方下载：https://www.oracle.com/database/technologies/instant-client/downloads.html 。");
+    }
   } else if (contains(msg, "ODBC") || contains(msg, "odbc") ||
              contains(msg, "IM002") || contains(msg, "SQL Server")) {
     append_guidance(&out,
