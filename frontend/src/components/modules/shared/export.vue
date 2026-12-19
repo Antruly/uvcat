@@ -1,13 +1,17 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { S, activeConn, ensureOpen, toast } from '../../../store'
 import {
   EXPORT_FORMATS, SQL_MODES, errText, buildSelectSQL, normalizeDelimiter,
   fetchSchemas, fetchObjects, fetchColumns, postExport, requestTableExportSQL,
   downloadBlob, downloadText, copyText, fmtSize
 } from './export/exApi'
+import JobPanel from './jobs/JobPanel.vue'
+import { startJob, downloadJob } from './jobs/jobApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
+const jobsRef = ref(null)
+const pendingDownloads = new Set()
 
 const SQL_KINDS = ['mysql', 'mariadb', 'postgres', 'postgresql', 'sqlserver', 'oracle', 'sqlite']
 function isSqlConn(c) {
@@ -391,6 +395,30 @@ function stopElapsedTimer() {
   if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null }
 }
 
+async function onExportJobFinished(j) {
+  if (!j || !j.id || !j.downloadable) return
+  if (!pendingDownloads.has(j.id)) return
+  pendingDownloads.delete(j.id)
+  try {
+    const r = await downloadJob(j.id)
+    if (!r.ok) throw new Error('HTTP ' + r.status)
+    const blob = await r.blob()
+    let name = (j.result && (j.result.filename || j.result.file)) || j.file_name || (j.id + '.bin')
+    const cd = r.headers.get('content-disposition') || ''
+    const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd)
+    if (m) { try { name = decodeURIComponent(m[1]) } catch (e) { name = m[1] } }
+    downloadBlob(name, blob)
+    result.value = {
+      kind: 'ok',
+      title: '导出完成',
+      file: name,
+      meta: fmtSize(blob.size) + '（已开始下载）'
+    }
+  } catch (e) {
+    toast('下载导出结果失败：' + errText(e), 'i-x')
+  }
+}
+
 async function doExport() {
   if (busy.value) return
   clearResult()
@@ -404,7 +432,7 @@ async function doExport() {
   }
   const sqlDump = fmt === 'SQL' && sqlUseTableExport.value
   if (sqlDump && objectType.value !== 'table') {
-    setError('视图不支持整表 SQL 导出（/api/table/export_sql 仅基表）')
+    setError('视图不支持整表 SQL 导出')
     toast('导出失败：视图不支持整表 SQL 导出', 'i-x')
     return
   }
@@ -417,88 +445,52 @@ async function doExport() {
   busy.value = true
   startElapsedTimer()
   try {
-    if (sqlDump) {
-      const cid = await ensureOpen(c)
-      const previewOnly = sqlPreviewOnly.value
+    const cid = await ensureOpen(c)
+    if (sqlDump && sqlPreviewOnly.value) {
       const j = await requestTableExportSQL({
         connection_id: cid, schema: sch, tables: [name],
-        mode: sqlMode.value, drop: sqlDrop.value, preview: previewOnly
+        mode: sqlMode.value, drop: sqlDrop.value, preview: true
       })
       const content = String(j.content || '')
       const bytes = (j.bytes != null) ? Number(j.bytes) : new Blob([content]).size
-      if (previewOnly) {
-        previewText.value = content.length > 6000 ? content.slice(0, 6000) + '\n…（预览已截断）' : content
-        previewError.value = ''
-        result.kind = 'ok'
-        result.title = '预览完成'
-        result.file = ''
-        result.meta = (j.tables != null ? j.tables + ' 张表' : '0 张表') +
-          ' · ' + (j.rows != null ? j.rows + ' 行' : '0 行') +
-          ' · ' + fmtSize(bytes) + '（' + Number(bytes).toLocaleString() + ' 字节）'
-        markExport(true, {
-          kind: 'sql_preview', format: fmt, schema: sch, table: name,
-          filename: '', bytes, rows: j.rows, tables: j.tables, mode: sqlMode.value
-        })
-        toast('SQL 预览已生成')
-      } else {
-        const fname = sqlDumpName()
-        downloadText(fname, content)
-        result.kind = 'ok'
-        result.title = '导出完成'
-        result.file = fname
-        result.meta = (j.tables != null ? j.tables + ' 张表 · ' : '') +
-          (j.rows != null ? j.rows + ' 行 · ' : '') +
-          fmtSize(bytes) + '（已开始下载）' +
-          (bytes >= 1024 ? ' · ' + Number(bytes).toLocaleString() + ' 字节' : '')
-        markExport(true, {
-          kind: 'download', format: fmt, schema: sch, table: name,
-          filename: fname, bytes, rows: j.rows, tables: j.tables, mode: sqlMode.value
-        })
-        toast('导出完成：' + fname)
+      previewText.value = content.length > 6000 ? content.slice(0, 6000) + '\n…（预览已截断）' : content
+      previewError.value = ''
+      result.value = { kind: 'ok', title: '预览完成', file: '', meta: (j.tables != null ? j.tables + ' 张表' : '0 张表') + ' · ' + fmtSize(bytes) }
+      markExport(true, { kind: 'sql_preview', format: fmt, schema: sch, table: name, filename: '', bytes, rows: j.rows, tables: j.tables, mode: sqlMode.value })
+      toast('SQL 预览已生成')
+      return
+    }
+    let body
+    if (sqlDump) {
+      body = {
+        kind: 'export',
+        subtype: 'table_sql',
+        connection_id: cid,
+        schema: sch,
+        tables: [name],
+        mode: sqlMode.value,
+        drop: !!sqlDrop.value,
+        preview: false
       }
     } else {
-      const cid = await ensureOpen(c)
-      const body = buildRequest(cid, { preview: false })
-      const isXlsx = fmt === 'XLSX'
-      const url = isXlsx ? '/api/export/xlsx' : '/api/export'
-      const r = await postExport(url, body, {
-        binary: true,
-        expectJson: !!body.output_path,
-        fallbackName: name + '.' + fmt.toLowerCase()
-      })
-      if (r.json) {
-        const j = r.json
-        const bytes = j.bytes != null ? Number(j.bytes) : 0
-        result.kind = 'ok'
-        result.title = '导出完成（服务端落盘）'
-        result.file = j.output_path || ''
-        result.meta = 'rows=' + (j.rows != null ? j.rows : '?') +
-          ' · bytes=' + bytes + '（' + fmtSize(bytes) + '）' +
-          ' · truncated=' + (j.truncated ? 'true' : 'false')
-        markExport(true, {
-          kind: 'output_path', format: fmt, schema: sch, table: name,
-          filename: j.output_path || '', bytes, rows: j.rows,
-          truncated: !!j.truncated, contentType: 'application/json'
-        })
-        toast('导出完成：' + (j.output_path || name))
-      } else {
-        downloadBlob(r.filename, r.blob)
-        let meta = fmtSize(r.bytes) + '（已开始下载）'
-        if (r.bytes >= 1024) meta += ' · ' + Number(r.bytes).toLocaleString() + ' 字节'
-        if (r.truncated) meta += ' · 已截断（X-Uvcat-Truncated=true）'
-        if (isXlsx && r.truncatedCells && r.truncatedCells !== '0') meta += ' · 截断单元格=' + r.truncatedCells
-        result.kind = 'ok'
-        result.title = '导出完成'
-        result.file = r.filename
-        result.meta = meta
-        markExport(true, {
-          kind: 'download', format: fmt, schema: sch, table: name,
-          filename: r.filename, bytes: r.bytes, contentType: r.contentType || '',
-          truncated: r.truncated, truncatedCells: r.truncatedCells || ''
-        })
-        toast('导出完成：' + r.filename)
-      }
+      const req = buildRequest(cid, { preview: false })
+      body = Object.assign({ kind: 'export', subtype: 'result' }, req)
     }
+    const j = await startJob(body)
+    if (!j || j.ok === false || !j.job_id) {
+      throw new Error((j && (j.error || j.message)) || '启动导出任务失败')
+    }
+    if (!out) pendingDownloads.add(j.job_id)
+    result.value = {
+      kind: 'ok',
+      title: '已提交导出任务',
+      file: 'job_id=' + j.job_id,
+      meta: (sqlDump ? '整表 SQL' : fmt) + ' · 后台执行，进度与记录见下方「导出任务记录」，刷新页面不会丢失'
+    }
+    markExport(true, { kind: 'job', format: fmt, schema: sch, table: name, job_id: j.job_id })
+    toast('已提交导出任务：' + j.job_id)
+    await nextTick()
+    if (jobsRef.value) jobsRef.value.refreshNow()
   } catch (e) {
     const msg = errText(e)
     setError(msg)
@@ -584,7 +576,7 @@ onBeforeUnmount(() => {
         <div class="card">
           <div class="card-h">
             <svg class="ic"><use href="#i-down"/></svg>导出
-            <span class="muted">POST /api/export · /api/export/xlsx</span>
+            <span class="muted">持久任务 /api/jobs/start · 进度/记录/下载</span>
             <span class="spacer"></span>
             <span class="muted">{{ schema || '—' }} · {{ objectName || '—' }}</span>
           </div>
@@ -695,6 +687,8 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+
+        <JobPanel ref="jobsRef" kind="export" title="导出任务记录" @finished="onExportJobFinished" />
 
         <div class="card">
           <div class="card-h">

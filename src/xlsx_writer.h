@@ -23,6 +23,7 @@
  *   - 首行是表头并冻结（`<pane ySplit="1" topLeftCell="A2" state="frozen"/>`）。
  */
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,8 @@ struct XlsxWriteOptions {
   size_t batch_rows = 1000;
   /// zlib 压缩级别（1..9）；1 最快，6 是默认。
   int compression_level = 6;
+  /// 每批写完后回调（已写数据行数）；返回 false 表示取消/暂停中断。
+  std::function<bool(size_t)> on_batch;
 };
 
 struct XlsxWriteReport {

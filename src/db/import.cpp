@@ -314,88 +314,156 @@ uint64_t ImportJob::now_ms() {
           std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-void ImportJob::set_total_bytes(uint64_t n) {
+void ImportJob::fire_update() {
+  std::function<void()> cb;
+  { std::lock_guard<std::mutex> lk(mu_); cb = on_update_; }
+  if (cb) cb();
+}
+
+void ImportJob::set_update_callback(std::function<void()> cb) {
   std::lock_guard<std::mutex> lk(mu_);
-  total_bytes_ = n;
+  on_update_ = std::move(cb);
+}
+
+void ImportJob::set_total_bytes(uint64_t n) {
+  { std::lock_guard<std::mutex> lk(mu_); total_bytes_ = n; }
+  fire_update();
 }
 
 void ImportJob::add_bytes(uint64_t n) {
-  std::lock_guard<std::mutex> lk(mu_);
-  bytes_read_ += n;
+  { std::lock_guard<std::mutex> lk(mu_); bytes_read_ += n; }
+  fire_update();
 }
 
 void ImportJob::set_rows_read(uint64_t n) {
-  std::lock_guard<std::mutex> lk(mu_);
-  rows_read_ = n;
+  { std::lock_guard<std::mutex> lk(mu_); rows_read_ = n; }
+  fire_update();
 }
 
 void ImportJob::add_rows_read(uint64_t n) {
-  std::lock_guard<std::mutex> lk(mu_);
-  rows_read_ += n;
+  { std::lock_guard<std::mutex> lk(mu_); rows_read_ += n; }
+  fire_update();
 }
 
 void ImportJob::set_rows_written(uint64_t n) {
-  std::lock_guard<std::mutex> lk(mu_);
-  rows_written_ = n;
+  { std::lock_guard<std::mutex> lk(mu_); rows_written_ = n; }
+  fire_update();
 }
 
 void ImportJob::add_rows_written(uint64_t n) {
-  std::lock_guard<std::mutex> lk(mu_);
-  rows_written_ += n;
+  { std::lock_guard<std::mutex> lk(mu_); rows_written_ += n; }
+  fire_update();
 }
 
 void ImportJob::set_skipped(size_t n) {
-  std::lock_guard<std::mutex> lk(mu_);
-  skipped_ = n;
+  { std::lock_guard<std::mutex> lk(mu_); skipped_ = n; }
+  fire_update();
 }
 
 void ImportJob::add_error(size_t line, const std::string& reason) {
-  std::lock_guard<std::mutex> lk(mu_);
-  if (errors_.size() < kMaxErrors) errors_.push_back(ImportError{line, reason});
+  { std::lock_guard<std::mutex> lk(mu_);
+    if (errors_.size() < kMaxErrors) errors_.push_back(ImportError{line, reason}); }
+  fire_update();
 }
 
 void ImportJob::set_state(const std::string& state) {
-  std::lock_guard<std::mutex> lk(mu_);
-  state_ = state;
-  if (state != "running" && finished_ms_ == 0) finished_ms_ = now_ms();
+  { std::lock_guard<std::mutex> lk(mu_);
+    state_ = state;
+    if (state != "running" && state != "paused" && finished_ms_ == 0)
+      finished_ms_ = now_ms(); }
+  cv_.notify_all();
+  fire_update();
 }
 
 void ImportJob::finish(const ImportReport& rep) {
-  std::lock_guard<std::mutex> lk(mu_);
-  // rows_read / bytes_read 是流式读数的单调累计；报告里的值在取消路径上
-  // 可能取的是快照前的旧值，不能拿它覆盖一个更大的累计数。
-  rows_read_ = std::max(rows_read_, rep.rows_read);
-  rows_written_ = rep.rows;
-  bytes_read_ = std::max(bytes_read_, rep.bytes_read);
-  if (rep.total_bytes) total_bytes_ = rep.total_bytes;
-  skipped_ = rep.skipped;
-  errors_ = rep.errors;
-  if (rep.cancelled) {
-    state_ = "cancelled";
-  } else if (!rep.ok) {
-    state_ = "failed";
-    error_ = rep.error;
-  } else {
-    state_ = "done";
-  }
-  if (finished_ms_ == 0) finished_ms_ = now_ms();
+  { std::lock_guard<std::mutex> lk(mu_);
+    // rows_read / bytes_read 是流式读数的单调累计；报告里的值在取消路径上
+    // 可能取的是快照前的旧值，不能拿它覆盖一个更大的累计数。
+    rows_read_ = std::max(rows_read_, rep.rows_read);
+    rows_written_ = rep.rows;
+    bytes_read_ = std::max(bytes_read_, rep.bytes_read);
+    if (rep.total_bytes) total_bytes_ = rep.total_bytes;
+    skipped_ = rep.skipped;
+    errors_ = rep.errors;
+    paused_ = false;
+    if (rep.cancelled) {
+      state_ = "cancelled";
+    } else if (!rep.ok) {
+      state_ = "failed";
+      error_ = rep.error;
+    } else {
+      state_ = "done";
+    }
+    if (finished_ms_ == 0) finished_ms_ = now_ms(); }
+  cv_.notify_all();
+  fire_update();
 }
 
 void ImportJob::fail(const std::string& error) {
-  std::lock_guard<std::mutex> lk(mu_);
-  if (error_.empty()) error_ = error;
-  if (state_ == "running") state_ = "failed";
-  if (finished_ms_ == 0) finished_ms_ = now_ms();
+  { std::lock_guard<std::mutex> lk(mu_);
+    if (error_.empty()) error_ = error;
+    paused_ = false;
+    if (state_ == "running" || state_ == "paused") state_ = "failed";
+    if (finished_ms_ == 0) finished_ms_ = now_ms(); }
+  cv_.notify_all();
+  fire_update();
 }
 
 void ImportJob::reset_counters() {
-  std::lock_guard<std::mutex> lk(mu_);
-  bytes_read_ = 0;
-  rows_read_ = 0;
+  { std::lock_guard<std::mutex> lk(mu_);
+    bytes_read_ = 0;
+    rows_read_ = 0; }
+  fire_update();
 }
 
 void ImportJob::request_cancel() {
   cancel_.store(true, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    paused_ = false;
+    if (state_ == "paused") state_ = "running";
+  }
+  cv_.notify_all();
+  fire_update();
+}
+
+bool ImportJob::request_pause() {
+  bool ok = false;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (finished_ms_ == 0 && state_ == "running") {
+      paused_ = true;
+      state_ = "paused";
+      ok = true;
+    }
+  }
+  fire_update();
+  return ok;
+}
+
+void ImportJob::request_resume() {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (paused_) {
+      paused_ = false;
+      if (state_ == "paused") state_ = "running";
+    }
+  }
+  cv_.notify_all();
+  fire_update();
+}
+
+bool ImportJob::is_paused() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return paused_;
+}
+
+bool ImportJob::cancel_requested() {
+  std::unique_lock<std::mutex> lk(mu_);
+  while (paused_ && !cancel_.load(std::memory_order_relaxed)) {
+    cv_.wait(lk);
+  }
+  return cancel_.load(std::memory_order_relaxed);
 }
 
 ImportJob::Snapshot ImportJob::snapshot() const {
@@ -412,6 +480,7 @@ ImportJob::Snapshot ImportJob::snapshot() const {
   s.errors = errors_;
   s.error = error_;
   s.cancel_requested = cancel_.load(std::memory_order_relaxed);
+  s.paused = paused_;
   s.finished_at_ms = finished_ms_;
   return s;
 }
@@ -1155,13 +1224,14 @@ ImportReport run_sql_import(DbSession& sess, const ImportOptions& opt,
     rep.elapsed_ms = elapsed_ms_since(t0);
     return rep;
   }
-  if (!runner_ok && rep.error.empty()) {
+  if (!runner_ok && !stop && rep.error.empty()) {
     rep.error = run_err.empty() ? "脚本读取失败" : run_err;
   }
-  if (stop && rep.error.empty()) {
+  if (stop) {
     // stop_on_error：与旧实现一致，ok=false、first_error 给出原因。
     rep.ok = false;
     if (!first_error.empty()) rep.error = first_error;
+    else if (rep.error.empty()) rep.error = "脚本执行失败";
   }
   if (failed > 0) rep.ok = false;
   else if (rep.error.empty()) rep.ok = true;
@@ -1194,7 +1264,7 @@ ImportReport ImportService::import_sql(const std::string& sql,
       return rep;
     }
   }
-  return run_sql_import(sess_, opt, job,
+  ImportReport r = run_sql_import(sess_, opt, job,
       [&](const std::function<bool(const SqlStatement&)>& on_stmt,
           std::string* err) {
         (void)err;
@@ -1208,6 +1278,8 @@ ImportReport ImportService::import_sql(const std::string& sql,
         }
         return true;
       });
+  if (r.bytes_read == 0) r.bytes_read = sql.size();
+  return r;
 }
 
 ImportReport ImportService::import_sql_file(const std::string& path,
@@ -1283,6 +1355,7 @@ ImportReport ImportService::import_sql_file(const std::string& path,
         const bool ok = read_file_chunks(
             path, opt.chunk_bytes,
             [&](const char* d, size_t n) {
+              if (job) job->add_bytes(n);
               sp.feed(d, n);
               // 每块之后把已切出的语句执行掉并释放。
               for (const auto& f : frags) {
@@ -1303,6 +1376,7 @@ ImportReport ImportService::import_sql_file(const std::string& path,
         return true;
       });
   r.total_bytes = total;
+  if (job) r.bytes_read = job->snapshot().bytes_read;
   return r;
 }
 

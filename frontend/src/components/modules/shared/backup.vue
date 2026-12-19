@@ -16,8 +16,11 @@ import {
   fetchTables, fetchMongoCollections, startBackupJob, fetchBackupJobs,
   fetchBackupJob, pauseBackupJob, resumeBackupJob, stopBackupJob, compressBackup
 } from './backup/backupApi'
+import JobPanel from './jobs/JobPanel.vue'
+import { startJob, uploadJob } from './jobs/jobApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
+const restoreJobsRef = ref(null)
 
 const canSchedule = computed(() => permCan('schedule'))
 const scheduleDeniedTip = computed(() => canSchedule.value ? '' : permWhy('schedule'))
@@ -884,6 +887,7 @@ const restore = reactive({
   busy: false,
   running: false,
   result: null,
+  submitted: '',
   error: ''
 })
 
@@ -899,6 +903,7 @@ function openRestore(it) {
   restore.busy = false
   restore.running = false
   restore.result = null
+  restore.submitted = ''
   restore.error = ''
   restore.open = true
 }
@@ -907,6 +912,7 @@ function closeRestore() {
   if (restore.busy) return
   restore.open = false
   restore.result = null
+  restore.submitted = ''
   restore.error = ''
 }
 
@@ -936,44 +942,53 @@ async function startRestore() {
   restore.busy = true
   restore.running = true
   restore.result = null
+  restore.submitted = ''
   restore.error = ''
   try {
     const cidv = await ensureOpen(target)
     if (!alive) return
-    let j
-    if (it.format === 'uvb') {
-      j = await restoreUvb({
-        connection_id: cidv,
-        rel: it.rel || it.name,
-        target_schema: schema,
-        dry_run: dry,
-        overwrite: over
-      })
-    } else if (it.format === 'dir') {
-      j = await restoreDir({
-        connection_id: cidv,
-        dir: it.abs || it.path,
-        target_schema: schema,
-        overwrite: over,
-        dry_run: dry
-      })
-    } else if (it.format === 'sql') {
-      j = await importSql({
-        connection_id: cidv,
-        file: it.abs || it.path,
-        dry_run: dry
-      })
-    } else {
-      const nbody = {
-        connection_id: cidv,
-        schema,
-        restore_from: it.abs || it.path,
-        format: nativeRestoreFmt(it.name)
+    if (it.format === 'uvb' || it.format === 'dir' || it.format === 'sql') {
+      let body
+      if (it.format === 'uvb') {
+        body = {
+          kind: 'restore', subtype: 'uvb', connection_id: cidv,
+          rel: it.rel || it.name, target_schema: schema,
+          dry_run: dry, overwrite: over
+        }
+      } else if (it.format === 'dir') {
+        body = {
+          kind: 'restore', subtype: 'dir', connection_id: cidv,
+          dir: it.abs || it.path, target_schema: schema,
+          dry_run: dry, overwrite: over
+        }
+      } else {
+        body = {
+          kind: 'restore', subtype: 'sql', connection_id: cidv,
+          file: it.abs || it.path, target_schema: schema, dry_run: dry
+        }
       }
-      const tcfg = loadToolCfg()[target.id] || {}
-      if (tcfg.rpath) nbody.restore_tool = tcfg.rpath
-      j = await writeNative(nbody)
+      const jr = await startJob(body)
+      if (!alive) return
+      if (!jr || jr.ok === false || !jr.job_id) {
+        throw new Error(apiErr(jr, '启动还原任务失败'))
+      }
+      restore.running = false
+      restore.submitted = jr.job_id
+      restore.result = { ok: true, dry, submitted: true, summary: ['job_id=' + jr.job_id], errors: [] }
+      toast('已提交还原任务：' + jr.job_id)
+      await nextTick()
+      if (restoreJobsRef.value) restoreJobsRef.value.refreshNow()
+      return
     }
+    const nbody = {
+      connection_id: cidv,
+      schema,
+      restore_from: it.abs || it.path,
+      format: nativeRestoreFmt(it.name)
+    }
+    const tcfg = loadToolCfg()[target.id] || {}
+    if (tcfg.rpath) nbody.restore_tool = tcfg.rpath
+    const j = await writeNative(nbody)
     if (!alive) return
     const res = normalizeRestoreResult(j, dry)
     restore.result = res
@@ -1035,6 +1050,8 @@ const filePicker = ref(null)
 const formatNotice = reactive({ open: false, ext: '', kind: 'other' })
 const upload = reactive({
   open: false,
+  file: null,
+  submitted: '',
   fileName: '',
   fileSize: 0,
   lineCount: 0,
@@ -1089,6 +1106,7 @@ function closeUpload() {
   if (upload.busy) return
   upload.open = false
   upload.result = null
+  upload.submitted = ''
   upload.error = ''
   upload.sqlText = ''
   upload.preview = ''
@@ -1113,6 +1131,8 @@ async function onFilePicked(e) {
     const cur = curConn.value
     const target = (cur && list.some(c => c.id === cur.id)) ? cur : (list[0] || null)
     if (!target) { toast('没有可用的 SQL 连接', 'i-x'); return }
+    upload.file = f
+    upload.submitted = ''
     upload.fileName = f.name
     upload.fileSize = f.size || 0
     upload.lineCount = text.split(/\r?\n/).length
@@ -1150,30 +1170,47 @@ async function startUploadRestore() {
   upload.busy = true
   upload.running = true
   upload.result = null
+  upload.submitted = ''
   upload.error = ''
   try {
     const cidv = await ensureOpen(c)
     if (!alive) return
     const targetSchema = String(upload.targetSchema || '').trim()
-    const prefix = (targetSchema && targetSchema !== defaultSchema(c))
-      ? schemaSwitchSql(c, targetSchema)
-      : ''
-    const payload = {
-      connection_id: cidv,
-      sql: prefix + upload.sqlText,
-      dry_run: !!upload.dryRun
-    }
-    if (targetSchema) payload.schema = targetSchema
-    const j = await importSql(payload)
-    if (!alive) return
-    const res = normalizeImportResult(j, !!upload.dryRun)
-    upload.result = res
-    upload.running = false
-    if (res.ok) {
-      toast(upload.dryRun ? '校验通过：' + upload.fileName : '还原完成：' + upload.fileName)
+    let j
+    if (upload.file) {
+      const q = {
+        kind: 'restore',
+        subtype: 'sql',
+        connection_id: cidv,
+        target_schema: targetSchema,
+        dry_run: upload.dryRun ? 'true' : 'false',
+        filename: upload.fileName || upload.file.name
+      }
+      j = await uploadJob(q, upload.file)
     } else {
-      toast('还原失败：' + (res.errors[0] || upload.fileName), 'i-x')
+      const prefix = (targetSchema && targetSchema !== defaultSchema(c))
+        ? schemaSwitchSql(c, targetSchema)
+        : ''
+      j = await startJob({
+        kind: 'restore',
+        subtype: 'sql',
+        connection_id: cidv,
+        target_schema: targetSchema,
+        sql: prefix + upload.sqlText,
+        filename: upload.fileName || 'inline.sql',
+        dry_run: !!upload.dryRun
+      })
     }
+    if (!alive) return
+    if (!j || j.ok === false || !j.job_id) {
+      throw new Error(apiErr(j, '启动还原任务失败'))
+    }
+    upload.running = false
+    upload.submitted = j.job_id
+    upload.result = { ok: true, dry: !!upload.dryRun, submitted: true, summary: ['job_id=' + j.job_id], errors: [] }
+    toast('已提交还原任务：' + j.job_id)
+    await nextTick()
+    if (restoreJobsRef.value) restoreJobsRef.value.refreshNow()
   } catch (e) {
     if (!alive) return
     upload.running = false
@@ -1631,6 +1668,8 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <JobPanel ref="restoreJobsRef" kind="restore" title="还原任务记录" />
+
           <div class="card bk-recent">
             <div class="card-h bk-recent-head">
               <svg class="ic"><use href="#i-hist"/></svg>
@@ -1696,6 +1735,7 @@ onBeforeUnmount(() => {
     </div>
 
     <input
+      id="bkFilePicker"
       ref="filePicker"
       type="file"
       accept=".uvbak,.uvb,.sql,.bak,.dump,.gz,.zip,.rdb,.db,text/plain,application/octet-stream"
@@ -1735,7 +1775,8 @@ onBeforeUnmount(() => {
               <label class="sw"><input type="checkbox" id="brOver" v-model="restore.overwrite" :disabled="restore.busy">覆盖同名对象</label>
             </div>
             <div id="brMsg" class="mono" style="font-size:12px;margin-top:8px">
-              <span v-if="restore.running" class="muted">正在还原 {{ restore.item && restore.item.name }} …</span>
+              <span v-if="restore.running" class="muted">正在提交还原任务 {{ restore.item && restore.item.name }} …</span>
+              <span v-else-if="restore.submitted" style="color:var(--accent)">已提交还原任务：{{ restore.submitted }}（后台执行中，进度与记录见页面「还原任务记录」，刷新页面不会丢失）</span>
               <template v-else-if="restore.result">
                 <span :style="{ color: restore.result.ok ? 'var(--accent)' : 'var(--danger)' }">
                   {{ restore.result.ok ? (restore.result.dry ? '校验通过（未写入）' : '还原完成') : '还原失败' }}
@@ -1752,7 +1793,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="modal-f">
             <span class="muted" style="font-size:11.5px">
-              调用真实还原接口（.uvbak → /api/backup/uvb/restore，native → /api/backup/native，.sql → /api/import/sql）
+              .uvbak / 目录 / .sql 通过 POST /api/jobs/start 提交持久化还原任务；native 走 /api/backup/native
             </span>
             <span class="spacer"></span>
             <button class="btn ghost" id="brCancel" :disabled="restore.busy" @click="closeRestore">取消</button>
@@ -1858,7 +1899,8 @@ onBeforeUnmount(() => {
             <div class="du-sec-t" style="margin-top:8px">SQL 预览（前 40 行）</div>
             <pre class="bk-cmd mono" style="max-height:160px;overflow:auto">{{ upload.preview }}</pre>
             <div id="rsMsg" class="mono" style="font-size:12px;margin-top:10px">
-              <span v-if="upload.running" class="muted">正在还原 {{ upload.fileName }} …</span>
+              <span v-if="upload.running" class="muted">正在提交还原任务 {{ upload.fileName }} …</span>
+              <span v-else-if="upload.submitted" style="color:var(--accent)">已提交还原任务：{{ upload.submitted }}（后台执行中，进度与记录见页面「还原任务记录」，刷新页面不会丢失）</span>
               <template v-else-if="upload.result">
                 <span :style="{ color: upload.result.ok ? 'var(--accent)' : 'var(--danger)' }">
                   {{ upload.result.ok ? (upload.result.dry ? '校验通过（dry-run，未写入）' : '还原完成') : '还原失败' }}
@@ -1874,7 +1916,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="modal-f">
-            <span class="muted" style="font-size:11.5px">真实调用 POST /api/import/sql 执行上传文件（按脚本内容覆盖/写入）；上传的备份文件仅用于目标实例还原</span>
+            <span class="muted" style="font-size:11.5px">通过 POST /api/jobs/upload 提交持久化 SQL 还原任务（后台执行，可暂停/停止，刷新不丢）</span>
             <span class="spacer"></span>
             <button class="btn ghost" id="rsCancel" :disabled="upload.busy" @click="closeUpload">取消</button>
             <button class="btn run" id="rsGo" :disabled="upload.busy" @click="startUploadRestore">

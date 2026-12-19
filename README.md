@@ -52,6 +52,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | 用户 / 事件 / 服务器权限 / 改密删用户 / 传输 / 取消（`verify_admin.py`） | ✅ |
 | 数据编辑：改单元格 / 删行 / 插入行（主键定位、无主键拒绝） | ；批量 `/api/edit/batch` 事务/preview | ✅ |
 | 备份：自有格式、SQL 导出、`mysqldump`/`pg_dump`/`mongodump`、SQL Server `.bak` | ✅ |
+| 还原 / 导入 / 导出统一持久任务（`/api/jobs/start`、`/api/jobs/upload` 立即返回 `job_id`；`/api/jobs` 列表按类型/状态/连接过滤并倒序，`/api/job?id=` 详情、`/api/job/{pause,resume,stop}`、`/api/job/download?id=` 鉴权下载；覆盖 restore(uvb/dir/sql)、import(sql/csv/json/xml/txt/dbf)、export(result/table_sql/sql_dump)；真实进度 / 协作式暂停继续停止 / 不可暂停任务返回 `not_pausable`；记录落盘 `data-dir/jobs/` 最多保留 200 条，进程重启后未完成任务标记为 failed 并说明中断；同目标并发任务 409 `job_conflict`；API Key 按 allowed_connections/allowed_schemas、普通用户按记录归属过滤） | ✅ |
 | 备份后台任务（`/api/backup/job/start` 立即返回 `job_id`，`/api/backup/jobs` / `GET /api/backup/job?id=` 查看持久化状态与实时进度；`/api/backup/job/{pause,resume,stop}` 支持真实暂停/继续/停止，原生工具按进程组 SIGSTOP/SIGCONT/SIGTERM→SIGKILL；`/api/backup/compress` 流式压缩 ZIP 带进度、可暂停/停止；任务落盘 `data-dir/backup_jobs/` 最多保留 50 条） | ✅ |
 | 表级 SQL 导出（`/api/table/export_sql`：结构 / 结构+数据 / 仅数据，按 MySQL/PostgreSQL/Oracle/SQL Server/SQLite 方言生成，可选 DROP；预览每表 12 行、跳过二进制/LOB 列并截断大文本、总预算 512 KiB，下载为完整列与完整值） | ✅ |
 | 还原：自有格式（dry-run、冲突检测）、官方工具还原 | ✅ |

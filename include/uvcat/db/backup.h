@@ -68,6 +68,10 @@ struct RestoreOptions {
   /// 只校验并统计将执行的语句数，不写库
   bool dry_run = false;
   std::function<void(const std::string&, uint64_t)> progress;
+  /// 详细进度回调（阶段 / 表 / 行）
+  std::function<void(const TaskProgress&)> on_progress;
+  /// 协作式暂停/取消控制（可为空）
+  std::shared_ptr<JobControl> control;
 };
 
 /// 单个对象的还原结果
@@ -92,6 +96,7 @@ struct RestoreReport {
   uint64_t rows = 0;
   uint64_t elapsed_ms = 0;
   bool dry_run = false;
+  bool cancelled = false;
   /// overwrite=false 且目标已存在的表名；非空时未执行任何写操作
   std::vector<std::string> conflicts;
   std::vector<RestoreObjectResult> objects;

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { S, activeConn, ensureOpen, toast } from '../../../store'
 import {
   IMPORT_FORMATS, IMPORT_TABS, IMPORT_NOTES, errText,
@@ -11,8 +11,11 @@ import {
   parseDelimitedPreview, parseJsonPreview, truncateText,
   normalizeDelimiter, fmtSize
 } from './import/imApi'
+import JobPanel from './jobs/JobPanel.vue'
+import { startJob, uploadJob } from './jobs/jobApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
+const jobsRef = ref(null)
 
 const SQL_KINDS = ['mysql', 'mariadb', 'postgres', 'postgresql', 'sqlserver', 'oracle', 'sqlite']
 function isSqlConn(c) {
@@ -303,7 +306,7 @@ const formatHint = computed(() => {
     hints.push('提示：/api/import/sql 忽略「目标库」选择，目标由脚本内 USE / schema.table 决定；strict、dry_run、batch_rows、max_rows 等按请求透传。')
   }
   if (!supportsJob(f)) {
-    hints.push('该格式（' + f + '）后端仅同步执行，不支持 async / import_id 状态轮询 / 取消。')
+    hints.push('该格式（' + f + '）通过统一持久任务 /api/jobs/start 后台执行，支持进度、暂停/继续/停止与记录查询。')
   }
   return hints.join(' ')
 })
@@ -769,56 +772,97 @@ async function startImport() {
   runFormat.value = fmt
   runSourceName.value = srcName
   importId.value = ''
-  importAsync.value = !!(asyncEnabled.value && canAsync.value)
   importing.value = true
   progress.state = 'running'
   localElapsed.value = 0
   startElapsed()
   cancelBusy.value = false
-
   try {
-    let text = ''
-    let b64 = ''
-    if (fmt === 'DBF') {
-      if (!selectedFile.value) throw new Error('DBF 需选择二进制 .dbf 文件')
-      b64 = await readFileBase64(selectedFile.value)
-    } else if (useInline) {
-      text = inlineContent.value.replace(/^﻿/, '')
-    } else {
-      text = await decodeFileText(selectedFile.value, encoding.value)
-    }
-    if (run !== importingRun) return
     const cid = await ensureOpen(c)
     if (run !== importingRun) return
-    const rid = supportsJob(fmt) ? ('imp-ui-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)) : ''
-    if (rid) {
-      importId.value = rid
-      startPolling(rid, run)
+    const subtype = fmt.toLowerCase()
+    const encName = String(encoding.value || 'UTF-8').toLowerCase()
+    const useUpload = !useInline && selectedFile.value &&
+      (fmt === 'DBF' || encName === 'utf-8' || encName === 'utf8')
+    let j
+    if (useUpload) {
+      const q = {
+        kind: 'import',
+        subtype,
+        connection_id: cid,
+        schema: sch,
+        table: tbl,
+        dry_run: dryRun.value ? 'true' : 'false',
+        strict: strict.value ? 'true' : 'false',
+        has_header: hasHeader.value ? 'true' : 'false',
+        stop_on_error: 'true',
+        batch_rows: String(batch),
+        max_rows: String(maxR),
+        chunk_bytes: String(chunk),
+        filename: selectedFile.value.name
+      }
+      if (delim) q.delimiter = delim
+      if (cols.length) q.columns = cols.join(',')
+      j = await uploadJob(q, selectedFile.value)
+    } else {
+      let text = ''
+      if (useInline) {
+        text = inlineContent.value.replace(/^\uFEFF/, '')
+      } else {
+        text = await decodeFileText(selectedFile.value, encoding.value)
+      }
+      if (run !== importingRun) return
+      const body = {
+        kind: 'import',
+        subtype,
+        connection_id: cid,
+        schema: sch,
+        table: tbl,
+        dry_run: !!dryRun.value,
+        strict: !!strict.value,
+        stop_on_error: true,
+        has_header: !!hasHeader.value,
+        null_as_empty: false,
+        batch_rows: batch,
+        max_rows: maxR,
+        chunk_bytes: chunk,
+        filename: useInline ? 'inline.' + subtype : selectedFile.value.name
+      }
+      if (delim) body.delimiter = delim
+      if (cols.length) body.columns = cols
+      if (fmt === 'SQL') body.sql = text
+      else if (fmt === 'CSV') body.csv = text
+      else if (fmt === 'JSON') body.data = text
+      else if (fmt === 'XML') body.xml = text
+      else if (fmt === 'TXT') body.text = text
+      j = await startJob(body)
     }
-    const body = buildImportBody(fmt, {
-      connection_id: cid,
-      schema: sch,
-      table: tbl,
-      text,
-      b64,
-      dry_run: dryRun.value,
-      strict: strict.value,
-      async: importAsync.value,
-      import_id: rid,
-      has_header: hasHeader.value,
-      delimiter: delim,
-      chunk_bytes: chunk,
-      batch_rows: batch,
-      max_rows: maxR,
-      columns: cols
-    })
-    const j = await postImport(importEndpoint(fmt), body)
     if (run !== importingRun) return
-    if (importAsync.value && j && j.ok && j.accepted && j.import_id) {
-      importId.value = j.import_id
-      return
+    if (!j || j.ok === false || !j.job_id) {
+      throw new Error((j && (j.error || j.message)) || '启动导入任务失败')
     }
-    finishFromReport(j, fmt, srcName)
+    importingRun++
+    stopPolling()
+    stopElapsed()
+    importing.value = false
+    cancelBusy.value = false
+    clearProgress()
+    progress.state = 'submitted'
+    result.kind = 'ok'
+    result.title = '已提交导入任务'
+    result.summary = 'job_id=' + j.job_id
+    result.meta = srcName + ' · 后台执行，进度与记录见下方「导入任务记录」，刷新页面不会丢失'
+    result.errors = []
+    result.errorsTotal = 0
+    try {
+      window.__uvLastImport = {
+        at: Date.now(), ok: true, submitted: true, job_id: j.job_id,
+        format: fmt, source: srcName, dry_run: !!dryRun.value
+      }
+    } catch (e) {}
+    toast('已提交导入任务：' + j.job_id)
+    await nextTick()
+    if (jobsRef.value) jobsRef.value.refreshNow()
   } catch (e) {
     if (run !== importingRun) return
     finishWithError(errText(e))
@@ -906,9 +950,9 @@ onBeforeUnmount(() => {
         <div class="card">
           <div class="card-h">
             <svg class="ic"><use href="#i-plus-tab"/></svg>导入
-            <span class="muted">/api/import/{csv,sql,json,xml,txt,dbf} · /api/import/status · cancel</span>
+            <span class="muted">持久任务 /api/jobs/start · /api/jobs/upload · 刷新不丢</span>
             <span class="spacer"></span>
-            <span class="muted">真实 POST /api/import/*</span>
+            <span class="muted">服务端后台任务 + 进度/暂停/停止</span>
           </div>
           <div class="card-b">
             <div class="im-tabs">
@@ -1096,6 +1140,8 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+
+        <JobPanel ref="jobsRef" kind="import" title="导入任务记录" />
 
         <div class="card">
           <div class="card-h">

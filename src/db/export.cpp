@@ -378,6 +378,39 @@ ExportStreamResult ResultExporter::export_stream(
     r.bytes = writer.bytes_written();
     return r;
   };
+  std::shared_ptr<JobControl> ctl = opt.control;
+  auto cancelled = [&]() -> bool {
+    if (ctl && !ctl->checkpoint()) {
+      r.ok = false;
+      r.cancelled = true;
+      r.error = "已取消";
+      r.bytes = writer.bytes_written();
+      return true;
+    }
+    return false;
+  };
+  auto emit_progress = [&](const char* phase, uint64_t rows_done,
+                           uint64_t rows_total, uint64_t bytes) {
+    if (!opt.on_progress) return;
+    TaskProgress p;
+    p.phase = phase;
+    p.rows_done = rows_done;
+    p.rows_total = rows_total;
+    p.processed_bytes = bytes;
+    if (rows_total > 0) {
+      int pc = static_cast<int>(rows_done * 100 / rows_total);
+      if (pc > 99) pc = 99;
+      p.percent = pc;
+    } else {
+      p.percent = -1;
+    }
+    p.current_table = opt.table;
+    p.message = rows_done > 0
+        ? ("已导出 " + std::to_string(rows_done) + " 行")
+        : "正在查询导出数据";
+    opt.on_progress(p);
+  };
+  if (cancelled()) return r;
 
   // 硬上限先做一次只读计数：这样即使默认 max_rows 会把结果截短，也能在
   // 写出任何字节之前判断「完整结果已经超过响应体上限」并干净地返回 413。
@@ -421,7 +454,9 @@ ExportStreamResult ResultExporter::export_stream(
     r.columns = rs.columns;
     r.bytes = writer.bytes_written();
     if (opt.reject_bytes > 0 && r.bytes > opt.reject_bytes) return mark_limit();
+    emit_progress("exporting", 0, usable, r.bytes);
     for (size_t off = 0; off < usable; off += batch) {
+      if (cancelled()) return r;
       const size_t n = std::min(batch, usable - off);
       if (opt.reject_rows > 0 && r.rows + n > opt.reject_rows)
         return mark_limit();
@@ -431,6 +466,7 @@ ExportStreamResult ResultExporter::export_stream(
       r.bytes = writer.bytes_written();
       if (opt.reject_bytes > 0 && r.bytes > opt.reject_bytes)
         return mark_limit();
+      emit_progress("exporting", r.rows, usable, r.bytes);
     }
     if (!writer.finish(&err)) return finish_failure(err);
     r.bytes = writer.bytes_written();
@@ -444,6 +480,7 @@ ExportStreamResult ResultExporter::export_stream(
   bool first_page = true;
   for (;;) {
     if (opt.max_rows > 0 && remaining == 0) break;
+    if (cancelled()) return r;
     size_t fetch = page_fetch;
     if (opt.max_rows > 0) {
       if (remaining <= page_fetch) fetch = remaining + 1;  // 多取一行判断截断
@@ -477,6 +514,7 @@ ExportStreamResult ResultExporter::export_stream(
     // 响应体路径带字节上限时，再按行内容估算把单次缓冲压到 ~1 MiB 以内，
     // 避免超宽行把「一批 1000 行」先拼成几百 MB 的串。
     for (size_t off = 0; off < n;) {
+      if (cancelled()) return r;
       size_t chunk = std::min(batch, n - off);
       if (opt.reject_bytes > 0 && chunk > 1) {
         const size_t kBudget = 1024 * 1024;
@@ -500,6 +538,7 @@ ExportStreamResult ResultExporter::export_stream(
       r.bytes = writer.bytes_written();
       if (opt.reject_bytes > 0 && r.bytes > opt.reject_bytes)
         return mark_limit();
+      emit_progress("exporting", r.rows, opt.max_rows, r.bytes);
       off += chunk;
     }
     if (hit_trunc) {

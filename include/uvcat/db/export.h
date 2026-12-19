@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "uvcat/types.h"
+#include "uvcat/db/job_control.h"
 
 namespace uvcat {
 
@@ -49,12 +50,17 @@ struct ExportStreamOptions {
   uint64_t reject_bytes = 0;
   /// 可选：逐单元格脱敏回调 (列下标, 列名, 原值) -> 新值；NULL("\\N") 不回调。
   std::function<std::string(size_t, const std::string&, const std::string&)> mask_cell;
+  /// 详细进度回调（阶段 / 行 / 字节）
+  std::function<void(const TaskProgress&)> on_progress;
+  /// 协作式暂停/取消控制（可为空）
+  std::shared_ptr<JobControl> control;
 };
 
 struct ExportStreamResult {
   bool ok = false;
   bool limit_exceeded = false;
   bool truncated = false;
+  bool cancelled = false;
   std::string error;
   size_t rows = 0;
   uint64_t bytes = 0;

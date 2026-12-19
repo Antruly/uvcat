@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { S, ensureOpen, toast } from '../../../store'
 import {
   MODES, PREVIEW_MAX_ROWS,
@@ -8,8 +8,11 @@ import {
   isDumpConn, fetchSchemas, fetchTableList, fetchColumns,
   downloadText, copyText, previewNotice
 } from './sqldump/sqldumpApi'
+import JobPanel from './jobs/JobPanel.vue'
+import { startJob, waitJob, downloadJob } from './jobs/jobApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
+const jobsRef = ref(null)
 
 let alive = true
 let started = false
@@ -292,6 +295,46 @@ async function refreshPreview() {
   }
 }
 
+async function runTableSqlJob(modeLabel) {
+  const o = exportOpts()
+  if (!o.conn) {
+    st.actionError = '未找到连接'
+    toast('导出失败：未找到连接', 'i-x')
+    return null
+  }
+  if (!o.tables.length) {
+    toast('请至少选择一张表', 'i-x')
+    return null
+  }
+  st.actionError = ''
+  const cid = txt(await ensureOpen(o.conn))
+  const j = await startJob({
+    kind: 'export',
+    subtype: 'table_sql',
+    connection_id: cid,
+    schema: o.schema,
+    tables: o.tables,
+    mode: o.mode,
+    drop: !!o.drop,
+    preview: false
+  })
+  if (!j || j.ok === false || !j.job_id) {
+    throw new Error((j && (j.error || j.message)) || '启动导出任务失败')
+  }
+  await nextTick()
+  if (jobsRef.value) jobsRef.value.refreshNow()
+  toast(modeLabel + '任务已创建：' + j.job_id + '（后台执行中）')
+  const fin = await waitJob(j.job_id, { timeout: 300000, interval: 300 })
+  if (!fin || fin.state !== 'done') {
+    const msg = (fin && fin.error) || ((fin && fin.result && fin.result.error) || '导出失败')
+    throw new Error(msg)
+  }
+  const r = await downloadJob(j.job_id)
+  if (!r.ok) throw new Error('下载导出结果失败（HTTP ' + r.status + '）')
+  const blob = await r.blob()
+  return { job: fin, blob, content: await blob.text() }
+}
+
 async function copySql() {
   if (st.copying) return
   const o = exportOpts()
@@ -307,20 +350,11 @@ async function copySql() {
   st.copying = true
   st.actionError = ''
   try {
-    const cid = txt(await ensureOpen(o.conn))
-    if (!alive) return
-    const j = await exportSql(cid, {
-      schema: o.schema,
-      tables: o.tables,
-      mode: o.mode,
-      drop: o.drop,
-      preview: false
-    })
-    if (!alive) return
-    const content = txt(j.content)
-    const ok = await copyText(content)
+    const res = await runTableSqlJob('复制 SQL')
+    if (!res) return
+    const ok = await copyText(res.content)
     if (!ok) throw new Error('复制失败（浏览器不允许写入剪贴板）')
-    toast('已复制完整 SQL 内容（' + content.length.toLocaleString() + ' 字符）', 'i-copy')
+    toast('已复制完整 SQL 内容（' + res.content.length.toLocaleString() + ' 字符）', 'i-copy')
   } catch (e) {
     if (!alive) return
     const msg = fmtErr(e)
@@ -340,38 +374,30 @@ async function download() {
   }
   if (!o.conn) {
     st.actionError = '未找到连接'
-    toast('后台导出失败：未找到连接', 'i-x')
+    toast('导出失败：未找到连接', 'i-x')
     return
   }
   st.downloading = true
   st.actionError = ''
   try {
-    const cid = txt(await ensureOpen(o.conn))
-    if (!alive) return
-    const j = await exportSql(cid, {
-      schema: o.schema,
-      tables: o.tables,
-      mode: o.mode,
-      drop: o.drop,
-      preview: false
-    })
-    if (!alive) return
-    const content = txt(j.content)
-    const when = asDate(j.generated_at, new Date())
+    const res = await runTableSqlJob('导出 SQL')
+    if (!res) return
+    const { job, content } = res
+    const when = asDate((job.finished_at_ms ? new Date(job.finished_at_ms) : new Date()), new Date())
     const fn = fileNameFor(o.schema, o.tables, o.mode, when)
     const info = downloadText(fn, content)
     if (info) {
       info.generatedAt = fmtDateTime(when)
-      info.tables = Number(j.tables != null ? j.tables : o.tables.length) || 0
-      info.rows = Number(j.rows || 0)
+      info.tables = Number((job.result && job.result.tables) || o.tables.length) || 0
+      info.rows = Number((job.result && job.result.rows) || 0)
     }
-    toast('已导出 SQL 文件：' + (j.tables != null ? j.tables : o.tables.length) + ' 张表 → ' + fn +
+    toast('已导出 SQL 文件：' + ((job.result && job.result.tables) != null ? job.result.tables : o.tables.length) + ' 张表 → ' + fn +
       '（' + fmtDateTime(when) + '）', 'i-down')
   } catch (e) {
     if (!alive) return
     const msg = fmtErr(e)
     st.actionError = msg
-    toast('后台导出失败：' + msg, 'i-x')
+    toast('导出失败：' + msg, 'i-x')
   } finally {
     if (alive) st.downloading = false
   }
@@ -570,6 +596,7 @@ onBeforeUnmount(() => {
           <div class="sql-exp-preview" style="margin-top:10px"><pre id="sqldPreview">{{ st.preview }}</pre></div>
         </div>
       </div>
+      <JobPanel ref="jobsRef" kind="export" title="导出任务记录" />
       <div class="card">
         <div class="card-h">
           <svg class="ic" aria-hidden="true"><use href="#i-plan"/></svg>导出说明

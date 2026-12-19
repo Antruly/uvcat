@@ -651,6 +651,13 @@ bool XlsxWriter::write_result(const ResultSet& rs, const std::string& path,
       ++total_rows;
       ++written_rows;
       ++rows_in_batch;
+      if (opt.on_batch && (rows_in_batch >= (opt.batch_rows ? opt.batch_rows : 1000) ||
+                           (rows_in_batch % 64) == 0)) {
+        if (!opt.on_batch(written_rows)) {
+          rep->error = "已取消";
+          return false;
+        }
+      }
       if ((rows_in_batch >= (opt.batch_rows ? opt.batch_rows : 1000)) ||
           batch.size() >= kBatchBytes) {
         if (!flush_batch()) { ok = false; break; }

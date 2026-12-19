@@ -489,6 +489,7 @@ bool BackupService::restore(const std::string& backup_dir,
   const auto t0 = std::chrono::steady_clock::now();
   report->backup_dir = backup_dir;
   report->dry_run = opt.dry_run;
+  report->cancelled = false;
   report->source_schema.clear();
   report->target_schema.clear();
   report->statements = 0;
@@ -613,11 +614,44 @@ bool BackupService::restore(const std::string& backup_dir,
   }
 
   bool any_failed = false;
+  bool restore_cancelled = false;
   auto elapsed = [&]() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count());
   };
+  std::shared_ptr<JobControl> ctl = opt.control;
+  auto checkpoint = [&]() -> bool {
+    if (ctl && !ctl->checkpoint()) { restore_cancelled = true; return false; }
+    return true;
+  };
+  const uint64_t tables_total_r = static_cast<uint64_t>(ordered.size());
+  auto emit_progress = [&](const std::string& phase, const std::string& table,
+                           uint64_t tables_done, uint64_t rows_done) {
+    if (!opt.on_progress) return;
+    TaskProgress p;
+    p.phase = phase;
+    p.current_table = table;
+    p.tables_done = tables_done;
+    p.tables_total = tables_total_r;
+    p.rows_done = rows_done;
+    if (tables_total_r > 0) {
+      int pc = static_cast<int>(tables_done * 100 / tables_total_r);
+      if (pc > 99) pc = 99;
+      p.percent = pc;
+    } else {
+      p.percent = 99;
+    }
+    p.message = table.empty() ? "正在还原" : ("正在还原 " + table);
+    opt.on_progress(p);
+  };
+  emit_progress("restoring", "", 0, 0);
+  if (!checkpoint()) {
+    if (err) *err = "已取消";
+    report->cancelled = true;
+    report->elapsed_ms = elapsed();
+    return false;
+  }
 
   // overwrite=true 时先按依赖倒序 DROP 所有已存在的表：
   // 被引用的父表不能先删，必须先删子表。
@@ -644,7 +678,15 @@ bool BackupService::restore(const std::string& backup_dir,
     }
   }
 
+  uint64_t tables_done_r = 0;
   for (const auto& t : ordered) {
+    if (!checkpoint()) {
+      if (err) *err = "已取消";
+      report->cancelled = true;
+      report->elapsed_ms = elapsed();
+      return false;
+    }
+    emit_progress("restoring", t, tables_done_r, report->rows);
     bool table_ready = true;
     if (drop_errors.count(t)) {
       report->objects.push_back({t, "table", "failed", drop_errors[t], 0});
@@ -681,11 +723,15 @@ bool BackupService::restore(const std::string& backup_dir,
       const std::string data_path = backup_dir + "/data/" + t + ".tsv.gz";
       if (!uvcat::fs::exists(data_path)) {
         report->objects.push_back({t, "data", "skipped", "备份目录缺少数据文件", 0});
+        ++tables_done_r;
+        emit_progress("restoring", t, tables_done_r, report->rows);
         continue;
       }
       if (!table_ready) {
         report->objects.push_back(
             {t, "data", "skipped", "表结构未就绪，未写入数据", 0});
+        ++tables_done_r;
+        emit_progress("restoring", t, tables_done_r, report->rows);
         continue;
       }
 
@@ -705,6 +751,23 @@ bool BackupService::restore(const std::string& backup_dir,
               return;
             }
             ++row_no;
+            if ((row_no & 63u) == 0) {
+              if (ctl && !ctl->checkpoint()) { restore_cancelled = true; return; }
+              if (opt.on_progress) {
+                TaskProgress p;
+                p.phase = "restoring";
+                p.current_table = t;
+                p.tables_done = tables_done_r;
+                p.tables_total = tables_total_r;
+                p.rows_done = report->rows + rows;
+                p.percent = tables_total_r > 0
+                    ? static_cast<int>(tables_done_r * 100 / tables_total_r) : -1;
+                if (p.percent > 99) p.percent = 99;
+                p.message = "正在还原 " + t;
+                opt.on_progress(p);
+              }
+            }
+            if (restore_cancelled) return;
             if (!first_error.empty()) return;  // 已失败，仅继续计数
             if (opt.dry_run) {
               ++rows;
@@ -755,6 +818,12 @@ bool BackupService::restore(const std::string& backup_dir,
             ++rows;
           });
 
+      if (restore_cancelled) {
+        report->cancelled = true;
+        if (err) *err = "已取消";
+        report->elapsed_ms = elapsed();
+        return false;
+      }
       if (!opened) {
         report->objects.push_back(
             {t, "data", "failed", "打不开数据文件: " + data_path, 0});
@@ -762,6 +831,8 @@ bool BackupService::restore(const std::string& backup_dir,
         continue;
       }
       report->rows += rows;
+      ++tables_done_r;
+      emit_progress("restoring", t, tables_done_r, report->rows);
       if (!first_error.empty()) {
         report->objects.push_back({t, "data", "failed", first_error, rows});
         any_failed = true;

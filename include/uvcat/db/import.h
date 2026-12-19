@@ -23,6 +23,7 @@
  *    先做一遍只读计数（`max_rows=0` 时不预扫描），不从流中间截断。
  */
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -118,7 +119,14 @@ class ImportJob {
   void fail(const std::string& error);
 
   void request_cancel();
-  bool cancel_requested() const { return cancel_.load(std::memory_order_relaxed); }
+  /// 协作式暂停/继续：在块/批/语句检查点等待；取消会立即唤醒。
+  bool request_pause();
+  void request_resume();
+  bool is_paused() const;
+  /// 是否已取消；若已暂停则在检查点阻塞等待继续。
+  bool cancel_requested();
+  /// 进度更新回调（在锁外调用；用于把进度同步到持久化任务记录）。
+  void set_update_callback(std::function<void()> cb);
 
   struct Snapshot {
     std::string id;
@@ -132,6 +140,7 @@ class ImportJob {
     std::vector<ImportError> errors;
     std::string error;
     bool     cancel_requested = false;
+    bool     paused = false;
     /// 任务结束时的单调时钟毫秒数（供路由层清理旧记录）；运行中为 0。
     uint64_t finished_at_ms = 0;
   };
@@ -153,6 +162,10 @@ class ImportJob {
   uint64_t started_ms_;
   uint64_t finished_ms_ = 0;
   std::atomic<bool> cancel_{false};
+  mutable std::condition_variable cv_;
+  bool paused_ = false;
+  std::function<void()> on_update_;
+  void fire_update();
 
   static constexpr size_t kMaxErrors = 100;
 };
