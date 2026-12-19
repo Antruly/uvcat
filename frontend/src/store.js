@@ -399,12 +399,58 @@ export async function toggleDbNode(conn, dbNode) {
 
 export function toggleGroup(node) { node.open = !node.open }
 
+export function treeContextOf(conn, node, dbName) {
+  if (!conn || !node) return { connId: conn ? conn.id : '', name: '', database: '', dbName: '' }
+  const eng = String(conn.db || '').toLowerCase()
+  const isMssql = eng === 'sqlserver' || eng === 'mssql'
+  const isSqlite = eng === 'sqlite'
+  let name = ''
+  let database = ''
+  let outDbName = ''
+  if (node.type === 'connection') {
+    if (isMssql) {
+      database = conn.dbname || 'master'
+      name = 'dbo'
+      outDbName = database
+    } else if (isSqlite) {
+      name = 'main'
+      outDbName = 'main'
+    } else {
+      name = conn.dbname || ''
+      outDbName = name
+    }
+  } else if (isMssql) {
+    database = node.database || (node.type === 'db' ? node.name : '') || dbName || conn.dbname || 'master'
+    name = node.schema || 'dbo'
+    outDbName = database
+  } else {
+    if (node.type === 'db') {
+      name = node.name || dbName || conn.dbname || (isSqlite ? 'main' : '')
+      outDbName = name
+    } else if (node.type === 'connection') {
+      name = conn.dbname || (isSqlite ? 'main' : '')
+      outDbName = name
+    } else {
+      const fallback = dbName || node.schema || node.database || conn.dbname || (isSqlite ? 'main' : '')
+      name = node.schema || fallback
+      outDbName = fallback || name
+    }
+  }
+  return { connId: conn.id, name, database, dbName: outDbName }
+}
+
+export function setTreeCurContext(conn, node, dbName) {
+  const ctx = treeContextOf(conn, node, dbName)
+  S.treeCurDb = ctx
+  return ctx
+}
+
 export function selectTreeNode(conn, node, dbName) {
-  const isMssql = conn && conn.db === 'sqlserver'
-  const database = isMssql ? (node.database || (node.type === 'db' ? node.name : '') || dbName || conn.dbname || 'master') : ''
-  const schema = isMssql ? (node.schema || (node.type === 'db' ? 'dbo' : 'dbo')) : (dbName || (node.type === 'db' ? node.name : ''))
+  const isMssql = conn && (conn.db === 'sqlserver' || conn.db === 'mssql')
+  const ctx = setTreeCurContext(conn, node, dbName)
+  const database = isMssql ? ctx.database : ''
+  const schema = ctx.name
   S.treeSel = conn.id + '|' + node.type + '|' + (node.schema ? node.schema + '.' : '') + node.name
-  S.treeCurDb = { connId: conn.id, name: schema, database, dbName: isMssql ? database : (dbName || node.name) }
   S.previewObj = { type: node.type === 'connection' ? 'connection' : node.type, name: node.name, connId: conn.id, db: schema, database, schema, label: node.label }
   if (node.type === 'table' || node.type === 'view') loadPreviewColumns(conn, schema, node.name, database)
 }
@@ -1141,7 +1187,7 @@ export async function stopQueryTab(tab) {
   toast('已停止查询 · 用时 ' + fmtElapsed(ms))
 }
 
-export function openModuleTab(key) {
+export function openModuleTab(key, opts) {
   const need = MOD_PERM[key]
   if (need && !permCan(need)) { toast(permWhy(need), 'i-x'); return }
   const w = curWs(); if (!w) return
@@ -1152,16 +1198,31 @@ export function openModuleTab(key) {
   if (isSys) {
     owner = SYS_ID
   } else {
-    const c = activeConn()
+    let c = null
+    if (opts && opts.conn) {
+      c = typeof opts.conn === 'string' ? connById(opts.conn) : (connById(opts.conn.id) || opts.conn)
+    }
+    if (!c && opts && opts.connId) c = connById(opts.connId)
+    if (!c) c = activeConn()
     if (!c) { toast('请先打开一个数据库连接', 'i-x'); return }
     conn = c
     owner = c.id
+    if (opts && (opts.node || opts.dbName || opts.schema)) {
+      if (opts.node) setTreeCurContext(conn, opts.node, opts.dbName || '')
+      else {
+        const nm = opts.schema || opts.dbName || ''
+        S.treeCurDb = { connId: conn.id, name: nm, database: opts.database || '', dbName: opts.dbName || nm }
+      }
+    }
   }
   const ctx = ensureCtx(w, owner)
   let tab = (ctx.tabs || []).find(t => t.id === 'mod-' + key)
   if (!tab) {
     tab = { id: 'mod-' + key, type: 'module', mod: key, title, closable: true }
     ctx.tabs.push(tab)
+  }
+  if (!isSys && opts && (opts.conn || opts.node || opts.dbName || opts.schema)) {
+    tab.__ctxRev = (tab.__ctxRev || 0) + 1
   }
   ctx.activeTab = tab.id
   if (S.connBarHidden) {

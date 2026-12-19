@@ -69,7 +69,8 @@ const incOptionTitle = computed(() => {
 const fmt = ref('uvb')
 const scope = ref('full')
 const type = ref('full')
-const schemaInput = ref(defaultSchema(curConn.value))
+const schemaInput = ref(defaultSchema(curConn.value, S.treeCurDb))
+let schemaDirty = false
 const maxRows = ref('0')
 const schemas = ref([])
 
@@ -274,9 +275,8 @@ async function loadSchemas() {
       schemas.value = arr
         .map(x => typeof x === 'string' ? x : (x && (x.name || x.schema || x.database)) || '')
         .filter(Boolean)
-      if (!String(schemaInput.value || '').trim() && schemas.value.length) {
-        const d = defaultSchema(c)
-        schemaInput.value = schemas.value.includes(d) ? d : schemas.value[0]
+      if (!schemaDirty) {
+        schemaInput.value = defaultSchema(c, S.treeCurDb, schemas.value)
       }
     }
   } catch (e) {
@@ -344,7 +344,7 @@ const cmdPreview = computed(() => {
   return uvb + '\n' + nat
 })
 
-const effectiveScopeDb = computed(() => String(schemaInput.value || '').trim() || defaultSchema(curConn.value))
+const effectiveScopeDb = computed(() => String(schemaInput.value || '').trim() || defaultSchema(curConn.value, S.treeCurDb))
 const nativeFormatOptionText = computed(() => '原生工具备份（' + meta.value.dump + '）')
 const fullScopeOptionText = computed(() => '整库（' + effectiveScopeDb.value + '）')
 
@@ -608,7 +608,8 @@ function openRestore(it) {
   const itemConn = curConn.value
   restore.item = it
   restore.targetConnId = selectedConnId.value || (conns.value[0] && conns.value[0].id) || ''
-  restore.targetSchema = schemaFromItem(it) || defaultSchema(itemConn)
+  const curSchema = String(schemaInput.value || '').trim()
+  restore.targetSchema = curSchema || schemaFromItem(it) || defaultSchema(itemConn, S.treeCurDb)
   restore.dryRun = false
   restore.overwrite = true
   restore.busy = false
@@ -768,7 +769,7 @@ const uploadCmdPreview = computed(() => {
   if (!upload.fileName) return '—'
   const c = findConn(upload.targetConnId)
   const eng = engineOf(c)
-  const db = String(upload.targetSchema || '').trim() || (c && c.dbname) || ''
+  const db = String(upload.targetSchema || '').trim() || (c && defaultSchema(c, S.treeCurDb)) || ''
   const base = (c ? c.name : '') + '/' + db
   const dry = upload.dryRun ? ' --dry-run' : ''
   if (eng === 'mysql' || eng === 'mariadb') {
@@ -786,7 +787,7 @@ const uploadCmdPreview = computed(() => {
 
 function onUploadConnChange() {
   const c = findConn(upload.targetConnId)
-  upload.targetSchema = defaultSchema(c)
+  upload.targetSchema = defaultSchema(c, S.treeCurDb)
 }
 
 function openRestoreUpload() {
@@ -834,7 +835,7 @@ async function onFilePicked(e) {
     upload.sqlText = text
     upload.preview = text.split(/\r?\n/).slice(0, 40).join('\n')
     upload.targetConnId = target.id
-    upload.targetSchema = target.dbname || ''
+    upload.targetSchema = defaultSchema(target, S.treeCurDb) || target.dbname || ''
     upload.dryRun = false
     upload.busy = false
     upload.running = false
@@ -909,7 +910,8 @@ function onConnSelect(e) {
 
 function resetConnView() {
   const c = curConn.value
-  schemaInput.value = defaultSchema(c)
+  schemaDirty = false
+  schemaInput.value = defaultSchema(c, S.treeCurDb)
   maxRows.value = '0'
   clearSelectedTables()
   tableCache.value = []
@@ -1037,6 +1039,7 @@ onBeforeUnmount(() => {
                       v-model="schemaInput"
                       list="bkSchemaList"
                       :disabled="backupBusy || streamBusy"
+                      @input="schemaDirty = true"
                       @change="onSchemaCommit"
                     >
                     <datalist id="bkSchemaList">

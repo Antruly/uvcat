@@ -29,6 +29,21 @@ const curConn = computed(() =>
 )
 
 /* ---------- 元数据状态 ---------- */
+let schemaTouched = false
+function pickDefaultSchema(c, arr) {
+  const names = Array.isArray(arr) ? arr : []
+  if (!c) return ''
+  try {
+    if (S.treeCurDb && S.treeCurDb.connId === c.id && S.treeCurDb.name && names.indexOf(S.treeCurDb.name) >= 0) {
+      return S.treeCurDb.name
+    }
+  } catch (e) {}
+  const eng = String(c.db || '').toLowerCase()
+  if (eng === 'sqlite' && names.indexOf('main') >= 0) return 'main'
+  if (c.dbname && names.indexOf(c.dbname) >= 0) return c.dbname
+  return names[0] || ''
+}
+
 const initialLoading = ref(false)
 const schemaList = ref([])
 const schema = ref('')
@@ -136,7 +151,7 @@ async function loadSchemas(opts = {}) {
     const arr = await fetchSchemas(cid)
     if (seq !== schemaSeq) return
     schemaList.value = arr
-    schema.value = (c.dbname && arr.includes(c.dbname)) ? c.dbname : (arr[0] || '')
+    if (!schemaTouched || !arr.includes(schema.value)) schema.value = pickDefaultSchema(c, arr)
   } catch (e) {
     if (seq !== schemaSeq) return
     schemaList.value = []
@@ -221,9 +236,11 @@ async function loadColumns() {
 
 function onConnChange(e) {
   selectedConnId.value = e.target.value
+  schemaTouched = false
   loadSchemas({ initial: false })
 }
 function onSchemaChange(e) {
+  schemaTouched = true
   schema.value = e.target.value
   loadObjects()
 }
@@ -498,6 +515,7 @@ watch(() => props.conn && props.conn.id, (id, old) => {
   if (!id || id === old) return
   if (conns.value.some(c => c.id === id) && selectedConnId.value !== id) {
     selectedConnId.value = id
+    schemaTouched = false
     loadSchemas({ initial: false })
   }
 })
@@ -519,6 +537,7 @@ watch(conns, (list) => {
   }
   if (!list.some(c => c.id === selectedConnId.value)) {
     selectedConnId.value = (props.conn && list.some(c => c.id === props.conn.id)) ? props.conn.id : list[0].id
+    schemaTouched = false
     loadSchemas({ initial: true })
   }
 })

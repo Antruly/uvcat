@@ -61,6 +61,7 @@ const includeForeignKeys = ref(true)
 
 const schemas = ref([])
 const schema = ref('')
+let schemaTouched = false
 const schemaStatus = ref('loading') // loading | ready | error | noconn
 const loading = ref(false)
 const generating = ref(false)
@@ -261,6 +262,7 @@ function renderResult(j, d) {
 async function loadSchemas() {
   const conn = findConn(connId.value)
   const my = ++seq
+  const prevSchema = schemaTouched ? schema.value : ''
   clearFilters()
   clearTablesTimer()
   resetStructured()
@@ -293,12 +295,15 @@ async function loadSchemas() {
     if (!alive || my !== seq) return
     schemas.value = Array.isArray(arr) ? arr : []
     let def = ''
-    try {
-      const curDb = S.treeCurDb
-      if (curDb && curDb.connId === conn.id && schemas.value.indexOf(curDb.name) >= 0) {
-        def = curDb.name
-      }
-    } catch (e) {}
+    if (schemaTouched && prevSchema && schemas.value.indexOf(prevSchema) >= 0) def = prevSchema
+    if (!def) {
+      try {
+        const curDb = S.treeCurDb
+        if (curDb && curDb.connId === conn.id && schemas.value.indexOf(curDb.name) >= 0) {
+          def = curDb.name
+        }
+      } catch (e) {}
+    }
     if (!def && conn.dbname && schemas.value.indexOf(conn.dbname) >= 0) def = conn.dbname
     if (!def && schemas.value.length) def = schemas.value[0]
     schema.value = def
@@ -564,11 +569,13 @@ async function generateAndWrite() {
 /* ---------- 事件 ---------- */
 function onConnChange(ev) {
   connId.value = ev && ev.target ? ev.target.value : ''
+  schemaTouched = false
   outputDirty.value = false
   loadSchemas()
 }
 
 function onSchemaChange(ev) {
+  schemaTouched = true
   schema.value = ev && ev.target ? ev.target.value : ''
   clearTablesTimer()
   clearFilters()

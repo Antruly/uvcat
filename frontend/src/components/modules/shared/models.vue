@@ -55,15 +55,18 @@ function makeState() {
   }
 }
 
+const tabCtxRev = (props.tab && props.tab.__ctxRev) || 0
 let st
 try {
   if (props.tab && props.tab._mdReal && typeof props.tab._mdReal === 'object' &&
+      props.tab._mdReal.__ctxRev === tabCtxRev &&
       'connId' in props.tab._mdReal && Array.isArray(props.tab._mdReal.models)) {
     st = props.tab._mdReal
   }
 } catch (e) {}
 if (!st) {
   st = reactive(makeState())
+  st.__ctxRev = tabCtxRev
   try { if (props.tab) props.tab._mdReal = st } catch (e) {}
 }
 

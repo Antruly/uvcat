@@ -854,6 +854,12 @@ function initPage() {
   if (!isRedis.value) return
   const p = takeRedisPending(props.conn && props.conn.id)
   let db = baseDb.value
+  try {
+    if (S.treeCurDb && props.conn && S.treeCurDb.connId === props.conn.id && S.treeCurDb.name) {
+      const parsed = parseTreeDbValue(S.treeCurDb.name)
+      if (parsed !== '' && parsed !== null && parsed !== undefined) db = parsed
+    }
+  } catch (e) {}
   if (p && p.db) {
     const parsed = parseTreeDbValue(p.db)
     if (parsed !== '') db = parsed

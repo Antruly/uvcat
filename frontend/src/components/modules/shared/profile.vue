@@ -232,6 +232,13 @@ async function loadSchemas() {
         st.pending = null
       }
     }
+    if (!def) {
+      try {
+        if (S.treeCurDb && S.treeCurDb.connId === conn.id && st.schemas.indexOf(S.treeCurDb.name) >= 0) {
+          def = S.treeCurDb.name
+        }
+      } catch (e) {}
+    }
     if (!def && conn.dbname && st.schemas.indexOf(conn.dbname) >= 0) def = conn.dbname
     if (!def && st.schemas.length) def = st.schemas[0]
     st.schema = def

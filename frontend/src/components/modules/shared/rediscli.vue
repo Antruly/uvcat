@@ -6,7 +6,7 @@ const REDIS_RUNTIMES = new Map()
 
 <script setup>
 import { ref, shallowRef, reactive, computed, watch, nextTick, onMounted } from 'vue'
-import { toast, askConfirm } from '../../../store'
+import { S, toast, askConfirm } from '../../../store'
 import { fmtElapsed } from '../../../format'
 import {
   REDIS_QUICK, fmtErr, formatErrorText,
@@ -28,7 +28,16 @@ const isRedis = computed(() => {
   return k === 'redis'
 })
 const initDb = computed(() => {
-  try { return parseInt((conn.value && conn.value.dbname) || '0', 10) || 0 } catch (e) { return 0 }
+  try {
+    const c = conn.value
+    if (c && S && S.treeCurDb && S.treeCurDb.connId === c.id && S.treeCurDb.name) {
+      const nm = String(S.treeCurDb.name)
+      const m = /^db(\d+)$/i.exec(nm)
+      if (m) return parseInt(m[1], 10) || 0
+      if (/^\d+$/.test(nm)) return parseInt(nm, 10) || 0
+    }
+    return parseInt((conn.value && conn.value.dbname) || '0', 10) || 0
+  } catch (e) { return 0 }
 })
 const sessionKey = computed(() => (conn.value && conn.value.id) ? conn.value.id : '__noredis__')
 

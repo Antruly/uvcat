@@ -15,10 +15,11 @@ const props = defineProps({ tab: Object, conn: { type: Object, default: null } }
 let alive = true
 
 /* 参考页把状态挂在 tab._ssReal 上；这里在卸载时快照到 tab._ssState，切走再切回保留选择与结果 */
+const tabCtxRev = (props.tab && props.tab.__ctxRev) || 0
 const savedTab = (() => {
   try {
     const st = props.tab && props.tab._ssState
-    return (st && typeof st === 'object' && typeof st.src === 'string') ? st : null
+    return (st && typeof st === 'object' && st.__ctxRev === tabCtxRev && typeof st.src === 'string') ? st : null
   } catch (e) { return null }
 })()
 
@@ -816,6 +817,7 @@ watch([filterGroup, filterText], () => {
 
 function snapshotTabState() {
   return {
+    __ctxRev: tabCtxRev,
     inited,
     src: src.value,
     srcDb: srcDb.value,

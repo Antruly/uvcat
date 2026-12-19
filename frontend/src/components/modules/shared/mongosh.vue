@@ -1,6 +1,6 @@
 <script setup>
 import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
-import { toast } from '../../../store'
+import { S, toast } from '../../../store'
 import {
   hostOf, portOf, clientLineFor, fmtSize,
   mdExtractParen, mdSplitArgs, mdParseArg, parseFindChain
@@ -68,11 +68,15 @@ function initSession() {
   if (!c || c.db !== 'mongo') { st.value = null; return }
   const pending = window.__uvMongoCmdPendingDb || null
   window.__uvMongoCmdPendingDb = null
+  let treeDb = ''
+  try {
+    if (!pending && S && S.treeCurDb && S.treeCurDb.connId === c.id && S.treeCurDb.name) treeDb = String(S.treeCurDb.name)
+  } catch (e) {}
   const store = window.__uvNoSqlSessions || (window.__uvNoSqlSessions = {})
   const skey = 'mongosh:' + c.id
   let s = store[skey]
   if (!s) {
-    const initDb = pending || c.dbname || (c.children && c.children[0] && c.children[0].name) || 'uvcat'
+    const initDb = pending || treeDb || c.dbname || (c.children && c.children[0] && c.children[0].name) || 'uvcat'
     s = reactive({
       db: initDb, hist: [], hi: -1, log: [], connected: true,
       cid: null, adminCid: null, busy: false, _opening: null
@@ -81,6 +85,11 @@ function initSession() {
     logLine(s, { t: '$ ' + clientLineFor(c, s.db) })
     logLine(s, { t: 'MongoDB 命令窗口已绑定当前连接 · ' + c.name + ' · ' + hostOf(c) + ':' + portOf(c) + ' · database ' + s.db + '（真实 /api/query 会话）' })
     logLine(s, { t: '' })
+  } else if ((pending || treeDb) && s.db !== (pending || treeDb)) {
+    closeSession(s)
+    s.db = pending || treeDb
+    s.connected = true
+    logLine(s, { t: 'database ' + s.db })
   }
   st.value = s
 }

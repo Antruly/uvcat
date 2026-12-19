@@ -94,15 +94,18 @@ function makeState() {
 }
 
 /* 参考页把状态挂在 tab._gnReal 上，切换模块再回来时保留输入与选择 */
+const tabCtxRev = (props.tab && props.tab.__ctxRev) || 0
 let st
 try {
   if (props.tab && props.tab._gnReal && typeof props.tab._gnReal === 'object' &&
+      props.tab._gnReal.__ctxRev === tabCtxRev &&
       'connId' in props.tab._gnReal && Array.isArray(props.tab._gnReal.schemas)) {
     st = props.tab._gnReal
   }
 } catch (e) {}
 if (!st) {
   st = reactive(makeState())
+  st.__ctxRev = tabCtxRev
   try { if (props.tab) props.tab._gnReal = st } catch (e) {}
 } else {
   const defaults = makeState()

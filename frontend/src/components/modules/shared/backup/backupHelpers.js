@@ -170,10 +170,27 @@ export function schemaSwitchSql(conn, schema) {
   return ''
 }
 
-export function defaultSchema(c) {
+export function defaultSchema(c, treeCurDb, names) {
   if (!c) return ''
-  if (String(c.db || '').toLowerCase() === 'sqlite') return c.dbname || 'main'
-  return c.dbname || ''
+  const list = Array.isArray(names) ? names : null
+  const inList = n => !!(n && (!list || list.indexOf(n) >= 0))
+  try {
+    if (treeCurDb && treeCurDb.connId === c.id && treeCurDb.name && inList(treeCurDb.name)) {
+      return treeCurDb.name
+    }
+  } catch (e) {}
+  const eng = String(c.db || '').toLowerCase()
+  if (eng === 'sqlite') {
+    if (list && list.length) {
+      if (list.indexOf('main') >= 0) return 'main'
+      if (c.dbname && list.indexOf(c.dbname) >= 0) return c.dbname
+      return list[0]
+    }
+    return 'main'
+  }
+  const def = c.dbname || ''
+  if (def && inList(def)) return def
+  return (list && list.length) ? list[0] : ''
 }
 
 export function errText(e) {

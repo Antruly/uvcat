@@ -2,7 +2,7 @@
 import { computed, nextTick, reactive, onMounted, onBeforeUnmount } from 'vue'
 import {
   S, toggleConnTree, toggleDbNode, toggleGroup, selectTreeNode, openTableTab, openConnTab, openQueryTab, openModuleTab,
-  openDesignTab, openNewTableTab, openErTab, openSqlExport, openDdlModal, openCreateModal, openObjectDesign, askConfirm, refreshConnTree,
+  setTreeCurContext, openDesignTab, openNewTableTab, openErTab, openSqlExport, openDdlModal, openCreateModal, openObjectDesign, askConfirm, refreshConnTree,
   connById, deleteConnection, loadConnections, toast, curWs, SYS_ID, ensureOpen
 } from '../store'
 import { api, enc } from '../api'
@@ -149,8 +149,9 @@ async function clickRow(row, ev) {
     if (wasOpen) { conn.open = false; return }
     await toggleConnTree(conn)
     toast('当前连接：' + conn.name)
-    if (conn.db === 'redis') openModuleTab('redis')
-    else if (conn.db === 'mongo') openModuleTab('mongo')
+    setTreeCurContext(conn, node, null)
+    if (conn.db === 'redis') openModuleTab('redis', { conn, node, dbName: null })
+    else if (conn.db === 'mongo') openModuleTab('mongo', { conn, node, dbName: null })
     return
   }
   if (node.type === 'db') {
@@ -189,6 +190,8 @@ function showMenu(row, e) {
   }
   e.preventDefault(); e.stopPropagation()
   menu.node = row.node; menu.conn = row.conn; menu.dbName = row.dbName
+  // 右键节点本身即为当前上下文，不依赖此前左键选中的节点
+  setTreeCurContext(row.conn, row.node, row.dbName)
   menu.x = Math.min(e.clientX, window.innerWidth - 230)
   menu.y = Math.min(e.clientY, window.innerHeight - 320)
   menu.open = true
@@ -493,6 +496,7 @@ function menuItems() {
   const _ctx = nodeCtx(conn, node, dbName)
   const schema = _ctx.schema
   const database = _ctx.database
+  const openMod = (key) => openModuleTab(key, { conn, node, dbName, schema, database })
   const caps = capsOf(conn)
   const dbOfNode = (type) => {
     if (node.type === 'db') return node.name
@@ -509,10 +513,10 @@ function menuItems() {
     act('查看 DDL', 'i-copy', () => openDdlModal(conn, schema, node.name, 'table', database))
     act('查看 ER 关系图', 'i-plan', () => openErTab(conn, schema))
     sep()
-    act('导出 CSV…', 'i-down', () => openModuleTab('export'))
+    act('导出 CSV…', 'i-down', () => openMod('export'))
     act('导出 SQL 文件…', 'i-down', () => openSqlExport({ connId: conn.id, engine: conn.db, dbName: schema, database, table: node.name }))
-    act('导入数据到表…', 'i-plus', () => openModuleTab('import'))
-    act('备份表…', 'i-down', () => openModuleTab('backup'))
+    act('导入数据到表…', 'i-plus', () => openMod('import'))
+    act('备份表…', 'i-down', () => openMod('backup'))
     sep()
     act('重命名…', 'i-edit', () => openRename(node, conn, schema, database))
     if (!caps.redis && node.type === 'table' && eng !== 'mongo') act('清空表 TRUNCATE', 'i-tr', () => doTruncate(node, conn, schema, database))
@@ -525,7 +529,7 @@ function menuItems() {
     act('在查询页打开', 'i-play', () => openSql(conn, schema, node.name, database))
     act('设计视图…', 'i-edit', () => openObjectDesign(conn, schema, 'view', node.name, { database }))
     act('查看定义 DDL', 'i-copy', () => openDdlModal(conn, schema, node.name, 'view', database))
-    act('导出…', 'i-down', () => openModuleTab('export'))
+    act('导出…', 'i-down', () => openMod('export'))
     act('导出 SQL 文件…', 'i-down', () => openSqlExport({ connId: conn.id, engine: conn.db, dbName: schema, database, table: node.name }))
     sep()
     act('重命名…', 'i-edit', () => openRename(node, conn, schema, database))
@@ -555,7 +559,7 @@ function menuItems() {
     sep()
     act('刷新', 'i-refresh', () => refreshConnTree(conn, eng === 'sqlserver' ? database : schema, { forceOpen: true }))
   } else if (node.type === 'key') {
-    act('打开键浏览器', 'i-key', () => openModuleTab('redis'))
+    act('打开键浏览器', 'i-key', () => openMod('redis'))
     act('在查询页打开', 'i-play', () => openQueryTab(conn, 'GET ' + JSON.stringify(node.name)))
     act('复制键名', 'i-copy', () => copyText(node.name))
     sep()
@@ -563,7 +567,7 @@ function menuItems() {
   } else if (node.type === 'db') {
     const db = node.name
     if (eng === 'redis') {
-      act('打开键浏览器', 'i-key', () => openModuleTab('redis'))
+      act('打开键浏览器', 'i-key', () => openMod('redis'))
       act('清空当前库 FLUSHDB', 'i-tr', () => doClearRedis(conn), false, { danger: true })
       sep()
       act('刷新', 'i-refresh', () => refreshConnTree(conn, '', { forceOpen: true }))
@@ -572,7 +576,7 @@ function menuItems() {
     if (eng === 'mongo') {
       act('新建集合…', 'i-plus', () => openCreateModal(conn, db, 'collection'))
       act('在此库新建查询', 'i-play', () => openQueryTab(conn, 'db.getSiblingDB(' + JSON.stringify(db) + ').getCollectionNames()'))
-      act('打开 MongoDB 命令窗口（' + db + '）', 'i-play', () => openModuleTab('mongosh'))
+      act('打开 MongoDB 命令窗口（' + db + '）', 'i-play', () => { try { window.__uvMongoCmdPendingDb = db } catch (e) {} openMod('mongosh') })
       act('查看 ER 关系图', 'i-plan', () => openErTab(conn, db))
       sep()
       act('刷新', 'i-refresh', () => refreshConnTree(conn, db, { forceOpen: true }))
@@ -593,12 +597,12 @@ function menuItems() {
     sep()
     act('查看 ER 关系图', 'i-plan', () => openErTab(conn, db))
     act('新建查询', 'i-play', () => openQueryTab(conn, 'SELECT * FROM ' + (eng === 'sqlserver' ? qid(eng, db) + '.' : qtable(eng, db, '')) + ';'))
-    act('打开 SQL 命令窗口（' + db + '）', 'i-play', () => openModuleTab('sqlcmd'))
-    act('备份此库…', 'i-down', () => openModuleTab('backup'))
+    act('打开 SQL 命令窗口（' + db + '）', 'i-play', () => { try { window.__uvSqlCmdPendingDb = db } catch (e) {} openMod('sqlcmd') })
+    act('备份此库…', 'i-down', () => openMod('backup'))
     act('导出 SQL（结构+数据）…', 'i-copy', () => openSqlExport({ connId: conn.id, engine: conn.db, dbName: db }))
-    act('导入向导…', 'i-plus', () => openModuleTab('import'))
-    act('数据字典…', 'i-tb', () => openModuleTab('dictionary'))
-    act('结构对比…', 'i-copy', () => openModuleTab('sync-struct'))
+    act('导入向导…', 'i-plus', () => openMod('import'))
+    act('数据字典…', 'i-tb', () => openMod('dictionary'))
+    act('结构对比…', 'i-copy', () => openMod('sync-struct'))
     sep()
     act('刷新', 'i-refresh', () => refreshConnTree(conn, db, { forceOpen: true }))
     act('删除数据库…', 'i-x', () => doDropDb(node, conn), false, { danger: true })
@@ -615,27 +619,27 @@ function menuItems() {
     act('刷新', 'i-refresh', () => refreshConnTree(conn, eng === 'sqlserver' ? database : schema, { forceOpen: true }))
   } else if (node.type === 'connection') {
     if (eng === 'redis') {
-      act('打开键浏览器', 'i-key', () => openModuleTab('redis'))
-      act('打开 Redis 命令窗口', 'i-play', () => openModuleTab('rediscli'))
-      act('备份 RDB…', 'i-down', () => openModuleTab('backup'))
-      act('导入 / 导出…', 'i-copy', () => openModuleTab('export'))
+      act('打开键浏览器', 'i-key', () => openMod('redis'))
+      act('打开 Redis 命令窗口', 'i-play', () => openMod('rediscli'))
+      act('备份 RDB…', 'i-down', () => openMod('backup'))
+      act('导入 / 导出…', 'i-copy', () => openMod('export'))
     } else if (eng === 'mongo') {
-      act('打开集合工作台', 'i-db', () => openModuleTab('mongo'))
-      act('打开 MongoDB 命令窗口', 'i-play', () => openModuleTab('mongosh'))
+      act('打开集合工作台', 'i-db', () => { try { if (S.treeCurDb && S.treeCurDb.connId === conn.id && S.treeCurDb.name) window.__uvMongoPendingDb = S.treeCurDb.name } catch (e) {} openMod('mongo') })
+      act('打开 MongoDB 命令窗口', 'i-play', () => { try { window.__uvMongoCmdPendingDb = S.treeCurDb && S.treeCurDb.connId === conn.id ? S.treeCurDb.name : (conn.dbname || '') } catch (e) {} openMod('mongosh') })
       sep()
-      act('备份 (mongodump)…', 'i-down', () => openModuleTab('backup'))
+      act('备份 (mongodump)…', 'i-down', () => openMod('backup'))
     } else {
       act('新建查询', 'i-play', () => openQueryTab(conn, '-- ' + conn.name + '\n'))
-      act('打开 SQL 命令窗口', 'i-play', () => openModuleTab('sqlcmd'))
+      act('打开 SQL 命令窗口', 'i-play', () => { try { window.__uvSqlCmdPendingDb = S.treeCurDb && S.treeCurDb.connId === conn.id ? S.treeCurDb.name : (conn.dbname || '') } catch (e) {} openMod('sqlcmd') })
       act('新建数据库…', 'i-db', () => openCreateModal(conn, '', 'database'), !caps.newDb)
       if (eng === 'postgres') act('安装扩展 / 插件…', 'i-key', () => openCreateModal(conn, conn.dbname || '', 'extension'))
       act('查看 ER 关系图', 'i-plan', () => openErTab(conn, conn.dbname || ''))
       sep()
-      act('备份数据库…', 'i-down', () => openModuleTab('backup'))
-      act('导入向导…', 'i-plus', () => openModuleTab('import'))
-      act('导出…', 'i-copy', () => openModuleTab('export'))
+      act('备份数据库…', 'i-down', () => openMod('backup'))
+      act('导入向导…', 'i-plus', () => openMod('import'))
+      act('导出…', 'i-copy', () => openMod('export'))
       act('导出 SQL 文件…', 'i-copy', () => openSqlExport({ connId: conn.id, engine: conn.db, dbName: conn.dbname || '' }))
-      act('结构对比…', 'i-copy', () => openModuleTab('sync-struct'))
+      act('结构对比…', 'i-copy', () => openMod('sync-struct'))
     }
     if (isConnOpen(conn)) {
       sep()

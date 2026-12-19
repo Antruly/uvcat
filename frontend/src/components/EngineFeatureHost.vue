@@ -14,7 +14,7 @@ const title = computed(() => (props.tab && (props.tab.title || MOD_TITLE[props.t
 </script>
 
 <template>
-  <component v-if="comp" :is="comp" :tab="tab" :conn="conn" />
+  <component v-if="comp" :is="comp" :key="(tab && tab.id) + ':' + ((tab && tab.__ctxRev) || 0)" :tab="tab" :conn="conn" />
   <div v-else class="pane active" :data-tab="tab && tab.id">
     <div style="padding:16px">
       <div class="card">
