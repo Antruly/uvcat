@@ -2,9 +2,19 @@
 import { computed, reactive, ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { S, WS_MAX, activeConn, toggleTheme, togglePanel, toggleConnBar, openQueryTab, openConnTab, switchConnection, wsSwitch, wsNew, wsDelete, wsApply, wsSave, connById, openModuleTab, locateNode, searchIndex, toast, loadConnections, loadHistory } from '../store'
 import { rawFetch, api } from '../api'
+import { P } from '../perm'
 import DbIcon from './DbIcon.vue'
+import AccountDrawer from './AccountDrawer.vue'
 
 const connPop = ref(false)
+const accountOpen = ref(false)
+const avatarText = computed(() => {
+  const u = String(P.me.username || P.user || 'uv').trim()
+  return (u.length >= 2 ? u.slice(0, 2) : u).toUpperCase()
+})
+const avatarTitle = computed(() => P.demo
+  ? '我的账号（演示身份 ' + P.demo + ' · 非真实登录）'
+  : '我的账号（个人信息 / 我的访问 Key）')
 const wsMenuOpen = ref(false)
 const popPos = reactive({ top: 0, left: 0 })
 const wsPos = reactive({ top: 0, left: 0 })
@@ -200,8 +210,11 @@ onBeforeUnmount(() => {
     <button class="tb-btn" id="btnTheme" aria-label="切换深浅色" @click="toggleTheme">
       <svg class="ic" id="themeIcon"><use :href="S.theme === 'dark' ? '#i-sun' : '#i-moon'"/></svg>
     </button>
-    <span class="avatar" title="zhuweiye">ZW</span>
+    <span class="avatar" id="btnAccount" role="button" tabindex="0" :title="avatarTitle" :aria-label="avatarTitle"
+          @click.stop="accountOpen = true" @keydown.enter.prevent="accountOpen = true" @keydown.space.prevent="accountOpen = true">{{ avatarText }}</span>
   </header>
+
+  <AccountDrawer v-if="accountOpen" @close="accountOpen = false" />
 
   <!-- hidden file input for connection config import -->
   <input ref="fileInput" type="file" accept=".json,application/json" style="display:none" @change="onImportFile">

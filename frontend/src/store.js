@@ -3,6 +3,7 @@ import { api, enc, rawFetch } from './api'
 import { DB_TYPES, DB_ICONS, TYPE_NAME, dbType } from './dbicons'
 import { fmtElapsed } from './format'
 import * as TB from './table'
+import { MOD_PERM, can as permCan, why as permWhy } from './perm'
 
 export { DB_TYPES, DB_ICONS, TYPE_NAME, dbType }
 
@@ -553,6 +554,7 @@ function collapseSubtree(node) {
 }
 
 export function openQueryTab(conn, sql) {
+  if (!permCan('query.execute')) { toast(permWhy('query.execute'), 'i-x'); return }
   const w = curWs(); if (!w) return
   const target = conn || activeConn()
   let owner
@@ -953,6 +955,7 @@ export async function loadTableTab(tab, opts = {}) {
 
 export async function runQueryTab(tab, opts = {}) {
   if (!tab || tab.running) return
+  if (!permCan('query.execute')) { toast(permWhy('query.execute'), 'i-x'); return false }
   const sql = String(opts.sql != null ? opts.sql : (tab.sql || '')).trim()
   if (!sql) { toast('SQL 为空', 'i-x'); return }
   const token = (tab._runToken || 0) + 1
@@ -1036,6 +1039,8 @@ export async function stopQueryTab(tab) {
 }
 
 export function openModuleTab(key) {
+  const need = MOD_PERM[key]
+  if (need && !permCan(need)) { toast(permWhy(need), 'i-x'); return }
   const w = curWs(); if (!w) return
   const title = MOD_TITLE[key] || key
   const isSys = SYS_MODS.includes(key)

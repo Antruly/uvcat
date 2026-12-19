@@ -774,8 +774,6 @@ table.mini tr:hover td{background:var(--row-hover)}
   .search kbd{display:none}
   .brand-ver{display:none}
 }
-
-/* ===== 登录页 ===== */
 #loginPage{position:fixed;inset:0;z-index:200;display:grid;grid-template-columns:minmax(380px,1.05fr) minmax(380px,.95fr);background:var(--bg);overflow:auto}
 #loginPage.hidden{display:none}
 .lg-left{position:relative;padding:42px 48px;display:flex;flex-direction:column;justify-content:space-between;gap:18px;background:radial-gradient(120% 90% at 8% 0%, color-mix(in srgb, #3f66f0 24%, var(--card)) 0%, var(--card) 62%);border-right:1px solid var(--border)}
@@ -1788,4 +1786,27 @@ td.bin .bin-ph{color:#8fb7ff;border-color:rgba(126,145,255,.45);background:rgba(
   #uvExtBox .uv-ext-head::-webkit-scrollbar{display:none}
   #uvExtBox .uv-ext-head .spacer{flex:1 0 4px}
   #uvExtBox .uv-ext-body{min-height:36px}
+}
+
+/* ======== 账号抽屉与权限门控补充（Vue3） ======== */
+.hide-denied #modList .mod-btn.perm-denied{display:none!important}
+#myDrawer .um-b{min-height:0}
+#myDrawer .um-b > *{flex:0 0 auto}
+#myDrawer .um-h{min-width:0}
+.my-head-sub,.my-head-login{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.my-head-sub{min-width:0}
+.my-new .field{min-width:0}
+.my-new .inp{width:100%;min-width:0}
+#myDrawer .my-info td{white-space:normal;word-break:break-word}
+#myDrawer .my-keys .badge{white-space:nowrap}
+#myDrawer .my-note code,#myDrawer .bk-actions code{word-break:break-all}
+@media (max-width:600px){
+  #myDrawer .um-h{flex-wrap:wrap;row-gap:6px}
+  .my-head-login{display:none}
+  #myDrawer .um-b{padding:12px 10px}
+  #myDrawer .my-row{grid-template-columns:1fr}
+  #myDrawer .bk-form{grid-template-columns:1fr}
+  #myDrawer .bk-form .bk-span2{grid-column:auto}
+  #myDrawer .my-new{grid-template-columns:1fr}
+  #myDrawer .my-info th{width:72px}
 }
