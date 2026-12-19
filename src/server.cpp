@@ -2001,7 +2001,7 @@ class UvcatServer::Impl {
       return is_get;
     if (path.rfind("/api/meta/", 0) == 0) return is_get;
     if (path == "/api/ping" || path == "/api/connect" || path == "/api/disconnect" ||
-        path == "/api/connections/open" ||
+        path == "/api/connections/open" || path == "/api/terminal/exec" ||
         path == "/api/query" || path == "/api/query/page" ||
         path == "/api/query/build" || path == "/api/export" ||
         path == "/api/export/xlsx" || path == "/api/backup/dump_sql" ||
@@ -2504,6 +2504,10 @@ class UvcatServer::Impl {
         const std::string* cp = req.query("connection_id");
         if (cp) req_cid = *cp;
       }
+      // 打开已保存连接时，用 name 作为连接标识参与 API Key allowed_connections 校验
+      if (req_cid.empty() && has_reqdoc && path == "/api/connections/open" &&
+          reqdoc.contains("name") && reqdoc["name"].is_string())
+        req_cid = reqdoc["name"].get<std::string>();
       if (req_schema.empty()) {
         const std::string* sp = req.query("schema");
         if (sp) req_schema = *sp;
@@ -2524,6 +2528,9 @@ class UvcatServer::Impl {
             "/api/api-keys", "/api/auth/", "/api/skills", "/api/audit",
             "/api/logs", "/api/terminal/", nullptr};
         for (int di = 0; key_denied[di]; ++di) {
+          // 允许 API Key 在 allowed_connections 范围内打开已保存连接（范围校验见下方）；
+          // 注意 /api/connections 同时命中前缀 /api/connect，需整项放行
+          if (path == "/api/connections/open") continue;
           if (path.rfind(key_denied[di], 0) == 0) {
             deny(403, "forbidden", "API Key 不允许访问该管理接口");
             return;
