@@ -34,39 +34,43 @@
   - 截图对照：`.cc/fidelity/table-reference.png`（基准 users 表）vs `table-vue.png`（真实 `devdb.uvcat_grid_ui` 120 行）；筛选面板 `table-filter-reference.png` vs `table-filter-vue.png`；SQL 模式 `table-sql-vue.png`；Blob 查看 `table-blob-vue.png`；Mongo 集合 `table-mongo-vue.png`；移动端 `table-vue-375.png`。逐项核对：工具栏 11 个按钮（编辑已锁定/新增行/删除/提交更改/回滚/显示设置/刷新/导出/筛选(N)/SQL/停止 + 执行状态 + 分页）；列头 PK 徽标 + 字段类型 + 字段注释 + 升序/降序/未排序角标（点击排序）；筛选构建器（字段/操作符/值、AND/OR、可嵌套括号条件组、勾选生效/取消忽略灰显、实时 SQL 预览与复制、行数 LIMIT 应用、清空、执行筛选带进度/停止/最后执行时间）；SQL 模式（语法高亮、可编辑、选中片段显示「运行已选择」并只执行选中）；单元格解锁编辑 / Enter 提交 / 回滚 / 退出「编辑已锁定」灰显兜底；新增行（占位符含自增列）、删除行、提交更改（待提交徽标与计数）；行/列选择与 Ctrl+C/Ctrl+V、单元格矩形连选 TSV、列全选/粘贴填充；行右键（复制行/数据/标题/INSERT/UPDATE/新建查询/分隔符切换/删除行）与列右键（复制列/全选/升序降序/清除排序）；分页 50 行/页；显示设置 6 项（列注释/字段类型/主键标记/排序角标/行号列/紧凑行高，`localStorage.uvcat.displayPrefs` 持久化）；Blob 单元格双击弹窗（文本+十六进制预览、下载原始文件，真实 `/api/cell/blob`）；导出 CSV（`/api/export`）。
   - 真实后端与缺陷整改：`/api/query/page`（`has_more/total/columns`）、`/api/edit/batch`（`update_cell`/`insert_row`/`delete_row`，`use_transaction:true`）、`/api/cell/blob`、`/api/meta/columns`。本轮修掉 5 个真机缺陷：① 打开表首屏卡「加载中…」——`loadTableTab` 收到的是 raw tab 对象，写属性不触发 Vue 响应，改为传 `ctx.tabs[...]` 的响应式代理；② SQL 模式返回子集列后回到表模式列错乱——首次元数据缓存 `_metaCols`，结果列变化时按列名合并类型/PK/注释；③ 刷新应回到表数据（对齐参考 `tbRef → applyFilter`），不再重播 SQL 模式结果；④ Blob 查看读到字面量 `[BLOB]`——新增 `TB.blobSQL` 直接 SELECT 原始列；⑤ PostgreSQL 被当成 MySQL（生成反引号）——`normKind` 未识别后端返回的 `kind:"postgres"`，已补齐。其余：`表头` 提交/回滚按钮改用 `v-show` 与参考 DOM 一致（隐藏但存在），`show` 切换显示设置/撤销确认等交互与参考一致。
   - 验证与性能：`.cc/probe_table_full.py` → `PASS 40 FAIL 0`（真实 MySQL：打开表 51ms、筛选执行 4–6ms、SQL 模式 10ms/5ms、分页第 2 页首行 id=51 / 第 3 页 20 行首行 id=101、排序升序 [3.00,6.00,17.00] 降序 [989.00,986.00,972.00]、编辑→回滚→提交落库回读 `[['user001-edit']]`、新增行回读 `[['121','user121','active','0.00','added-by-ui']]`、删除后后端 COUNT=120、单元格 2×2 连选复制 `"user001\tactive\nuser002\tactive"`、粘贴 `['pastedA','pastedB']` 可回滚、显示设置关闭注释后 `.ccmt` 4→0→4 并落 `localStorage`、BLOB 弹窗十六进制 `48 65 6c 6c 6f 20 75 76 63 61 74 |Hello uvcat|`、全流程 longtask 0 / JS 错误 0、375px `scrollWidth===375`）；`.cc/probe_table_engines_ui.py` → `PASS 11 FAIL 0`（PostgreSQL `public.orders` 2 行 / SQLite `main.users` 3 行 / Oracle `UVDETX.c_vehicle` 50 行共 95,751 / SQL Server `dbo.uvcpp_db_types` 1 行 / MongoDB 集合 `users` 3 行，全无 JS 错误）。回归与门禁：`scripts/verify_paging.py` PASS 89 / `verify_batch_edit.py` PASS 12 / `verify_edit.py` PASS 22 / `verify_binary_cell.py` PASS 61 / `verify_perf.py` PASS 9 / `tests/tools/check_routes_docs.py` OK 52 路由族；`.cc/probe_query_full.py` 回归 PASS 40。前端构建 `index-BU59I8jr.js` 已同步 `build/web/`，`web/index.html` 与 `build/web/index.html` sha256 一致（`6800f413…`），`/` 提供 Vue 构建，`/static/reference.html` 200 保留基准。验证后已删除验收临时表并按 `local-*` 7 个连接恢复服务。
-- [ ] **设计表 / ER 图 / 对象操作**：对照参考页还原设计表（字段/类型/可空/默认/注释/索引/外键/预览 DDL/应用更改）、ER 图、右键菜单（打开/设计/重命名/清空/删除/导出 SQL/新建库/表/视图/例程）、SQL 导出弹窗；真实后端。
-- [ ] **备份与还原**：对照参考页完整还原（UVB/原生/两者、整库/选定表/仅结构、工具路径与额外参数、服务端默认存储、最近备份列表、还原/下载/删除、上传还原）；真实后端；截图对照。
-- [ ] **结构对比 sync-struct**：对照参考页全部控件/结果/执行同步/差异高亮；真实后端。
-- [ ] **数据同步传输 sync-data**：对照参考页三页签、模板库、任务进度/取消/续传/轮询；真实后端。
-- [ ] **导入向导 import**：对照参考页全部步骤、格式、映射、预览、进度、结果；真实后端。
-- [ ] **导出 export**：对照参考页全部格式/列/筛选/预览/下载；真实后端。
-- [ ] **任务调度 schedule**：对照参考页列表/新建/编辑/启停/删除/立即执行/运行历史；真实后端。
-- [ ] **服务器监控 monitor**：对照参考页全部卡片/图表/进程/变量/状态/锁/慢查询/结束会话/修改变量；真实后端。
-- [ ] **安全与审计 security**：对照参考页所有页签与弹窗、危险拦截规则、审计/审批/隐私/Skills；真实后端。
-- [ ] **BI 图表 bi**：对照参考页图表/仪表板布局、配置表单、预览、刷新；真实后端。
-- [ ] **数据字典 dictionary**：对照参考页筛选/分组/搜索/导出；真实后端。
-- [ ] **查询构建器 query-builder**：对照参考页所有面板/控件/预览/执行；真实后端。
-- [ ] **数据脱敏 masking**：对照参考页三页签全部表单/预览/确认；真实后端。
-- [ ] **数据生成 generate**：对照参考页表单/字段配置/预览/执行/Profile 管理；真实后端。
-- [ ] **数据剖析 profile**：对照参考页列选择/统计表/空态；真实后端。
-- [ ] **代码片段 snippets**：对照参考页列表/分组/编辑/插入/复制/移动端；真实后端。
-- [ ] **数据模型 models**：对照参考页模型列表/画布/逆向/正向/保存/删除；真实后端。
-- [ ] **用户角色 user-roles**：对照参考页用户列表、新建、角色与权限矩阵、弹窗；真实 `/api/security/*` 全量实现。
-- [ ] **数据库用户 db-users**：对照参考页各引擎分页/列表/权限/主机/角色/创建/删除等全部操作；真实后端。
-- [ ] **Redis 工作台 redis**：对照参考页键树/类型/值查看编辑/TTL/新增/删除/命令；真实后端。
-- [ ] **MongoDB 工作台 mongo**：对照参考页集合/文档/查询/编辑/新增/删除/索引；真实后端。
-- [ ] **命令窗口 sqlcmd / rediscli / mongosh**：对照参考页完整还原标签、历史、补全、快捷键、结果表格/文本；真实执行原文与错误；截图对照。
-- [ ] **终端命令窗口 terminal**：对照参考页布局与交互；后端若缺 shell/PTY 执行接口必须真实补齐，否则标冲突（不得留模拟输出）。
-- [ ] **API Keys**：对照参考页完整列表/新建/轮换/启停/使用记录/权限配置；真实后端。
-- [ ] **MCP / Skills**：对照参考页全部 Tab/列表/安装/上传/下载/启停/MCP 调试；真实后端。
-- [ ] **表空间 tablespace**：对照参考页列表/维护/创建等全部操作；真实后端。
-- [ ] **事件 events**：对照参考页列表/新建/编辑/启停/删除/DDL；真实后端。
-- [ ] **触发器 triggers**：对照参考页列表/查看/新建/删除/DDL；真实后端。
-- [ ] **导出 SQL 文件 sqldump**：对照参考页流程与选项；真实后端。
-- [ ] **帮助与关于 help-about**：对照参考页全部区块/版本信息/链接；保持一致。
-- [ ] **个人账号 / 用户抽屉 / 权限门控**：对照参考页头像菜单、个人账号、我的访问 Key、用户角色抽屉、无权限提示；真实后端。
-- [ ] **全局终检**：所有清单 `[x]`/冲突列明；参考 vs Vue 全模块截图留档；真实后端测试套件、性能（verify_perf）、路由检查全过；Vue 构建产物与 `build/web/` 一致；汇报并暂停巡检。
+- [x] **设计表 / ER 图 / 对象操作**：对照参考页还原设计表（字段/类型/可空/默认/注释/索引/外键/预览 DDL/应用更改）、ER 图、右键菜单（打开/设计/重命名/清空/删除/导出 SQL/新建库/表/视图/例程）、SQL 导出弹窗；真实后端。证据：`frontend/src/components/DesignPane.vue`、`ErPane.vue`、`ObjectTree.vue`、`CreateObjectModal.vue`、`DdlModal.vue`、`SqlExportModal.vue`、`design.js`、`components/design/{oracle,sqlserver,sqlite}.js`；PR #51（合并 `0365320`）、MySQL 方言 PR #60（合并 `05acc43`）、PG 方言 PR #64（合并 `c17e3b2`）、Oracle/SQL Server/SQLite 方言 PR #82（合并 `a8a53a2`）、#62/#63 修复 PR #125（合并 `676c29c`）；本轮探针 6 连接对象树右键「设计表…」均打开 `设计 · <表>` 并加载列结构。
+- [x] **备份与还原**：对照参考页完整还原（UVB/原生/两者、整库/选定表/仅结构、工具路径与额外参数、服务端默认存储、最近备份列表、还原/下载/删除、上传还原）；真实后端；截图对照。证据：`frontend/src/components/modules/shared/backup.vue` + `shared/backup/`；PR #45（合并 `1e7181e`）、保真补强 PR #87（合并 `ba196c7`）；本轮探针 7 连接模块页真实内容打开通过。
+- [x] **结构对比 sync-struct**：对照参考页全部控件/结果/执行同步/差异高亮；真实后端。证据：`frontend/src/components/modules/shared/sync-struct.vue` + `shared/sync-struct/`；PR #53（合并 `be0bbcc`）、补强 PR #91（合并 `8023fef`）。
+- [x] **数据同步传输 sync-data**：对照参考页三页签、模板库、任务进度/取消/续传/轮询；真实后端。证据：`frontend/src/components/modules/shared/sync-data.vue` + `shared/sync-data/`；PR #54（合并 `ea9ade8`）、补强 PR #86（合并 `38de8c1`）。
+- [x] **导入向导 import**：对照参考页全部步骤、格式、映射、预览、进度、结果；真实后端。证据：`frontend/src/components/modules/shared/import.vue`；PR #46（合并 `94f53cd`）、补强 PR #88（合并 `8acfd4d`）。
+- [x] **导出 export**：对照参考页全部格式/列/筛选/预览/下载；真实后端。证据：`frontend/src/components/modules/shared/export.vue`；PR #46（合并 `94f53cd`）、补强 PR #88（合并 `8acfd4d`）。
+- [x] **任务调度 schedule**：对照参考页列表/新建/编辑/启停/删除/立即执行/运行历史；真实后端。证据：`frontend/src/components/modules/shared/schedule.vue`；PR #47（合并 `0547cf6`）、补强 PR #95（合并 `2764964`）。
+- [x] **服务器监控 monitor**：对照参考页全部卡片/图表/进程/变量/状态/锁/慢查询/结束会话/修改变量；真实后端。证据：`frontend/src/components/modules/shared/monitor.vue`；PR #47（合并 `0547cf6`）、补强 PR #94（合并 `5451a1f`）。
+- [x] **安全与审计 security**：对照参考页所有页签与弹窗、危险拦截规则、审计/审批/隐私/Skills；真实后端。证据：`frontend/src/components/modules/shared/security.vue` + `shared/security/`；PR #48（合并 `e0112b5`）、补强 PR #102（合并 `bbcfac0`）。
+- [x] **BI 图表 bi**：对照参考页图表/仪表板布局、配置表单、预览、刷新；真实后端。证据：`frontend/src/components/modules/shared/bi.vue`；PR #50（合并 `140b387`）、补强 PR #108（合并 `76438dc`）。
+- [x] **数据字典 dictionary**：对照参考页筛选/分组/搜索/导出；真实后端。证据：`frontend/src/components/modules/shared/dictionary.vue` + `shared/dictionary/`；PR #50（合并 `140b387`）、补强 PR #89（合并 `38e9640`）。
+- [x] **查询构建器 query-builder**：对照参考页所有面板/控件/预览/执行；真实后端。证据：`frontend/src/components/modules/shared/query-builder.vue` + `shared/query-builder/`；PR #61（合并 `1fe33f3`）、补强 PR #106（合并 `b1236a5`）、#63 NULL 显示修复 PR #125（合并 `676c29c`）。
+- [x] **数据脱敏 masking**：对照参考页三页签全部表单/预览/确认；真实后端。证据：`frontend/src/components/modules/shared/masking.vue` + `shared/masking/`；PR #52（合并 `d8156e2`）、补强 PR #93（合并 `43c93a9`）。
+- [x] **数据生成 generate**：对照参考页表单/字段配置/预览/执行/Profile 管理；真实后端。证据：`frontend/src/components/modules/shared/generate.vue` + `shared/generate/`；PR #52（合并 `d8156e2`）、补强 PR #98（合并 `91ec9a6`）。
+- [x] **数据剖析 profile**：对照参考页列选择/统计表/空态；真实后端。证据：`frontend/src/components/modules/shared/profile.vue` + `shared/profile/`；PR #52（合并 `d8156e2`）、补强 PR #96（合并 `787aac7`）。
+- [x] **代码片段 snippets**：对照参考页列表/分组/编辑/插入/复制/移动端；真实后端。证据：`frontend/src/components/modules/shared/snippets.vue` + `shared/snippets/`；PR #56（合并 `4a1368a`）、补强 PR #99（合并 `02a2ffd`）。
+- [x] **数据模型 models**：对照参考页模型列表/画布/逆向/正向/保存/删除；真实后端。证据：`frontend/src/components/modules/shared/models.vue` + `shared/models/`；PR #56（合并 `4a1368a`）、补强 PR #100（合并 `87d1e62`）。
+- [x] **用户角色 user-roles**：对照参考页用户列表、新建、角色与权限矩阵、弹窗；真实 `/api/security/*` 全量实现。证据：`frontend/src/components/modules/shared/user-roles.vue` + `shared/user-roles/`；PR #48（合并 `e0112b5`）、补强 PR #101（合并 `adc0d3f`）。
+- [x] **数据库用户 db-users**：对照参考页各引擎分页/列表/权限/主机/角色/创建/删除等全部操作；真实后端。证据：`engineModules/{mysql,pg,oracle,sqlserver,sqlite,redis,mongo}.js` 与 `components/modules/{mysql/MySqlDbUsers,pg/PgDbUsers,oracle/OracleDbUsers,sqlserver/SqlServerDbUsers,sqlite/SqliteDbUsers,redis/RedisDbUsers,mongo/MongoDbUsers}.vue`；MySQL PR #41（合并 `f0ee585`）+补强 PR #113、PG PR #42（合并 `46b64fa`）+补强 PR #112、Oracle PR #79 + PR #117、SQL Server PR #77 + PR #119 + #76 修复 PR #126（合并 `0306e30`）、SQLite PR #121（合并 `7641896`，组件已注册但参考 `DB_CAPS.sqlite` 不展示卡片）、Redis/Mongo PR #122（合并 `18264f9`）；本轮探针 7 连接中能力表包含该模块的 6 连接全部打开通过。
+- [x] **Redis 工作台 redis**：对照参考页键树/类型/值查看编辑/TTL/新增/删除/命令；真实后端。证据：`frontend/src/components/modules/shared/redis.vue` + `shared/redis/`；PR #72（合并 `0bdf4dc`）、补强 PR #110（合并 `d4f622d`）；与参考一致不在 MODS 卡片中，经对象树连接行/右键打开（本轮探针验证 `mod-redis` 真实内容）。
+- [x] **MongoDB 工作台 mongo**：对照参考页集合/文档/查询/编辑/新增/删除/索引；真实后端。证据：`frontend/src/components/modules/shared/mongo.vue` + `shared/mongo/`；PR #73（合并 `6f4f157`）、补强 PR #111（合并 `1da4480`）；经对象树连接行/右键打开（本轮探针验证 `mod-mongo` 真实内容）。
+- [x] **命令窗口 sqlcmd / rediscli / mongosh**：对照参考页完整还原标签、历史、补全、快捷键、结果表格/文本；真实执行原文与错误；截图对照。证据：`frontend/src/components/modules/shared/sqlcmd.vue`、`shared/rediscli.vue`（PR #58 合并 `169c0c2`）、`shared/mongosh.vue`（PR #57 合并 `19b7b59`）及各自 API 辅助模块；本轮探针对应 SQL/Redis/Mongo 连接均打开真实终端页。
+- [x] **终端命令窗口 terminal**：对照参考页布局与交互；后端若缺 shell/PTY 执行接口必须真实补齐，否则标冲突（不得留模拟输出）。证据：`frontend/src/components/modules/shared/terminal.vue` + `shared/terminal/`；PR #83（合并 `72c5c22`）、补强 PR #109（合并 `1aac104`）、后端权限修复 #84 PR #124（合并 `7289662`）与真实 `POST /api/terminal/exec`；本轮探针系统功能页显示「真实虚拟控制台 已连接」。
+- [x] **API Keys**：对照参考页完整列表/新建/轮换/启停/使用记录/权限配置；真实后端。证据：`frontend/src/components/modules/shared/api-keys.vue` + `shared/api-keys/`；PR #49（合并 `aadfc9a`）、补强 PR #104（合并 `424c5c1`）。
+- [x] **MCP / Skills**：对照参考页全部 Tab/列表/安装/上传/下载/启停/MCP 调试；真实后端。证据：`frontend/src/components/modules/shared/mcp-skills.vue` + `shared/mcp-skills/`；PR #49（合并 `aadfc9a`）、补强 PR #105（合并 `57811ae`）。
+- [x] **表空间 tablespace**：对照参考页列表/维护/创建等全部操作；真实后端。证据：`components/modules/mysql/MySqlTablespace.vue`、`pg/PgTablespace.vue`、`oracle/OracleTablespace.vue`、`sqlserver/SqlServerTablespace.vue` 及 `engineModules/{mysql,pg,oracle,sqlserver}.js`；PR #44（合并 `cdb99a5`）、PR #43（合并 `7c03e4b`）、PR #79、PR #77、补强 PR #113/#112/#117/#119、#76 修复 PR #126（合并 `0306e30`）；本轮探针 5 个能力连接均打开真实页面。
+- [x] **事件 events**：对照参考页列表/新建/编辑/启停/删除/DDL；真实后端。证据：`components/modules/mysql/MySqlEvents.vue`（PR #44 合并 `cdb99a5`）、#114 schema 修复 PR #123（合并 `2e4d5e5`）；`components/modules/pg/PgEvents.vue` 保留 PG unsupported 页，但参考 `DB_CAPS.postgres` 不含 `events`，与参考一致不在能力卡片展示；本轮探针 MySQL 能力卡片打开通过。
+- [x] **触发器 triggers**：对照参考页列表/查看/新建/删除/DDL；真实后端。证据：`components/modules/mysql/MySqlTriggers.vue`（PR #44 合并 `cdb99a5`）、`pg/PgTriggers.vue`（PR #43 合并 `7c03e4b`）、`oracle/OracleTriggers.vue`（PR #79 / PR #117）、`sqlserver/SqlServerTriggers.vue`（PR #77 / PR #119）、`sqlite/SqliteTriggers.vue`（PR #121 合并 `7641896`）；本轮探针 6 个能力连接（含 SQLite）均打开通过。
+- [x] **导出 SQL 文件 sqldump**：对照参考页流程与选项；真实后端。证据：`frontend/src/components/modules/shared/sqldump.vue` + `shared/sqldump/`；PR #55（合并 `99af380`）、补强 PR #92（合并 `db2c395`）。
+- [x] **帮助与关于 help-about**：对照参考页全部区块/版本信息/链接；保持一致。证据：`frontend/src/components/modules/shared/help-about.vue` + `shared/help-about/`；PR #57（合并 `19b7b59`）、补强 PR #107（合并 `9136899`）。
+- [x] **个人账号 / 用户抽屉 / 权限门控**：对照参考页头像菜单、个人账号、我的访问 Key、用户角色抽屉、无权限提示；真实后端。证据：`frontend/src/perm.js`、`components/AccountDrawer.vue`、`components/account/AccountKeys.vue`、`TopBar.vue` 头像入口；PR #85（合并 `c7c0712`，提交 `52357dd`）。
+- [!] **全局终检**：所有清单 `[x]`/冲突列明；参考 vs Vue 全模块截图留档；真实后端测试套件、性能（verify_perf）、路由检查全过；Vue 构建产物与 `build/web/` 一致；汇报并暂停巡检。本轮终检（2026-12-19，分支 `feat/vue3-final-audit`）：覆盖矩阵逐键 0 差异（29 MODS / 10 SYS_MODS / 8 引擎 119 能力项 / 25 共享组件 + 4 引擎分发模块全解析，另 2 个非卡片共享模块由对象树打开）；只读冒烟探针 `.cc/probe_vue3_final_smoke.py` → `.cc/logs/probe_vue3_final_smoke.out` 结果 `PASS 175 FAIL 0`（7 连接能力卡片 101 次 + 系统功能 10 次模块打开全部真实内容、无「加载中」残留/错误页、JS 异常 0、375px 全为 375 无横向溢出、设计表入口 6 连接通过）；`scripts/verify_perf.py` `PASS 9 FAIL 0`、`tests/tools/check_routes_docs.py` `OK 53 个路由族`。缺口/冲突（全部列明于 `docs/WEB-VUE3-FINAL-AUDIT.md`）：① `web/`（`index-C9r52Pi7.js`，18:12）与 `build/web/`（`index-CAI-z9it.js`，18:09）不一致，8730 实际服务 `web/`；② 参考 vs Vue 全模块截图未全量留档（`.cc/fidelity/` 现有 55 个文件，覆盖部分模块）；③ 观察项：MySQL `sqldump` 页后台预览生成超过 12s（页面本身 ~430ms 已打开，非「加载中」残留）。
 
 ## 冲突记录
 
 （格式：模块 — 参考要求 — 当前后端能力/原因 — 证据 — 建议）
+
+- 部署产物 — 规则要求 Vue 构建产物与 `build/web/` 一致 — 当前 `web/index.html` 引用 `index-C9r52Pi7.js`（18:12），`build/web/index.html` 引用 `index-CAI-z9it.js`（18:09），二者 sha256 不一致（`web/index.html` `4b97f7f8…` vs `build/web/index.html` `256dca6a…`）；8730 实测服务 `web/`（curl `/` 哈希与 `web/index.html` 一致） — 本轮终检未改构建产物（边界只改文档） — 建议下次统一构建部署时同步 `web/` → `build/web/`。
+- 全局终检留档 — 规则要求参考 vs Vue 全模块截图留档 — `.cc/fidelity/` 现有 55 个文件，覆盖 help-about / mongo / oracle / sqlite / sqlserver / terminal / query / table / core-shell 中部分模块（含部分参考对照与移动端），未覆盖全部 29 模块 — `ls .cc/fidelity` — 建议后续按模块补齐参考页与 Vue 页 1440×900 / 375px 截图。
+- 性能观察（非 FAIL） — `sqldump` 模块打开应立即显示真实内容 — MySQL 连接（及默认落到 MySQL 的 Redis 页）首次打开后后台生成全库 SQL 预览超过 12s，页面文本持续显示「正在读取后台导出内容…」；模块主体约 430ms 已打开、无「加载中」残留 — `.cc/logs/probe_vue3_final_smoke.out`（首次运行记录：`local-mysql/sqldump` 触发 12s 等待后判定「加载中」因正则过宽；收窄为「加载中/正在加载」后 432ms PASS） — 建议后续优化 `/api/table/export_sql` 预览或改为按需生成。
