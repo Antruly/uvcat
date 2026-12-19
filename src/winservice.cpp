@@ -805,6 +805,7 @@ int run_service_run(int argc, char** argv) {
   ensure_dir_utf8(cfg.data_dir);
   const std::string log_path = join_path(cfg.data_dir, "service.log");
   redirect_to_log(log_path);
+  win_discover_client_libraries();
   service_log("--service-run: 启动服务进程 port=%u bind=%s web_root=%s data_dir=%s",
               static_cast<unsigned>(cfg.port), cfg.bind.c_str(),
               cfg.web_root.c_str(), cfg.data_dir.c_str());

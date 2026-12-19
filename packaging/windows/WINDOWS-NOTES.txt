@@ -69,3 +69,33 @@ Manual management (elevated prompt):
 
 Uninstall: use "uvcat" in Windows Settings > Apps, or run unins000.exe in the
 installation directory.
+
+Bundled database client libraries (Windows):
+
+  - MySQL/MariaDB: libmariadb.dll (MariaDB Connector/C 3.4.11, TLS via
+    Windows SChannel, authentication plugins compiled in) is in the same
+    directory as uvcat.exe. No separate MySQL client installation is needed.
+  - PostgreSQL: libpq.dll plus libssl-4-x64.dll, libcrypto-4-x64.dll,
+    libintl-8.dll and libiconv-2.dll are bundled next to uvcat.exe.
+  - MongoDB (mongoc-1.0.dll / bson-1.0.dll), Oracle Instant Client (oci.dll)
+    and the SQL Server ODBC driver are NOT bundled. Install them on the
+    machine; uvcat searches common installation directories at startup
+    (Program Files\PostgreSQL, Program Files\MariaDB, Program Files\MySQL,
+    Program Files\MongoDB, ORACLE_HOME, C:\oracle\*, C:\instantclient*,
+    C:\msys64\*\bin, %VCPKG_ROOT%\installed\x64-windows\bin, ...).
+  - Manual override (environment variables, then restart uvcat/service):
+      UVCPP_DB_MYSQL_LIBRARY     full path to libmariadb.dll / libmysql.dll
+      UVCPP_DB_PGSQL_LIBRARY     full path to libpq.dll
+      UVCPP_DB_MONGOC_LIBRARY    full path to mongoc-1.0.dll
+      UVCPP_DB_BSON_LIBRARY      full path to bson-1.0.dll
+      UVCPP_DB_ORACLE_LIBRARY    full path to oci.dll (also set TNS_ADMIN)
+      UVCPP_DB_ODBC_LIBRARY      override ODBC driver manager (usually unset)
+  - If a client library still cannot be loaded, the connection error message
+    shows the exact variable to set, the expected DLL name and the official
+    download URL:
+      MySQL Connector/C: https://dev.mysql.com/downloads/connector/c/
+      MariaDB Connector/C: https://mariadb.com/downloads/connectors/connectors-data-access/c-connector/
+      PostgreSQL (Windows): https://www.postgresql.org/download/windows/
+      MongoDB C Driver: https://github.com/mongodb/mongo-c-driver/releases
+      Oracle Instant Client: https://www.oracle.com/database/technologies/instant-client/downloads.html
+      Microsoft ODBC Driver for SQL Server: https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server

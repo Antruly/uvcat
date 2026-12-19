@@ -223,3 +223,9 @@ Win7 变体的 libuvcpp 实际启用能力（`uvcpp_config.h`：`UVCPP_DB_ENABLE
 ### Linux libuvcpp 版本
 
 Linux 打包脚本默认 `UVCPP_ROOT=~/.local/opt/libuvcpp/1.16.0`（若 `build/CMakeCache.txt` 已指定 `UVCPP_ROOT` 则沿用缓存值）；产物 `lib/libuvcpp.so.1` 与 `~/.local/opt/libuvcpp/1.16.0/lib/libuvcpp.so.1.16.0` 的 SHA-256 一致（`de6aad46ec2d063e2948a739327a9793e3e14c9f11349f06d226078415ad3064`）。
+
+## Windows 客户端库策略
+
+- 安装包与便携包根目录随附 MySQL/MariaDB 客户端库 `libmariadb.dll`（MariaDB Connector/C 3.4.11，SChannel TLS，认证插件静态编入；来源与许可见 `windows/third_party/`）与 PostgreSQL 客户端库 `libpq.dll` + `libssl-4-x64.dll`、`libcrypto-4-x64.dll`、`libintl-8.dll`、`libiconv-2.dll`。
+- MongoDB（`mongoc-1.0.dll` / `bson-1.0.dll`）、Oracle Instant Client（`oci.dll`）、SQL Server ODBC 驱动不打包，需要系统已安装。`uvcat.exe` 启动时会自动搜索常见安装目录（`%ProgramFiles%\PostgreSQL\*\bin`、`%ProgramFiles%\MySQL\*`、`%ProgramFiles%\MariaDB*`、`%ProgramFiles%\MongoDB\*`、`%ORACLE_HOME%\bin`、`C:\oracle\*\bin`、`C:\instantclient*`、`C:\msys64\*\bin`、`%VCPKG_ROOT%\installed\x64-windows\bin` 等），并通过 `UVCPP_DB_*_LIBRARY` 与 PATH 让运行时加载器找到；
+- 找不到时 `/api/connections/open` 的错误信息会追加 Windows 配置指引（环境变量名、放置目录、官方下载 URL）。

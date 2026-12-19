@@ -2,6 +2,7 @@
 #include "uvcat/server.h"
 #ifdef _WIN32
 #include "uvcat/winservice.h"
+#include "uvcat/win_client_libs.h"
 #endif
 
 #include <cerrno>
@@ -32,6 +33,8 @@ int main(int argc, char** argv) {
   if (uvcat::win_service_cli_requested(argc, argv)) {
     return uvcat::win_service_cli_main(argc, argv);
   }
+  // 从程序目录与系统安装目录发现 MySQL/PG/MongoDB/Oracle 客户端库
+  uvcat::win_discover_client_libraries();
   // Put standard streams in binary mode. _set_fmode is missing from the
   // MinGW-w64 GCC 8.1 msvcrt import library, so set the three std handles
   // explicitly with _setmode instead.

@@ -116,7 +116,7 @@ if(WIN32)
     src/db/native_backup.cpp
     src/db/ssh_tunnel.cpp
     src/db/proxy_tunnel.cpp)
-  list(APPEND UVCAT_CORE_SOURCES src/win_stubs.cpp)
+  list(APPEND UVCAT_CORE_SOURCES src/win_stubs.cpp src/win_client_libs.cpp)
 endif()
 add_library(uvcat_core STATIC ${UVCAT_CORE_SOURCES})
 target_include_directories(uvcat_core PUBLIC include PRIVATE ${UVCPP_PC_INCLUDE_DIRS})
@@ -124,7 +124,7 @@ target_link_libraries(uvcat_core PUBLIC ${UVCPP_PC_LDFLAGS} ZLIB::ZLIB)
 target_compile_options(uvcat_core PRIVATE ${UVCPP_PC_CFLAGS_OTHER} -Wall -Wextra)
 if(WIN32)
   target_compile_options(uvcat_core PRIVATE -include ${CMAKE_SOURCE_DIR}/include/uvcat/win_compat.h)
-  target_link_libraries(uvcat_core PUBLIC ws2_32)
+  target_link_libraries(uvcat_core PUBLIC ws2_32 advapi32)
   configure_file(${CMAKE_SOURCE_DIR}/packaging/windows/uvcat.ico ${CMAKE_BINARY_DIR}/uvcat.ico COPYONLY)
 endif()
 # 官方工具备份（mysqldump 等）需要能找到仓库自带的 MySQL 客户端库

@@ -105,6 +105,12 @@ WINPTHREAD="$MINGW64_ROOT/usr/x86_64-w64-mingw32/lib/libwinpthread-1.dll"
 [ -f "$WINPTHREAD" ] || WINPTHREAD=$(find "$MINGW64_ROOT" -name libwinpthread-1.dll | head -1)
 [ -f "$WINPTHREAD" ] || die "missing libwinpthread-1.dll in toolchain"
 cp -f "$WINPTHREAD" "$STAGE/libwinpthread-1.dll"
+# MySQL (MariaDB Connector/C) 与 PostgreSQL libpq 客户端库：安装包/便携包直接随附
+cp -f "$SCRIPT_DIR/third_party/mariadb/libmariadb.dll" "$STAGE/libmariadb.dll"
+for f in libpq.dll libssl-4-x64.dll libcrypto-4-x64.dll libintl-8.dll libiconv-2.dll; do
+  cp -f "$SCRIPT_DIR/third_party/postgresql/$f" "$STAGE/$f"
+done
+
 rmdir "$STAGE/bin" 2>/dev/null || true
 
 # Verify the recursive import closure of every bundled PE (exe + DLLs).
@@ -114,7 +120,7 @@ is_system_dll() {
     oleaut32.dll|uuid.dll|comdlg32.dll|advapi32.dll|ws2_32.dll|msvcrt.dll|\
     ucrtbase.dll|api-ms-win-*.dll|ntdll.dll|bcrypt.dll|iphlpapi.dll|\
     crypt32.dll|dbghelp.dll|userenv.dll|rpcrt4.dll|setupapi.dll|psapi.dll|\
-    oleacc.dll|winmm.dll|version.dll|shlwapi.dll) return 0 ;;
+    oleacc.dll|winmm.dll|version.dll|shlwapi.dll|secur32.dll|wldap32.dll) return 0 ;;
     *) return 1 ;;
   esac
 }

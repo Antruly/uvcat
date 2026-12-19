@@ -2,6 +2,9 @@
  * UvcatServer 实现 —— 路由 + 异步 DB 调度 + 静态资源
  */
 #include "uvcat/server.h"
+#ifdef _WIN32
+#include "uvcat/win_client_libs.h"
+#endif
 #include "uvcat/db/session.h"
 #include "uvcat/db/sql_split.h"
 #include "uvcat/db/metadata.h"
@@ -7971,7 +7974,10 @@ class UvcatServer::Impl {
               rp->json_str("{\"ok\":true,\"connection_id\":\"" + id +
                            "\",\"name\":\"" + json_escape(name) + "\"}");
             } catch (const std::exception& e) {
-              const std::string msg = e.what();
+              std::string msg = e.what();
+#ifdef _WIN32
+              msg = uvcat::win_augment_client_library_error(msg);
+#endif
               const char* code = looks_like_auth_failure(msg) ? "auth_failed"
                                : (msg.find(kConnectTimeoutText) != std::string::npos)
                                      ? "connect_timeout"
