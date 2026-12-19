@@ -42,7 +42,7 @@ if (!redisTreeWatchInstalled) {
 
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
-import { ensureOpen, toast, askConfirm } from '../../../store'
+import { S, ensureOpen, toast, askConfirm } from '../../../store'
 import {
   REDIS_TYPES, CREATE_TYPES, DB_OPTIONS,
   txt, fmtErr, rawErr, normalizeDbValue, parseTreeDbValue, dbLabel, patternOf,
@@ -73,12 +73,16 @@ const st = reactive({
   keysLoading: false,
   keysError: '',
   keysDone: true,
+  cursor: '0',
+  keysLoadingMore: false,
+  keysMoreError: '',
   showAll: false,
   key: '',
   data: null,
   dataLoading: false,
   creating: false,
   busy: false,
+  busyAction: '',
   actionError: '',
   renameTo: ''
 })
@@ -119,6 +123,61 @@ function cleanupDerived() {
   derived.clear()
 }
 
+/* ---------- 对象树同步（参考页 syncRedisTree 等价：仅更新已加载的键分组） ---------- */
+function currentTreeGroup() {
+  const connId = props.conn && props.conn.id
+  if (!connId) return null
+  const conn = (S.connections || []).find(function (c) { return c && c.id === connId })
+  if (!conn || !Array.isArray(conn.children)) return null
+  const dbNode = conn.children.find(function (n) {
+    return n && n.type === 'db' && parseTreeDbValue(n.name) === st.db
+  })
+  if (!dbNode) return null
+  let grp = (dbNode.children || []).find(function (n) {
+    return n && n.type === 'group' && /^键/.test(String(n.name || ''))
+  })
+  if (!grp && dbNode._loaded) {
+    grp = { type: 'group', name: '键', count: 0, open: false, children: [] }
+    if (!Array.isArray(dbNode.children)) dbNode.children = []
+    dbNode.children.push(grp)
+  }
+  if (grp && !Array.isArray(grp.children)) grp.children = []
+  return grp
+}
+function syncTreeReplace(keys) {
+  const grp = currentTreeGroup()
+  if (!grp) return
+  grp.children = keys.map(function (k) { return { type: 'key', name: k.key } })
+  grp.count = grp.children.length
+}
+function syncTreeAdd(key) {
+  const grp = currentTreeGroup()
+  if (!grp || !key) return
+  if (!grp.children.some(function (n) { return n && n.name === key })) {
+    grp.children.push({ type: 'key', name: key })
+    grp.count = grp.children.length
+  }
+}
+function syncTreeRemove(key) {
+  const grp = currentTreeGroup()
+  if (!grp || !key) return
+  grp.children = grp.children.filter(function (n) { return !n || n.name !== key })
+  grp.count = grp.children.length
+}
+function syncTreeRename(oldKey, newKey) {
+  const grp = currentTreeGroup()
+  if (!grp || !newKey) return
+  const hit = grp.children.find(function (n) { return n && n.name === oldKey })
+  if (hit) hit.name = newKey
+  else if (!grp.children.some(function (n) { return n && n.name === newKey })) {
+    grp.children.push({ type: 'key', name: newKey })
+    grp.count = grp.children.length
+  }
+  if (S.treeSel === (props.conn && props.conn.id) + '|key|' + oldKey) {
+    S.treeSel = (props.conn && props.conn.id) + '|key|' + newKey
+  }
+}
+
 function resetState() {
   ++connGen
   ++seqKeys
@@ -133,12 +192,16 @@ function resetState() {
   st.keysLoading = false
   st.keysError = ''
   st.keysDone = true
+  st.cursor = '0'
+  st.keysLoadingMore = false
+  st.keysMoreError = ''
   st.showAll = false
   st.key = ''
   st.data = null
   st.dataLoading = false
   st.creating = false
   st.busy = false
+  st.busyAction = ''
   st.actionError = ''
   st.renameTo = ''
   resetCreate()
@@ -194,12 +257,28 @@ async function writeSeq(cid, ops) {
 }
 
 /* ---------- 键列表 ---------- */
+function normalizeKeys(rows) {
+  return (Array.isArray(rows) ? rows : []).map(function (k) {
+    const ttlRaw = k && k.ttl
+    const ttl = (typeof ttlRaw === 'number') ? Math.trunc(ttlRaw)
+      : (Number.isFinite(parseInt(ttlRaw, 10)) ? parseInt(ttlRaw, 10) : -1)
+    return {
+      key: txt(k && k.key),
+      type: txt(k && k.type),
+      ttl: ttl
+    }
+  }).filter(function (k) { return k.key !== '' })
+}
+
 async function loadKeys(selectKey) {
   if (!isRedis.value) return
   const my = ++seqKeys
   const db = st.db
   st.keysLoading = true
+  st.keysDone = true
   st.keysError = ''
+  st.keysMoreError = ''
+  st.keysLoadingMore = false
   try {
     const cid = await getCid(db)
     if (!alive || my !== seqKeys || st.db !== db) return
@@ -211,18 +290,11 @@ async function loadKeys(selectKey) {
     })
     if (!alive || my !== seqKeys || st.db !== db) return
     if (!j || !j.ok) throw new Error(rawErr(j, '读取键列表失败'))
-    st.keys = (Array.isArray(j.keys) ? j.keys : []).map(function (k) {
-      const ttlRaw = k && k.ttl
-      const ttl = (typeof ttlRaw === 'number') ? Math.trunc(ttlRaw)
-        : (Number.isFinite(parseInt(ttlRaw, 10)) ? parseInt(ttlRaw, 10) : -1)
-      return {
-        key: txt(k && k.key),
-        type: txt(k && k.type),
-        ttl: ttl
-      }
-    }).filter(function (k) { return k.key !== '' })
+    st.keys = normalizeKeys(j.keys)
+    st.cursor = txt(j.cursor) || '0'
     st.keysDone = j.done !== false
     st.keysLoading = false
+    if (!st.q && !st.ty && st.keysDone) syncTreeReplace(st.keys)
     if (selectKey !== undefined) {
       st.key = txt(selectKey)
       st.data = null
@@ -250,6 +322,42 @@ async function loadKeys(selectKey) {
   }
 }
 
+async function loadMoreKeys() {
+  if (!isRedis.value || st.keysLoading || st.keysLoadingMore || st.keysDone) return
+  const my = seqKeys
+  const db = st.db
+  const pat = patternOf(st.q)
+  const ty = st.ty
+  const cursor = st.cursor || '0'
+  st.keysLoadingMore = true
+  st.keysMoreError = ''
+  try {
+    const cid = await getCid(db)
+    if (!alive || my !== seqKeys || st.db !== db) return
+    const j = await fetchKeys(cid, { pattern: pat, type: ty, count: 200, cursor: cursor })
+    if (!alive || my !== seqKeys || st.db !== db || patternOf(st.q) !== pat || st.ty !== ty) return
+    if (!j || !j.ok) throw new Error(rawErr(j, 'SCAN 下一批失败'))
+    const seen = new Set(st.keys.map(function (k) { return k.key }))
+    const add = normalizeKeys(j.keys).filter(function (k) {
+      if (seen.has(k.key)) return false
+      seen.add(k.key)
+      return true
+    })
+    st.keys = st.keys.concat(add)
+    st.cursor = txt(j.cursor) || '0'
+    st.keysDone = j.done !== false
+    if (!st.q && !st.ty && st.keysDone) syncTreeReplace(st.keys)
+  } catch (e) {
+    if (!alive || my !== seqKeys) return
+    st.keysMoreError = fmtErr(e)
+    toast('SCAN 下一批失败：' + st.keysMoreError, 'i-x')
+  } finally {
+    if (alive && my === seqKeys && st.db === db && patternOf(st.q) === pat && st.ty === ty) {
+      st.keysLoadingMore = false
+    }
+  }
+}
+
 function reloadKeys() {
   if (!isRedis.value) return
   if (st.key && !st.creating) loadKeys(st.key)
@@ -259,6 +367,8 @@ function reloadKeys() {
 function onSearchInput(e) {
   searchText.value = e.target.value
   st.q = searchText.value
+  st.keysMoreError = ''
+  st.keysLoadingMore = false
   if (searchTimer) clearTimeout(searchTimer)
   searchTimer = setTimeout(function () {
     searchTimer = null
@@ -270,6 +380,8 @@ function onSearchInput(e) {
 function onTypeChange(val) {
   if (st.ty === (val || '')) return
   st.ty = val || ''
+  st.keysMoreError = ''
+  st.keysLoadingMore = false
   loadKeys()
 }
 
@@ -281,7 +393,10 @@ function onDbChange(val) {
   st.db = db
   st.keys = []
   st.keysDone = true
+  st.cursor = '0'
+  st.keysLoadingMore = false
   st.keysError = ''
+  st.keysMoreError = ''
   st.key = ''
   st.data = null
   st.dataLoading = false
@@ -405,6 +520,7 @@ async function submitCreate() {
     return
   }
   st.busy = true
+  st.busyAction = 'create'
   create.error = ''
   const db = st.db
   try {
@@ -427,13 +543,17 @@ async function submitCreate() {
     toast('已创建键 ' + k + '（' + ty + '）')
     st.creating = false
     st.showAll = true
+    syncTreeAdd(k)
     await loadKeys(k)
   } catch (e) {
     if (!alive) return
     create.error = fmtErr(e)
     toast('创建失败：' + create.error, 'i-x')
   } finally {
-    if (alive) st.busy = false
+    if (alive) {
+      st.busy = false
+      st.busyAction = ''
+    }
   }
 }
 
@@ -469,28 +589,55 @@ async function saveKey() {
     st.actionError = '数据已截断（仅加载 ' + (Array.isArray(d.v) ? d.v.length : 0) + ' / 共 ' + d.total + ' 条），为避免覆盖未加载数据已禁止整体保存'
     return
   }
-  const ttlNum = ttlNumberOrMinus1(d.ttl)
+  const ttlRaw = (typeof d.ttl === 'string') ? d.ttl.trim() : (d.ttl == null ? '' : String(d.ttl))
+  let ttlNum = -1
+  if (ttlRaw !== '') {
+    ttlNum = ttlNumberStrict(ttlRaw)
+    if (Number.isNaN(ttlNum) || ttlNum < -1) {
+      st.actionError = 'TTL 必须为整数（秒，-1 无过期）'
+      toast('TTL 必须为整数（秒，-1 无过期）', 'i-x')
+      return
+    }
+  }
   const ops = saveWriteOps(d, ttlNum)
   if (!ops.length) {
     st.actionError = '没有需要保存的内容'
     return
   }
-  st.busy = true
-  st.actionError = ''
   const db = st.db
   const k = d.k
+  const ty = d.ty
+  const verb = saveVerb.value
+  const rebuild = ty === 'hash' || ty === 'list' || ty === 'set' || ty === 'zset'
+  const yes = await askConfirm({
+    action: '覆盖保存键 ' + k + '（' + verb + '）',
+    title: '确认覆盖保存键？',
+    target: dbLabel(db) + ' · ' + k,
+    msg: rebuild
+      ? '保存会先 DEL 再按当前编辑内容重建该 ' + ty + ' 键（' + verb + '），原有字段/元素将被覆盖，不可恢复。'
+      : 'SET 会用当前编辑值覆盖该键原有内容（TTL ' + (ttlNum >= 0 ? ttlNum + 's' : '-1') + '），不可恢复。',
+    okText: '确认保存',
+    danger: true
+  })
+  if (!yes || !alive || st.busy) return
+  st.busy = true
+  st.busyAction = 'save'
+  st.actionError = ''
   try {
     const cid = await getCid(db)
     await writeSeq(cid, ops)
     if (!alive || st.db !== db) return
-    toast('已保存键 ' + k + ' 到 Redis')
+    toast('已保存键 ' + k + '（' + ty + (ttlNum >= 0 ? ' · TTL ' + ttlNum + 's' : '') + '）')
     await loadKeys(k)
   } catch (e) {
     if (!alive) return
     st.actionError = fmtErr(e)
     toast('保存失败：' + st.actionError, 'i-x')
   } finally {
-    if (alive) st.busy = false
+    if (alive) {
+      st.busy = false
+      st.busyAction = ''
+    }
   }
 }
 
@@ -502,6 +649,7 @@ async function setTtl() {
     return
   }
   st.busy = true
+  st.busyAction = 'ttl'
   st.actionError = ''
   const db = st.db
   const k = st.data.k
@@ -517,13 +665,17 @@ async function setTtl() {
     st.actionError = fmtErr(e)
     toast('设置 TTL 失败：' + st.actionError, 'i-x')
   } finally {
-    if (alive) st.busy = false
+    if (alive) {
+      st.busy = false
+      st.busyAction = ''
+    }
   }
 }
 
 async function persistKey() {
   if (!st.data || st.data.error || !st.data.exists || st.busy) return
   st.busy = true
+  st.busyAction = 'persist'
   st.actionError = ''
   const db = st.db
   const k = st.data.k
@@ -539,7 +691,10 @@ async function persistKey() {
     st.actionError = fmtErr(e)
     toast('清除过期失败：' + st.actionError, 'i-x')
   } finally {
-    if (alive) st.busy = false
+    if (alive) {
+      st.busy = false
+      st.busyAction = ''
+    }
   }
 }
 
@@ -554,6 +709,7 @@ async function renameKey() {
     return
   }
   st.busy = true
+  st.busyAction = 'rename'
   st.actionError = ''
   const db = st.db
   try {
@@ -563,13 +719,17 @@ async function renameKey() {
     if (res[0] && res[0].result === 0) throw new Error('键已存在：' + nv)
     toast('已重命名 ' + old + ' → ' + nv)
     st.key = nv
+    syncTreeRename(old, nv)
     await loadKeys(nv)
   } catch (e) {
     if (!alive) return
     st.actionError = fmtErr(e)
     toast('重命名失败：' + st.actionError, 'i-x')
   } finally {
-    if (alive) st.busy = false
+    if (alive) {
+      st.busy = false
+      st.busyAction = ''
+    }
   }
 }
 
@@ -581,18 +741,20 @@ async function deleteKey() {
     action: '删除键 DEL ' + d.k,
     title: '确认删除键？',
     target: dbLabel(db) + ' · ' + d.k,
-    msg: 'DEL 会立即删除该键及其值，不可恢复。',
+    msg: 'DEL 会立即删除该键及其值（内存占用释放），不可恢复。',
     okText: '确认删除',
     danger: true
   })
   if (!yes || !alive) return
   st.busy = true
+  st.busyAction = 'delete'
   st.actionError = ''
   try {
     const cid = await getCid(db)
     await writeSeq(cid, [{ op: 'del', key: d.k }])
     if (!alive) return
     toast('已删除键 ' + d.k, 'i-x')
+    syncTreeRemove(d.k)
     st.key = ''
     st.data = null
     st.dataLoading = false
@@ -603,7 +765,10 @@ async function deleteKey() {
     st.actionError = fmtErr(e)
     toast('删除失败：' + st.actionError, 'i-x')
   } finally {
-    if (alive) st.busy = false
+    if (alive) {
+      st.busy = false
+      st.busyAction = ''
+    }
   }
 }
 
@@ -617,6 +782,15 @@ async function copyCommand(text) {
 /* ---------- 计算属性 ---------- */
 const shownKeys = computed(function () {
   return st.showAll ? st.keys : st.keys.slice(0, 20)
+})
+
+const connSummary = computed(function () {
+  const c = props.conn
+  if (!c) return ''
+  const host = txt(c.host) || '127.0.0.1'
+  const port = c.port ? ':' + c.port : ''
+  const name = txt(c.name) || txt(c.id)
+  return name ? name + ' · ' + host + port : host + port
 })
 
 const headerName = computed(function () {
@@ -762,10 +936,12 @@ onBeforeUnmount(function () {
       </div>
 
       <template v-else>
+        <div id="rdWrap">
         <div class="card rd-top">
           <div class="card-b rd-toolbar">
             <svg class="ic" aria-hidden="true"><use href="#i-db" /></svg>
             <b class="rd-title">Redis 工作台</b>
+            <span class="muted rd-conn-sum" :title="connSummary">{{ connSummary }}</span>
             <label class="field rd-db-field">库
               <select class="inp rd-db-sel" id="rdDb" :value="st.db" :disabled="st.busy" @change="onDbChange($event.target.value)">
                 <option v-for="d in DB_OPTIONS" :key="d" :value="d">db{{ d }}</option>
@@ -779,12 +955,12 @@ onBeforeUnmount(function () {
               <option v-for="t in REDIS_TYPES" :key="t" :value="t">{{ t }}</option>
             </select>
             <span class="spacer"></span>
-            <span class="muted rd-scan-info">SCAN 首批 20 个 · 共 {{ st.keys.length }} 个{{ st.keysDone ? '' : '+' }}</span>
+            <span class="muted rd-scan-info">SCAN 首批 20 个 · {{ st.keysDone ? ('匹配 ' + st.keys.length + ' 个') : ('已加载 ' + st.keys.length + ' 个（可继续 SCAN）') }}</span>
             <button class="btn ghost" id="rdReload" type="button" :disabled="st.keysLoading || st.busy" @click="reloadKeys">
               <svg class="ic" aria-hidden="true"><use href="#i-refresh" /></svg>刷新
             </button>
             <button class="btn run" id="rdAddKey" type="button" :disabled="st.busy" @click="openCreate">
-              <svg class="ic" aria-hidden="true"><use href="#i-plus" /></svg>新建键
+              <svg class="ic" aria-hidden="true"><use href="#i-plus-tab" /></svg>新建键
             </button>
           </div>
         </div>
@@ -810,10 +986,17 @@ onBeforeUnmount(function () {
                   </button>
                 </template>
               </div>
-              <button v-if="st.keys.length > 20 && !st.keysError" class="btn ghost" id="rdMore"
-                      type="button" style="margin-top:6px" @click="st.showAll = !st.showAll">
-                {{ st.showAll ? '收起（只显示前 20 个）' : '显示更多（还有 ' + (st.keys.length - 20) + ' 个）' }}
-              </button>
+              <div v-if="!st.keysError" class="rd-list-more">
+                <button v-if="st.keys.length > 20" class="btn ghost" id="rdMore"
+                        type="button" @click="st.showAll = !st.showAll">
+                  {{ st.showAll ? '收起（只显示前 20 个）' : '显示更多（还有 ' + (st.keys.length - 20) + ' 个）' }}
+                </button>
+                <button v-if="!st.keysDone && !st.keysLoading" class="btn ghost" id="rdScanMore"
+                        type="button" :disabled="st.keysLoadingMore || st.busy" @click="loadMoreKeys">
+                  <svg class="ic" aria-hidden="true"><use href="#i-refresh" /></svg>{{ st.keysLoadingMore ? 'SCAN 中…' : 'SCAN 下一批' }}
+                </button>
+              </div>
+              <div v-if="st.keysMoreError" class="rd-err">继续 SCAN 失败：{{ st.keysMoreError }}</div>
             </div>
           </div>
 
@@ -852,7 +1035,7 @@ onBeforeUnmount(function () {
                 <pre class="rd-cmd mono" id="rdNewCmd">{{ createPreview }}</pre>
                 <div class="bk-actions">
                   <button class="btn run" id="rdCreateGo" type="button" :disabled="st.busy" @click="submitCreate">
-                    <svg class="ic" aria-hidden="true"><use href="#i-check" /></svg>{{ st.busy ? '创建中…' : '创建键' }}
+                    <svg class="ic" aria-hidden="true"><use href="#i-check" /></svg>{{ st.busyAction === 'create' ? '创建中…' : '创建键' }}
                   </button>
                   <button class="btn ghost" id="rdCreateCancel" type="button" :disabled="st.busy" @click="cancelCreate">取消</button>
                 </div>
@@ -882,12 +1065,10 @@ onBeforeUnmount(function () {
 
               <!-- 键编辑器 -->
               <template v-else-if="st.data">
-                <div class="du-sec-t">键名 <span class="mono rd-key-accent">{{ st.data.k }}</span> · type={{ st.data.ty }} · TTL={{ displayTtl >= 0 ? displayTtl + 's' : '-1' }}</div>
-
                 <!-- string -->
                 <template v-if="st.data.ty === 'string'">
                   <label class="field">值（SET）
-                    <textarea class="inp mono rd-textarea" id="rdVal" rows="7" v-model="st.data.v"
+                    <textarea class="inp mono rd-textarea" id="rdVal" rows="5" v-model="st.data.v"
                               spellcheck="false" @input="st.actionError = ''"></textarea>
                   </label>
                 </template>
@@ -932,7 +1113,7 @@ onBeforeUnmount(function () {
 
                 <!-- stream -->
                 <template v-else-if="st.data.ty === 'stream'">
-                  <div class="du-sec-t">Stream 条目（只读）</div>
+                  <div class="du-sec-t">Stream 条目（只读样例）</div>
                   <table class="mini rd-stream-table">
                     <thead><tr><th>id</th><th>fields</th></tr></thead>
                     <tbody>
@@ -957,9 +1138,9 @@ onBeforeUnmount(function () {
                            spellcheck="false" @input="st.actionError = ''" @keydown.enter.prevent="setTtl">
                   </label>
                   <button class="btn ghost" id="rdExpire" type="button" :disabled="st.busy" @click="setTtl">
-                    <svg class="ic" aria-hidden="true"><use href="#i-check" /></svg>设置 TTL
+                    <svg class="ic" aria-hidden="true"><use href="#i-check" /></svg>{{ st.busyAction === 'ttl' ? '设置中…' : '设置 TTL' }}
                   </button>
-                  <button class="btn ghost" id="rdPersist" type="button" :disabled="st.busy" @click="persistKey">清除过期 PERSIST</button>
+                  <button class="btn ghost" id="rdPersist" type="button" :disabled="st.busy" @click="persistKey">{{ st.busyAction === 'persist' ? '处理中…' : '清除过期 PERSIST' }}</button>
                 </div>
 
                 <!-- 重命名 -->
@@ -967,7 +1148,7 @@ onBeforeUnmount(function () {
                   <div class="rd-rename">
                     <input class="inp mono rd-rename-input" id="rdNewName" v-model="st.renameTo"
                            spellcheck="false" autocomplete="off" @input="st.actionError = ''">
-                    <button class="btn ghost" id="rdRename" type="button" :disabled="st.busy" @click="renameKey">重命名</button>
+                    <button class="btn ghost" id="rdRename" type="button" :disabled="st.busy" @click="renameKey">{{ st.busyAction === 'rename' ? '重命名中…' : '重命名' }}</button>
                   </div>
                 </label>
 
@@ -979,13 +1160,13 @@ onBeforeUnmount(function () {
                   <button class="btn run" id="rdSave" type="button" :disabled="saveDisabled"
                           :title="st.data.ty === 'stream' ? 'Stream 条目只读，不支持保存' : (st.data.truncated ? '数据已截断，已禁止整体保存' : '')"
                           @click="saveKey">
-                    <svg class="ic" aria-hidden="true"><use href="#i-check" /></svg>{{ st.busy ? '保存中…' : '保存（' + saveVerb + '）' }}
+                    <svg class="ic" aria-hidden="true"><use href="#i-check" /></svg>{{ st.busyAction === 'save' ? '保存中…' : '保存（' + saveVerb + '）' }}
                   </button>
                   <button class="btn ghost" id="rdCopyCmd" type="button" :disabled="st.busy" @click="copyCommand(cmdPreview)">
                     <svg class="ic" aria-hidden="true"><use href="#i-copy" /></svg>复制命令
                   </button>
                   <button class="btn ghost" id="rdDel" type="button" :disabled="st.busy" @click="deleteKey">
-                    <svg class="ic" aria-hidden="true"><use href="#i-tr" /></svg>删除键 DEL
+                    <svg class="ic" aria-hidden="true"><use href="#i-tr" /></svg>{{ st.busyAction === 'delete' ? '删除中…' : '删除键 DEL' }}
                   </button>
                 </div>
                 <div v-if="st.data.ty === 'stream'" class="muted" style="font-size:11.5px;margin-top:6px">Stream 条目只读，不支持保存修改。</div>
@@ -993,6 +1174,7 @@ onBeforeUnmount(function () {
               </template>
             </div>
           </div>
+        </div>
         </div>
       </template>
     </div>
@@ -1004,9 +1186,11 @@ onBeforeUnmount(function () {
 .rd-wrap .pane-body { min-width: 0; }
 .rd-toolbar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 9px 12px; }
 .rd-title { font-size: 12.5px; }
+.rd-conn-sum { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 180px; }
 .rd-db-field { flex-direction: row; align-items: center; gap: 6px; margin: 0; }
-.rd-db-sel { width: 100px; height: 28px; }
-.rd-q { flex: 1 1 150px; min-width: 140px; height: 28px; }
+.rd-wrap #rdWrap { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.rd-db-sel { width: 120px; height: 28px; }
+.rd-q { flex: 1 1 160px; min-width: 160px; height: 28px; }
 .rd-ty { height: 28px; width: 110px; }
 .rd-scan-info { font-size: 11.5px; }
 .rd-wrap .split3 { min-width: 0; }
@@ -1026,7 +1210,7 @@ onBeforeUnmount(function () {
 .rd-wrap .rd-create-grid .inp { width: 100%; height: 28px; box-sizing: border-box; min-width: 0; }
 .rd-idx { width: 22px; font-size: 10.5px; flex: none; }
 .rd-ttl-row { flex-wrap: wrap; }
-.rd-ttl-field { flex: 0 0 140px; min-width: 0; }
+.rd-ttl-field { flex: 0 0 120px; min-width: 0; }
 .rd-ttl-field .inp { width: 100%; box-sizing: border-box; }
 .rd-rename { display: flex; gap: 6px; align-items: center; }
 .rd-rename-input { flex: 1; min-width: 0; }
@@ -1034,6 +1218,8 @@ onBeforeUnmount(function () {
 .rd-stream-table td { word-break: break-word; white-space: normal; vertical-align: top; }
 .rd-stream-table td:first-child { width: 32%; word-break: break-all; }
 .rd-hint { line-height: 1.55; }
+.rd-list-more { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.rd-list-more .btn { margin-top: 0; }
 
 @media (max-width: 820px) {
   .rd-wrap .split3 { grid-template-columns: 1fr; }
@@ -1041,6 +1227,7 @@ onBeforeUnmount(function () {
   .rd-toolbar > .spacer { display: none; }
   .rd-toolbar > .ic { order: 1; }
   .rd-title { order: 2; width: auto; flex: none; }
+  .rd-conn-sum { display: none; }
   .rd-db-field { order: 3; flex: none; }
   .rd-db-sel { width: 74px; height: 32px; font-size: 13px; }
   .rd-ty { order: 4; flex: none; min-width: 0; width: 94px; height: 32px; font-size: 13px; }
