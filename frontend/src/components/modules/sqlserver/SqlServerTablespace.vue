@@ -2,9 +2,11 @@
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { S, ensureOpen, toast } from '../../../store'
 import {
-  apiErr, errText, formatBytes, isSqlServerConn, copyText,
-  fetchTablespaces, createTablespace, fetchSchemas, fetchTables, runMaintenance,
-  sqlserverDefaultFilePath, sqlserverTablespaceCreateSql, sqlserverTablespaceRowSql
+  apiErr, errText, formatBytes, isSqlServerConn, copyText, runSql,
+  fetchTablespaces, fetchTablespaceFiles, createTablespace, fetchSchemas, fetchTables, runMaintenance,
+  fetchDatabases, fetchCurrentDatabase, switchDatabase,
+  sqlserverDefaultFilePath, sqlserverTablespaceCreateSql, sqlserverTablespaceRowSql,
+  sqlserverTablespaceExtendSql, sqlserverTablespaceDropSql
 } from './sqlserverApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
@@ -17,6 +19,7 @@ const ACTIONS = [
   ['vacuum', 'VACUUM'],
   ['reindex', '重建索引']
 ]
+const SIZES = ['8', '16', '64', '128', '256']
 
 let alive = true
 let listSeq = 0
@@ -48,17 +51,21 @@ const initialConnId = () => {
 const selectedConnId = ref(initialConnId())
 const curConn = computed(() => findConn(selectedConnId.value) || (isSqlServerConn(props.conn) ? props.conn : null) || conns.value[0] || null)
 const unsupported = computed(() => !!props.conn && !!props.conn.id && !isSqlServerConn(props.conn))
-const connName = computed(() => (curConn.value && curConn.value.name) || '未选择连接')
-const dbName = computed(() => {
-  const c = curConn.value || {}
-  return c.dbname || c.database || 'master'
-})
+
+/* ---------- 数据库上下文 ---------- */
+const dbs = ref([])
+const curDb = ref('')
+const dbLoading = ref(false)
+const dbErr = ref('')
+const dbName = computed(() => curDb.value || (curConn.value && (curConn.value.dbname || curConn.value.database)) || 'master')
 
 /* ---------- 当前页签 ---------- */
 const activeTab = ref('list')
 
 /* ---------- 表空间列表 ---------- */
 const listRows = ref([])
+const fileRows = ref([])
+const filesErr = ref('')
 const listSource = ref('')
 const listLoading = ref(false)
 const listLoaded = ref(false)
@@ -95,10 +102,17 @@ function maintErrorText(j, fallback) {
   return msg
 }
 
-function normalizeRow(r) {
+function filesForGroup(files, groupName) {
+  const list = files || []
+  if (!groupName) return []
+  return list.filter(f => f && (f.fileGroup === groupName || f.fileGroup.toLowerCase() === String(groupName).toLowerCase()))
+}
+
+function normalizeRow(r, files) {
   r = r || {}
   const name = String(r.name || '')
   const type = String(r.type || '')
+  const groupFiles = filesForGroup(files, name)
   const hasSize = r.size_bytes != null && r.size_bytes !== '' && isFinite(Number(r.size_bytes))
   const sizeNum = hasSize ? Number(r.size_bytes) : null
   const hasUsed = r.used_bytes != null && r.used_bytes !== '' && isFinite(Number(r.used_bytes))
@@ -116,16 +130,19 @@ function normalizeRow(r) {
     usedText: hasUsed ? formatBytes(usedNum) : '—',
     pct,
     autoText,
+    files: groupFiles,
+    primary: name.toUpperCase() === 'PRIMARY',
     raw: r
   }
 }
 
-const allRows = computed(() => (listRows.value || []).map(normalizeRow))
+const allRows = computed(() => (listRows.value || []).map(r => normalizeRow(r, fileRows.value)))
 const filteredRows = computed(() => {
   const q = searchQ.value
   if (!q) return allRows.value
   return allRows.value.filter(r => {
-    const hay = [r.name, r.type, r.autoText].join(' ').toLowerCase()
+    const fileText = r.files.map(f => f.logicalName + ' ' + f.physicalName).join(' ')
+    const hay = [r.name, r.type, r.autoText, fileText].join(' ').toLowerCase()
     return hay.includes(q)
   })
 })
@@ -135,7 +152,10 @@ const detailRow = computed(() => {
   if (!detailName.value) return null
   return allRows.value.find(r => r.name === detailName.value) || null
 })
-const detailSql = computed(() => detailRow.value ? sqlserverTablespaceRowSql(dbName.value, detailRow.value.name) : '')
+const detailSql = computed(() => {
+  if (!detailRow.value) return ''
+  return sqlserverTablespaceRowSql(dbName.value, detailRow.value.name, detailRow.value.files[0] || null)
+})
 
 function onSearchInput(e) {
   searchInput.value = e.target.value
@@ -157,6 +177,65 @@ function toggleDetail(name) {
   detailName.value = detailName.value === name ? '' : name
 }
 
+/* ---------- 数据库列表 ---------- */
+async function loadDatabases(cid, preferred) {
+  dbLoading.value = true
+  dbErr.value = ''
+  try {
+    const cur = await fetchCurrentDatabase(cid)
+    if (!alive) return
+    let names = []
+    try {
+      names = await fetchDatabases(cid)
+    } catch (e) {
+      dbErr.value = errText(e)
+    }
+    if (!alive) return
+    if (!names.length && cur) names = [cur]
+    dbs.value = names
+    if (preferred && names.includes(preferred)) {
+      if (preferred !== cur) {
+        await switchDatabase(cid, preferred)
+        if (!alive) return
+        curDb.value = preferred
+      } else curDb.value = cur
+    } else {
+      curDb.value = cur || (curConn.value && curConn.value.dbname) || names[0] || 'master'
+    }
+  } catch (e) {
+    if (!alive) return
+    dbErr.value = errText(e)
+    curDb.value = (curConn.value && (curConn.value.dbname || curConn.value.database)) || 'master'
+    if (!dbs.value.length) dbs.value = [curDb.value]
+  } finally {
+    if (alive) dbLoading.value = false
+  }
+}
+
+async function onDbChange(db) {
+  const name = String(db || '').trim()
+  if (!name || name === curDb.value) return
+  const conn = curConn.value
+  if (!conn) return
+  dbLoading.value = true
+  dbErr.value = ''
+  try {
+    const cid = await ensureOpen(conn)
+    await switchDatabase(cid, name)
+    if (!alive) return
+    curDb.value = name
+    resetConnState()
+    ensureTabLoaded()
+  } catch (e) {
+    if (!alive) return
+    dbErr.value = errText(e)
+    toast('切换数据库失败：' + dbErr.value, 'i-x')
+  } finally {
+    if (alive) dbLoading.value = false
+  }
+}
+
+/* ---------- 加载列表 ---------- */
 async function loadList() {
   const conn = curConn.value
   if (!conn) return
@@ -164,10 +243,15 @@ async function loadList() {
   listLoading.value = true
   listLoaded.value = false
   listErr.value = ''
+  filesErr.value = ''
   const t0 = nowMs()
   try {
     const cid = await ensureOpen(conn)
     if (!alive || seq !== listSeq) return
+    if (!dbs.value.length) {
+      await loadDatabases(cid)
+      if (!alive || seq !== listSeq) return
+    }
     const j = await fetchTablespaces(cid)
     if (!alive || seq !== listSeq) return
     const elapsed = Math.max(0, Math.round(nowMs() - t0))
@@ -184,6 +268,10 @@ async function loadList() {
       listRows.value = Array.isArray(j.tablespaces) ? j.tablespaces : []
       listSource.value = String(j.source || '')
       listErr.value = ''
+      const fr = await fetchTablespaceFiles(cid)
+      if (!alive || seq !== listSeq) return
+      fileRows.value = fr.files || []
+      filesErr.value = fr.error || ''
       clearSearch()
       if (detailName.value && !listRows.value.some(x => x && x.name === detailName.value)) detailName.value = ''
     } else {
@@ -191,6 +279,7 @@ async function loadList() {
       listElapsedMs.value = elapsed
       listErr.value = unsupportedErrorText(j, '读取表空间失败')
       listRows.value = []
+      fileRows.value = []
       listSource.value = ''
       detailName.value = ''
     }
@@ -203,10 +292,122 @@ async function loadList() {
     listBytes.value = 0
     listErr.value = errText(e)
     listRows.value = []
+    fileRows.value = []
     listSource.value = ''
     detailName.value = ''
   }
 }
+
+/* ---------- 扩展数据文件 ---------- */
+const extendModal = reactive({ open: false, row: null, file: null, size: '', error: '', busy: false })
+const extendSql = computed(() => {
+  if (!extendModal.row || !extendModal.file) return ''
+  return sqlserverTablespaceExtendSql(dbName.value, extendModal.file.logicalName, extendModal.size)
+})
+function fileSizeMb(f) {
+  if (!f) return 0
+  return Math.max(1, Math.round(Number(f.sizeBytes || 0) / (1024 * 1024)))
+}
+function openExtend(row) {
+  if (!row) return
+  const files = row.files || []
+  if (!files.length) {
+    toast('该文件组没有可扩展的数据文件', 'i-x')
+    return
+  }
+  extendModal.row = row
+  extendModal.file = files[0]
+  extendModal.size = String(fileSizeMb(files[0]) + 64)
+  extendModal.error = ''
+  extendModal.busy = false
+  extendModal.open = true
+}
+function closeExtend() {
+  if (extendModal.busy) return
+  extendModal.open = false
+  extendModal.error = ''
+}
+async function confirmExtend() {
+  if (extendModal.busy) return
+  if (!extendModal.row || !extendModal.file) { extendModal.error = '请选择数据文件'; return }
+  const size = Number(extendModal.size)
+  if (!isFinite(size) || size <= 0) { extendModal.error = '请输入有效的目标大小（MB）'; return }
+  const conn = curConn.value
+  if (!conn) { extendModal.error = '未选择连接'; return }
+  extendModal.busy = true
+  extendModal.error = ''
+  const sql = extendSql.value
+  try {
+    const cid = await ensureOpen(conn)
+    if (!alive) return
+    await runSql(cid, sql)
+    if (!alive) return
+    extendModal.open = false
+    extendModal.busy = false
+    toast('已扩展数据文件：' + extendModal.file.logicalName)
+    await loadList()
+    if (detailRow.value) detailName.value = extendModal.row.name
+    actionMsg.value = '已执行：' + sql
+  } catch (e) {
+    if (!alive) return
+    extendModal.error = errText(e)
+    extendModal.busy = false
+  }
+}
+
+/* ---------- 删除表空间 ---------- */
+const dropModal = reactive({ open: false, row: null, error: '', busy: false })
+const dropSql = computed(() => {
+  if (!dropModal.row) return ''
+  return sqlserverTablespaceDropSql(dbName.value, dropModal.row.name, dropModal.row.files || [])
+})
+function openDrop(row) {
+  if (!row) return
+  if (row.primary) {
+    actionErr.value = '系统文件组不可删除：' + row.name
+    toast('系统文件组不可删除：' + row.name, 'i-x')
+    return
+  }
+  dropModal.row = row
+  dropModal.error = ''
+  dropModal.busy = false
+  dropModal.open = true
+}
+function closeDrop() {
+  if (dropModal.busy) return
+  dropModal.open = false
+  dropModal.error = ''
+}
+async function confirmDrop() {
+  if (dropModal.busy) return
+  const row = dropModal.row
+  if (!row) return
+  const conn = curConn.value
+  if (!conn) { dropModal.error = '未选择连接'; return }
+  dropModal.busy = true
+  dropModal.error = ''
+  const sql = dropSql.value
+  try {
+    const cid = await ensureOpen(conn)
+    if (!alive) return
+    await runSql(cid, sql)
+    if (!alive) return
+    dropModal.open = false
+    dropModal.busy = false
+    if (detailName.value === row.name) detailName.value = ''
+    toast('已删除文件组：' + row.name, 'i-tr')
+    await loadList()
+    actionMsg.value = '已执行：' + sql
+  } catch (e) {
+    if (!alive) return
+    dropModal.error = errText(e)
+    dropModal.busy = false
+  }
+}
+
+/* ---------- 行内提示 ---------- */
+const actionMsg = ref('')
+const actionErr = ref('')
 
 /* ---------- 表维护 ---------- */
 const maint = reactive({
@@ -239,6 +440,10 @@ async function loadSchemas(opts) {
   try {
     const cid = await ensureOpen(conn)
     if (!alive || seq !== schemasSeq) return
+    if (!dbs.value.length) {
+      await loadDatabases(cid)
+      if (!alive || seq !== schemasSeq) return
+    }
     const names = await fetchSchemas(cid)
     if (!alive || seq !== schemasSeq) return
     maint.schemasLoading = false
@@ -408,9 +613,11 @@ async function doRunMaintenance() {
 }
 
 /* ---------- 新建表空间 ---------- */
-const create = reactive({ name: '', path: '', busy: false, err: '', result: null })
+const create = reactive({ name: '', path: '', size: '64', auto: true, busy: false, err: '', result: null })
 const createDefaultPath = computed(() => sqlserverDefaultFilePath(create.name))
-const createSqlPreview = computed(() => sqlserverTablespaceCreateSql(dbName.value, create.name, String(create.path || '').trim() || createDefaultPath.value))
+const createSqlPreview = computed(() =>
+  sqlserverTablespaceCreateSql(dbName.value, create.name,
+    String(create.path || '').trim() || createDefaultPath.value, create.size, create.auto))
 
 async function doCreate() {
   if (create.busy) return
@@ -420,6 +627,10 @@ async function doCreate() {
   const path = String(create.path || '').trim()
   if (!name || !path) {
     create.err = '请填写表空间名和数据文件路径'
+    return
+  }
+  if (allRows.value.some(r => r.name === name)) {
+    create.err = '表空间（文件组）已存在：' + name
     return
   }
   const conn = curConn.value
@@ -475,11 +686,13 @@ function switchTab(tab) {
   ensureTabLoaded()
 }
 const refreshDisabled = computed(() => {
-  if (activeTab.value === 'list') return listLoading.value
+  if (activeTab.value === 'list') return listLoading.value || dbLoading.value
   if (activeTab.value === 'maint') return maint.schemasLoading || maint.tablesLoading
   return create.busy || listLoading.value
 })
 function doRefresh() {
+  actionMsg.value = ''
+  actionErr.value = ''
   if (activeTab.value === 'list') {
     if (!listLoading.value) loadList()
   } else if (activeTab.value === 'maint') {
@@ -501,10 +714,20 @@ function resetConnState() {
   listLoaded.value = false
   listErr.value = ''
   listRows.value = []
+  fileRows.value = []
+  filesErr.value = ''
   listSource.value = ''
   listElapsedMs.value = 0
   listBytes.value = 0
   listUsedBackendMs.value = false
+  actionMsg.value = ''
+  actionErr.value = ''
+  extendModal.open = false
+  extendModal.busy = false
+  extendModal.error = ''
+  dropModal.open = false
+  dropModal.busy = false
+  dropModal.error = ''
   clearDetailSearch()
   schemasSeq++
   tablesSeq++
@@ -529,6 +752,9 @@ function resetConnState() {
 function onConnChange(id) {
   if (!id || id === selectedConnId.value) return
   selectedConnId.value = id
+  dbs.value = []
+  curDb.value = ''
+  dbErr.value = ''
   resetConnState()
   ensureTabLoaded()
 }
@@ -543,6 +769,9 @@ watch(() => props.conn && props.conn.id, id => {
   if (!id || id === selectedConnId.value) return
   if (isSqlServerConn(props.conn)) {
     selectedConnId.value = id
+    dbs.value = []
+    curDb.value = ''
+    dbErr.value = ''
     resetConnState()
     ensureTabLoaded()
   }
@@ -584,14 +813,22 @@ onBeforeUnmount(() => {
         <div class="card-h ts-head">
           <svg class="ic"><use href="#i-db"/></svg>
           <span class="bk-ttl">表空间与表维护</span>
-          <span class="muted mono ts-api">/api/meta/tablespaces · /api/maintenance</span>
+          <span class="muted mono ts-api">/api/meta/tablespaces · /api/maintenance · sys.filegroups / sys.database_files</span>
           <span class="spacer"></span>
           <label class="field ts-conn-field">
             <span class="muted ts-lbl">连接</span>
             <select class="inp ts-conn-sel" :value="selectedConnId"
-                    :disabled="listLoading || maint.schemasLoading || maint.tablesLoading || create.busy"
+                    :disabled="listLoading || maint.schemasLoading || maint.tablesLoading || create.busy || dbLoading"
                     @change="onConnChange($event.target.value)">
               <option v-for="c in conns" :key="c.id" :value="c.id">{{ c.name }} · SQL Server</option>
+            </select>
+          </label>
+          <label class="field ts-conn-field">
+            <span class="muted ts-lbl">数据库</span>
+            <select class="inp ts-db-sel" :value="curDb" :disabled="dbLoading || listLoading"
+                    @change="onDbChange($event.target.value)">
+              <option v-if="!dbs.length" value="">{{ dbLoading ? '加载中…' : (curDb || '—') }}</option>
+              <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
             </select>
           </label>
           <button type="button" class="btn ghost ts-refresh" :disabled="refreshDisabled" @click="doRefresh">
@@ -601,6 +838,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="card-b">
+          <div v-if="dbErr" class="ts-err">{{ dbErr }}</div>
           <div class="ts-tabs">
             <button type="button" class="btn ghost ts-tab" :class="{ on: activeTab === 'list' }" @click="switchTab('list')">表空间列表</button>
             <button type="button" class="btn ghost ts-tab" :class="{ on: activeTab === 'maint' }" @click="switchTab('maint')">表维护</button>
@@ -623,7 +861,7 @@ onBeforeUnmount(() => {
                 {{ listUsedBackendMs ? '后端耗时' : '前端耗时' }} {{ listElapsedMs }} ms · 响应 {{ listBytes }} 字节
               </div>
               <div class="ts-tools">
-                <input class="inp ts-search" :value="searchInput" placeholder="搜索表空间名称 / 类型"
+                <input class="inp ts-search" :value="searchInput" placeholder="搜索表空间名称 / 类型 / 数据文件"
                        aria-label="搜索表空间名称或类型" @input="onSearchInput">
                 <span v-if="searchQ" class="muted ts-meta">筛选后 {{ filteredRows.length }} 个</span>
               </div>
@@ -641,17 +879,22 @@ onBeforeUnmount(() => {
                       <th>已用</th>
                       <th style="width:150px">使用率</th>
                       <th>自动扩展</th>
+                      <th class="right">操作</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr v-if="!visibleRows.length">
-                      <td colspan="6" class="dim ts-none">{{ searchQ ? '没有匹配的表空间' : '暂无表空间' }}</td>
+                      <td colspan="7" class="dim ts-none">{{ searchQ ? '没有匹配的表空间' : '暂无表空间' }}</td>
                     </tr>
                     <tr v-for="r in visibleRows" :key="r.name" :class="{ 'ts-row-on': r.name === detailName }">
                       <td>
                         <button type="button" class="ts-name-link mono" title="点击查看文件组详情" @click="toggleDetail(r.name)">
                           <b>{{ r.name }}</b>
                         </button>
+                        <div v-if="r.files.length" class="muted ts-file-sub du-wrap" :title="r.files.map(f => f.logicalName + ' → ' + f.physicalName).join('\n')">
+                          {{ r.files.length }} 个文件 · {{ r.files[0].physicalName || '—' }}
+                        </div>
+                        <div v-else class="muted ts-file-sub">—</div>
                       </td>
                       <td>{{ r.type }}</td>
                       <td class="mono">{{ r.sizeText }}</td>
@@ -664,10 +907,21 @@ onBeforeUnmount(() => {
                         <span v-else class="dim">—</span>
                       </td>
                       <td>{{ r.autoText }}</td>
+                      <td class="right ts-actions">
+                        <button type="button" class="btn ghost" @click="toggleDetail(r.name)">查看</button>
+                        <button type="button" class="btn ghost" :disabled="!r.files.length" @click="openExtend(r)">扩展…</button>
+                        <button type="button" class="btn ghost" :disabled="r.primary"
+                                :title="r.primary ? '系统文件组 PRIMARY 不可删除' : ''"
+                                @click="openDrop(r)">删除</button>
+                      </td>
                     </tr>
                   </tbody>
                 </table>
               </div>
+
+              <div v-if="actionMsg" class="ts-ok">{{ actionMsg }}</div>
+              <div v-if="actionErr" class="ts-err">{{ actionErr }}</div>
+              <div v-if="filesErr" class="ts-err">数据文件读取失败（sys.database_files）：{{ filesErr }}</div>
 
               <div v-if="detailRow" class="ts-detail">
                 <div class="ts-detail-h">
@@ -686,9 +940,54 @@ onBeforeUnmount(() => {
                   <dt>已用</dt><dd class="mono">{{ detailRow.usedText }}</dd>
                   <dt>使用率</dt><dd class="mono">{{ detailRow.pct == null ? '—' : detailRow.pct + '%' }}</dd>
                   <dt>自动扩展</dt><dd>{{ detailRow.autoText }}</dd>
+                  <dt>数据文件</dt><dd class="mono">{{ detailRow.files.length ? detailRow.files.map(f => f.logicalName).join(', ') : '—' }}</dd>
                   <dt>来源</dt><dd class="mono">{{ listSource || '—' }}</dd>
                 </dl>
+                <div v-if="detailRow.files.length" class="ts-table-wrap">
+                  <table class="mini ts-files-table">
+                    <thead>
+                      <tr><th>逻辑名</th><th>类型</th><th>物理路径</th><th>大小</th><th>已用</th><th>增长</th><th>状态</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="f in detailRow.files" :key="f.logicalName">
+                        <td class="mono">{{ f.logicalName }}</td>
+                        <td class="mono">{{ f.typeDesc }}</td>
+                        <td class="mono du-wrap">{{ f.physicalName }}</td>
+                        <td class="mono">{{ formatBytes(f.sizeBytes) }}</td>
+                        <td class="mono">{{ formatBytes(f.usedBytes) }}</td>
+                        <td>{{ f.growthText }}</td>
+                        <td><span class="badge g">{{ f.stateDesc || '—' }}</span></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
                 <pre class="mono ts-sql">{{ detailSql }}</pre>
+              </div>
+
+              <div v-if="fileRows.length" class="ts-detail">
+                <div class="ts-detail-h">
+                  <span class="bk-ttl">数据文件 · <span class="mono">sys.database_files</span></span>
+                  <span class="muted mono">{{ dbName }} · {{ fileRows.length }} 个文件</span>
+                </div>
+                <div class="ts-table-wrap">
+                  <table class="mini ts-files-table">
+                    <thead>
+                      <tr><th>逻辑名</th><th>文件组</th><th>类型</th><th>物理路径</th><th>大小</th><th>已用</th><th>增长</th><th>状态</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="f in fileRows" :key="f.logicalName + ':' + f.fileId">
+                        <td class="mono">{{ f.logicalName }}</td>
+                        <td class="mono">{{ f.fileGroup || '—' }}</td>
+                        <td class="mono">{{ f.typeDesc }}</td>
+                        <td class="mono du-wrap">{{ f.physicalName }}</td>
+                        <td class="mono">{{ formatBytes(f.sizeBytes) }}</td>
+                        <td class="mono">{{ formatBytes(f.usedBytes) }}</td>
+                        <td>{{ f.growthText }}</td>
+                        <td><span class="badge g">{{ f.stateDesc || '—' }}</span></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </template>
           </div>
@@ -777,13 +1076,26 @@ onBeforeUnmount(() => {
               <label class="field">数据文件路径
                 <input class="inp mono" type="text" v-model="create.path" :placeholder="createDefaultPath" :disabled="create.busy">
               </label>
+              <label class="field">初始大小
+                <select class="inp" v-model="create.size" :disabled="create.busy">
+                  <option v-for="s in SIZES" :key="s" :value="s">{{ s }} MB</option>
+                </select>
+              </label>
               <button type="button" class="btn run ts-run-btn" :disabled="create.busy" @click="doCreate">
                 <span v-if="create.busy" class="spin"></span>
                 <svg v-else class="ic"><use href="#i-check"/></svg>
                 {{ create.busy ? '创建中…' : '执行创建' }}
               </button>
             </div>
-            <div class="muted ts-preview-lbl">SQL 预览</div>
+            <label class="ur-check">
+              <input type="checkbox" v-model="create.auto" :disabled="create.busy">自动扩展（FILEGROWTH）
+            </label>
+            <div class="ts-preview-lbl">
+              SQL 预览
+              <button type="button" class="btn ghost ts-copy-btn" @click="copySql(createSqlPreview)">
+                <svg class="ic"><use href="#i-copy"/></svg>复制 SQL
+              </button>
+            </div>
             <pre class="mono ts-sql" id="tsCSqlPreview">{{ createSqlPreview }}</pre>
             <div v-if="create.err" class="ts-err" id="tsCCreateErr">{{ create.err }}</div>
             <div v-if="create.result && create.result.ok" class="ts-result">
@@ -801,6 +1113,68 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+
+    <!-- 扩展数据文件 -->
+    <div v-if="extendModal.open" class="modal-backdrop" @click.self="closeExtend">
+      <div class="modal" style="width:min(520px,96vw)" role="dialog" aria-modal="true" aria-label="扩展数据文件">
+        <div class="modal-h">
+          <svg class="ic"><use href="#i-db"/></svg>扩展数据文件
+          <span class="muted mono">{{ dbName }} · {{ extendModal.row && extendModal.row.name }}</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" type="button" title="关闭" :disabled="extendModal.busy" @click="closeExtend">
+            <svg class="ic"><use href="#i-x"/></svg>
+          </button>
+        </div>
+        <div class="modal-b">
+          <label class="field">数据文件
+            <select class="inp mono" v-model="extendModal.file" :disabled="extendModal.busy">
+              <option v-for="f in (extendModal.row ? extendModal.row.files : [])" :key="f.logicalName" :value="f">
+                {{ f.logicalName }} · {{ f.physicalName }}
+              </option>
+            </select>
+          </label>
+          <label class="field">目标大小（MB）
+            <input class="inp mono" type="number" min="1" v-model="extendModal.size" :disabled="extendModal.busy">
+          </label>
+          <pre class="mono ts-modal-sql">{{ extendSql }}</pre>
+          <div class="muted ts-sub">将执行 ALTER DATABASE … MODIFY FILE 真实调整数据文件大小；后端返回错误会在此原样展示。</div>
+          <div v-if="extendModal.error" class="ts-err">{{ extendModal.error }}</div>
+        </div>
+        <div class="modal-f">
+          <span class="spacer"></span>
+          <button class="btn ghost" type="button" :disabled="extendModal.busy" @click="closeExtend">取消</button>
+          <button class="btn run" type="button" :disabled="extendModal.busy" @click="confirmExtend">
+            <svg class="ic"><use href="#i-check"/></svg>{{ extendModal.busy ? '执行中…' : '确认扩展' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 删除文件组 -->
+    <div v-if="dropModal.open" class="modal-backdrop" @click.self="closeDrop">
+      <div class="modal" style="width:min(520px,96vw)" role="alertdialog" aria-modal="true" aria-label="确认删除文件组">
+        <div class="modal-h">
+          <svg class="ic" style="color:var(--danger)"><use href="#i-tr"/></svg>确认删除文件组？
+          <span class="spacer"></span>
+          <button class="icon-btn" type="button" title="关闭" :disabled="dropModal.busy" @click="closeDrop">
+            <svg class="ic"><use href="#i-x"/></svg>
+          </button>
+        </div>
+        <div class="modal-b">
+          <div>将从数据库 <b class="mono">{{ dbName }}</b> 删除文件组 <b class="mono">{{ dropModal.row && dropModal.row.name }}</b> 及其数据文件（REMOVE FILE / REMOVE FILEGROUP）。删除后无法恢复。</div>
+          <pre class="mono ts-modal-sql">{{ dropSql }}</pre>
+          <div class="muted ts-sub">该操作通过真实 SQL 执行；若文件非空或文件组受系统约束，SQL Server 会拒绝删除并在此原样显示后端错误。</div>
+          <div v-if="dropModal.error" class="ts-err">{{ dropModal.error }}</div>
+        </div>
+        <div class="modal-f">
+          <span class="spacer"></span>
+          <button class="btn ghost" type="button" :disabled="dropModal.busy" @click="closeDrop">取消</button>
+          <button class="btn danger" type="button" :disabled="dropModal.busy" @click="confirmDrop">
+            <svg class="ic"><use href="#i-tr"/></svg>{{ dropModal.busy ? '删除中…' : '确认删除' }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -809,11 +1183,13 @@ onBeforeUnmount(() => {
 .ts-api { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .ts-conn-field { flex-direction: row; align-items: center; gap: 6px; margin: 0; min-width: 0; max-width: 100%; }
 .ts-lbl { font-size: 11.5px; white-space: nowrap; }
-.ts-conn-sel { min-width: 220px; max-width: 100%; }
+.ts-conn-sel { min-width: 200px; max-width: 100%; }
+.ts-db-sel { min-width: 150px; max-width: 100%; }
 .ts-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .ts-tab.on { background: var(--accent-soft); border-color: var(--accent); color: var(--fg); }
 .ts-loading { padding: 10px 4px; }
 .ts-err { color: var(--danger); font-size: 12px; white-space: pre-wrap; word-break: break-word; margin: 6px 0; font-family: inherit; }
+.ts-ok { margin: 8px 0; padding: 7px 9px; border-radius: var(--r-sm); background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); color: var(--accent); font-size: 12px; white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
 .ts-sum { font-size: 12px; margin-bottom: 8px; }
 .ts-sub { font-size: 11.5px; margin-top: 4px; }
 .ts-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
@@ -821,12 +1197,17 @@ onBeforeUnmount(() => {
 .ts-meta { font-size: 11.5px; }
 .ts-more-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
 .ts-table-wrap { overflow-x: auto; max-width: 100%; }
-.ts-table { min-width: 620px; width: 100%; }
+.ts-table { min-width: 760px; width: 100%; }
+.ts-files-table { min-width: 640px; width: 100%; }
 .ts-none { text-align: center; padding: 14px; }
 .ts-name-link { border: 0; background: transparent; padding: 0; color: var(--fg); font: inherit; cursor: pointer; text-align: left; }
 .ts-name-link:hover { color: var(--accent); text-decoration: underline; }
+.ts-file-sub { font-size: 10.5px; max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ts-usage { display: flex; align-items: center; gap: 6px; }
 .ts-pct { font-size: 10.5px; }
+.ts-actions { white-space: nowrap; }
+.ts-actions .btn { padding: 0 6px; height: 24px; font-size: 11px; }
+.ts-actions .btn:disabled { opacity: .4; cursor: not-allowed; }
 .ts-row-on td { background: var(--accent-soft); }
 .ts-detail { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--border-soft); border-radius: var(--r-md); background: var(--muted-2); }
 .ts-detail-h { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
@@ -834,6 +1215,7 @@ onBeforeUnmount(() => {
 .ts-detail-dl dt { color: var(--fg-dim); }
 .ts-detail-dl dd { margin: 0; word-break: break-word; }
 .ts-sql { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 11.5px; background: var(--bg); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px; font-family: var(--font-mono); max-height: 420px; overflow: auto; max-width: 100%; }
+.ts-modal-sql { margin: 8px 0; white-space: pre-wrap; word-break: break-word; font-size: 11.5px; background: var(--bg); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px; font-family: var(--font-mono); max-height: 240px; overflow: auto; max-width: 100%; }
 .ts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; align-items: end; }
 .ts-run-btn { justify-content: center; }
 .ts-hint { font-size: 11.5px; margin-top: 6px; }
@@ -843,20 +1225,27 @@ onBeforeUnmount(() => {
 .ts-result-table table { min-width: 320px; }
 .ts-cell { font-size: 11.5px; }
 .ts-create-note { font-size: 12px; margin-bottom: 10px; line-height: 1.5; }
-.ts-create-grid { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
-.ts-preview-lbl { font-size: 11.5px; margin: 10px 0 4px; }
+.ts-create-grid { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+.ts-preview-lbl { font-size: 11.5px; margin: 10px 0 4px; display: flex; align-items: center; gap: 8px; }
+.ts-copy-btn { height: 24px; padding: 0 7px; font-size: 11.5px; }
 .ts-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 26px 12px; color: var(--fg-muted); text-align: center; font-size: 12px; }
 .ts-empty .ic { width: 26px; height: 26px; color: var(--fg-dim); }
 .ts-empty b { color: var(--fg); font-size: 12.5px; }
+.btn.danger { background: var(--danger); color: #fff; border-color: transparent; font-weight: 600; }
+.btn.danger:hover { filter: brightness(1.06); }
+.btn.danger:disabled { opacity: .45; cursor: not-allowed; }
+.ts-wrap .modal-b .field { margin-bottom: 8px; }
 
 @media (max-width: 640px) {
   .ts-head { align-items: flex-start; }
   .ts-conn-field { width: 100%; }
-  .ts-conn-sel { flex: 1; min-width: 0; width: auto; }
+  .ts-conn-sel, .ts-db-sel { flex: 1; min-width: 0; width: auto; }
   .ts-grid { grid-template-columns: 1fr; }
   .ts-search { max-width: none; }
   .ts-tabs .btn { flex: 1 1 auto; justify-content: center; }
-  .ts-table { min-width: 560px; }
+  .ts-table { min-width: 720px; }
+  .ts-files-table { min-width: 600px; }
   .ts-detail-dl { grid-template-columns: 72px minmax(0, 1fr); }
+  .ts-actions .btn { height: 28px; }
 }
 </style>
