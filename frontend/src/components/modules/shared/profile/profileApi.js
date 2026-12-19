@@ -20,7 +20,7 @@ export async function apiCall(path, opts = {}) {
   try {
     j = text ? JSON.parse(text) : {}
   } catch (e) {
-    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
+    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）：' + String(text || '').slice(0, 200) }
   }
   if (!r.ok && j && j.ok === undefined) j.ok = false
   if (j && typeof j === 'object') j.__status = r.status
@@ -51,8 +51,17 @@ export function rawErr(j, fallback) {
 export function errPrefix(code) {
   code = code ? String(code) : ''
   if (code === 'unsupported') return '该后端不支持（unsupported）：'
-  if (code) return '[' + code + '] '
+  if (code && code !== 'failed') return '[' + code + '] '
   return ''
+}
+
+/** 将后端错误包装为带 HTTP 状态与 code 的 Error，供元数据加载原样展示 */
+export function apiError(j, fallback) {
+  const msg = rawErr(j, fallback)
+  const e = new Error(msg)
+  if (j && j.__status) e.__status = j.__status
+  if (j && j.code) e.__code = String(j.code)
+  return e
 }
 
 function schemaNameOf(x) {
@@ -68,7 +77,7 @@ function tableNameOf(x) {
 export async function getSchemas(connectionId, dbname) {
   const j = await apiCall('/api/meta/schemas?' + enc({ connection_id: connectionId }))
   if (Array.isArray(j)) return j.map(schemaNameOf).filter(Boolean)
-  if (!j || j.ok === false) throw new Error(rawErr(j, '读取库列表失败'))
+  if (!j || j.ok === false) throw apiError(j, '读取库列表失败')
   let arr = j.schemas || j.items || []
   if (!Array.isArray(arr)) arr = []
   let out = arr.map(schemaNameOf).filter(Boolean)
@@ -79,7 +88,7 @@ export async function getSchemas(connectionId, dbname) {
 export async function getTables(connectionId, schema) {
   const j = await apiCall('/api/meta/tables?' + enc({ connection_id: connectionId, schema: schema }))
   if (Array.isArray(j)) return j.map(tableNameOf).filter(Boolean)
-  if (!j || j.ok === false) throw new Error(rawErr(j, '读取表列表失败'))
+  if (!j || j.ok === false) throw apiError(j, '读取表列表失败')
   const arr = j.tables || j.items || []
   if (!Array.isArray(arr)) return []
   return arr.map(tableNameOf).filter(Boolean)
@@ -87,7 +96,7 @@ export async function getTables(connectionId, schema) {
 
 export async function getColumns(connectionId, schema, table) {
   const j = await apiCall('/api/meta/columns?' + enc({ connection_id: connectionId, schema: schema, table: table }))
-  if (!j || j.ok === false) throw new Error(rawErr(j, '读取字段列表失败'))
+  if (!j || j.ok === false) throw apiError(j, '读取字段列表失败')
   let arr = Array.isArray(j.columns) ? j.columns : (Array.isArray(j.items) ? j.items : [])
   return arr.map(c => {
     if (typeof c === 'string') return { name: c, type: '', nullable: '', key: '', comment: '' }
