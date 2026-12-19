@@ -6,7 +6,7 @@ import {
   getSchemas, getTables, getColumns,
   fetchTemplates, fetchTemplate, saveTemplate, activateTemplate, deleteTemplate, scanTemplates,
   maskTable, maskDatabase, maskTransfer,
-  fetchPrivacy, savePrivacy,
+  fetchPrivacy, savePrivacy, fetchSecurityRoles,
   listProfiles, saveProfile, deleteProfile
 } from './masking/maskingApi'
 import {
@@ -20,6 +20,12 @@ import {
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
 
 let alive = true
+
+function mark(name, info) {
+  try {
+    window[name] = Object.assign({ at: Date.now() }, info || {})
+  } catch (e) {}
+}
 
 /* ---------- 连接（仅 SQL） ---------- */
 const conns = computed(() => {
@@ -186,6 +192,7 @@ function isAnalysisProfileItem(x) {
 async function loadProfiles() {
   if (prof.loading) return
   prof.loading = true
+  prof.err = ''
   try {
     const j = await listProfiles('mask')
     if (!alive) return
@@ -260,18 +267,21 @@ async function saveCurrentProfile() {
     if (!j || j.ok !== true) {
       const msg = rawErr(j, '保存 Profile 失败')
       prof.err = msg
+      mark('__uvLastMaskProfile', { ok: false, action: 'save', name: name, error: msg })
       toast('保存 Profile 失败：' + msg.slice(0, 120), 'i-x')
       return
     }
     prof.selected = txt(j.name || name)
     prof.name = ''
     prof.msg = '已保存 Profile：' + prof.selected
+    mark('__uvLastMaskProfile', { ok: true, action: 'save', name: prof.selected, columns: cols.length })
     toast('已保存 Profile：' + prof.selected, 'i-check')
     await loadProfiles()
   } catch (e) {
     if (!alive) return
     const msg = fmtErr(e)
     prof.err = msg
+    mark('__uvLastMaskProfile', { ok: false, action: 'save', name: name, error: msg })
     toast('保存 Profile 失败：' + msg.slice(0, 120), 'i-x')
   } finally {
     prof.busy = false
@@ -304,6 +314,7 @@ function loadSelectedProfile() {
   }
   tbl.connId = conn.id
   setTblTableErr('')
+  mark('__uvLastMaskProfile', { ok: true, action: 'load', name: name, schema: txt(spec.schema), table: txt(spec.table) })
   loadTblSchemas()
   toast('已载入 Profile：' + name, 'i-check')
 }
@@ -331,6 +342,7 @@ async function deleteSelectedProfile() {
       toast('删除 Profile 失败：' + msg.slice(0, 120), 'i-x')
       return
     }
+    mark('__uvLastMaskProfile', { ok: true, action: 'delete', name: name, removed: j.removed !== false })
     toast('已删除 Profile：' + name, 'i-check')
     if (prof.selected === name) prof.selected = ''
     await loadProfiles()
@@ -356,6 +368,7 @@ async function loadTblSchemas() {
   tbl.schemaStatus = 'loading'
   tbl.tableStatus = 'idle'
   tbl.schema = ''
+  tbl.out = null
   setTblMetaErr('')
   if (!conn) { tbl.schemaStatus = 'noconn'; return }
   try {
@@ -398,6 +411,7 @@ async function loadTblTables() {
   tbl.cols = []
   tbl.colsState = 'idle'
   tbl.tableStatus = 'loading'
+  tbl.out = null
   setTblMetaErr('')
   try {
     const cid = await ensureOpen(conn)
@@ -434,6 +448,7 @@ async function loadTblCols() {
   const seq = ++tbl.seqC
   tbl.cols = []
   tbl.colsState = 'loading'
+  tbl.out = null
   setTblTableErr('')
   try {
     const cid = await ensureOpen(conn)
@@ -515,6 +530,7 @@ function resetTblOptions() {
   tbl.where = ''
   tbl.maxRows = '5000'
   tbl.sampleLimit = '5'
+  tbl.out = null
   setTblTableErr('')
   const conn = findConn(tbl.connId)
   if (conn && tbl.schema && tbl.table) loadTblCols()
@@ -567,16 +583,23 @@ function doMask(dry) {
         const msg = rawErr(j, dry ? '预览脱敏失败' : '执行脱敏失败')
         setTblTableErr(msg)
         tbl.out = { state: 'error' }
+        mark('__uvLastMaskTable', { ok: false, dry_run: !!dry, schema: tbl.schema, table: tbl.table, error: msg })
         toast('脱敏失败：' + msg.slice(0, 120), 'i-x')
         return
       }
       tbl.out = { state: 'ok', data: j, dry: !!dry }
+      mark('__uvLastMaskTable', {
+        ok: true, dry_run: !!dry, schema: j.schema || tbl.schema, table: j.table || tbl.table,
+        rows_scanned: j.rows_scanned, rows_updated: j.rows_updated,
+        columns: j.columns || [], sample_count: (j.sample || []).length, elapsed_ms: j.elapsed_ms
+      })
       toast((dry ? '预览完成' : '脱敏完成') + '：扫描 ' + txt(j.rows_scanned) + ' 行 · 更新 ' + txt(j.rows_updated) + ' 行', 'i-check')
     } catch (e) {
       if (!alive) return
       const msg = fmtErr(e)
       setTblTableErr(msg)
       tbl.out = { state: 'error' }
+      mark('__uvLastMaskTable', { ok: false, dry_run: !!dry, schema: tbl.schema, table: tbl.table, error: msg })
       toast('脱敏失败：' + msg.slice(0, 120), 'i-x')
     } finally {
       if (alive) {
@@ -654,10 +677,12 @@ async function toggleTemplate(x) {
     if (!j || j.ok !== true) {
       const msg = rawErr(j, '激活模板失败')
       tpl.err = msg
+      mark('__uvLastMaskActivate', { ok: false, name: name, turningOff: turningOff, error: msg })
       toast('激活模板失败：' + msg.slice(0, 120), 'i-x')
       return
     }
     tpl.activeTpl = txt(j.active_template)
+    mark('__uvLastMaskActivate', { ok: true, active_template: tpl.activeTpl, privacy_mode: !!j.privacy_mode, name: name })
     toast(turningOff ? '已取消激活模板 ' + name : '已激活模板：' + name, 'i-check')
     await loadTemplates()
     if (priv.loaded) loadPrivacy()
@@ -665,6 +690,7 @@ async function toggleTemplate(x) {
     if (!alive) return
     const msg = fmtErr(e)
     tpl.err = msg
+    mark('__uvLastMaskActivate', { ok: false, name: name, turningOff: turningOff, error: msg })
     toast('激活模板失败：' + msg.slice(0, 120), 'i-x')
   } finally {
     tpl.actBusy = false
@@ -692,9 +718,11 @@ async function onDeleteTemplate(x) {
     if (!j || j.ok !== true) {
       const msg = rawErr(j, '删除模板失败')
       tpl.err = msg
+      mark('__uvLastMaskDelete', { ok: false, name: name, error: msg })
       toast('删除模板失败：' + msg.slice(0, 120), 'i-x')
       return
     }
+    mark('__uvLastMaskDelete', { ok: true, name: name, removed: !!j.removed })
     toast('已删除模板 ' + name, 'i-check')
     if (tpl.activeTpl === name) tpl.activeTpl = ''
     await loadTemplates()
@@ -703,6 +731,7 @@ async function onDeleteTemplate(x) {
     if (!alive) return
     const msg = fmtErr(e)
     tpl.err = msg
+    mark('__uvLastMaskDelete', { ok: false, name: name, error: msg })
     toast('删除模板失败：' + msg.slice(0, 120), 'i-x')
   }
 }
@@ -896,16 +925,19 @@ async function saveEditor() {
     if (!j || j.ok !== true) {
       const msg = rawErr(j, '保存模板失败')
       ed.err = msg
+      mark('__uvLastMaskTplSave', { ok: false, name: name, action: ed.mode, error: msg })
       toast('保存模板失败：' + msg.slice(0, 120), 'i-x')
       return
     }
     ed.open = false
+    mark('__uvLastMaskTplSave', { ok: true, name: j.name || name, updated_at_ms: j.updated_at_ms, rules: rules.length, action: ed.mode })
     toast('已保存模板：' + name, 'i-check')
     await loadTemplates()
   } catch (e) {
     if (!alive) return
     const msg = fmtErr(e)
     ed.err = msg
+    mark('__uvLastMaskTplSave', { ok: false, name: name, action: ed.mode, error: msg })
     toast('保存模板失败：' + msg.slice(0, 120), 'i-x')
   } finally {
     ed.busy = false
@@ -1099,10 +1131,16 @@ async function runScan() {
     if (!j || j.ok !== true) {
       const msg = rawErr(j, '扫描失败')
       scan.err = msg
+      mark('__uvLastMaskScan', { ok: false, schema: scan.schema, error: msg })
       toast('扫描失败：' + msg.slice(0, 120), 'i-x')
       return
     }
     scan.res = j
+    mark('__uvLastMaskScan', {
+      ok: true, schema: scan.schema, tables_scanned: j.tables_scanned,
+      tables_matched: j.tables_matched, columns_matched: j.columns_matched,
+      saved: !!j.saved, name: txt(j.name)
+    })
     const rules = (j.template && j.template.rules) ? j.template.rules : []
     scan.rules = rules.map(r => {
       const rr = JSON.parse(JSON.stringify(r))
@@ -1118,6 +1156,7 @@ async function runScan() {
     if (!alive) return
     const msg = fmtErr(e)
     scan.err = msg
+    mark('__uvLastMaskScan', { ok: false, schema: scan.schema, error: msg })
     toast('扫描失败：' + msg.slice(0, 120), 'i-x')
   } finally {
     scan.busy = false
@@ -1158,10 +1197,12 @@ async function saveScannedTemplate() {
     if (!j || j.ok !== true) {
       const msg = rawErr(j, '保存模板失败')
       scan.err = msg
+      mark('__uvLastMaskTplSave', { ok: false, name: name, action: 'scan', error: msg })
       toast('保存模板失败：' + msg.slice(0, 120), 'i-x')
       return
     }
     scan.res.saved = true
+    mark('__uvLastMaskTplSave', { ok: true, name: j.name || name, updated_at_ms: j.updated_at_ms, rules: (scan.rules || []).length, action: 'scan' })
     scan.res.name = j.name
     if (activate) {
       const a = await activateTemplate(j.name)
@@ -1184,6 +1225,7 @@ async function saveScannedTemplate() {
     if (!alive) return
     const msg = fmtErr(e)
     scan.err = msg
+    mark('__uvLastMaskTplSave', { ok: false, name: name, action: 'scan', error: msg })
     toast('保存模板失败：' + msg.slice(0, 120), 'i-x')
   } finally {
     scan.saveBusy = false
@@ -1250,6 +1292,7 @@ async function savePrivacySettings() {
       const msg = rawErr(j, '保存隐私模式失败')
       priv.err = msg
       priv.msg = ''
+      mark('__uvLastPrivacy', { ok: false, enabled: wantOn, template: wantTpl, error: msg })
       toast('保存失败：' + msg.slice(0, 120), 'i-x')
       return
     }
@@ -1264,16 +1307,53 @@ async function savePrivacySettings() {
     priv.state = 'ready'
     tpl.activeTpl = txt(j.template)
     priv.msg = '已保存：隐私模式 ' + (j.enabled ? '已开启' : '关闭') + (j.template ? ' · 模板 ' + j.template : ' · 未指定模板')
+    mark('__uvLastPrivacy', { ok: true, enabled: !!j.enabled, template: txt(j.template) })
     syncPrivForm()
     toast('已保存隐私模式设置', 'i-check')
   } catch (e) {
     if (!alive) return
     const msg = fmtErr(e)
     priv.err = msg
+    mark('__uvLastPrivacy', { ok: false, enabled: wantOn, template: wantTpl, error: msg })
     toast('保存失败：' + msg.slice(0, 120), 'i-x')
   } finally {
     priv.busy = false
   }
+}
+
+/* ================= 本地 RBAC（隐私模式页签） ================= */
+const sec = reactive({
+  roles: [],
+  state: 'idle', // idle | loading | ready | error
+  err: '',
+  seq: 0
+})
+
+async function loadSecurityRoles() {
+  const my = ++sec.seq
+  sec.state = 'loading'
+  sec.err = ''
+  try {
+    const j = await fetchSecurityRoles()
+    if (!alive || my !== sec.seq) return
+    if (!j || j.ok !== true) {
+      sec.roles = []
+      sec.state = 'error'
+      sec.err = '加载本地角色失败：' + rawErr(j, '请求失败')
+      return
+    }
+    sec.roles = Array.isArray(j.roles) ? j.roles : []
+    sec.state = 'ready'
+  } catch (e) {
+    if (!alive || my !== sec.seq) return
+    sec.roles = []
+    sec.state = 'error'
+    sec.err = '加载本地角色失败：' + fmtErr(e)
+  }
+}
+
+function roleHas(role, perm) {
+  return !!(role && Array.isArray(role.permissions) && role.permissions.indexOf(perm) >= 0)
 }
 
 /* ================= 库脱敏 ================= */
@@ -1339,6 +1419,7 @@ async function loadDbSchemas() {
   dbm.q = ''
   dbm.schemaStatus = 'loading'
   dbm.tablesStatus = 'idle'
+  dbm.out = null
   dbm.metaErr = ''
   const conn = findConn(dbm.connId)
   const seq = ++dbm.seqS
@@ -1369,6 +1450,7 @@ async function loadDbTables() {
   dbm.q = ''
   dbm.shown = 100
   dbm.tablesStatus = 'loading'
+  dbm.out = null
   dbm.metaErr = ''
   try {
     const cid = await ensureOpen(conn)
@@ -1422,6 +1504,7 @@ function resetDbOptions() {
   dbm.maxRows = '100000'
   dbm.sampleLimit = '10'
   dbm.err = ''
+  dbm.out = null
 }
 
 function doMaskDatabase(dry) {
@@ -1462,10 +1545,17 @@ function doMaskDatabase(dry) {
         const msg = rawErr(j, dry ? '预览整库脱敏失败' : '执行整库脱敏失败')
         dbm.err = msg
         dbm.out = { state: 'error' }
+        mark('__uvLastMaskDatabase', { ok: false, dry_run: !!dry, schema: dbm.schema, error: msg })
         toast('整库脱敏失败：' + msg.slice(0, 120), 'i-x')
         return
       }
       dbm.out = { state: 'ok', data: j, dry: !!dry }
+      mark('__uvLastMaskDatabase', {
+        ok: true, dry_run: !!dry, schema: j.schema || dbm.schema,
+        tables_total: j.tables_total, tables_masked: j.tables_masked, tables_skipped: j.tables_skipped,
+        rows_scanned: j.rows_scanned, rows_updated: j.rows_updated, elapsed_ms: j.elapsed_ms,
+        tables: (j.tables || []).length
+      })
       toast((dry ? '预览完成' : '整库脱敏完成') + '：表 ' + txt(j.tables_masked) + '/' + txt(j.tables_total) +
         ' · 扫描 ' + txt(j.rows_scanned) + ' 行 · 更新 ' + txt(j.rows_updated) + ' 行', 'i-check')
     } catch (e) {
@@ -1473,6 +1563,7 @@ function doMaskDatabase(dry) {
       const msg = fmtErr(e)
       dbm.err = msg
       dbm.out = { state: 'error' }
+      mark('__uvLastMaskDatabase', { ok: false, dry_run: !!dry, schema: dbm.schema, error: msg })
       toast('整库脱敏失败：' + msg.slice(0, 100), 'i-x')
     } finally {
       if (alive) { dbm.busy = false; dbm.action = '' }
@@ -1521,7 +1612,7 @@ const xf = reactive({
   action: '',
   out: null,
   where: '',
-  seed: '0',
+  seed: '42',
   truncate: true,
   dryRun: true,
   useTx: true,
@@ -1577,6 +1668,7 @@ async function loadXfSrcSchemas() {
   xf.colsState = 'idle'
   xf.srcSchemaStatus = 'loading'
   xf.srcTablesStatus = 'idle'
+  xf.out = null
   xf.metaErr = ''
   if (!conn) { xf.srcSchemaStatus = 'noconn'; return }
   try {
@@ -1606,6 +1698,7 @@ async function loadXfSrcTables() {
   xf.srcCols = []
   xf.colsState = 'idle'
   xf.srcTablesStatus = 'loading'
+  xf.out = null
   xf.metaErr = ''
   try {
     const cid = await ensureOpen(conn)
@@ -1668,6 +1761,7 @@ async function loadXfDstSchemas() {
   xf.dstTable = ''
   xf.dstSchemaStatus = 'loading'
   xf.dstTablesStatus = 'idle'
+  xf.out = null
   xf.metaErr = ''
   if (!conn) { xf.dstSchemaStatus = 'noconn'; return }
   try {
@@ -1694,6 +1788,7 @@ async function loadXfDstTables() {
   xf.dstTables = []
   xf.dstTable = ''
   xf.dstTablesStatus = 'loading'
+  xf.out = null
   xf.metaErr = ''
   try {
     const cid = await ensureOpen(conn)
@@ -1741,7 +1836,7 @@ function initXfer() {
 }
 function resetXferOptions() {
   xf.where = ''
-  xf.seed = '0'
+  xf.seed = '42'
   xf.truncate = true
   xf.dryRun = true
   xf.useTx = true
@@ -1751,6 +1846,7 @@ function resetXferOptions() {
   xf.maxRows = '100000'
   xf.err = ''
   xf.colsErr = ''
+  xf.out = null
 }
 
 function buildXferColumns() {
@@ -1829,16 +1925,25 @@ function doTransfer(dry) {
         const msg = rawErr(j, dry ? '预览脱敏传输失败' : '执行脱敏传输失败')
         xf.err = msg
         xf.out = { state: 'error' }
+        mark('__uvLastMaskTransfer', { ok: false, dry_run: !!dry, error: msg })
         toast('脱敏传输失败：' + msg.slice(0, 120), 'i-x')
         return
       }
       xf.out = { state: 'ok', data: j, dry: !!dry }
+      mark('__uvLastMaskTransfer', {
+        ok: true, dry_run: !!dry,
+        source: j.source || null, target: j.target || null,
+        rows_read: j.rows_read, rows_written: j.rows_written,
+        column_names: j.column_names || [], sample_count: (j.sample || []).length,
+        elapsed_ms: j.elapsed_ms
+      })
       toast((dry ? '预览完成' : '脱敏传输完成') + '：读取 ' + txt(j.rows_read) + ' 行 · 写入 ' + txt(j.rows_written) + ' 行', 'i-check')
     } catch (e) {
       if (!alive) return
       const msg = fmtErr(e)
       xf.err = msg
       xf.out = { state: 'error' }
+      mark('__uvLastMaskTransfer', { ok: false, dry_run: !!dry, error: msg })
       toast('脱敏传输失败：' + msg.slice(0, 100), 'i-x')
     } finally {
       if (alive) { xf.busy = false; xf.action = '' }
@@ -1882,11 +1987,24 @@ function xferSampleCols(j) {
   return []
 }
 
+/** 一键扫描按钮：滚动到扫描卡片并聚焦 */
+function gotoScanCard() {
+  try {
+    const el = document.getElementById('mkScanCard')
+    if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    const inp = document.getElementById('mkScanKw')
+    if (inp && inp.focus) inp.focus()
+  } catch (e) {}
+}
+
 /* ---------- 页签切换 ---------- */
 function switchTab(k) {
   activeTab.value = k
   if (k === 'tpl' && tpl.state === 'error') loadTemplates()
-  if (k === 'privacy' && (!priv.loaded || priv.state === 'error')) loadPrivacy()
+  if (k === 'privacy') {
+    if (!priv.loaded || priv.state === 'error') loadPrivacy()
+    if (sec.state === 'idle' || sec.state === 'error') loadSecurityRoles()
+  }
   if (k === 'db' && !dbm.loaded) {
     dbm.loaded = true
     loadDbSchemas()
@@ -1897,12 +2015,27 @@ function switchTab(k) {
 /* ---------- 启动 ---------- */
 watch(() => conns.value.map(c => c.id).join('|'), () => {
   if (!alive) return
-  if (!tbl.connId && conns.value.length) {
-    const c = pickConn()
-    if (c) {
-      tbl.connId = c.id
-      loadTblSchemas()
-    }
+  const c = pickConn()
+  if (!c) return
+  if (!findConn(tbl.connId)) {
+    tbl.connId = c.id
+    loadTblSchemas()
+  }
+  if (!findConn(scan.connId)) {
+    scan.connId = c.id
+    loadScanSchemas()
+  }
+  if (!findConn(dbm.connId)) {
+    dbm.connId = c.id
+    if (dbm.loaded) loadDbSchemas()
+  }
+  if (!findConn(xf.srcConnId)) {
+    xf.srcConnId = c.id
+    if (xf.loaded) loadXfSrcSchemas()
+  }
+  if (!findConn(xf.dstConnId)) {
+    xf.dstConnId = c.id
+    if (xf.loaded) loadXfDstSchemas()
   }
 })
 
@@ -1964,6 +2097,7 @@ onBeforeUnmount(() => {
               <span class="muted">POST /api/mask/table</span>
               <span class="spacer"></span>
               <span class="muted">dry_run 只回样本与计数</span>
+              <span class="muted" v-if="tbl.schema && tbl.table">{{ tbl.schema }} · {{ tbl.table }}</span>
             </div>
             <div class="card-b">
               <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
@@ -1994,7 +2128,7 @@ onBeforeUnmount(() => {
                   <thead>
                     <tr>
                       <th style="width:44px">启用</th><th>列</th><th>类型</th>
-                      <th style="width:200px">脱敏策略</th><th>参数（JSON）</th>
+                      <th style="width:210px">脱敏策略</th><th>参数（JSON）</th>
                     </tr>
                   </thead>
                   <tbody id="mkColsBody">
@@ -2032,6 +2166,11 @@ onBeforeUnmount(() => {
                   <span v-if="tbl.busy && tbl.action === 'preview'" class="spin"></span>
                   <svg v-else class="ic" aria-hidden="true"><use href="#i-play"/></svg>
                   {{ tbl.busy && tbl.action === 'preview' ? '预览中…' : '预览样本（dry_run）' }}
+                </button>
+                <button type="button" class="btn ghost" id="mkTableSaveProfile" :disabled="prof.busy" @click="saveCurrentProfile">
+                  <span v-if="prof.busy" class="spin"></span>
+                  <svg v-else class="ic" aria-hidden="true"><use href="#i-copy"/></svg>
+                  {{ prof.busy ? '保存中…' : '保存为 Profile' }}
                 </button>
                 <button type="button" class="btn run" id="mkRun" :disabled="tbl.busy" @click="doMask(false)">
                   <span v-if="tbl.busy && tbl.action === 'run'" class="spin"></span>
@@ -2109,7 +2248,7 @@ onBeforeUnmount(() => {
                 <button type="button" class="btn ghost" id="mkSaveProfile" :disabled="prof.busy" @click="saveCurrentProfile">
                   <span v-if="prof.busy" class="spin"></span>
                   <svg v-else class="ic" aria-hidden="true"><use href="#i-copy"/></svg>
-                  {{ prof.busy ? '保存中…' : '保存为 Profile…' }}
+                  {{ prof.busy ? '保存中…' : '保存为 Profile' }}
                 </button>
               </div>
               <div class="muted" style="font-size:11.5px;margin-top:6px">{{ prof.msg || '保存当前表脱敏配置（列策略、where、事务选项等），供后续载入复用。' }}</div>
@@ -2124,6 +2263,9 @@ onBeforeUnmount(() => {
               <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>脱敏模板
               <span class="muted">GET/POST /api/mask/templates · activate · delete</span>
               <span class="spacer"></span>
+              <button type="button" class="btn ghost" id="mtScan" @click="gotoScanCard">
+                <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>一键扫描（列名/注释/类型）
+              </button>
               <span id="mkTplKpi" class="muted">{{ tpl.state === 'loading' ? '加载中…' : ('共 ' + tpl.items.length + ' 个模板' + (tpl.activeTpl ? ' · 激活模板：' + tpl.activeTpl : ' · 未激活模板')) }}</span>
             </div>
             <div class="card-b">
@@ -2150,7 +2292,7 @@ onBeforeUnmount(() => {
                         </td>
                         <td class="right" style="white-space:nowrap">
                           <button type="button" class="btn ghost mk-tpl-edit" :data-name="x.name" @click="openEditTemplate(x)">编辑</button>
-                          <button type="button" class="btn ghost mk-tpl-act" :data-name="x.name" :data-on="(tpl.activeTpl === x.name) ? '1' : '0'" @click="toggleTemplate(x)">{{ tpl.activeTpl === x.name ? '取消激活' : '激活' }}</button>
+                          <button type="button" class="btn ghost mk-tpl-act" :data-name="x.name" :data-on="(tpl.activeTpl === x.name) ? '1' : '0'" :disabled="tpl.actBusy" @click="toggleTemplate(x)">{{ tpl.activeTpl === x.name ? '取消激活' : '激活（强制脱敏）' }}</button>
                           <button type="button" class="btn ghost mk-tpl-del" :data-name="x.name" @click="onDeleteTemplate(x)">删除</button>
                         </td>
                       </tr>
@@ -2169,7 +2311,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="card" style="margin-top:12px">
+          <div class="card" id="mkScanCard" style="margin-top:12px">
             <div class="card-h">
               <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>一键扫描生成模板
               <span class="muted">POST /api/mask/templates/scan</span>
@@ -2268,8 +2410,8 @@ onBeforeUnmount(() => {
         <div id="mkTab-privacy" v-show="activeTab === 'privacy'">
           <div class="card">
             <div class="card-h">
-              <svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg>隐私模式
-              <span class="muted">GET/POST /api/privacy</span>
+              <svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg>隐私模式与本地 RBAC
+              <span class="muted">/api/privacy · /api/security/*</span>
               <span class="spacer"></span>
               <span id="mkPrivBadge">
                 <span v-if="priv.data" class="badge" :class="priv.data.enabled ? 'g' : 'n'">{{ priv.data.enabled ? '已开启' : '关闭' }}</span>
@@ -2283,7 +2425,7 @@ onBeforeUnmount(() => {
                 <div v-else-if="!priv.data" class="muted">暂无数据</div>
                 <template v-else>
                   <div style="display:flex;align-items:center;gap:12px;padding:4px 0;flex-wrap:wrap">
-                    <label class="sw"><input type="checkbox" id="mkPrivOn" v-model="privOn"> 隐私模式（隐藏真实数据，查询按脱敏模板只读返回）</label>
+                    <label class="sw"><input type="checkbox" id="mkPrivOn" v-model="privOn"> 隐私模式（隐藏真实数据，仅按脱敏模板只读展示）</label>
                     <span class="spacer"></span>
                     <span class="badge" :class="priv.data.enabled ? 'g' : 'n'">{{ priv.data.enabled ? '已开启' : '关闭' }}</span>
                   </div>
@@ -2299,7 +2441,7 @@ onBeforeUnmount(() => {
                       <svg v-else class="ic" aria-hidden="true"><use href="#i-check"/></svg>
                       {{ priv.busy ? '保存中…' : '保存隐私模式设置' }}
                     </button>
-                    <button type="button" class="btn ghost" id="mkPrivRefresh" @click="loadTemplates(); loadPrivacy()">
+                    <button type="button" class="btn ghost" id="mkPrivRefresh" @click="loadTemplates(); loadPrivacy(); loadSecurityRoles()">
                       <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>刷新
                     </button>
                   </div>
@@ -2317,6 +2459,42 @@ onBeforeUnmount(() => {
                     </tbody>
                   </table>
                 </template>
+              </div>
+              <div id="mkRbacBlock" style="margin-top:14px">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+                  <b style="font-size:12px">本地 RBAC 角色权限</b>
+                  <span class="muted" style="font-size:11px">GET /api/security/roles</span>
+                  <span class="spacer"></span>
+                  <span id="mkRbacState" class="muted" style="font-size:11px">{{ sec.state === 'loading' ? '加载中…' : (sec.state === 'ready' ? ('共 ' + sec.roles.length + ' 个角色') : '') }}</span>
+                </div>
+                <div id="mkRbacErr" class="mk-err" :class="{ on: !!sec.err }">{{ sec.err }}</div>
+                <div class="mk-tblwrap">
+                  <table class="mini" id="mkRbacTable">
+                    <thead>
+                      <tr>
+                        <th>角色</th><th>data.read</th><th>data.edit</th><th>ddl:create</th>
+                        <th>ddl:alter</th><th>ddl:drop</th><th>强制脱敏</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-if="sec.state === 'loading' || sec.state === 'idle'"><td colspan="7" class="muted">加载中…</td></tr>
+                      <tr v-else-if="sec.state === 'error'"><td colspan="7" class="muted">加载失败</td></tr>
+                      <tr v-else-if="!sec.roles.length"><td colspan="7" class="muted">暂无角色</td></tr>
+                      <template v-else>
+                        <tr v-for="r in sec.roles" :key="r.role || r.name" :data-role="r.role || r.name">
+                          <td class="mono" :title="r.description || ''">{{ r.role || r.name }}</td>
+                          <td><span style="color:var(--ok)">✓</span></td>
+                          <td><span v-if="roleHas(r, 'data:edit')" style="color:var(--ok)">✓</span><span v-else class="dim">—</span></td>
+                          <td><span v-if="roleHas(r, 'ddl:create')" style="color:var(--ok)">✓</span><span v-else class="dim">—</span></td>
+                          <td><span v-if="roleHas(r, 'ddl:alter')" style="color:var(--ok)">✓</span><span v-else class="dim">—</span></td>
+                          <td><span v-if="roleHas(r, 'ddl:drop')" style="color:var(--ok)">✓</span><span v-else class="dim">—</span></td>
+                          <td><span v-if="!roleHas(r, 'data:real')" style="color:var(--ok)">✓</span><span v-else class="dim">—</span></td>
+                        </tr>
+                      </template>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="muted" style="font-size:12px;margin-top:8px">本地账号登录（/api/auth/login）· 自定义角色（/api/security/roles）· 用户管理（/api/security/users）· 改口令（/api/security/password）</div>
               </div>
             </div>
           </div>
@@ -2375,17 +2553,17 @@ onBeforeUnmount(() => {
               <div id="mkDbMetaErr" class="mk-err" :class="{ on: !!dbm.metaErr }">{{ dbm.metaErr }}</div>
               <div id="mkDbErr" class="mk-err" :class="{ on: !!dbm.err }">{{ dbm.err }}</div>
               <div class="preview-actions">
-                <button type="button" class="btn ghost" :disabled="dbm.busy" @click="doMaskDatabase(true)">
+                <button type="button" class="btn ghost" id="mkDbPreview" :disabled="dbm.busy" @click="doMaskDatabase(true)">
                   <span v-if="dbm.busy && dbm.action === 'preview'" class="spin"></span>
                   <svg v-else class="ic" aria-hidden="true"><use href="#i-play"/></svg>
                   {{ dbm.busy && dbm.action === 'preview' ? '预览中…' : '预览整库脱敏（dry_run）' }}
                 </button>
-                <button type="button" class="btn run" :disabled="dbm.busy" @click="doMaskDatabase(false)">
+                <button type="button" class="btn run" id="mkDbRun" :disabled="dbm.busy" @click="doMaskDatabase(false)">
                   <span v-if="dbm.busy && dbm.action === 'run'" class="spin"></span>
                   <svg v-else class="ic" aria-hidden="true"><use href="#i-key"/></svg>
                   {{ dbm.busy && dbm.action === 'run' ? '脱敏中…' : '执行整库脱敏（写库）' }}
                 </button>
-                <button type="button" class="btn ghost" @click="resetDbOptions">
+                <button type="button" class="btn ghost" id="mkDbReset" @click="resetDbOptions">
                   <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>重置选项
                 </button>
               </div>
@@ -2529,17 +2707,17 @@ onBeforeUnmount(() => {
               <div id="mkXfColsErr" class="mk-err" :class="{ on: !!xf.colsErr }">{{ xf.colsErr }}</div>
               <div id="mkXfErr" class="mk-err" :class="{ on: !!xf.err }">{{ xf.err }}</div>
               <div class="preview-actions">
-                <button type="button" class="btn ghost" :disabled="xf.busy" @click="doTransfer(true)">
+                <button type="button" class="btn ghost" id="mkXfPreview" :disabled="xf.busy" @click="doTransfer(true)">
                   <span v-if="xf.busy && xf.action === 'preview'" class="spin"></span>
                   <svg v-else class="ic" aria-hidden="true"><use href="#i-play"/></svg>
                   {{ xf.busy && xf.action === 'preview' ? '预览中…' : '预览脱敏传输（dry_run）' }}
                 </button>
-                <button type="button" class="btn run" id="mxRun" :disabled="xf.busy" @click="doTransfer(false)">
+                <button type="button" class="btn run" id="mxRun" :disabled="xf.busy" @click="doTransfer(!!xf.dryRun)">
                   <span v-if="xf.busy && xf.action === 'run'" class="spin"></span>
                   <svg v-else class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>
-                  {{ xf.busy && xf.action === 'run' ? '传输中…' : '执行脱敏传输（写库）' }}
+                  {{ xf.busy && xf.action === 'run' ? '传输中…' : (xf.dryRun ? '执行脱敏传输' : '执行脱敏传输（写库）') }}
                 </button>
-                <button type="button" class="btn ghost" @click="resetXferOptions">
+                <button type="button" class="btn ghost" id="mkXfReset" @click="resetXferOptions">
                   <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>重置选项
                 </button>
               </div>

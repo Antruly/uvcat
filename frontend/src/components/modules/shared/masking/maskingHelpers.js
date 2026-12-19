@@ -179,6 +179,8 @@ export function syncTemplateTables(tables, rules, schema) {
         if (r.category) col.category = r.category
         if (r.technique) col.technique = r.technique
         col.sensitive = true
+      } else if (col.sensitive) {
+        col.enabled = false
       }
     })
   })
