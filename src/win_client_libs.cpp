@@ -47,16 +47,6 @@ std::string wide_to_acp(const std::wstring& s) {
   return out;
 }
 
-std::wstring utf8_to_wide(const std::string& s) {
-  if (s.empty()) return std::wstring();
-  int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
-                              nullptr, 0);
-  if (n <= 0) return std::wstring();
-  std::wstring out(static_cast<size_t>(n), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
-                      &out[0], n);
-  return out;
-}
 
 std::string wide_to_utf8(const std::wstring& s) {
   if (s.empty()) return std::string();

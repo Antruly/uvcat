@@ -14,6 +14,7 @@
 
 #include "uvcat/config.h"
 #include "uvcat/server.h"
+#include "uvcat/win_client_libs.h"
 
 #include <windows.h>
 #include <winsvc.h>
