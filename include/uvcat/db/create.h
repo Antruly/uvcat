@@ -33,6 +33,7 @@ struct CreateTableColumn {
 };
 
 struct CreateTableRequest {
+  std::string database;   ///< SQL Server：目标数据库（空 = 当前库）
   std::string schema;
   std::string name;
   std::vector<CreateTableColumn> columns;
@@ -44,6 +45,7 @@ struct CreateTableRequest {
 };
 
 struct CreateViewRequest {
+  std::string database;   ///< SQL Server：目标数据库（空 = 当前库）
   std::string schema;
   std::string name;
   std::string select_sql;      ///< SELECT 部分

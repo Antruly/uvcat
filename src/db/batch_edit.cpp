@@ -88,10 +88,12 @@ nlohmann::json run_batch_edit(DbSession& sess, MetadataProvider& meta,
       if (first_err.empty()) first_err = "action 必须是 JSON 对象";
       break;
     }
-    std::string op, schema, table;
+    std::string op, schema, table, action_db;
     str_field(a, "op", &op);
     str_field(a, "schema", &schema);
     str_field(a, "table", &table);
+    if (str_field(a, "database", &action_db) && !action_db.empty())
+      meta.set_database(action_db);
     step["op"] = op;
     if (op.empty() || schema.empty() || table.empty()) {
       step["ok"] = false;

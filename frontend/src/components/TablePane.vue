@@ -813,7 +813,7 @@ async function commitAllNow() {
       const o = orig[j]
       if (String(cur) === String(o)) return
       const kv = TB.keyValues(cols.value, orig)
-      const a = { op: 'update_cell', schema: s, table: tname, column: col.name, key_columns: kv.key_columns, key_values: kv.key_values }
+      const a = { op: 'update_cell', schema: s, table: tname, database: tab.database || '', column: col.name, key_columns: kv.key_columns, key_values: kv.key_values }
       if (isNullVal(cur)) a.is_null = true
       else a.value = String(cur)
       actions.push(a); nEdit++
@@ -822,7 +822,7 @@ async function commitAllNow() {
   dm.forEach(row => {
     const orig = em.get(row) || row
     const kv = TB.keyValues(cols.value, orig)
-    actions.push({ op: 'delete_row', schema: s, table: tname, key_columns: kv.key_columns, key_values: kv.key_values })
+    actions.push({ op: 'delete_row', schema: s, table: tname, database: tab.database || '', key_columns: kv.key_columns, key_values: kv.key_values })
     nDel++
   })
   const blobTodo = []
@@ -835,7 +835,7 @@ async function commitAllNow() {
         const col = cols.value[j]
         if (!col) return
         blobTodo.push({
-          schema: s, table: tname, column: col.name,
+          database: tab.database || '', schema: s, table: tname, column: col.name,
           key_columns: kv.key_columns, key_values: kv.key_values,
           value_base64: e.b64 || bytesToBase64(e.bytes), is_null: false, force: false, preview: false
         })
@@ -850,7 +850,7 @@ async function commitAllNow() {
     p.err = false
     const obj = pendingInsertObject(p)
     if (!Object.keys(obj).length) { p.err = true; emptyIdx.push(pi + 1); return }
-    actions.push({ op: 'insert_row', schema: s, table: tname, values: obj })
+    actions.push({ op: 'insert_row', schema: s, table: tname, database: tab.database || '', values: obj })
     nAdd++
   })
   if (emptyIdx.length) { toast('新增行没有任何值：第 ' + emptyIdx.join('、') + ' 行', 'i-x'); return }
@@ -1815,8 +1815,8 @@ onBeforeUnmount(() => {
               title="显示设置：列注释 / 列字段类型 / 主键标记 / 排序角标 / 行号列 / 紧凑行高" @click="toggleDispMenu">
         <svg class="ic"><use href="#i-eye"/></svg><span>显示设置</span><svg class="ic disp-chev"><use href="#i-chev"/></svg>
       </button>
-      <button class="btn ghost" id="tbDesign" :disabled="!conn" :title="tab.kind === 'view' ? '打开设计视图：在独立标签页中编辑 SELECT 定义' : '打开设计表：字段 / 主键 / 索引 / 外键 / DDL 预览'" @click="tab.kind === 'view' ? openObjectDesign(conn, schema, 'view', tab.name) : openDesignTab(conn, schema, tab.name)"><svg class="ic"><use href="#i-edit"/></svg>{{ tab.kind === 'view' ? '设计视图' : '设计表' }}</button>
-      <button class="btn ghost" id="tbEr" :disabled="!conn" title="打开当前库 ER 关系图" @click="openErTab(conn, schema)"><svg class="ic"><use href="#i-plan"/></svg>ER 图</button>
+      <button class="btn ghost" id="tbDesign" :disabled="!conn" :title="tab.kind === 'view' ? '打开设计视图：在独立标签页中编辑 SELECT 定义' : '打开设计表：字段 / 主键 / 索引 / 外键 / DDL 预览'" @click="tab.kind === 'view' ? openObjectDesign(conn, schema, 'view', tab.name, { database: tab.database || '' }) : openDesignTab(conn, schema, tab.name, { database: tab.database || '' })"><svg class="ic"><use href="#i-edit"/></svg>{{ tab.kind === 'view' ? '设计视图' : '设计表' }}</button>
+      <button class="btn ghost" id="tbEr" :disabled="!conn" title="打开当前库 ER 关系图" @click="openErTab(conn, schema, { database: tab.database || '' })"><svg class="ic"><use href="#i-plan"/></svg>ER 图</button>
       <button class="btn ghost" id="tbRef" @click="refresh()"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
       <button class="btn ghost" id="tbExport" @click="exportCsv"><svg class="ic"><use href="#i-down"/></svg>导出</button>
       <span v-if="pendingSummary.total" class="badge y" id="tbPending" style="margin-left:2px">未提交：{{ pendingSummary.text }}</span>

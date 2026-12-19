@@ -195,8 +195,8 @@ BlobUpdateResult update_blob_cell(DbKind kind, DbSession& sess,
     params.push_back(opt.key_values[i]);
   }
   std::ostringstream sql;
-  sql << "UPDATE " << meta.quote_ident(opt.schema) << "."
-      << meta.quote_ident(opt.table) << " SET " << meta.quote_ident(col_name)
+  sql << "UPDATE " << meta.table_ref(opt.schema, opt.table)
+      << " SET " << meta.quote_ident(col_name)
       << " = " << value_expr;
   if (!opt.key_columns.empty()) sql << " WHERE " << where.str();
   const bool limit_ok = kind == DbKind::MySQL || kind == DbKind::MariaDB ||

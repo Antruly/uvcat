@@ -48,7 +48,12 @@ ObjectOpResult ObjectService::rename(ObjectKind kind, const std::string& schema,
   }
   if (be == "sqlserver") {
     if (kind == ObjectKind::Table)
-      return exec("EXEC sp_rename '" + schema + "." + name + "', '" + new_name + "'");
+      {
+        std::string q = "sp_rename '" + schema + "." + name + "', '" + new_name + "'";
+        if (!meta_.database().empty()) q = "USE " + meta_.quote_ident(meta_.database()) + "; EXEC " + q;
+        else q = "EXEC " + q;
+        return exec(q);
+      }
     return {false, "", "SQL Server 需要用 sp_rename 且对象类型有限"};
   }
   if (be == "oracle") {
@@ -66,20 +71,16 @@ ObjectOpResult ObjectService::truncate(const std::string& schema,
   const std::string be = sess_.backend();
   if (be == "sqlite") {
     // SQLite 无 TRUNCATE
-    return exec("DELETE FROM " + meta_.quote_ident(schema) + "." +
-                meta_.quote_ident(table));
+    return exec("DELETE FROM " + meta_.table_ref(schema, table));
   }
   if (be == "sqlserver") {
     // FreeTDS 的 ODBC 通路不支持 TRUNCATE TABLE（驱动侧不转发），用 DELETE
-    return exec("DELETE FROM " + meta_.quote_ident(schema) + "." +
-                meta_.quote_ident(table));
+    return exec("DELETE FROM " + meta_.table_ref(schema, table));
   }
   if (be == "oracle") {
-    return exec("TRUNCATE TABLE " + meta_.quote_ident(schema) + "." +
-                meta_.quote_ident(table));
+    return exec("TRUNCATE TABLE " + meta_.table_ref(schema, table));
   }
-  return exec("TRUNCATE TABLE " + meta_.quote_ident(schema) + "." +
-              meta_.quote_ident(table));
+  return exec("TRUNCATE TABLE " + meta_.table_ref(schema, table));
 }
 
 ObjectOpResult ObjectService::drop(ObjectKind kind, const std::string& schema,
@@ -117,7 +118,7 @@ ObjectOpResult ObjectService::drop(ObjectKind kind, const std::string& schema,
       // 由调用方决定是否容忍 "does not exist"
     }
   }
-  sql += meta_.quote_ident(schema) + "." + meta_.quote_ident(name);
+  sql += meta_.table_ref(schema, name);
   if (cascade) {
     if (be == "oracle") sql += " CASCADE CONSTRAINTS";
     else if (be == "postgres") sql += " CASCADE";

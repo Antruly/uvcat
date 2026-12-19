@@ -86,7 +86,7 @@ EditResult RowEditor::update_cell(const std::string& schema,
   // 唯一索引唯一确定一行，由下面的 affected>1 检查兜底。
   const std::string be = sess_.backend();
   const bool limit_ok = (be == "mysql" || be == "mariadb" || be == "sqlite");
-  sql << "UPDATE " << meta_.quote_ident(schema) << "." << meta_.quote_ident(table)
+  sql << "UPDATE " << meta_.table_ref(schema, table)
       << " SET " << meta_.quote_ident(column) << " = "
       << (value_is_null ? "NULL" : meta_.placeholder(set_ordinal));
   if (!no_where) sql << " WHERE " << where_sql;
@@ -138,8 +138,7 @@ EditResult RowEditor::delete_row(const std::string& schema,
   const std::string be = sess_.backend();
   const bool limit_ok = (be == "mysql" || be == "mariadb" || be == "sqlite");
   std::ostringstream sql;
-  sql << "DELETE FROM " << meta_.quote_ident(schema) << "."
-      << meta_.quote_ident(table);
+  sql << "DELETE FROM " << meta_.table_ref(schema, table);
   if (!no_where) sql << " WHERE " << where_sql;
   if (limit_ok && !no_where) sql << " LIMIT 1";
   r.sql = sql.str();
@@ -227,8 +226,7 @@ EditResult RowEditor::insert_row(const std::string& schema,
   }
 
   std::ostringstream sql;
-  sql << "INSERT INTO " << meta_.quote_ident(real_schema) << "."
-      << meta_.quote_ident(real_table) << " (";
+  sql << "INSERT INTO " << meta_.table_ref(real_schema, real_table) << " (";
   for (size_t i = 0; i < actual_cols.size(); ++i) {
     if (i) sql << ", ";
     sql << meta_.quote_ident(actual_cols[i]);

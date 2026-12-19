@@ -35,11 +35,42 @@ class MssqlMetadata final : public MetadataProvider {
     return o + "'";
   }
 
-  // SQL Server 的「schema」是数据库内的命名空间（dbo / sales ...）
-  bool list_schemas(std::vector<SchemaInfo>* out, std::string* err) override {
+  void set_database(const std::string& db) override { db_ = db; }
+  std::string database() const override { return db_; }
+  std::string catalog_prefix() override {
+    return db_.empty() ? std::string() : quote_ident(db_) + ".";
+  }
+  std::string table_ref(const std::string& schema, const std::string& table) override {
+    const std::string sch = schema.empty() ? std::string("dbo") : schema;
+    if (db_.empty()) return quote_ident(sch) + "." + quote_ident(table);
+    return quote_ident(db_) + "." + quote_ident(sch) + "." + quote_ident(table);
+  }
+
+  /// SQL Server 的数据库在服务器级（sys.databases），schema 是库内命名空间。
+  bool list_databases(std::vector<DatabaseInfo>* out, std::string* err) override {
     ResultSet rs = sess_.query(
-      "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA "
-      "WHERE SCHEMA_NAME NOT IN ('sys','INFORMATION_SCHEMA') ORDER BY SCHEMA_NAME");
+      "SELECT name, CASE WHEN name IN (N'master',N'model',N'msdb',N'tempdb') THEN 1 ELSE 0 END, "
+      "state_desc FROM sys.databases "
+      "ORDER BY CASE WHEN name IN (N'master',N'model',N'msdb',N'tempdb') THEN 0 ELSE 1 END, name");
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      DatabaseInfo d;
+      d.name = cell(rs, i, 0);
+      d.is_system = (cell(rs, i, 1) == "1");
+      d.state = cell(rs, i, 2);
+      out->push_back(std::move(d));
+    }
+    return true;
+  }
+
+  bool list_schemas(std::vector<SchemaInfo>* out, std::string* err) override {
+    const std::string b = catalog_prefix();
+    ResultSet rs = sess_.query(
+      "SELECT s.name FROM " + b + "sys.schemas s "
+      "LEFT JOIN " + b + "sys.database_principals p ON p.principal_id = s.principal_id "
+      "WHERE s.name NOT IN (N'sys',N'INFORMATION_SCHEMA',N'guest') "
+      "  AND (p.type IS NULL OR p.type <> 'R') ORDER BY s.name");
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
     for (size_t i = 0; i < rs.rows.size(); ++i)
@@ -49,24 +80,27 @@ class MssqlMetadata final : public MetadataProvider {
 
   bool list_tables(const std::string& schema,
                    std::vector<TableInfo>* out, std::string* err) override {
+    const std::string b = catalog_prefix();
     std::string sql =
-      "SELECT t.TABLE_NAME, t.TABLE_TYPE, '', '', "
-      "  (SELECT SUM(p.rows) FROM sys.partitions p "
-      "   JOIN sys.objects o2 ON o2.object_id=p.object_id "
-      "   WHERE o2.object_id=OBJECT_ID(QUOTENAME(t.TABLE_SCHEMA)+'.'+QUOTENAME(t.TABLE_NAME)) "
+      "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.TABLE_TYPE, '', '', "
+      "  (SELECT SUM(p.rows) FROM " + b + "sys.partitions p "
+      "   JOIN " + b + "sys.objects o2 ON o2.object_id=p.object_id "
+      "   JOIN " + b + "sys.schemas s2 ON s2.schema_id=o2.schema_id "
+      "   WHERE s2.name=t.TABLE_SCHEMA AND o2.name=t.TABLE_NAME "
       "     AND p.index_id IN (0,1)), 0, 0, '' "
-      "FROM INFORMATION_SCHEMA.TABLES t "
-      "WHERE t.TABLE_SCHEMA = " + quote_literal(schema) +
-      " ORDER BY t.TABLE_NAME";
+      "FROM " + b + "INFORMATION_SCHEMA.TABLES t ";
+    if (!schema.empty()) sql += "WHERE t.TABLE_SCHEMA = " + quote_literal(schema) + " ";
+    sql += "ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME";
     ResultSet rs = sess_.query(sql);
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
     for (size_t i = 0; i < rs.rows.size(); ++i) {
       TableInfo t;
-      t.name = cell(rs,i,0);
-      const std::string ty = cell(rs,i,1);
+      t.schema = cell(rs,i,0);
+      t.name = cell(rs,i,1);
+      const std::string ty = cell(rs,i,2);
       t.type = (ty == "VIEW") ? "VIEW" : "BASE TABLE";
-      t.rows_estimate = u64(rs,i,4);
+      t.rows_estimate = u64(rs,i,5);
       out->push_back(std::move(t));
     }
     return true;
@@ -74,6 +108,7 @@ class MssqlMetadata final : public MetadataProvider {
 
   bool list_columns(const std::string& schema, const std::string& table,
                     std::vector<ColumnInfo>* out, std::string* err) override {
+    const std::string b = catalog_prefix();
     std::string sql =
       "SELECT c.COLUMN_NAME, c.DATA_TYPE, "
       "  c.DATA_TYPE + CASE "
@@ -85,19 +120,23 @@ class MssqlMetadata final : public MetadataProvider {
       "       CAST(c.NUMERIC_SCALE AS VARCHAR(10)) + ')' "
       "    ELSE '' END, "
       "  c.IS_NULLABLE, "
-      "  CASE WHEN EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc "
-      "        JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE k ON "
-      "          k.CONSTRAINT_NAME=tc.CONSTRAINT_NAME AND k.COLUMN_NAME=c.COLUMN_NAME "
+      "  CASE WHEN EXISTS (SELECT 1 FROM " + b + "INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc "
+      "        JOIN " + b + "INFORMATION_SCHEMA.KEY_COLUMN_USAGE k ON "
+      "          k.CONSTRAINT_NAME=tc.CONSTRAINT_NAME AND k.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA "
+      "          AND k.TABLE_SCHEMA=c.TABLE_SCHEMA AND k.TABLE_NAME=c.TABLE_NAME "
+      "          AND k.COLUMN_NAME=c.COLUMN_NAME "
       "        WHERE tc.CONSTRAINT_TYPE='PRIMARY KEY' AND tc.TABLE_SCHEMA=c.TABLE_SCHEMA "
       "          AND tc.TABLE_NAME=c.TABLE_NAME) THEN 'PRI' "
-      "       WHEN EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc "
-      "        JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE k ON "
-      "          k.CONSTRAINT_NAME=tc.CONSTRAINT_NAME AND k.COLUMN_NAME=c.COLUMN_NAME "
+      "       WHEN EXISTS (SELECT 1 FROM " + b + "INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc "
+      "        JOIN " + b + "INFORMATION_SCHEMA.KEY_COLUMN_USAGE k ON "
+      "          k.CONSTRAINT_NAME=tc.CONSTRAINT_NAME AND k.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA "
+      "          AND k.TABLE_SCHEMA=c.TABLE_SCHEMA AND k.TABLE_NAME=c.TABLE_NAME "
+      "          AND k.COLUMN_NAME=c.COLUMN_NAME "
       "        WHERE tc.CONSTRAINT_TYPE='UNIQUE' AND tc.TABLE_SCHEMA=c.TABLE_SCHEMA "
       "          AND tc.TABLE_NAME=c.TABLE_NAME) THEN 'UNI' ELSE '' END, "
       "  ISNULL(CAST(c.COLUMN_DEFAULT AS NVARCHAR(4000)),''), '', '', "
       "  c.ORDINAL_POSITION "
-      "FROM INFORMATION_SCHEMA.COLUMNS c "
+      "FROM " + b + "INFORMATION_SCHEMA.COLUMNS c "
       "WHERE c.TABLE_SCHEMA = " + quote_literal(schema) +
       " AND c.TABLE_NAME = " + quote_literal(table) +
       " ORDER BY c.ORDINAL_POSITION";
@@ -117,13 +156,14 @@ class MssqlMetadata final : public MetadataProvider {
 
   bool list_indexes(const std::string& schema, const std::string& table,
                     std::vector<IndexInfo>* out, std::string* err) override {
+    const std::string b = catalog_prefix();
     std::string sql =
       "SELECT i.name, i.is_unique, c.name, ic.key_ordinal, i.type_desc "
-      "FROM sys.indexes i "
-      "JOIN sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id "
-      "JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id "
-      "JOIN sys.objects o ON o.object_id=i.object_id "
-      "JOIN sys.schemas s ON s.schema_id=o.schema_id "
+      "FROM " + b + "sys.indexes i "
+      "JOIN " + b + "sys.index_columns ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id "
+      "JOIN " + b + "sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id "
+      "JOIN " + b + "sys.objects o ON o.object_id=i.object_id "
+      "JOIN " + b + "sys.schemas s ON s.schema_id=o.schema_id "
       "WHERE s.name = " + quote_literal(schema) +
       " AND o.name = " + quote_literal(table) +
       " AND ic.is_included_column = 0 "
@@ -146,17 +186,18 @@ class MssqlMetadata final : public MetadataProvider {
 
   bool list_foreign_keys(const std::string& schema, const std::string& table,
                          std::vector<ForeignKeyInfo>* out, std::string* err) override {
+    const std::string b = catalog_prefix();
     std::string sql =
       "SELECT fk.name, pc.name, rs.name, rt.name, rc.name, "
       "  fk.update_referential_action_desc, fk.delete_referential_action_desc "
-      "FROM sys.foreign_keys fk "
-      "JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id=fk.object_id "
-      "JOIN sys.tables pt ON pt.object_id=fk.parent_object_id "
-      "JOIN sys.schemas ps ON ps.schema_id=pt.schema_id "
-      "JOIN sys.columns pc ON pc.object_id=fkc.parent_object_id AND pc.column_id=fkc.parent_column_id "
-      "JOIN sys.tables rt ON rt.object_id=fk.referenced_object_id "
-      "JOIN sys.schemas rs ON rs.schema_id=rt.schema_id "
-      "JOIN sys.columns rc ON rc.object_id=fkc.referenced_object_id AND rc.column_id=fkc.referenced_column_id "
+      "FROM " + b + "sys.foreign_keys fk "
+      "JOIN " + b + "sys.foreign_key_columns fkc ON fkc.constraint_object_id=fk.object_id "
+      "JOIN " + b + "sys.tables pt ON pt.object_id=fk.parent_object_id "
+      "JOIN " + b + "sys.schemas ps ON ps.schema_id=pt.schema_id "
+      "JOIN " + b + "sys.columns pc ON pc.object_id=fkc.parent_object_id AND pc.column_id=fkc.parent_column_id "
+      "JOIN " + b + "sys.tables rt ON rt.object_id=fk.referenced_object_id "
+      "JOIN " + b + "sys.schemas rs ON rs.schema_id=rt.schema_id "
+      "JOIN " + b + "sys.columns rc ON rc.object_id=fkc.referenced_object_id AND rc.column_id=fkc.referenced_column_id "
       "WHERE ps.name = " + quote_literal(schema) +
       " AND pt.name = " + quote_literal(table) +
       " ORDER BY fk.name";
@@ -176,15 +217,49 @@ class MssqlMetadata final : public MetadataProvider {
 
   bool list_views(const std::string& schema,
                   std::vector<ViewInfo>* out, std::string* err) override {
+    const std::string b = catalog_prefix();
     std::string sql =
-      "SELECT TABLE_NAME, '', ISNULL(VIEW_DEFINITION,'') "
-      "FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA = " + quote_literal(schema) +
-      " ORDER BY TABLE_NAME";
+      "SELECT TABLE_SCHEMA, TABLE_NAME, '', ISNULL(VIEW_DEFINITION,'') "
+      "FROM " + b + "INFORMATION_SCHEMA.VIEWS ";
+    if (!schema.empty()) sql += "WHERE TABLE_SCHEMA = " + quote_literal(schema) + " ";
+    sql += "ORDER BY TABLE_SCHEMA, TABLE_NAME";
     ResultSet rs = sess_.query(sql);
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
-    for (size_t i = 0; i < rs.rows.size(); ++i)
-      out->push_back({cell(rs,i,0), cell(rs,i,1), cell(rs,i,2)});
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      ViewInfo v;
+      v.schema = cell(rs,i,0);
+      v.name = cell(rs,i,1);
+      v.is_updatable = cell(rs,i,2);
+      v.definition = cell(rs,i,3);
+      out->push_back(std::move(v));
+    }
+    return true;
+  }
+
+  bool list_routines(const std::string& schema,
+                     std::vector<RoutineInfo>* out, std::string* err) override {
+    const std::string b = catalog_prefix();
+    std::string sql =
+      "SELECT o.name, CASE WHEN o.type = 'P' THEN 'PROCEDURE' ELSE 'FUNCTION' END, "
+      "  ISNULL(m.definition, N''), s.name "
+      "FROM " + b + "sys.objects o "
+      "JOIN " + b + "sys.schemas s ON s.schema_id = o.schema_id "
+      "LEFT JOIN " + b + "sys.sql_modules m ON m.object_id = o.object_id "
+      "WHERE o.type IN ('P','PC','FN','IF','TF','FS','FT') AND o.is_ms_shipped = 0";
+    if (!schema.empty()) sql += " AND s.name = " + quote_literal(schema);
+    sql += " ORDER BY s.name, o.name";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      RoutineInfo r;
+      r.name = cell(rs,i,0);
+      r.type = cell(rs,i,1);
+      r.ddl = cell(rs,i,2);
+      r.schema = cell(rs,i,3);
+      out->push_back(std::move(r));
+    }
     return true;
   }
 
@@ -197,10 +272,11 @@ class MssqlMetadata final : public MetadataProvider {
     out->schema = schema;
     out->nodes.clear();
     out->edges.clear();
+    const std::string b = catalog_prefix();
 
     std::string sql =
-      "SELECT t.name FROM sys.tables t "
-      "JOIN sys.schemas s ON s.schema_id = t.schema_id "
+      "SELECT t.name FROM " + b + "sys.tables t "
+      "JOIN " + b + "sys.schemas s ON s.schema_id = t.schema_id "
       "WHERE s.name = " + quote_literal(schema) + " ORDER BY t.name";
     ResultSet rs = sess_.query(sql);
     if (!rs.ok) { if (err) *err = rs.error; return false; }
@@ -210,9 +286,9 @@ class MssqlMetadata final : public MetadataProvider {
       n.table = cell(rs,i,0);
 
       ResultSet cols = sess_.query(
-        "SELECT c.name FROM sys.columns c "
-        "JOIN sys.tables t ON t.object_id = c.object_id "
-        "JOIN sys.schemas s ON s.schema_id = t.schema_id "
+        "SELECT c.name FROM " + b + "sys.columns c "
+        "JOIN " + b + "sys.tables t ON t.object_id = c.object_id "
+        "JOIN " + b + "sys.schemas s ON s.schema_id = t.schema_id "
         "WHERE s.name = " + quote_literal(schema) +
         " AND t.name = " + quote_literal(n.table) +
         " ORDER BY c.column_id");
@@ -220,10 +296,8 @@ class MssqlMetadata final : public MetadataProvider {
       for (size_t k = 0; k < cols.rows.size(); ++k)
         n.columns.push_back(cell(cols,k,0));
 
-      // 真实行数：sys.partitions 的 rows 是统计值，节点上直接展示会和 COUNT(*) 对不上
       ResultSet cnt = sess_.query(
-        "SELECT COUNT(*) FROM " + quote_ident(schema) + "." +
-        quote_ident(n.table));
+        "SELECT COUNT(*) FROM " + table_ref(schema, n.table));
       if (!cnt.ok) { if (err) *err = cnt.error; return false; }
       n.rows = u64(cnt, 0, 0);
 
@@ -233,24 +307,22 @@ class MssqlMetadata final : public MetadataProvider {
     sql =
       "SELECT pt.name, rt.name, fk.name, pc.name, rc.name, "
       "  fk.update_referential_action_desc, fk.delete_referential_action_desc "
-      "FROM sys.foreign_keys fk "
-      "JOIN sys.foreign_key_columns fkc "
+      "FROM " + b + "sys.foreign_keys fk "
+      "JOIN " + b + "sys.foreign_key_columns fkc "
       "  ON fkc.constraint_object_id = fk.object_id "
-      "JOIN sys.tables pt ON pt.object_id = fk.parent_object_id "
-      "JOIN sys.schemas ps ON ps.schema_id = pt.schema_id "
-      "JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id "
-      "JOIN sys.schemas rs ON rs.schema_id = rt.schema_id "
-      "JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id "
+      "JOIN " + b + "sys.tables pt ON pt.object_id = fk.parent_object_id "
+      "JOIN " + b + "sys.schemas ps ON ps.schema_id = pt.schema_id "
+      "JOIN " + b + "sys.tables rt ON rt.object_id = fk.referenced_object_id "
+      "JOIN " + b + "sys.schemas rs ON rs.schema_id = rt.schema_id "
+      "JOIN " + b + "sys.columns pc ON pc.object_id = fkc.parent_object_id "
       "  AND pc.column_id = fkc.parent_column_id "
-      "JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id "
+      "JOIN " + b + "sys.columns rc ON rc.object_id = fkc.referenced_object_id "
       "  AND rc.column_id = fkc.referenced_column_id "
       "WHERE ps.name = " + quote_literal(schema) +
       " AND rs.name = " + quote_literal(schema) +
       " ORDER BY pt.name, fk.name, fkc.constraint_column_id";
     ResultSet fks = sess_.query(sql);
     if (!fks.ok) { if (err) *err = fks.error; return false; }
-    // sys.foreign_keys 的 *_action_desc 是 NO_ACTION / SET_NULL 这种下划线写法；
-    // 统一成与 MySQL / PG 一致的 "NO ACTION" / "SET NULL"。
     auto normalize = [](std::string s) {
       for (char& c : s) if (c == '_') c = ' ';
       return s;
@@ -271,6 +343,7 @@ class MssqlMetadata final : public MetadataProvider {
 
   bool list_triggers(const std::string& schema,
                      std::vector<TriggerInfo>* out, std::string* err) override {
+    const std::string b = catalog_prefix();
     std::string sql =
       "SELECT tr.name, "
       "  CASE WHEN OBJECTPROPERTY(tr.object_id,'ExecIsInsertTrigger')=1 THEN 'INSERT' "
@@ -280,12 +353,13 @@ class MssqlMetadata final : public MetadataProvider {
       "  o.name, "
       "  CASE WHEN OBJECTPROPERTY(tr.object_id,'ExecIsAfterTrigger')=1 THEN 'AFTER' "
       "       ELSE 'INSTEAD OF' END, "
-      "  ISNULL(OBJECT_DEFINITION(tr.object_id),'') "
-      "FROM sys.triggers tr "
-      "JOIN sys.objects o ON o.object_id=tr.parent_id "
-      "JOIN sys.schemas s ON s.schema_id=o.schema_id "
-      "WHERE tr.parent_class=1 AND s.name = " + quote_literal(schema) +
-      " ORDER BY tr.name";
+      "  ISNULL(OBJECT_DEFINITION(tr.object_id),''), s.name "
+      "FROM " + b + "sys.triggers tr "
+      "JOIN " + b + "sys.objects o ON o.object_id=tr.parent_id "
+      "JOIN " + b + "sys.schemas s ON s.schema_id=o.schema_id "
+      "WHERE tr.parent_class=1 ";
+    if (!schema.empty()) sql += " AND s.name = " + quote_literal(schema) + " ";
+    sql += "ORDER BY s.name, tr.name";
     ResultSet rs = sess_.query(sql);
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
@@ -296,7 +370,8 @@ class MssqlMetadata final : public MetadataProvider {
       t.table = cell(rs,i,2);
       t.timing = cell(rs,i,3);
       t.statement = cell(rs,i,4);
-      t.ddl = t.statement;  // OBJECT_DEFINITION 即完整 CREATE TRIGGER
+      t.ddl = t.statement;
+      t.schema = cell(rs,i,5);
       out->push_back(std::move(t));
     }
     return true;
@@ -352,13 +427,14 @@ class MssqlMetadata final : public MetadataProvider {
   /// 文件配置了增长（growth > 0）。内存优化文件组没有文件，大小记 0。
   bool list_tablespaces(std::vector<TablespaceInfo>* out, std::string* err,
                         std::string* source) override {
+    const std::string b = catalog_prefix();
     ResultSet rs = sess_.query(
       "SELECT fg.name, fg.type_desc, "
       "  ISNULL(SUM(mf.size), 0) * 8192, "
       "  ISNULL(SUM(CAST(FILEPROPERTY(mf.name, 'SpaceUsed') AS bigint)), 0) * 8192, "
       "  MAX(CAST(CASE WHEN mf.growth > 0 THEN 1 ELSE 0 END AS int)) "
-      "FROM sys.filegroups fg "
-      "LEFT JOIN sys.database_files mf ON mf.data_space_id = fg.data_space_id "
+      "FROM " + b + "sys.filegroups fg "
+      "LEFT JOIN " + b + "sys.database_files mf ON mf.data_space_id = fg.data_space_id "
       "GROUP BY fg.name, fg.type_desc ORDER BY fg.name");
     if (!rs.ok) { if (err) *err = rs.error; return false; }
     out->clear();
@@ -385,19 +461,20 @@ class MssqlMetadata final : public MetadataProvider {
   bool list_partitions(const std::string& schema, const std::string& table,
                        std::vector<PartitionInfo>* out, std::string* err,
                        std::string* source) override {
+    const std::string b = catalog_prefix();
     std::string sql =
       "SELECT p.partition_number, ISNULL(p.rows, 0), "
-      "  ISNULL((SELECT SUM(au.total_pages) FROM sys.allocation_units au "
+      "  ISNULL((SELECT SUM(au.total_pages) FROM " + b + "sys.allocation_units au "
       "           WHERE au.container_id = p.partition_id), 0) * 8192, "
       "  ISNULL(CAST(rv.value AS nvarchar(64)), ''), ISNULL(ds.name, ''), "
       "  ISNULL(ps.name, '') "
-      "FROM sys.partitions p "
-      "JOIN sys.objects o ON o.object_id = p.object_id "
-      "JOIN sys.schemas s ON s.schema_id = o.schema_id "
-      "LEFT JOIN sys.indexes i ON i.object_id = p.object_id AND i.index_id = p.index_id "
-      "LEFT JOIN sys.data_spaces ds ON ds.data_space_id = i.data_space_id "
-      "LEFT JOIN sys.partition_schemes ps ON ps.data_space_id = i.data_space_id "
-      "LEFT JOIN sys.partition_range_values rv ON rv.function_id = ps.function_id "
+      "FROM " + b + "sys.partitions p "
+      "JOIN " + b + "sys.objects o ON o.object_id = p.object_id "
+      "JOIN " + b + "sys.schemas s ON s.schema_id = o.schema_id "
+      "LEFT JOIN " + b + "sys.indexes i ON i.object_id = p.object_id AND i.index_id = p.index_id "
+      "LEFT JOIN " + b + "sys.data_spaces ds ON ds.data_space_id = i.data_space_id "
+      "LEFT JOIN " + b + "sys.partition_schemes ps ON ps.data_space_id = i.data_space_id "
+      "LEFT JOIN " + b + "sys.partition_range_values rv ON rv.function_id = ps.function_id "
       "  AND rv.boundary_id = p.partition_number "
       "WHERE s.name = " + quote_literal(schema) +
       " AND o.name = " + quote_literal(table) +
@@ -449,6 +526,7 @@ class MssqlMetadata final : public MetadataProvider {
 
  private:
   DbSession& sess_;
+  std::string db_;
 };
 
 }  // namespace

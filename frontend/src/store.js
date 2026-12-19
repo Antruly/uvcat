@@ -292,6 +292,16 @@ export async function toggleConnTree(conn) {
     } else if (conn.db === 'redis') {
       const dbName = 'db' + (conn.dbname || '0')
       conn.children = [{ type: 'db', name: dbName, open: false, children: null, _loaded: false }]
+    } else if (conn.db === 'sqlserver') {
+      const j = await api('/api/meta/databases?' + enc({ connection_id: cid }))
+      if (!j || j.ok === false) throw new Error((j && j.error) || '读取数据库列表失败')
+      const dbs = (j.databases || []).map(x => typeof x === 'string' ? { name: x, is_system: false } : x).filter(x => x && x.name)
+      const mkDb = d => ({ type: 'db', name: d.name, database: d.name, isSystem: !!d.is_system, state: d.state || '', open: false, children: null, _loaded: false })
+      const sys = dbs.filter(d => d.is_system)
+      const user = dbs.filter(d => !d.is_system)
+      conn.children = []
+      if (sys.length) conn.children.push({ type: 'group', name: '系统数据库', open: true, children: sys.map(mkDb) })
+      conn.children.push({ type: 'group', name: '数据库', open: true, children: user.map(mkDb) })
     } else {
       const j = await api('/api/meta/schemas?' + enc({ connection_id: cid }))
       if (!j || j.ok === false) throw new Error((j && j.error) || '读取数据库列表失败')
@@ -332,6 +342,29 @@ export async function toggleDbNode(conn, dbNode) {
         if (!j || j.ok === false) throw new Error((j && j.error) || '读取键失败')
         const keys = (j.keys || []).map(x => typeof x === 'string' ? x : x.key).filter(Boolean)
         dbNode.children = [group('键', keys.map(n => ({ type: 'key', name: n })))]
+      } else if (conn.db === 'sqlserver') {
+        const database = dbNode.database || dbNode.name
+        const base = { connection_id: cid, database, schema: '' }
+        const eps = ['tables', 'views', 'routines', 'triggers']
+        const res = await Promise.all(eps.map(ep => api('/api/meta/' + ep + '?' + enc(base)).catch(e => ({ ok: false, error: e.message }))))
+        const by = {}
+        eps.forEach((ep, i) => { by[ep] = res[i] })
+        const withCtx = (x, type, extra) => {
+          const raw = (typeof x === 'string') ? { name: x } : (x || {})
+          if (!raw.name) return null
+          const schema = raw.schema || 'dbo'
+          return Object.assign({ type, name: raw.name, schema, database, label: schema + '.' + raw.name }, extra ? extra(raw) : {})
+        }
+        // tables 里包含 BASE TABLE 与 VIEW：只保留基表
+        const tableRows = (by.tables && by.tables.tables) || []
+        const tables = tableRows.filter(x => typeof x === 'string' || !x.type || String(x.type).toUpperCase() === 'BASE TABLE')
+          .map(x => withCtx(x, 'table')).filter(Boolean)
+        const views = ((by.views && by.views.views) || []).map(x => withCtx(x, 'view', raw => ({ definition: raw.definition || '', updatable: raw.updatable || '' }))).filter(Boolean)
+        const fns = ((by.routines && by.routines.routines) || []).map(x => withCtx(x, 'fn', raw => ({ routineType: raw.type || '', ddl: raw.ddl || '' }))).filter(Boolean)
+        const trs = ((by.triggers && by.triggers.triggers) || []).map(x => withCtx(x, 'tr', raw => ({ table: raw.table || '', timing: raw.timing || '', event: raw.event || '', statement: raw.statement || '', ddl: raw.ddl || '' }))).filter(Boolean)
+        dbNode.children = [
+          group('表', tables), group('视图', views), group('存储过程', fns), group('触发器', trs)
+        ]
       } else {
         const base = { connection_id: cid, schema: dbNode.name }
         let eps = ['tables', 'views', 'routines', 'triggers']
@@ -367,19 +400,21 @@ export async function toggleDbNode(conn, dbNode) {
 export function toggleGroup(node) { node.open = !node.open }
 
 export function selectTreeNode(conn, node, dbName) {
-  S.treeSel = conn.id + '|' + node.type + '|' + node.name
-  if (node.type === 'db') S.treeCurDb = { connId: conn.id, name: node.name }
-  else if (dbName) S.treeCurDb = { connId: conn.id, name: dbName }
-  S.previewObj = { type: node.type === 'connection' ? 'connection' : node.type, name: node.name, connId: conn.id, db: dbName || (node.type === 'db' ? node.name : ''), label: node.label }
-  if (node.type === 'table' || node.type === 'view') loadPreviewColumns(conn, dbName, node.name)
+  const isMssql = conn && conn.db === 'sqlserver'
+  const database = isMssql ? (node.database || (node.type === 'db' ? node.name : '') || dbName || conn.dbname || 'master') : ''
+  const schema = isMssql ? (node.schema || (node.type === 'db' ? 'dbo' : 'dbo')) : (dbName || (node.type === 'db' ? node.name : ''))
+  S.treeSel = conn.id + '|' + node.type + '|' + (node.schema ? node.schema + '.' : '') + node.name
+  S.treeCurDb = { connId: conn.id, name: schema, database, dbName: isMssql ? database : (dbName || node.name) }
+  S.previewObj = { type: node.type === 'connection' ? 'connection' : node.type, name: node.name, connId: conn.id, db: schema, database, schema, label: node.label }
+  if (node.type === 'table' || node.type === 'view') loadPreviewColumns(conn, schema, node.name, database)
 }
 
-export async function loadPreviewColumns(conn, dbName, name) {
-  const key = conn.id + '|' + dbName + '|' + name
+export async function loadPreviewColumns(conn, dbName, name, database) {
+  const key = conn.id + '|' + (database || '') + '|' + dbName + '|' + name
   if (S.previewCols[key]) return
   try {
     const cid = await ensureOpen(conn)
-    const j = await api('/api/meta/columns?' + enc({ connection_id: cid, schema: dbName || '', table: name }))
+    const j = await api('/api/meta/columns?' + enc({ connection_id: cid, database: database || '', schema: dbName || '', table: name }))
     S.previewCols[key] = (j && (j.columns || [])) || []
   } catch (e) { S.previewCols[key] = [] }
 }
@@ -592,10 +627,10 @@ export function openQueryTab(conn, sql) {
 }
 
 /** 表 / 集合数据标签的初始状态（字段与参考前端 renderTablePane 的 t.* 对齐） */
-function newTableTab(conn, dbName, name, kind) {
+function newTableTab(conn, dbName, name, kind, database) {
   return {
     id: 'tbl-' + Date.now() + '-' + Math.floor(Math.random() * 1000), type: 'table', title: name, name,
-    connId: conn.id, db: dbName || '', engine: conn.db, kind: kind || 'table',
+    connId: conn.id, db: dbName || '', database: database || '', engine: conn.db, kind: kind || 'table',
     rows: null, columns: [], loading: false, error: '', ran: false, elapsed: 0,
     limit: 1000, filter: { items: [] }, mode: null, sql: '', _sqlStale: true,
     pending: [], page: 1, total: 0, _paged: false, dataSource: 'table', querySql: '',
@@ -611,7 +646,8 @@ export function openTableTab(conn, dbName, name, kind, opts) {
   if (!conn) conn = activeConn()
   if (!conn) { toast('请先打开一个数据库连接', 'i-x'); return }
   opts = opts || {}
-  const sameTab = t => t.type === 'table' && t.name === name && t.connId === conn.id && t.db === (dbName || '')
+  const tabDb = (opts.database || '')
+  const sameTab = t => t.type === 'table' && t.name === name && t.connId === conn.id && t.db === (dbName || '') && (t.database || '') === tabDb
   const activateExisting = (ctx, exist) => {
     if (opts.edit) exist._editUnlocked = true
     ctx.activeTab = exist.id
@@ -631,7 +667,7 @@ export function openTableTab(conn, dbName, name, kind, opts) {
       S.tabRev = (S.tabRev || 0) + 1; wsSave()
       return existH
     }
-    const tab = newTableTab(conn, dbName, name, kind); tab.__owner = conn.id
+    const tab = newTableTab(conn, dbName, name, kind, tabDb); tab.__owner = conn.id
     if (opts.edit) tab._editUnlocked = true
     ctx.tabs.push(tab); ctx.activeTab = tab.id
     if (!S.hidden) buildHidden()
@@ -649,7 +685,7 @@ export function openTableTab(conn, dbName, name, kind, opts) {
   const ctx = curCtx() || ensureCtx(w, conn.id)
   const exist = ctx.tabs.find(sameTab)
   if (exist) { activateExisting(ctx, exist); S.tabRev = (S.tabRev || 0) + 1; wsSave(); return exist }
-  const tab = newTableTab(conn, dbName, name, kind)
+  const tab = newTableTab(conn, dbName, name, kind, tabDb)
   if (opts.edit) tab._editUnlocked = true
   ctx.tabs.push(tab); ctx.activeTab = tab.id
   S.tabRev = (S.tabRev || 0) + 1
@@ -660,11 +696,11 @@ export function openTableTab(conn, dbName, name, kind, opts) {
 }
 
 /** 设计表标签：{type:'design', name, title:'设计表 · name', connId, engine, dbName} */
-function newDesignTab(conn, dbName, name) {
+function newDesignTab(conn, dbName, name, database) {
   return {
-    id: 'dsg-' + conn.id + '-' + (dbName ? dbName + '-' : '') + name + '-' + Date.now(),
+    id: 'dsg-' + conn.id + '-' + (database ? database + '-' : '') + (dbName ? dbName + '-' : '') + name + '-' + Date.now(),
     type: 'design', title: '设计表 · ' + name, name,
-    connId: conn.id, engine: conn.db, dbName: dbName || conn.dbname || ''
+    connId: conn.id, engine: conn.db, dbName: dbName || conn.dbname || '', database: database || ''
   }
 }
 
@@ -673,17 +709,19 @@ export function openDesignTab(conn, dbName, name, opts) {
   if (!conn) conn = activeConn()
   if (!conn) { toast('请先打开一个数据库连接', 'i-x'); return }
   if (conn.db === 'redis') { toast('Redis 键没有表设计', 'i-x'); return }
-  const schema = dbName || (S.treeCurDb && S.treeCurDb.connId === conn.id ? S.treeCurDb.name : '') || conn.dbname || ''
+  const database = (opts && opts.database) || (conn.db === 'sqlserver' ? (S.treeCurDb && S.treeCurDb.connId === conn.id ? (S.treeCurDb.database || '') : (conn.dbname || '')) : '')
+  let schema = dbName || (S.treeCurDb && S.treeCurDb.connId === conn.id ? S.treeCurDb.name : '') || (conn.db === 'sqlserver' ? 'dbo' : (conn.dbname || ''))
+  if (conn.db === 'sqlserver' && !schema) schema = 'dbo'
   const creating = !!(opts && opts.create)
-  const same = t => creating
-    ? (t.type === 'design' && t._newTable && t.connId === conn.id && (t.dbName || '') === schema)
-    : (t.type === 'design' && !t._newTable && t.name === name && t.connId === conn.id && (t.dbName || '') === schema)
+  const same = t => (creating
+    ? (t.type === 'design' && t._newTable && t.connId === conn.id && (t.dbName || '') === schema && (t.database || '') === database)
+    : (t.type === 'design' && !t._newTable && t.name === name && t.connId === conn.id && (t.dbName || '') === schema && (t.database || '') === database))
   const ensureTab = ctx => {
     let tab = ctx.tabs.find(same)
     if (!tab) {
       tab = creating
-        ? { id: 'dsg-new-' + conn.id + '-' + Date.now(), type: 'design', title: '设计表 · 新建', name: '', connId: conn.id, engine: conn.db, dbName: schema, _newTable: true }
-        : newDesignTab(conn, schema, name)
+        ? { id: 'dsg-new-' + conn.id + '-' + Date.now(), type: 'design', title: '设计表 · 新建', name: '', connId: conn.id, engine: conn.db, dbName: schema, database, _newTable: true }
+        : newDesignTab(conn, schema, name, database)
       if (S.connBarHidden) tab.__owner = conn.id
       ctx.tabs.push(tab)
     }
@@ -707,8 +745,8 @@ export function openDesignTab(conn, dbName, name, opts) {
   return tab
 }
 
-export function openNewTableTab(conn, dbName) {
-  return openDesignTab(conn, dbName, '', { create: true })
+export function openNewTableTab(conn, dbName, opts) {
+  return openDesignTab(conn, dbName, '', Object.assign({ create: true }, opts || {}))
 }
 
 /** ER 图标签：按连接+schema 打开，真实读取 /api/meta/relations */
@@ -751,9 +789,22 @@ export async function refreshConnTree(conn, dbName, opts) {
   conn._error = ''
   await toggleConnTree(conn)
   if (!conn.open && !conn._error) conn.open = true
-  const wantDb = dbName || conn.dbname || ''
-  const dbNode = (conn.children || []).find(x => x.type === 'db' && x.name === wantDb && typeof x.name === 'string' && !x.name.startsWith('__'))
-  const anyDb = (conn.children || []).find(x => x.type === 'db')
+  let wantDb = dbName || conn.dbname || ''
+  const collectDbs = () => {
+    const arr = []
+    ;(conn.children || []).forEach(x => {
+      if (x.type === 'db') arr.push(x)
+      else if (x.type === 'group') (x.children || []).forEach(c => { if (c.type === 'db') arr.push(c) })
+    })
+    return arr
+  }
+  const dbs = collectDbs()
+  if (conn.db === 'sqlserver' && !dbs.some(x => x.name === wantDb)) {
+    const cur = (S.treeCurDb && S.treeCurDb.connId === conn.id) ? S.treeCurDb.database : ''
+    wantDb = cur && dbs.some(x => x.name === cur) ? cur : (dbs.some(x => x.name === conn.dbname) ? conn.dbname : (dbs[0] ? dbs[0].name : ''))
+  }
+  const dbNode = dbs.find(x => x.name === wantDb && typeof x.name === 'string' && !x.name.startsWith('__'))
+  const anyDb = dbs[0]
   const target = dbNode || anyDb
   if (target && (wasOpen || opts.expand !== false)) {
     if (!target.open) await toggleDbNode(conn, target)
@@ -771,16 +822,17 @@ export function openSqlExport(opts) {
   S.sqlExport = { open: true, opts: opts || {} }
 }
 
-export async function openDdlModal(conn, dbName, name, type) {
+export async function openDdlModal(conn, dbName, name, type, database) {
   const schema = dbName || (conn && conn.dbname) || ''
   const kind = type || 'table'
+  const dbn = database || ''
   const labels = { table: '表', view: '视图', fn: '例程', tr: '触发器', ev: '事件', collection: '集合' }
-  S.ddlModal = { open: true, title: name, subtitle: (conn ? conn.name : '') + ' · ' + schema + ' · ' + (labels[kind] || kind), content: '', error: '', loading: true, endpoint: '' }
+  S.ddlModal = { open: true, title: name, subtitle: (conn ? conn.name : '') + ' · ' + (dbn ? dbn + '.' : '') + schema + ' · ' + (labels[kind] || kind), content: '', error: '', loading: true, endpoint: '' }
   try {
     const cid = await ensureOpen(conn)
     let j = null
     if (kind === 'table' || kind === 'view') {
-      const endpoint = '/api/meta/ddl?' + enc({ connection_id: cid, schema, table: name })
+      const endpoint = '/api/meta/ddl?' + enc({ connection_id: cid, database: dbn, schema, table: name })
       S.ddlModal.endpoint = endpoint
       j = await api(endpoint)
       if (j && j.ok !== false && j.ddl) { S.ddlModal.content = j.ddl; return }
@@ -792,13 +844,13 @@ export async function openDdlModal(conn, dbName, name, type) {
     const epMap = { view: 'views', fn: 'routines', tr: 'triggers', ev: 'events' }
     const ep = epMap[kind]
     if (ep) {
-      const endpoint = '/api/meta/' + ep + '?' + enc({ connection_id: cid, schema })
+      const endpoint = '/api/meta/' + ep + '?' + enc({ connection_id: cid, database: dbn, schema })
       S.ddlModal.endpoint = endpoint
       const mj = await api(endpoint)
       if (!mj || mj.ok === false) { S.ddlModal.error = (mj && mj.error) || '读取对象定义失败'; return }
       const listKey = ep
       const list = mj[listKey] || []
-      const hit = list.find(x => (typeof x === 'string' ? x : x.name) === name)
+      const hit = list.find(x => (typeof x === 'string' ? x : x.name) === name && (!database || !x.schema || x.schema === schema))
       if (!hit) { S.ddlModal.error = '未在 ' + endpoint + ' 返回列表中找到 ' + name; return }
       if (typeof hit === 'object') {
         if (hit.ddl) { S.ddlModal.content = hit.ddl; return }
@@ -830,22 +882,23 @@ export function resolveConfirm(ok) {
 }
 
 export function openCreateModal(conn, schema, mode, presets) {
-  S.createModal = { open: true, connId: conn ? conn.id : '', schema: schema || (conn ? conn.dbname : '') || '', mode: mode || 'database', title: '', presets: presets || {} }
+  S.createModal = { open: true, connId: conn ? conn.id : '', schema: schema || (conn ? conn.dbname : '') || '', database: (presets && presets.database) || '', mode: mode || 'database', title: '', presets: presets || {} }
 }
 export function closeCreateModal() { S.createModal.open = false }
 
-export function openObjectDesignTab(conn, schema, objType, name) {
+export function openObjectDesignTab(conn, schema, objType, name, opts) {
   const w = curWs(); if (!w) return
   if (!conn) conn = activeConn()
   if (!conn) { toast('请先打开一个数据库连接', 'i-x'); return }
-  const sch = schema || (S.treeCurDb && S.treeCurDb.connId === conn.id ? S.treeCurDb.name : '') || conn.dbname || ''
+  const database = (opts && opts.database) || (conn.db === 'sqlserver' ? (S.treeCurDb && S.treeCurDb.connId === conn.id ? (S.treeCurDb.database || '') : (conn.dbname || '')) : '')
+  const sch = schema || (S.treeCurDb && S.treeCurDb.connId === conn.id ? S.treeCurDb.name : '') || (conn.db === 'sqlserver' ? 'dbo' : (conn.dbname || ''))
   const labels = { view: '设计视图', fn: '设计存储过程', routine: '设计存储过程', tr: '设计触发器', ev: '设计事件' }
   const title = (labels[objType] || '设计对象') + ' · ' + name
-  const same = t => t.type === 'objdesign' && t.objType === objType && t.name === name && t.connId === conn.id && (t.schema || '') === sch
+  const same = t => t.type === 'objdesign' && t.objType === objType && t.name === name && t.connId === conn.id && (t.schema || '') === sch && (t.database || '') === database
   const ensureTab = ctx => {
     let tab = ctx.tabs.find(same)
     if (!tab) {
-      tab = { id: 'odef-' + objType + '-' + conn.id + '-' + Date.now(), type: 'objdesign', objType, title, name, connId: conn.id, engine: conn.db, dbName: sch, schema: sch }
+      tab = { id: 'odef-' + objType + '-' + conn.id + '-' + Date.now(), type: 'objdesign', objType, title, name, connId: conn.id, engine: conn.db, dbName: sch, schema: sch, database }
       if (S.connBarHidden) tab.__owner = conn.id
       ctx.tabs.push(tab)
     }
@@ -869,8 +922,8 @@ export function openObjectDesignTab(conn, schema, objType, name) {
   return tab
 }
 
-export function openObjectDesign(conn, schema, type, name) {
-  return openObjectDesignTab(conn, schema, type, name)
+export function openObjectDesign(conn, schema, type, name, opts) {
+  return openObjectDesignTab(conn, schema, type, name, opts)
 }
 
 function guessMongoType(docs, key) {
@@ -929,7 +982,7 @@ export async function loadTableTab(tab, opts = {}) {
       tab.ran = true
     } else {
       if (!tab.columns || !tab.columns.length) {
-        const m = await api('/api/meta/columns?' + enc({ connection_id: cid, schema: tab.db || '', table: tab.name }))
+        const m = await api('/api/meta/columns?' + enc({ connection_id: cid, database: tab.database || '', schema: tab.db || '', table: tab.name }))
         if (m && m.ok && (m.columns || []).length) {
           const mapped = m.columns.map(c => ({
             name: c.name, type: c.column_type || c.data_type || '', pk: c.key === 'PRI' || c.key === 'PK' || c.key === 'pkey',
@@ -1375,18 +1428,22 @@ export function searchIndex() {
 export function locateNode(conn, dbName, gtype, name, type) {
   openConnTab(conn)
   if (!conn.open) conn.open = true
-  const dbNode = (conn.children || []).find(x => x.type === 'db' && x.name === dbName)
+  let dbNode = null
+  ;(conn.children || []).forEach(x => {
+    if (x.type === 'db' && x.name === dbName) dbNode = x
+    else if (x.type === 'group') (x.children || []).forEach(c => { if (!dbNode && c.type === 'db' && c.name === dbName) dbNode = c })
+  })
   if (dbNode) {
     dbNode.open = true
     const g = (dbNode.children || []).find(x => x.type === 'group' && x.name === gtype)
     if (g) g.open = true
   }
-  S.treeCurDb = { connId: conn.id, name: dbName }
+  S.treeCurDb = { connId: conn.id, name: conn.db === 'sqlserver' ? 'dbo' : dbName, database: conn.db === 'sqlserver' ? dbName : '' }
   S.treeSel = conn.id + '|' + type + '|' + name
-  S.previewObj = { type, name, connId: conn.id, db: dbName }
+  S.previewObj = { type, name, connId: conn.id, db: conn.db === 'sqlserver' ? 'dbo' : dbName, database: conn.db === 'sqlserver' ? dbName : '' }
   S.treeFilter = ''
   S.globalQuery = ''
-  if (type === 'table') openTableTab(conn, dbName, name)
+  if (type === 'table') openTableTab(conn, conn.db === 'sqlserver' ? 'dbo' : dbName, name, 'table', conn.db === 'sqlserver' ? { database: dbName } : undefined)
 }
 
 /* ======================= transactions (real /api/tx/*) ======================= */

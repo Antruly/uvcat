@@ -110,7 +110,12 @@ std::string ObjectCreator::build_create_table(const CreateTableRequest& r,
     return so.str();
   }
   std::ostringstream o;
-  o << "CREATE TABLE " << q_ident(r.schema, d) << "." << q_ident(r.name, d) << " (\n";
+  o << "CREATE TABLE ";
+  if (mssql && !r.database.empty())
+    o << q_ident(r.database, d) << "." << q_ident(r.schema, d) << "." << q_ident(r.name, d);
+  else
+    o << q_ident(r.schema, d) << "." << q_ident(r.name, d);
+  o << " (\n";
 
   std::vector<std::string> parts;
   for (const auto& c : r.columns) {
@@ -158,8 +163,12 @@ std::string ObjectCreator::build_create_view(const CreateViewRequest& r,
   o << "CREATE ";
   // SQL Server 没有 CREATE OR REPLACE VIEW
   if (r.or_replace && d != Dialect::SQLServer) o << "OR REPLACE ";
-  o << "VIEW " << q_ident(r.schema, d) << "." << q_ident(r.name, d)
-    << " AS " << r.select_sql;
+  o << "VIEW ";
+  if (d == Dialect::SQLServer && !r.database.empty())
+    o << q_ident(r.database, d) << "." << q_ident(r.schema, d) << "." << q_ident(r.name, d);
+  else
+    o << q_ident(r.schema, d) << "." << q_ident(r.name, d);
+  o << " AS " << r.select_sql;
   return o.str();
 }
 

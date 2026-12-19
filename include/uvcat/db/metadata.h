@@ -28,6 +28,13 @@ struct SchemaInfo {
   std::string collation;
 };
 
+/// 服务器级数据库（SQL Server 的 sys.databases；其它后端通常用 schema 列表）。
+struct DatabaseInfo {
+  std::string name;
+  bool        is_system = false;
+  std::string state;
+};
+
 struct TableInfo {
   std::string name;
   std::string type;         ///< BASE TABLE / VIEW / COLLECTION / KEYSPACE
@@ -37,6 +44,7 @@ struct TableInfo {
   uint64_t    data_length = 0;
   uint64_t    index_length = 0;
   std::string comment;
+  std::string schema;       ///< SQL Server：对象所属 schema（dbo 等）
 };
 
 struct ColumnInfo {
@@ -78,6 +86,7 @@ struct TriggerInfo {
   /// 完整 CREATE TRIGGER 定义（后端可得时给出；MySQL 走 SHOW CREATE TRIGGER，
   /// PG/SQL Server/SQLite 直接取元数据里的定义，Oracle 由字段合成）。
   std::string ddl;
+  std::string schema;       ///< SQL Server：对象所属 schema
 };
 
 struct RoutineInfo {
@@ -85,6 +94,7 @@ struct RoutineInfo {
   std::string type;        ///< PROCEDURE / FUNCTION
   std::string ddl;         ///< SHOW CREATE {PROCEDURE|FUNCTION}
   std::string signature;   ///< 参数签名，如 "(x int4)"；`.uvb`/`.nb3` 的对象名要用 name+signature
+  std::string schema;      ///< SQL Server：对象所属 schema
 };
 
 struct EventInfo {
@@ -112,6 +122,7 @@ struct ViewInfo {
   std::string name;
   std::string is_updatable;
   std::string definition;
+  std::string schema;      ///< SQL Server：对象所属 schema
 };
 
 // ---- 表空间 / 分区 ----
@@ -206,6 +217,24 @@ struct SearchHit {
 class MetadataProvider {
  public:
   virtual ~MetadataProvider() = default;
+
+  /// SQL Server：设置本次元数据查询针对的数据库（dbo 等 schema 都在库内）。
+  virtual void set_database(const std::string& db) { (void)db; }
+  virtual std::string database() const { return std::string(); }
+  /// 服务器级数据库列表；不支持的后端返回 false。
+  virtual bool list_databases(std::vector<DatabaseInfo>* out, std::string* err) {
+    (void)out;
+    if (err) *err = "该后端不支持数据库列表";
+    return false;
+  }
+  /// 完整表名（SQL Server 为 [db].[schema].[table]；其它后端 schema.table）
+  virtual std::string table_ref(const std::string& schema,
+                                const std::string& table) {
+    if (schema.empty()) return quote_ident(table);
+    return quote_ident(schema) + "." + quote_ident(table);
+  }
+  /// 当前数据库的系统目录前缀（SQL Server: [db].；其它后端留空）
+  virtual std::string catalog_prefix() { return std::string(); }
 
   virtual bool list_schemas(std::vector<SchemaInfo>* out, std::string* err) = 0;
   virtual bool list_tables(const std::string& schema,

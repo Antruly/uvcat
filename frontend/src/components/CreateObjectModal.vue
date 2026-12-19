@@ -120,7 +120,7 @@ function buildTableBody(cid, preview) {
     return s
   })
   const body = {
-    connection_id: cid, schema: schema.value, name: String(form.name || '').trim(),
+    connection_id: cid, database: S.createModal.database || '', schema: schema.value, name: String(form.name || '').trim(),
     engine: form.engine || 'InnoDB', charset: form.charset || 'utf8mb4',
     comment: form.comment || '', columns, primary_key: pk, preview: !!preview
   }
@@ -148,12 +148,12 @@ async function requestCreate(preview) {
   if (m === 'view') {
     if (!validateName('视图名')) throw new Error(error.value)
     if (!String(form.select || '').trim()) throw new Error('请输入 SELECT 定义')
-    return api('/api/create/view', { method: 'POST', body: { connection_id: cid, schema: schema.value, name: form.name.trim(), select: String(form.select).trim(), preview: !!preview } })
+    return api('/api/create/view', { method: 'POST', body: { connection_id: cid, database: S.createModal.database || '', schema: schema.value, name: form.name.trim(), select: String(form.select).trim(), preview: !!preview } })
   }
   if (m === 'routine') {
     if (!validateName('例程名')) throw new Error(error.value)
     if (!String(form.body || '').trim()) throw new Error('请输入例程主体（例如 BEGIN SELECT 1; END）')
-    const body = { connection_id: cid, schema: schema.value, name: form.name.trim(), type: String(form.type || 'PROCEDURE').toUpperCase(), params: form.params || '', body: String(form.body).trim() }
+    const body = { connection_id: cid, database: S.createModal.database || '', schema: schema.value, name: form.name.trim(), type: String(form.type || 'PROCEDURE').toUpperCase(), params: form.params || '', body: String(form.body).trim() }
     if (body.type === 'FUNCTION') body.returns = form.returns || ''
     return api('/api/create/routine', { method: 'POST', body })
   }
@@ -162,15 +162,15 @@ async function requestCreate(preview) {
     if (!String(form.schedule || '').trim()) throw new Error('请输入调度（例如 EVERY 1 DAY）')
     if (!String(form.body || '').trim()) throw new Error('请输入事件 DO 语句')
     if (preview) {
-      return api('/api/alter/event', { method: 'POST', body: { connection_id: cid, schema: schema.value, name: form.name.trim(), action: 'create', schedule: form.schedule.trim(), body: form.body.trim(), preview: true } })
+      return api('/api/alter/event', { method: 'POST', body: { connection_id: cid, database: S.createModal.database || '', schema: schema.value, name: form.name.trim(), action: 'create', schedule: form.schedule.trim(), body: form.body.trim(), preview: true } })
     }
-    return api('/api/create/event', { method: 'POST', body: { connection_id: cid, schema: schema.value, name: form.name.trim(), schedule: form.schedule.trim(), body: form.body.trim() } })
+    return api('/api/create/event', { method: 'POST', body: { connection_id: cid, database: S.createModal.database || '', schema: schema.value, name: form.name.trim(), schedule: form.schedule.trim(), body: form.body.trim() } })
   }
   if (m === 'trigger') {
     if (!validateName('触发器名')) throw new Error(error.value)
     if (!String(form.table || '').trim()) throw new Error('请输入表名')
     if (!String(form.statement || '').trim()) throw new Error('请输入触发器语句')
-    return api('/api/alter/trigger', { method: 'POST', body: { connection_id: cid, schema: schema.value, name: form.name.trim(), action: 'create', timing: form.timing || 'BEFORE', event: form.event || 'INSERT', table: form.table.trim(), statement: form.statement.trim(), preview: !!preview } })
+    return api('/api/alter/trigger', { method: 'POST', body: { connection_id: cid, database: S.createModal.database || '', schema: schema.value, name: form.name.trim(), action: 'create', timing: form.timing || 'BEFORE', event: form.event || 'INSERT', table: form.table.trim(), statement: form.statement.trim(), preview: !!preview } })
   }
   if (m === 'schema') {
     if (!validateName('Schema 名')) throw new Error(error.value)

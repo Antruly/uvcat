@@ -158,7 +158,7 @@ bool pg_widening_only(const std::string& old_type, const std::string& new_type) 
 
 std::string qualified(MetadataProvider& meta, const std::string& schema,
                       const std::string& name) {
-  return meta.quote_ident(schema) + "." + meta.quote_ident(name);
+  return meta.table_ref(schema, name);
 }
 
 }  // namespace
@@ -1089,8 +1089,8 @@ AlterResult TableAlterer::build(const std::string& schema,
             meta_.quote_literal(plan.table_comment);
     } else if (dialect_ == AlterDialect::SQLServer) {
       std::string prop = "SELECT COUNT(*) FROM sys.extended_properties ep "
-                         "JOIN sys.objects o ON o.object_id = ep.major_id "
-                         "JOIN sys.schemas s ON s.schema_id = o.schema_id "
+                         "JOIN " + meta_.catalog_prefix() + "sys.objects o ON o.object_id = ep.major_id "
+                         "JOIN " + meta_.catalog_prefix() + "sys.schemas s ON s.schema_id = o.schema_id "
                          "WHERE ep.class = 1 AND ep.name = N'MS_Description' "
                          "AND ep.minor_id = 0 AND s.name = " +
                          meta_.quote_literal(eff_schema) +
@@ -1148,9 +1148,9 @@ AlterResult TableAlterer::build(const std::string& schema,
     } else if (dialect_ == AlterDialect::SQLServer) {
       std::string prop =
           "SELECT COUNT(*) FROM sys.extended_properties ep "
-          "JOIN sys.objects o ON o.object_id = ep.major_id "
-          "JOIN sys.schemas s ON s.schema_id = o.schema_id "
-          "JOIN sys.columns c ON c.object_id = ep.major_id "
+          "JOIN " + meta_.catalog_prefix() + "sys.objects o ON o.object_id = ep.major_id "
+          "JOIN " + meta_.catalog_prefix() + "sys.schemas s ON s.schema_id = o.schema_id "
+          "JOIN " + meta_.catalog_prefix() + "sys.columns c ON c.object_id = ep.major_id "
           " AND c.column_id = ep.minor_id "
           "WHERE ep.class = 1 AND ep.name = N'MS_Description' "
           "AND s.name = " + meta_.quote_literal(eff_schema) +
@@ -1260,8 +1260,8 @@ bool TableAlterer::is_primary_index(const std::string& schema,
   if (dialect_ == AlterDialect::SQLServer) {
     ResultSet rs = sess_.query(
         "SELECT 1 FROM sys.indexes i "
-        "JOIN sys.objects o ON o.object_id = i.object_id "
-        "JOIN sys.schemas s ON s.schema_id = o.schema_id "
+        "JOIN " + meta_.catalog_prefix() + "sys.objects o ON o.object_id = i.object_id "
+        "JOIN " + meta_.catalog_prefix() + "sys.schemas s ON s.schema_id = o.schema_id "
         "WHERE i.is_primary_key = 1 AND s.name = " + meta_.quote_literal(schema) +
         " AND o.name = " + meta_.quote_literal(table) +
         " AND i.name = " + meta_.quote_literal(index));
@@ -1285,9 +1285,9 @@ std::string TableAlterer::resolve_default_constraint(const std::string& schema,
   // 用已解析的列对象定位：sys.default_constraints 通过 parent_column_id 关联。
   const std::string sql =
       "SELECT dc.name FROM sys.default_constraints dc "
-      "JOIN sys.objects o ON o.object_id = dc.parent_object_id "
-      "JOIN sys.schemas s ON s.schema_id = o.schema_id "
-      "JOIN sys.columns c ON c.object_id = dc.parent_object_id "
+      "JOIN " + meta_.catalog_prefix() + "sys.objects o ON o.object_id = dc.parent_object_id "
+      "JOIN " + meta_.catalog_prefix() + "sys.schemas s ON s.schema_id = o.schema_id "
+      "JOIN " + meta_.catalog_prefix() + "sys.columns c ON c.object_id = dc.parent_object_id "
       " AND c.column_id = dc.parent_column_id "
       "WHERE s.name = " + meta_.quote_literal(schema) +
       " AND o.name = " + meta_.quote_literal(table) +
@@ -1309,10 +1309,10 @@ std::string TableAlterer::resolve_index_constraint(const std::string& schema,
           " AND i.relname = " + meta_.quote_literal(index);
   } else if (dialect_ == AlterDialect::SQLServer) {
     sql = "SELECT kc.name FROM sys.key_constraints kc "
-          "JOIN sys.indexes i ON i.object_id = kc.parent_object_id "
+          "JOIN " + meta_.catalog_prefix() + "sys.indexes i ON i.object_id = kc.parent_object_id "
           " AND i.index_id = kc.unique_index_id "
-          "JOIN sys.objects o ON o.object_id = i.object_id "
-          "JOIN sys.schemas s ON s.schema_id = o.schema_id "
+          "JOIN " + meta_.catalog_prefix() + "sys.objects o ON o.object_id = i.object_id "
+          "JOIN " + meta_.catalog_prefix() + "sys.schemas s ON s.schema_id = o.schema_id "
           "WHERE s.name = " + meta_.quote_literal(schema) +
           " AND o.name = " + meta_.quote_literal(table) +
           " AND i.name = " + meta_.quote_literal(index);

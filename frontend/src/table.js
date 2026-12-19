@@ -95,6 +95,9 @@ export function tableRef(tab, conn) {
   const eng = tableEngine(tab, conn)
   const schema = schemaOf(tab, conn)
   if (eng === 'sqlite' || !schema) return qi(eng, tab.name)
+  if (eng === 'sqlserver' && tab && tab.database) {
+    return qi(eng, tab.database) + '.' + qi(eng, schema) + '.' + qi(eng, tab.name)
+  }
   return qi(eng, schema) + '.' + qi(eng, tab.name)
 }
 export function mongoColl(tab, conn) {

@@ -18,6 +18,8 @@ const loadError = ref('')
 const engine = ref(D.normDesignEngine(tab.engine || 'mysql'))
 const engName = computed(() => D.DESIGN_ENGINE_NAMES[engine.value] || engine.value)
 const schema = ref(tab.dbName || '')
+const database = ref(tab.database || '')
+const dbq = computed(() => database.value ? D.designQIdent('sqlserver', database.value) + '.' : '')
 const catalog = computed(() => D.typeCatalog(engine.value))
 const colState = ref(null)
 const idxState = ref(null)
@@ -311,6 +313,8 @@ async function initNewTableDesign() {
     if (!sch0 || sch0 === c0.dbname) sch0 = treeDb || 'public'
   } else if (engine.value === 'sqlite') {
     if (!sch0 || sch0 === c0.dbname) sch0 = treeDb || 'main'
+  } else if (engine.value === 'sqlserver') {
+    if (!sch0 || sch0 === c0.dbname) sch0 = 'dbo'
   } else if (!sch0) {
     sch0 = treeDb || c0.dbname || ''
   }
@@ -340,6 +344,9 @@ async function loadMeta(force) {
     } else if (eng0 === 'sqlite') {
       // SQLite 无 schema 前缀，连接元数据默认走 main
       if (!sch0 || sch0 === c0.dbname) sch0 = treeDb || 'main'
+    } else if (eng0 === 'sqlserver') {
+      // SQL Server：database 是库，schema 是库内命名空间（默认 dbo）
+      if (!sch0 || sch0 === c0.dbname) sch0 = 'dbo'
     } else if (!sch0) {
       sch0 = treeDb || c0.dbname || ''
     }
@@ -365,7 +372,7 @@ async function loadMeta(force) {
       initialDdl.value = '// MongoDB 无固定 DDL；字段来自集合样本文档'
       return
     }
-    const base = { connection_id: cid, schema: schema.value, table: tab.name }
+    const base = { connection_id: cid, database: database.value, schema: schema.value, table: tab.name }
     const [cj, ij, fj, dj] = await Promise.all([
       api('/api/meta/columns?' + enc(base)),
       api('/api/meta/indexes?' + enc(base)),
@@ -419,10 +426,11 @@ async function loadMeta(force) {
     if (isSqlServer.value) {
       try {
         const qs = s => "'" + String(s).replace(/'/g, "''") + "'"
+        const p = dbq.value
         const sql = 'SELECT c.name AS column_name, CAST(ep.value AS NVARCHAR(MAX)) AS comment ' +
-          'FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id ' +
-          'JOIN sys.schemas s ON s.schema_id = o.schema_id ' +
-          'LEFT JOIN sys.extended_properties ep ON ep.major_id = c.object_id AND ep.minor_id = c.column_id ' +
+          'FROM ' + p + 'sys.columns c JOIN ' + p + 'sys.objects o ON o.object_id = c.object_id ' +
+          'JOIN ' + p + 'sys.schemas s ON s.schema_id = o.schema_id ' +
+          'LEFT JOIN ' + p + 'sys.extended_properties ep ON ep.major_id = c.object_id AND ep.minor_id = c.column_id ' +
           "AND ep.class = 1 AND ep.name = N'MS_Description' " +
           'WHERE s.name = ' + qs(schema.value) + ' AND o.name = ' + qs(tab.name) + ' ORDER BY c.column_id'
         const qj = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
@@ -672,7 +680,7 @@ async function loadRefTables() {
   const c0 = conn.value; if (!c0) return
   try {
     const cid = await ensureOpen(c0)
-    const j = await api('/api/meta/tables?' + enc({ connection_id: cid, schema: fkForm.refSchema || schema.value }))
+    const j = await api('/api/meta/tables?' + enc({ connection_id: cid, database: database.value, schema: fkForm.refSchema || schema.value }))
     refTables.value = (j && j.tables || []).map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
   } catch (e) { refTables.value = [] }
 }
@@ -692,7 +700,7 @@ async function loadRefColumns() {
   refBusy.value = true
   try {
     const cid = await ensureOpen(c0)
-    const j = await api('/api/meta/columns?' + enc({ connection_id: cid, schema: fkForm.refSchema || schema.value, table: fkForm.refTable }))
+    const j = await api('/api/meta/columns?' + enc({ connection_id: cid, database: database.value, schema: fkForm.refSchema || schema.value, table: fkForm.refTable }))
     if (j && j.ok !== false) refColumns.value = (j.columns || []).map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
   } catch (e) { fkErr.value = e.message || String(e) }
   finally { refBusy.value = false }
@@ -1249,7 +1257,7 @@ function newTableColumnSpecs() {
 function newTableBody(cid, preview) {
   const pk = cols.value.filter(c => c.pk).map(c => String(c.name || '').trim()).filter(Boolean)
   return {
-    connection_id: cid, schema: schema.value, name: String(tab.name || '').trim(),
+    connection_id: cid, database: database.value, schema: schema.value, name: String(tab.name || '').trim(),
     engine: 'InnoDB', charset: 'utf8mb4', comment: '',
     columns: newTableColumnSpecs(), primary_key: pk, preview: !!preview
   }
@@ -1369,7 +1377,7 @@ async function runPreview() {
     }
     const allSql = [], allWarn = []
     for (const plan of batches) {
-      const j = await api('/api/alter/table/preview', { method: 'POST', body: { connection_id: cid, schema: schema.value, table: tab.name, plan } })
+      const j = await api('/api/alter/table/preview', { method: 'POST', body: { connection_id: cid, database: database.value, schema: schema.value, table: tab.name, plan } })
       if (my !== previewSeq) return
       if (!j || j.ok === false) {
         previewState.error = ((j && j.code) ? '[' + j.code + '] ' : '') + ((j && (j.error || j.message)) || '预览失败')
@@ -1457,14 +1465,14 @@ async function applyNewTable() {
     const plan = D.buildAlterPlan(engine.value, schema.value, name, cols.value, cols.value, [], (idxState.value ? idxState.value.current : []), [], (fkState.value ? fkState.value.current : []), { primaryName: primaryName.value })
     const extra = { add_indexes: plan.plan.add_indexes || [], add_foreign_keys: plan.plan.add_foreign_keys || [] }
     if (extra.add_indexes.length || extra.add_foreign_keys.length) {
-      const aj = await api('/api/alter/table', { method: 'POST', body: { connection_id: cid, schema: schema.value, table: name, plan: extra } })
+      const aj = await api('/api/alter/table', { method: 'POST', body: { connection_id: cid, database: database.value, schema: schema.value, table: name, plan: extra } })
       if (!aj || aj.ok === false) throw new Error('表已创建，但索引/外键创建失败：' + ((aj && (aj.error || aj.message)) || '未知错误'))
     }
     const msg = '已创建表：' + name + '（' + cols.value.length + ' 列' + ((extra.add_indexes.length || extra.add_foreign_keys.length) ? '，索引/外键已应用' : '') + '）'
     tab._newTable = false
     tab.title = '设计表 · ' + name
     S.tabRev = (S.tabRev || 0) + 1
-    await refreshConnTree(c0, schema.value, { forceOpen: true, expandObject: name })
+    await refreshConnTree(c0, engine.value === 'sqlserver' ? database.value : schema.value, { forceOpen: true, expandObject: name })
     await loadMeta(true)
     appliedMsg.value = msg
     toast(msg, 'i-check')
@@ -1491,7 +1499,7 @@ async function applyChanges() {
     const cid = await ensureOpen(c0)
     // SQLite 不支持表/列注释：先经真实 preview 预检，避免核心变更已执行后才报错造成部分应用
     if (isSqlite.value && info.newComments && info.newComments.length) {
-      const cj = await api('/api/alter/table/preview', { method: 'POST', body: { connection_id: cid, schema: schema.value, table: tab.name, plan: { column_comments: info.newComments } } })
+      const cj = await api('/api/alter/table/preview', { method: 'POST', body: { connection_id: cid, database: database.value, schema: schema.value, table: tab.name, plan: { column_comments: info.newComments } } })
       if (!cj || cj.ok === false) throw new Error(((cj && cj.code) ? '[' + cj.code + '] ' : '') + ((cj && (cj.error || cj.message)) || '应用失败'))
     }
     // 1) 列重命名（后端 /api/alter/table 无重命名动作；使用真实 /api/query 执行）
@@ -1507,7 +1515,7 @@ async function applyChanges() {
     const basePlan = isSqlite.value ? sqlitePlanWithRebuild(Object.assign({}, info.plan)) : Object.assign({}, info.plan)
     const batches = isMy.value ? mysqlPlanBatches(info, basePlan) : planBatches(basePlan, info.newComments)
     for (const plan of batches) {
-      const j = await api('/api/alter/table', { method: 'POST', body: { connection_id: cid, schema: schema.value, table: tab.name, plan } })
+      const j = await api('/api/alter/table', { method: 'POST', body: { connection_id: cid, database: database.value, schema: schema.value, table: tab.name, plan } })
       if (!j || j.ok === false) throw new Error(((j && j.code) ? '[' + j.code + '] ' : '') + ((j && (j.error || j.message)) || '应用失败'))
       anyDone = true
       const nSql = (j.sql && j.sql.length) || (j.steps && j.steps.length) || 0
@@ -1554,7 +1562,7 @@ async function applyChanges() {
     const okMsg = '已应用 ' + info.count + ' 项变更（字段 / 索引 / 外键 / 主键），后台执行 ' + execCount + ' 条 SQL（' + engName.value + '）'
     toast(okMsg, 'i-check')
     await loadMeta(true)
-    if (c0) await refreshConnTree(c0, schema.value)
+    if (c0) await refreshConnTree(c0, engine.value === 'sqlserver' ? database.value : schema.value)
     appliedMsg.value = okMsg
   } catch (e) {
     const msg = e.message || String(e)
@@ -1562,7 +1570,7 @@ async function applyChanges() {
     toast('应用失败：' + msg, 'i-x')
     if (renamedDone || anyDone) {
       try { await loadMeta(true) } catch (_e) {}
-      try { if (c0) await refreshConnTree(c0, schema.value) } catch (_e) {}
+      try { if (c0) await refreshConnTree(c0, engine.value === 'sqlserver' ? database.value : schema.value) } catch (_e) {}
       applyError.value = msg
     }
   } finally {

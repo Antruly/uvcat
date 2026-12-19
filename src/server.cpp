@@ -4100,14 +4100,16 @@ class UvcatServer::Impl {
       std::string schema = json_get(body, "schema");
       std::string name = json_get(body, "name");
       std::string new_name = json_get(body, "new_name");
+      std::string database = json_get(body, "database");
       bool cascade = json_get_bool(body, "cascade");
 
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind dk = sessions_.kind_of(id);
-      run_async(resp, next, [sess, dk, op, kind_s, schema, name, new_name, cascade](std::string* out) {
+      run_async(resp, next, [sess, dk, op, kind_s, schema, name, new_name, database, cascade](std::string* out) {
         auto meta = make_metadata_provider(dk, *sess);
         if (!meta) { *out = kNoMetaJson; return true; }
+        meta->set_database(database);
         ObjectService os(*sess, *meta);
         ObjectKind kind = ObjectKind::Table;
         if (kind_s == "view") kind = ObjectKind::View;
@@ -5539,6 +5541,7 @@ class UvcatServer::Impl {
           else r = oc.create_database(q);
         } else if (kind == "table") {
           CreateTableRequest q;
+          q.database = json_get(body, "database");
           q.schema = json_get(body, "schema");
           q.name = json_get(body, "name");
           q.engine = json_get(body, "engine");
@@ -5621,6 +5624,7 @@ class UvcatServer::Impl {
           else r = oc.create_table(q);
         } else if (kind == "view") {
           CreateViewRequest q;
+          q.database = json_get(body, "database");
           q.schema = json_get(body, "schema");
           q.name = json_get(body, "name");
           q.select_sql = json_get(body, "select");
@@ -18248,7 +18252,8 @@ class UvcatServer::Impl {
         }
       }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, opt](std::string* out) {
+      const std::string blob_db = str_of("database");
+      run_async(resp, next, [sess, kind, opt, blob_db](std::string* out) {
         auto meta = make_metadata_provider(kind, *sess);
         if (!meta) {
           nlohmann::json r;
@@ -18258,6 +18263,7 @@ class UvcatServer::Impl {
           *out = r.dump();
           return true;
         }
+        meta->set_database(blob_db);
         BlobUpdateResult br = update_blob_cell(kind, *sess, *meta, opt);
         nlohmann::json r;
         r["ok"] = br.ok;
@@ -18326,10 +18332,12 @@ class UvcatServer::Impl {
         }
         std::string tbl = json_get(body, "table");
         std::string schema = json_get(body, "schema");
+        std::string database = json_get(body, "database");
         run_async(resp, next, [this, id, sess, kind, dialect, plan, tbl,
-                               schema, preview](std::string* out) {
+                               schema, database, preview](std::string* out) {
           auto meta = make_metadata_provider(kind, *sess);
           if (!meta) { *out = kNoMetaJson; return true; }
+          meta->set_database(database);
           TableAlterer al(*sess, *meta, dialect);
           AlterResult r = preview ? al.build(schema, tbl, plan)
                                   : al.apply(schema, tbl, plan);
@@ -19017,9 +19025,10 @@ class UvcatServer::Impl {
 
   void register_metadata_routes() {
     // B1/B2: 库列表
-    app_.get("/api/meta/schemas", [this](uvcpp_web_request& req,
-                                         uvcpp_web_response& resp,
-                                         uvcpp_web_next next) {
+    // 服务器级数据库列表（SQL Server：master/tempdb/model/msdb + 用户库；系统库与用户库分组由前端呈现）
+    app_.get("/api/meta/databases", [this](uvcpp_web_request& req,
+                                           uvcpp_web_response& resp,
+                                           uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
@@ -19027,6 +19036,38 @@ class UvcatServer::Impl {
       run_async(resp, next, [sess, kind](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
+        std::vector<DatabaseInfo> v;
+        std::string err;
+        if (!rd->list_databases(&v, &err)) {
+          *out = "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
+          return false;
+        }
+        std::ostringstream o;
+        o << "{\"ok\":true,\"databases\":[";
+        for (size_t i = 0; i < v.size(); ++i) {
+          if (i) o << ',';
+          o << "{\"name\":\"" << json_escape(v[i].name) << "\""
+            << ",\"is_system\":" << (v[i].is_system ? "true" : "false")
+            << ",\"state\":\"" << json_escape(v[i].state) << "\"}";
+        }
+        o << "]}";
+        *out = o.str();
+        return true;
+      });
+    });
+
+    app_.get("/api/meta/schemas", [this](uvcpp_web_request& req,
+                                         uvcpp_web_response& resp,
+                                         uvcpp_web_next next) {
+      std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
+      auto* sess = sessions_.get(id);
+      if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
+      const DbKind kind = sessions_.kind_of(id);
+      run_async(resp, next, [sess, kind, database](std::string* out) {
+        auto rd = make_metadata_provider(kind, *sess);
+        if (!rd) { *out = kNoMetaJson; return true; }
+        rd->set_database(database);
         (void)0;
         std::vector<SchemaInfo> v;
         std::string err;
@@ -19047,19 +19088,19 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
-    // B3/B4: 表列表
     app_.get("/api/meta/tables", [this](uvcpp_web_request& req,
                                         uvcpp_web_response& resp,
                                         uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       std::string schema = qparam(req, "schema");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, schema](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
+        rd->set_database(database);
         (void)0;
         std::vector<TableInfo> v;
         std::string err;
@@ -19071,7 +19112,8 @@ class UvcatServer::Impl {
         o << "{\"ok\":true,\"tables\":[";
         for (size_t i = 0; i < v.size(); ++i) {
           if (i) o << ',';
-          o << "{\"name\":\"" << json_escape(v[i].name) << "\""
+          o << "{\"schema\":\"" << json_escape(v[i].schema) << "\""
+            << ",\"name\":\"" << json_escape(v[i].name) << "\""
             << ",\"type\":\"" << json_escape(v[i].type) << "\""
             << ",\"engine\":\"" << json_escape(v[i].engine) << "\""
             << ",\"collation\":\"" << json_escape(v[i].collation) << "\""
@@ -19085,20 +19127,20 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
-    // B5: 列
     app_.get("/api/meta/columns", [this](uvcpp_web_request& req,
                                          uvcpp_web_response& resp,
                                          uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       std::string schema = qparam(req, "schema");
       std::string table = qparam(req, "table");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, schema, table](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, table, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
+        rd->set_database(database);
         (void)0;
         std::vector<ColumnInfo> v;
         std::string err;
@@ -19125,20 +19167,20 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
-    // B6: 索引
     app_.get("/api/meta/indexes", [this](uvcpp_web_request& req,
                                          uvcpp_web_response& resp,
                                          uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       std::string schema = qparam(req, "schema");
       std::string table = qparam(req, "table");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, schema, table](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, table, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
+        rd->set_database(database);
         (void)0;
         std::vector<IndexInfo> v;
         std::string err;
@@ -19161,20 +19203,20 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
-    // B7: 外键
     app_.get("/api/meta/foreign_keys", [this](uvcpp_web_request& req,
                                               uvcpp_web_response& resp,
                                               uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       std::string schema = qparam(req, "schema");
       std::string table = qparam(req, "table");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, schema, table](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, table, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
+        rd->set_database(database);
         (void)0;
         std::vector<ForeignKeyInfo> v;
         std::string err;
@@ -19199,19 +19241,11 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
-    // B7b: 外键关系图（ER 图数据）
-    //
-    // 一次返回整个 schema 的节点（基表 + 列 + 真实行数）与边（外键），
-    // 前端据此画图。与逐表 `foreign_keys` 不同，节点集合必须完整，否则
-    // 孤立表不会出现在图里。
-    //
-    // 不拿空图冒充成功：没有外键目录的后端（Mongo / Redis）与尚未实现
-    // 关系图的后端都回 `ok:false` + `code:"unsupported"` 并写清原因。
     app_.get("/api/meta/relations", [this](uvcpp_web_request& req,
                                            uvcpp_web_response& resp,
                                            uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       std::string schema = qparam(req, "schema");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
@@ -19228,7 +19262,7 @@ class UvcatServer::Impl {
         resp.end();
         return;
       }
-      run_async(resp, next, [sess, kind, schema](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) {
           *out = std::string("{\"ok\":false,\"code\":\"unsupported\",") +
@@ -19278,19 +19312,19 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
-    // B8: 触发器
     app_.get("/api/meta/triggers", [this](uvcpp_web_request& req,
                                           uvcpp_web_response& resp,
                                           uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       std::string schema = qparam(req, "schema");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, schema](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
+        rd->set_database(database);
         (void)0;
         std::vector<TriggerInfo> v;
         std::string err;
@@ -19302,7 +19336,8 @@ class UvcatServer::Impl {
         o << "{\"ok\":true,\"triggers\":[";
         for (size_t i = 0; i < v.size(); ++i) {
           if (i) o << ',';
-          o << "{\"name\":\"" << json_escape(v[i].name) << "\""
+          o << "{\"schema\":\"" << json_escape(v[i].schema) << "\""
+            << ",\"name\":\"" << json_escape(v[i].name) << "\""
             << ",\"event\":\"" << json_escape(v[i].event) << "\""
             << ",\"table\":\"" << json_escape(v[i].table) << "\""
             << ",\"timing\":\"" << json_escape(v[i].timing) << "\""
@@ -19314,19 +19349,19 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
-    // B9: 视图
     app_.get("/api/meta/views", [this](uvcpp_web_request& req,
                                        uvcpp_web_response& resp,
                                        uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       std::string schema = qparam(req, "schema");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, schema](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
+        rd->set_database(database);
         (void)0;
         std::vector<ViewInfo> v;
         std::string err;
@@ -19338,7 +19373,8 @@ class UvcatServer::Impl {
         o << "{\"ok\":true,\"views\":[";
         for (size_t i = 0; i < v.size(); ++i) {
           if (i) o << ',';
-          o << "{\"name\":\"" << json_escape(v[i].name) << "\""
+          o << "{\"schema\":\"" << json_escape(v[i].schema) << "\""
+            << ",\"name\":\"" << json_escape(v[i].name) << "\""
             << ",\"updatable\":\"" << json_escape(v[i].is_updatable) << "\""
             << ",\"definition\":\"" << json_escape(v[i].definition) << "\"}";
         }
@@ -19347,19 +19383,19 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
-    // B10: 存储过程 / 函数
     app_.get("/api/meta/routines", [this](uvcpp_web_request& req,
                                           uvcpp_web_response& resp,
                                           uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       std::string schema = qparam(req, "schema");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, schema](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
+        rd->set_database(database);
         std::vector<RoutineInfo> v; std::string err;
         if (!rd->list_routines(schema, &v, &err)) {
           *out = "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
@@ -19369,7 +19405,8 @@ class UvcatServer::Impl {
         o << "{\"ok\":true,\"routines\":[";
         for (size_t i = 0; i < v.size(); ++i) {
           if (i) o << ',';
-          o << "{\"name\":\"" << json_escape(v[i].name) << "\""
+          o << "{\"schema\":\"" << json_escape(v[i].schema) << "\""
+            << ",\"name\":\"" << json_escape(v[i].name) << "\""
             << ",\"type\":\"" << json_escape(v[i].type) << "\""
             << ",\"ddl\":\"" << json_escape(v[i].ddl) << "\"}";
         }
@@ -19378,17 +19415,16 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
-    // B12: 事件（MySQL 专有）
     app_.get("/api/meta/events", [this](uvcpp_web_request& req,
                                         uvcpp_web_response& resp,
                                         uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       std::string schema = qparam(req, "schema");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, schema](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, database](std::string* out) {
         if (kind != DbKind::MySQL && kind != DbKind::MariaDB) {
           *out = "{\"ok\":false,\"code\":\"unsupported\","
                  "\"error\":\"该后端不支持 EVENT 事件（仅 MySQL / MariaDB）\"}";
@@ -19396,6 +19432,7 @@ class UvcatServer::Impl {
         }
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
+        rd->set_database(database);
         std::vector<EventInfo> v; std::string err;
         if (!rd->list_events(schema, &v, &err)) {
           *out = "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
@@ -19423,18 +19460,18 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
-    // 用户 / 角色
     app_.get("/api/meta/users", [this](uvcpp_web_request& req,
                                        uvcpp_web_response& resp,
                                        uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind](std::string* out) {
+      run_async(resp, next, [sess, kind, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
+        rd->set_database(database);
         std::vector<UserInfo> v; std::string err;
         if (!rd->list_users(&v, &err)) {
           *out = "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
@@ -19456,20 +19493,15 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
-    // 表空间 / 分区
-    //
-    // 两者都遵守「不拿空数组冒充成功」：后端能力位不支持、或厂商视图权限
-    // 不足且没有可用的降级视图时，回 `ok:false` 并写清原因。权限不足而
-    // 降级到 USER_* / 扩展视图时照常回列表，同时带 `source:"user_view"`。
     app_.get("/api/meta/tablespaces", [this](uvcpp_web_request& req,
                                              uvcpp_web_response& resp,
                                              uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind](std::string* out) {
+      run_async(resp, next, [sess, kind, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) {
           *out = "{\"ok\":false,\"code\":\"unsupported\","
@@ -19509,11 +19541,11 @@ class UvcatServer::Impl {
         return true;
       });
     });
-
     app_.get("/api/meta/partitions", [this](uvcpp_web_request& req,
                                             uvcpp_web_response& resp,
                                             uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       std::string schema = qparam(req, "schema");
       std::string table = qparam(req, "table");
       auto* sess = sessions_.get(id);
@@ -19525,13 +19557,14 @@ class UvcatServer::Impl {
         return;
       }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, schema, table](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, table, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) {
           *out = "{\"ok\":false,\"code\":\"unsupported\","
                  "\"error\":\"该后端不支持分区浏览（没有元数据提供者）\"}";
           return true;
         }
+        rd->set_database(database);
         if (!has_cap(sess->capabilities(), DbCapability::Partitions)) {
           *out = "{\"ok\":false,\"code\":\"unsupported\","
                  "\"error\":\"该后端不支持分区浏览\"}";
@@ -19576,15 +19609,16 @@ class UvcatServer::Impl {
                                      uvcpp_web_response& resp,
                                      uvcpp_web_next next) {
       std::string id = qparam(req, "connection_id");
+      std::string database = qparam(req, "database");
       std::string schema = qparam(req, "schema");
       std::string table = qparam(req, "table");
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const DbKind kind = sessions_.kind_of(id);
-      run_async(resp, next, [sess, kind, schema, table](std::string* out) {
+      run_async(resp, next, [sess, kind, schema, table, database](std::string* out) {
         auto rd = make_metadata_provider(kind, *sess);
         if (!rd) { *out = kNoMetaJson; return true; }
-        (void)0;
+        rd->set_database(database);
         std::string ddl, err;
         if (!rd->show_create_table(schema, table, &ddl, &err)) {
           *out = "{\"ok\":false,\"error\":\"" + json_escape(err) + "\"}";
