@@ -492,7 +492,7 @@ td.pendcell{padding:3px 5px}
 .cond select,.cond .c-val{height:26px;border-radius:var(--r-sm);border:1px solid var(--border);background:var(--bg);padding:0 6px;font-size:12px;color:var(--fg);outline:none}
 .cond select:focus,.cond .c-val:focus{border-color:var(--accent)}
 .cond .c-field{min-width:120px;font-family:var(--font-mono)}
-.cond .c-op{min-width:96px;font-family:var(--font-mono);font-size:11.5px}
+.cond .c-op{min-width:160px;max-width:230px;font-family:var(--font);font-size:11.5px}
 .cond .c-val{flex:1;min-width:90px;font-family:var(--font-mono)}
 .c-conn{width:68px;font:600 11px var(--font-mono);color:var(--fg-muted)}
 .cond input[type=checkbox],.grp input[type=checkbox]{accent-color:var(--accent);width:14px;height:14px;flex:none;cursor:pointer}
@@ -2806,7 +2806,26 @@ function bindGridRows(host, n){
 }
 
 /* ---------- data browser pane（Navicat 风格筛选构建器 + 实时 SQL） ---------- */
-const FILTER_OPS = ["=","<>","<",">","<=",">=","包含","不包含","从开始包含","从结束包含","IN","NOT IN","IS NULL","IS NOT NULL","BETWEEN"];
+const FILTER_OPS = ["=","<>","<",">","<=",">=","包含","不包含","从开始包含","从结束包含","从开始不包含","从结束不包含","IN","NOT IN","BETWEEN","不介于","IS NULL","IS NOT NULL","是空","不是空"];
+const FILTER_OP_LABELS = {
+  "=":"等于（=）", "<>":"不等于（<>）", "<":"小于（<）", ">":"大于（>）", "<=":"小于等于（<=）", ">=":"大于等于（>=）",
+  "包含":"包含（LIKE）", "不包含":"不包含（NOT LIKE）",
+  "从开始包含":"从开始包含（LIKE 'x%'）", "从结束包含":"从结束包含（LIKE '%x'）",
+  "从开始不包含":"从开始不包含（NOT LIKE 'x%'）", "从结束不包含":"从结束不包含（NOT LIKE '%x'）",
+  "IN":"在列表（IN）", "NOT IN":"不在列表（NOT IN）",
+  "BETWEEN":"介于（BETWEEN）", "不介于":"不介于（NOT BETWEEN）",
+  "IS NULL":"是 NULL（IS NULL）", "IS NOT NULL":"不是 NULL（IS NOT NULL）",
+  "是空":"是空（= ''）", "不是空":"不是空（<> ''）"
+};
+function normalizeFilterOp(op){
+  const k = String(op == null ? "=" : op).trim().toUpperCase();
+  if(k === "LIKE") return "包含";
+  if(k === "NOT LIKE") return "不包含";
+  if(k === "NOT BETWEEN") return "不介于";
+  if(k === "!=") return "<>";
+  return k || "=";
+}
+function filterOpLabel(op){ const k = normalizeFilterOp(op); return FILTER_OP_LABELS[k] || k; }
 
 function defaultFilter(){
   return {items:[
@@ -2826,8 +2845,8 @@ function quoteSqlVal(v, col){
 }
 function likePattern(raw, op){
   const s = String(raw==null?"":raw).trim();
-  if(op==="从开始包含") return s.endsWith("%") ? s : s + "%";
-  if(op==="从结束包含") return s.startsWith("%") ? s : "%" + s;
+  if(op==="从开始包含" || op==="从开始不包含") return s.endsWith("%") ? s : s + "%";
+  if(op==="从结束包含" || op==="从结束不包含") return s.startsWith("%") ? s : "%" + s;
   let p = s;
   if(!p.startsWith("%")) p = "%" + p;
   if(!p.endsWith("%")) p = p + "%";
@@ -2836,23 +2855,24 @@ function likePattern(raw, op){
 function condSQL(c, cols){
   const col = cols.find(x=>x.name===c.field) || {name:c.field,type:"VARCHAR"};
   const f = "`" + c.field + "`";
-  const op = String(c.op||"=").toUpperCase();
+  const op = normalizeFilterOp(c.op);
   if(op==="IS NULL" || op==="IS NOT NULL") return f + " " + op;
+  if(op==="是空" || op==="不是空") return f + (op==="是空" ? " = ''" : " <> ''");
   if(op==="IN" || op==="NOT IN"){
     const parts = String(c.value||"").split(",").map(s=>s.trim()).filter(Boolean);
     if(!parts.length) return null;
     return f + " " + op + " (" + parts.map(p=>quoteSqlVal(p,col)).join(", ") + ")";
   }
-  if(op==="BETWEEN"){
+  if(op==="BETWEEN" || op==="不介于"){
     const p = String(c.value||"").split(",").map(s=>s.trim());
     if(p.length < 2) return null;
-    return f + " BETWEEN " + quoteSqlVal(p[0],col) + " AND " + quoteSqlVal(p[1],col);
+    return f + (op==="不介于" ? " NOT BETWEEN " : " BETWEEN ") + quoteSqlVal(p[0],col) + " AND " + quoteSqlVal(p[1],col);
   }
   if(c.value===undefined || c.value===null || String(c.value).trim()==="") return null;
-  if(op==="包含" || op==="不包含" || op==="LIKE" || op==="NOT LIKE" || op==="从开始包含" || op==="从结束包含"){
+  if(["包含","不包含","从开始包含","从结束包含","从开始不包含","从结束不包含"].indexOf(op) >= 0){
     const pat = likePattern(c.value, op);
-    const sqlOp = (op==="不包含" || op==="NOT LIKE") ? "NOT LIKE" : "LIKE";
-    return f + " " + sqlOp + " " + quoteSqlVal(pat, {name:col.name, type:"VARCHAR"});
+    const neg = ["不包含","从开始不包含","从结束不包含"].indexOf(op) >= 0;
+    return f + " " + (neg ? "NOT LIKE" : "LIKE") + " " + quoteSqlVal(pat, {name:col.name, type:"VARCHAR"});
   }
   return f + " " + op + " " + quoteSqlVal(c.value, col);
 }
@@ -2881,25 +2901,29 @@ function countEnabled(node){
 function evalCond(c, cols, row){
   const idx = cols.findIndex(x=>x.name===c.field);
   const v = row[idx], col = cols[idx] || {type:"VARCHAR"};
-  const op = String(c.op||"=").toUpperCase();
-  if(op==="IS NULL") return v===null || v===undefined;
-  if(op==="IS NOT NULL") return !(v===null || v===undefined);
+  const op = normalizeFilterOp(c.op);
+  const nul = v==='\\N' || v===null || v===undefined;
+  if(op==="IS NULL") return nul;
+  if(op==="IS NOT NULL") return !nul;
+  if(op==="是空") return !nul && String(v) === "";
+  if(op==="不是空") return !nul && String(v) !== "";
   const raw = String(c.value==null?"":c.value).trim();
   if(raw==="") return true;
-  if(op==="包含" || op==="不包含" || op==="LIKE" || op==="NOT LIKE" || op==="从开始包含" || op==="从结束包含"){
+  if(["包含","不包含","从开始包含","从结束包含","从开始不包含","从结束不包含"].indexOf(op) >= 0){
     const pat = likePattern(raw, op).replace(/[.+^${}()|[\]\\]/g,"\\$&").replace(/%/g,".*").replace(/_/g,".");
     const ok = new RegExp("^"+pat+"$","i").test(String(v==null?"":v));
-    return (op==="不包含" || op==="NOT LIKE") ? !ok : ok;
+    return ["不包含","从开始不包含","从结束不包含"].indexOf(op) >= 0 ? !ok : ok;
   }
   if(op==="IN" || op==="NOT IN"){
     const list = raw.split(",").map(s=>s.trim());
     const has = list.includes(String(v));
     return op==="IN" ? has : !has;
   }
-  if(op==="BETWEEN"){
+  if(op==="BETWEEN" || op==="不介于"){
     const p = raw.split(",").map(s=>Number(s.trim()));
     const n = Number(v);
-    return !isNaN(n) && n>=p[0] && n<=p[1];
+    const ok = !isNaN(n) && n>=p[0] && n<=p[1];
+    return op==="不介于" ? !ok : ok;
   }
   const numeric = isNumCol(col) && !isNaN(Number(raw)) && v!==null && !isNaN(Number(v));
   const a = numeric ? Number(v) : String(v==null?"":v);
@@ -3269,9 +3293,9 @@ function renderTablePane(t){
         ${ds.columns.map(x=>`<option ${x.name===c.field?"selected":""}>${esc(x.name)}</option>`).join("")}
       </select>
       <select class="c-op" data-k="op" aria-label="操作符">
-        ${FILTER_OPS.map(o=>`<option ${String(c.op).toUpperCase()===o?"selected":""}>${o}</option>`).join("")}
+        ${FILTER_OPS.map(o=>`<option value="${esc(o)}" ${normalizeFilterOp(c.op)===o?"selected":""}>${esc(filterOpLabel(o))}</option>`).join("")}
       </select>
-      <input class="c-val" data-k="val" value="${esc(c.value||"")}" placeholder="${/IS NULL/.test(c.op)?"（此操作符无需值）":"值"}" aria-label="值">
+      <input class="c-val" data-k="val" value="${esc(c.value||"")}" placeholder="${["IS NULL","IS NOT NULL","是空","不是空"].indexOf(normalizeFilterOp(c.op))>=0?"（此操作符无需值）":(["BETWEEN","不介于"].indexOf(normalizeFilterOp(c.op))>=0?"起始值, 结束值":(["IN","NOT IN"].indexOf(normalizeFilterOp(c.op))>=0?"值1, 值2, …":"值"))}" aria-label="值">
       <button class="icon-btn c-del" title="删除条件">${ico("i-x")}</button>
     </div>`;
   }

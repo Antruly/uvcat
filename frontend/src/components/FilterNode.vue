@@ -1,6 +1,6 @@
 <script setup>
 /* 筛选条件树节点（条件 / 条件组，可嵌套括号组）—— 与参考前端 renderTablePane 的 condRow / groupHTML 对齐 */
-import { FILTER_OPS } from '../table'
+import { FILTER_OPS, filterOpLabel, normalizeFilterOp } from '../table'
 
 const props = defineProps({
   node: { type: Object, required: true },
@@ -21,7 +21,13 @@ function toggleEn(e) { props.node.enabled = !!e.target.checked }
 function onConn(e) { props.node.conn = e.target.value }
 function onField(e) { props.node.field = e.target.value }
 function onOp(e) { props.node.op = e.target.value }
-function valPlaceholder() { return /IS NULL/.test(String(props.node.op || '')) ? '（此操作符无需值）' : '值' }
+function valPlaceholder() {
+  const op = normalizeFilterOp(props.node.op)
+  if (['IS NULL', 'IS NOT NULL', '是空', '不是空'].includes(op)) return '（此操作符无需值）'
+  if (op === 'BETWEEN' || op === '不介于') return '起始值, 结束值'
+  if (op === 'IN' || op === 'NOT IN') return '值1, 值2, …'
+  return '值'
+}
 function childDel(i) { props.node.items.splice(i, 1) }
 </script>
 
@@ -36,8 +42,8 @@ function childDel(i) { props.node.items.splice(i, 1) }
     <select class="c-field" data-k="field" aria-label="字段" :value="node.field" @change="onField">
       <option v-for="x in cols" :key="x.name" :value="x.name">{{ x.name }}</option>
     </select>
-    <select class="c-op" data-k="op" aria-label="操作符" :value="String(node.op || '=').toUpperCase()" @change="onOp">
-      <option v-for="o in FILTER_OPS" :key="o" :value="o">{{ o }}</option>
+    <select class="c-op" data-k="op" aria-label="操作符" :value="normalizeFilterOp(node.op)" @change="onOp">
+      <option v-for="o in FILTER_OPS" :key="o" :value="o">{{ filterOpLabel(o) }}</option>
     </select>
     <input class="c-val" data-k="val" :value="node.value == null ? '' : node.value" :placeholder="valPlaceholder()" aria-label="值"
            @input="node.value = $event.target.value" />
