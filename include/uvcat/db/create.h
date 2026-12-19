@@ -108,6 +108,14 @@ class ObjectCreator {
   static std::string build_create_view(const CreateViewRequest& r, Dialect d);
   static std::string build_create_database(const CreateDatabaseRequest& r,
                                            Dialect d);
+  /// 表空间 DDL 生成（Oracle / SQL Server；SQL Server 需要当前数据库名）
+  static std::string build_create_tablespace_mysql(
+      const std::string& name, const std::string& path);
+  static std::string build_create_tablespace_oracle(
+      const std::string& name, const std::string& path);
+  static std::string build_create_tablespace_mssql(
+      const std::string& db_name, const std::string& name,
+      const std::string& path);
 
  private:
   DbSession& sess_;

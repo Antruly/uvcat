@@ -5521,7 +5521,42 @@ class UvcatServer::Impl {
           q.body = json_get(body, "body");
           r = oc.create_event(q);
         } else if (kind == "tablespace") {
-          r = oc.create_tablespace(json_get(body, "name"), json_get(body, "path"));
+          const std::string ts_name = json_get(body, "name");
+          const std::string ts_path = json_get(body, "path");
+          if (preview) {
+            if (ts_name.empty() || ts_path.empty()) {
+              r = {false, "", "表空间名和路径不能为空"};
+            } else if (dialect == ObjectCreator::Dialect::MySQL) {
+              r.ok = true;
+              r.sql = ObjectCreator::build_create_tablespace_mysql(
+                  ts_name, ts_path);
+            } else if (dialect == ObjectCreator::Dialect::Oracle) {
+              r.ok = true;
+              r.sql = ObjectCreator::build_create_tablespace_oracle(
+                  ts_name, ts_path);
+            } else if (dialect == ObjectCreator::Dialect::SQLServer) {
+              ResultSet db = sess->query("SELECT DB_NAME()");
+              if (!db.ok) {
+                r = {false, "", db.error};
+              } else {
+                std::string db_name;
+                if (!db.rows.empty() && !db.rows[0].empty())
+                  db_name = db.rows[0][0] == "\\N" ? "" : db.rows[0][0];
+                if (db_name.empty()) {
+                  r = {false, "", "无法获取 SQL Server 当前数据库名"};
+                } else {
+                  r.ok = true;
+                  r.sql = ObjectCreator::build_create_tablespace_mssql(
+                      db_name, ts_name, ts_path);
+                }
+              }
+            } else {
+              r = {false, "",
+                   "当前后端不支持表空间创建（仅支持 MySQL / Oracle / SQL Server）"};
+            }
+          } else {
+            r = oc.create_tablespace(ts_name, ts_path);
+          }
         } else {
           *out = "{\"ok\":false,\"error\":\"unknown kind\"}";
           return true;

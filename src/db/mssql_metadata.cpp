@@ -302,6 +302,51 @@ class MssqlMetadata final : public MetadataProvider {
     return true;
   }
 
+  /// 服务器级登录名。与 `ExtrasService::list_user_details` 保持同一过滤口径
+  /// （type IN ('S','U','G') 且排除 ## 内部登录），这样两个接口的登录名集合
+  /// 一致。`sys.sql_logins` 只有 SQL 登录有行，用 LEFT JOIN 补策略信息；
+  /// 认证方式按 type 归类为 SQL / WINDOWS，权限摘要取首个服务器角色（优先
+  /// sysadmin）并附加禁用状态。
+  bool list_users(std::vector<UserInfo>* out, std::string* err) override {
+    std::string sql =
+      "SELECT sp.name, "
+      "  CASE WHEN sl.principal_id IS NOT NULL THEN 'SQL' "
+      "       WHEN sp.type IN ('U','G') THEN 'WINDOWS' "
+      "       ELSE sp.type_desc END, "
+      "  CASE WHEN sp.is_disabled = 1 THEN '1' ELSE '0' END, "
+      "  ISNULL((SELECT TOP 1 r.name "
+      "          FROM sys.server_role_members rm "
+      "          JOIN sys.server_principals r "
+      "            ON r.principal_id = rm.role_principal_id "
+      "          WHERE rm.member_principal_id = sp.principal_id "
+      "          ORDER BY CASE WHEN r.name = 'sysadmin' THEN 0 ELSE 1 END, "
+      "                   r.name), 'public') "
+      "FROM sys.server_principals sp "
+      "LEFT JOIN sys.sql_logins sl ON sl.principal_id = sp.principal_id "
+      "WHERE sp.type IN ('S','U','G') AND sp.name NOT LIKE '##%' "
+      "ORDER BY sp.name";
+    ResultSet rs = sess_.query(sql);
+    if (!rs.ok) { if (err) *err = rs.error; return false; }
+    out->clear();
+    for (size_t i = 0; i < rs.rows.size(); ++i) {
+      UserInfo u;
+      u.name = cell(rs, i, 0);
+      u.host = "";
+      u.plugin = cell(rs, i, 1);
+      const std::string disabled = cell(rs, i, 2);
+      const std::string role = cell(rs, i, 3);
+      std::string priv;
+      if (disabled == "1" || disabled == "true") priv = "DISABLED";
+      if (!role.empty()) {
+        if (!priv.empty()) priv += " ";
+        priv += role;
+      }
+      u.privileges = priv;
+      out->push_back(std::move(u));
+    }
+    return true;
+  }
+
   /// 表空间 = 文件组。`sys.filegroups` + `sys.database_files` 算出总大小与
   /// 已用（FILEPROPERTY SpaceUsed，单位页面）。`autogrow` 是该文件组下任一
   /// 文件配置了增长（growth > 0）。内存优化文件组没有文件，大小记 0。
