@@ -1,23 +1,58 @@
-/** SQLite 数据库功能模块（triggers）：真实后端调用与 SQLite 方言辅助（无 mock） */
-import { api, enc } from '../../../api'
+/** SQLite 数据库功能模块（db-users / triggers）：真实后端调用与 SQLite 方言辅助（无 mock） */
+import { rawFetch, enc } from '../../../api'
+
+/** 解析 JSON 并保留 HTTP 状态，供错误原文展示（与参考页 __uvApiCall 一致） */
+export async function apiCall(path, opts = {}) {
+  const r = await rawFetch(path, opts)
+  const text = await r.text()
+  let j
+  try {
+    j = text ? JSON.parse(text) : {}
+  } catch (e) {
+    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
+  }
+  if (!r.ok && j && j.ok === undefined) j.ok = false
+  if (j && typeof j === 'object') j.__status = r.status
+  return j
+}
 
 export function errText(e) {
   if (e == null) return '操作失败'
   if (typeof e === 'string') return e
+  if (e.__status && (e.error || e.message)) return apiErr(e)
   if (e.message) return String(e.message)
   if (e.error) return String(e.error)
   return String(e)
 }
 
-/** 从 api() 返回体中提取原始错误（优先原样返回后端 error 原文） */
+/** 从 apiCall() 返回体中提取原始错误（优先原样返回后端 error 原文，保留 HTTP 状态） */
 export function apiErr(j, fallback) {
-  if (j && j.error != null && j.error !== '') {
-    if (typeof j.error === 'string') return j.error
-    if (j.error.message) return String(j.error.message)
-    try { return JSON.stringify(j.error) } catch (e) { return String(j.error) }
+  const status = (j && j.__status) ? j.__status : 0
+  const withStatus = msg => {
+    let e = String(msg)
+    if (status >= 400 && e.indexOf('（HTTP ' + status + '）') < 0) {
+      e += '（HTTP ' + status + '）'
+    }
+    return e
   }
-  if (j && j.message != null && j.message !== '') return String(j.message)
-  return fallback || '后端返回失败'
+  if (j && j.error != null && j.error !== '') {
+    if (typeof j.error === 'string') return withStatus(j.error)
+    if (j.error.message) return withStatus(j.error.message)
+    try { return withStatus(JSON.stringify(j.error)) } catch (e) { return withStatus(String(j.error)) }
+  }
+  if (j && j.message != null && j.message !== '') return withStatus(j.message)
+  const base = fallback || '后端返回失败'
+  return status >= 400 ? withStatus(base) : base
+}
+
+/** 元数据错误：unsupported 明确标注，并保留 HTTP 状态 */
+export function metaErr(j, fallback) {
+  const code = (j && j.code != null) ? String(j.code) : ''
+  let msg = apiErr(j, fallback)
+  if (code === 'unsupported' && msg.indexOf('该后端不支持（unsupported）') < 0) {
+    msg = '该后端不支持（unsupported）：' + msg
+  }
+  return msg
 }
 
 export function isSqliteConn(c) {
@@ -100,24 +135,28 @@ export function normalizeTriggerRow(r) {
 }
 
 /* ---------- 元数据 ---------- */
+export async function fetchUsers(cid) {
+  return apiCall('/api/meta/users?' + enc({ connection_id: cid }))
+}
+
 export async function fetchSchemas(cid) {
-  const j = await api('/api/meta/schemas?' + enc({ connection_id: cid }))
-  if (!j || j.ok === false) throw new Error(apiErr(j, '读取数据库列表失败'))
+  const j = await apiCall('/api/meta/schemas?' + enc({ connection_id: cid }))
+  if (!j || j.ok === false) throw new Error(metaErr(j, '读取数据库列表失败'))
   return parseNames(j, ['schemas'])
 }
 
 export async function fetchTables(cid, schema) {
-  const j = await api('/api/meta/tables?' + enc({ connection_id: cid, schema: schema || 'main' }))
+  const j = await apiCall('/api/meta/tables?' + enc({ connection_id: cid, schema: schema || 'main' }))
   if (!j || j.ok === false) throw new Error(apiErr(j, '读取表列表失败'))
   return parseNames(j, ['tables'])
 }
 
 export async function fetchTriggers(cid, schema) {
-  return api('/api/meta/triggers?' + enc({ connection_id: cid, schema: schema || 'main' }))
+  return apiCall('/api/meta/triggers?' + enc({ connection_id: cid, schema: schema || 'main' }))
 }
 
 export async function alterTrigger(cid, payload) {
-  return api('/api/alter/trigger', {
+  return apiCall('/api/alter/trigger', {
     method: 'POST',
     body: Object.assign({ connection_id: cid }, payload || {})
   })
