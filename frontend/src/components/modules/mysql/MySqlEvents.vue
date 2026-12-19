@@ -1,9 +1,9 @@
 <script setup>
 import { computed, reactive, ref, watch, onBeforeUnmount } from 'vue'
-import { api, enc } from '../../../api'
+import { enc } from '../../../api'
 import { S, ensureOpen, toast } from '../../../store'
 import {
-  isMySqlConn, engineLabel, errText, apiErr, mysqlConnections, findMySqlConn,
+  isMySqlConn, engineLabel, errText, apiErr, reqJson, mysqlConnections, findMySqlConn,
   normalizeSchemaList, normalizeEvent, dropEventSql, copyText
 } from './mysqlObjects'
 
@@ -99,7 +99,7 @@ async function loadScheduler(cid) {
   scheduler.loading = true
   scheduler.error = ''
   try {
-    const j = await api('/api/admin/variables?' + enc({ connection_id: cid, q: 'event_scheduler' }))
+    const j = await reqJson('/api/admin/variables?' + enc({ connection_id: cid, q: 'event_scheduler' }))
     if (!alive) return
     if (!j || j.ok === false) {
       scheduler.value = ''
@@ -133,7 +133,7 @@ async function toggleScheduler() {
   actionError.value = ''
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/admin/set_variable', {
+    const j = await reqJson('/api/admin/set_variable', {
       method: 'POST',
       body: { connection_id: cid, name: 'event_scheduler', value: target }
     })
@@ -158,7 +158,7 @@ async function toggleScheduler() {
 
 /* ---------- 加载 ---------- */
 async function loadEvents(cid, schema, seq) {
-  const j = await api('/api/meta/events?' + enc({ connection_id: cid, schema }))
+  const j = await reqJson('/api/meta/events?' + enc({ connection_id: cid, schema }))
   if (!alive || seq !== loadSeq) return
   if (!j || j.ok === false) {
     events.value = []
@@ -170,7 +170,7 @@ async function loadEvents(cid, schema, seq) {
 }
 
 async function loadSchemas(cid, seq, keep) {
-  const j = await api('/api/meta/schemas?' + enc({ connection_id: cid }))
+  const j = await reqJson('/api/meta/schemas?' + enc({ connection_id: cid }))
   if (!alive || seq !== loadSeq) return
   if (!j || j.ok === false) {
     schemas.value = []
@@ -316,7 +316,7 @@ async function toggleEvent(ev) {
   busy.value = 'toggle:' + ev.name
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/alter/event', {
+    const j = await reqJson('/api/alter/event', {
       method: 'POST',
       body: { connection_id: cid, schema: schemaSel.value, name: ev.name, action }
     })
@@ -338,6 +338,7 @@ async function toggleEvent(ev) {
 
 function openDelete(ev) {
   if (busy.value) return
+  actionError.value = ''
   delModal.name = ev.name
   delModal.error = ''
   delModal.open = true
@@ -356,7 +357,7 @@ async function confirmDelete() {
   busy.value = 'delete'
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/alter/event', {
+    const j = await reqJson('/api/alter/event', {
       method: 'POST',
       body: { connection_id: cid, schema: schemaSel.value, name: delModal.name, action: 'drop' }
     })
@@ -368,6 +369,7 @@ async function confirmDelete() {
     }
     const nm = delModal.name
     delModal.open = false
+    actionError.value = ''
     toast('事件已删除：' + nm)
     await reloadEvents()
   } catch (e) {
@@ -389,6 +391,7 @@ function clearCreatePreview() {
 
 function openCreate() {
   if (busy.value || loading.value || !curConn.value || !schemaSel.value) return
+  actionError.value = ''
   clearCreatePreview()
   createModal.open = true
   createModal.name = ''
@@ -441,7 +444,7 @@ async function requestCreatePreview() {
     const cid = await ensureOpen(c)
     const payload = createPreviewPayload(cid)
     payload.preview = true
-    const j = await api('/api/alter/event', { method: 'POST', body: payload })
+    const j = await reqJson('/api/alter/event', { method: 'POST', body: payload })
     if (!alive || seq !== createPreviewSeq || !createModal.open) return
     if (!j || j.ok === false) {
       createModal.previewSql = ''
@@ -479,7 +482,7 @@ async function submitCreate() {
   try {
     const cid = await ensureOpen(c)
     const payload = createPreviewPayload(cid)
-    const j = await api('/api/alter/event', { method: 'POST', body: payload })
+    const j = await reqJson('/api/alter/event', { method: 'POST', body: payload })
     if (!alive) return
     setLastSql(j)
     if (!j || j.ok === false) {
@@ -510,6 +513,7 @@ function clearDefPreview() {
 
 function openDef(ev) {
   if (busy.value) return
+  actionError.value = ''
   clearDefPreview()
   defModal.open = true
   defModal.name = ev.name
@@ -541,7 +545,7 @@ async function requestDefPreview() {
   defModal.previewLoading = true
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/alter/event', {
+    const j = await reqJson('/api/alter/event', {
       method: 'POST',
       body: {
         connection_id: cid,
@@ -587,7 +591,7 @@ async function saveDef() {
   defModal.busy = true
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/alter/event', {
+    const j = await reqJson('/api/alter/event', {
       method: 'POST',
       body: {
         connection_id: cid,
@@ -682,7 +686,7 @@ loadAll()
             <svg class="ic"><use href="#i-refresh"/></svg>刷新
           </button>
           <span class="badge g">{{ allEvents.length }} 个</span>
-          <button class="btn run" :disabled="loading || !curConn || !schemaSel" @click="openCreate">
+          <button class="btn run" :disabled="loading || !!busy || !curConn || !schemaSel" @click="openCreate">
             <svg class="ic"><use href="#i-plus-tab"/></svg>新建事件
           </button>
         </div>
@@ -714,14 +718,14 @@ loadAll()
                 <tr v-for="r in allEvents" :key="r.name">
                   <td><b class="mono">{{ r.name }}</b></td>
                   <td class="mono ev-sched" :title="r.schedule">{{ r.schedule }}</td>
-                  <td><span class="badge" :class="r.statusBadge">{{ r.status }}</span></td>
+                  <td><span class="badge" :class="r.statusBadge" :title="r.rawStatus">{{ r.status }}</span></td>
                   <td class="mono dim">{{ r.lastExecuted }}</td>
-                  <td class="mono dim" title="后端 /api/meta/events 未返回下次执行时间">{{ r.nextExecuted }}</td>
+                  <td class="mono dim" :title="r.nextExecuted === '—' ? '后端 /api/meta/events 未返回下次执行时间' : '执行时间'">{{ r.nextExecuted }}</td>
                   <td style="text-align:right;white-space:nowrap">
                     <button class="btn ghost ev-act" :disabled="!!busy || loading || !schemaSel" @click="toggleEvent(r)">
                       {{ r.statusEnabled ? '禁用' : '启用' }}
                     </button>
-                    <button class="btn ghost ev-act" :disabled="loading || !schemaSel" @click="openDef(r)">查看定义</button>
+                    <button class="btn ghost ev-act" :disabled="loading || !!busy || !schemaSel" @click="openDef(r)">查看定义</button>
                     <button class="btn ghost ev-act" :disabled="!!busy || loading || !schemaSel" @click="openDelete(r)">删除</button>
                   </td>
                 </tr>
@@ -731,7 +735,7 @@ loadAll()
 
           <div class="muted ev-note">
             仅 MySQL / MariaDB 支持事件（EVENT）；事件按定义自动调度执行，修改后由调度器即时生效。
-            下次执行时间后端 /api/meta/events 未返回，表中显示 —。
+            周期事件的下次执行时间后端 /api/meta/events 未返回，表中显示 —。
           </div>
           <div v-if="lastSql.length" class="ev-last">
             <div class="du-sec-t">最近操作 SQL</div>

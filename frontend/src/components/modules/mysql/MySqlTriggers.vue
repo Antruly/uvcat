@@ -1,9 +1,9 @@
 <script setup>
 import { computed, reactive, ref, watch, onBeforeUnmount } from 'vue'
-import { api, enc } from '../../../api'
+import { enc } from '../../../api'
 import { S, ensureOpen, toast } from '../../../store'
 import {
-  isMySqlConn, errText, apiErr, mysqlConnections, findMySqlConn,
+  isMySqlConn, errText, apiErr, reqJson, mysqlConnections, findMySqlConn,
   normalizeSchemaList, normalizeTrigger, truncateDef, dropTriggerSql, copyText
 } from './mysqlObjects'
 
@@ -81,7 +81,7 @@ function setLastSql(j) {
 
 /* ---------- 加载 ---------- */
 async function loadTriggers(cid, schema, seq) {
-  const j = await api('/api/meta/triggers?' + enc({ connection_id: cid, schema }))
+  const j = await reqJson('/api/meta/triggers?' + enc({ connection_id: cid, schema }))
   if (!alive || seq !== loadSeq) return
   if (!j || j.ok === false) {
     triggers.value = []
@@ -93,7 +93,7 @@ async function loadTriggers(cid, schema, seq) {
 }
 
 async function loadSchemas(cid, seq, keep) {
-  const j = await api('/api/meta/schemas?' + enc({ connection_id: cid }))
+  const j = await reqJson('/api/meta/schemas?' + enc({ connection_id: cid }))
   if (!alive || seq !== loadSeq) return
   if (!j || j.ok === false) {
     schemas.value = []
@@ -184,7 +184,7 @@ async function loadTablesForSchema() {
   if (!c || !schemaSel.value) { tables.value = []; return }
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/meta/tables?' + enc({ connection_id: cid, schema: schemaSel.value }))
+    const j = await reqJson('/api/meta/tables?' + enc({ connection_id: cid, schema: schemaSel.value }))
     if (!alive) return
     if (j && j.ok) {
       tables.value = (j.tables || [])
@@ -250,6 +250,7 @@ function toggleTrigger(tr) {
 
 function openDef(tr) {
   if (busy.value) return
+  actionError.value = ''
   defModal.row = tr
   defModal.name = tr.name
   defModal.open = true
@@ -260,6 +261,7 @@ function closeDef() {
 
 function openDelete(tr) {
   if (busy.value) return
+  actionError.value = ''
   delModal.name = tr.name
   delModal.error = ''
   delModal.open = true
@@ -278,7 +280,7 @@ async function confirmDelete() {
   busy.value = 'delete'
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/alter/trigger', {
+    const j = await reqJson('/api/alter/trigger', {
       method: 'POST',
       body: { connection_id: cid, schema: schemaSel.value, name: delModal.name, action: 'drop' }
     })
@@ -290,6 +292,7 @@ async function confirmDelete() {
     }
     const nm = delModal.name
     delModal.open = false
+    actionError.value = ''
     toast('触发器已删除：' + nm)
     await reloadTriggers()
   } catch (e) {
@@ -311,6 +314,7 @@ function clearCreatePreview() {
 
 function openCreate() {
   if (busy.value || loading.value || !curConn.value || !schemaSel.value) return
+  actionError.value = ''
   clearCreatePreview()
   createModal.open = true
   createModal.name = ''
@@ -370,7 +374,7 @@ async function requestCreatePreview() {
     const cid = await ensureOpen(c)
     const payload = createPayload(cid)
     payload.preview = true
-    const j = await api('/api/alter/trigger', { method: 'POST', body: payload })
+    const j = await reqJson('/api/alter/trigger', { method: 'POST', body: payload })
     if (!alive || seq !== createPreviewSeq || !createModal.open) return
     if (!j || j.ok === false) {
       createModal.previewSql = ''
@@ -408,7 +412,7 @@ async function submitCreate() {
   try {
     const cid = await ensureOpen(c)
     const payload = createPayload(cid)
-    const j = await api('/api/alter/trigger', { method: 'POST', body: payload })
+    const j = await reqJson('/api/alter/trigger', { method: 'POST', body: payload })
     if (!alive) return
     setLastSql(j)
     if (!j || j.ok === false) {
@@ -475,7 +479,7 @@ loadAll()
             <svg class="ic"><use href="#i-refresh"/></svg>刷新
           </button>
           <span class="badge g">{{ allTriggers.length }} 个</span>
-          <button class="btn run" :disabled="loading || !curConn || !schemaSel" @click="openCreate">
+          <button class="btn run" :disabled="loading || !!busy || !curConn || !schemaSel" @click="openCreate">
             <svg class="ic"><use href="#i-plus-tab"/></svg>新建触发器
           </button>
         </div>
@@ -521,7 +525,7 @@ loadAll()
                       title="MySQL / MariaDB 不支持 ALTER TRIGGER ENABLE / DISABLE"
                       @click="toggleTrigger(r)"
                     >{{ r.statusEnabled ? '禁用' : '启用' }}</button>
-                    <button class="btn ghost tr-act" :disabled="loading || !schemaSel" @click="openDef(r)">查看定义</button>
+                    <button class="btn ghost tr-act" :disabled="loading || !!busy || !schemaSel" @click="openDef(r)">查看定义</button>
                     <button class="btn ghost tr-act" :disabled="!!busy || loading || !schemaSel" @click="openDelete(r)">删除</button>
                   </td>
                 </tr>

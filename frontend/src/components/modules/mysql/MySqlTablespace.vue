@@ -1,9 +1,9 @@
 <script setup>
 import { computed, reactive, ref, watch, onBeforeUnmount } from 'vue'
-import { api, enc } from '../../../api'
+import { enc } from '../../../api'
 import { S, ensureOpen, toast } from '../../../store'
 import {
-  isMySqlConn, engineLabel, errText, apiErr, mysqlConnections, findMySqlConn,
+  isMySqlConn, engineLabel, errText, apiErr, reqJson, mysqlConnections, findMySqlConn,
   normalizeTablespace, tablespaceTypeBadge, createTablespaceSql, inspectTablespaceSql,
   alterTablespaceAddFileSql, dropTablespaceSql, copyText
 } from './mysqlObjects'
@@ -30,6 +30,7 @@ const curConn = computed(() =>
 
 /* ---------- 状态 ---------- */
 const rows = ref([])
+const fileMap = ref({})
 const source = ref('')
 const loading = ref(false)
 const listError = ref('')
@@ -57,12 +58,16 @@ const delModal = reactive({ open: false, row: null, error: '' })
 const extModal = reactive({ open: false, row: null, path: '', error: '' })
 
 /* ---------- 派生 ---------- */
-const allRows = computed(() => rows.value.map(normalizeTablespace))
+const allRows = computed(() =>
+  rows.value.map(r => normalizeTablespace(r, fileMap.value[String((r && r.name) || '')]))
+)
 const filteredRows = computed(() => {
   const q = searchQ.value
   if (!q) return allRows.value
   return allRows.value.filter(r => {
-    const hay = [r.name, r.type, r.autoText, r.statusText].join(' ').toLowerCase()
+    const hay = [
+      r.name, r.type, r.typeText, r.file, r.autoText, r.statusText, r.statusRaw
+    ].join(' ').toLowerCase()
     return hay.includes(q)
   })
 })
@@ -80,8 +85,9 @@ const previewRow = computed(() => {
   return allRows.value.find(r => r.name === ui.previewName) || null
 })
 const previewSql = computed(() => {
-  if (ui.open) return createTablespaceSql(String(ui.name || '').trim() || 'ts_new', formEffectivePath.value)
-  if (previewRow.value) return inspectTablespaceSql(previewRow.value.name)
+  const eng = curConn.value && curConn.value.db
+  if (ui.open) return createTablespaceSql(String(ui.name || '').trim() || 'ts_new', formEffectivePath.value, eng)
+  if (previewRow.value) return inspectTablespaceSql(previewRow.value.name, eng)
   return ''
 })
 const previewTitle = computed(() => {
@@ -99,10 +105,41 @@ const extSql = computed(() => extModal.row ? alterTablespaceAddFileSql(extModal.
 const delSql = computed(() => delModal.row ? dropTablespaceSql(delModal.row.name) : '')
 
 /* ---------- 加载 ---------- */
+async function loadFileMap(cid) {
+  try {
+    const j = await reqJson('/api/query', {
+      method: 'POST',
+      body: {
+        connection_id: cid,
+        sql: 'SELECT TABLESPACE_NAME, FILE_NAME, STATUS FROM information_schema.FILES'
+      }
+    })
+    if (!j || j.ok === false || !Array.isArray(j.rows)) return {}
+    const cols = (Array.isArray(j.columns) ? j.columns : []).map(c => String((c && c.name) || '').toUpperCase())
+    const ni = cols.indexOf('TABLESPACE_NAME')
+    const fi = cols.indexOf('FILE_NAME')
+    const si = cols.indexOf('STATUS')
+    if (ni < 0) return {}
+    const out = {}
+    for (const row of j.rows) {
+      const nm = String((row && row[ni]) || '')
+      if (!nm || out[nm]) continue
+      out[nm] = {
+        file: fi >= 0 ? String(row[fi] || '') : '',
+        status: si >= 0 ? String(row[si] || '') : ''
+      }
+    }
+    return out
+  } catch (e) {
+    return {}
+  }
+}
+
 async function loadData(opts = {}) {
   const c = curConn.value
   if (!c) {
     rows.value = []
+    fileMap.value = {}
     source.value = ''
     listError.value = '未选择 MySQL / MariaDB 连接'
     return
@@ -113,21 +150,26 @@ async function loadData(opts = {}) {
   try {
     const cid = await ensureOpen(c)
     if (!alive || seq !== loadSeq) return
-    const j = await api('/api/meta/tablespaces?' + enc({ connection_id: cid }))
+    const j = await reqJson('/api/meta/tablespaces?' + enc({ connection_id: cid }))
     if (!alive || seq !== loadSeq) return
     if (!j || j.ok === false) {
       rows.value = []
+      fileMap.value = {}
       source.value = ''
       listError.value = apiErr(j, '读取表空间列表失败')
       if (opts.previewName) ui.previewName = ''
       return
     }
+    const files = await loadFileMap(cid)
+    if (!alive || seq !== loadSeq) return
     rows.value = Array.isArray(j.tablespaces) ? j.tablespaces : []
+    fileMap.value = files
     source.value = String(j.source || '')
     if (opts.previewName) ui.previewName = opts.previewName
   } catch (e) {
     if (!alive || seq !== loadSeq) return
     rows.value = []
+    fileMap.value = {}
     source.value = ''
     listError.value = errText(e)
   } finally {
@@ -173,6 +215,7 @@ function clearSearch() {
 
 function resetState() {
   rows.value = []
+  fileMap.value = {}
   source.value = ''
   listError.value = ''
   actionError.value = ''
@@ -230,12 +273,16 @@ async function createTablespace() {
   if (!c) { createError.value = '未选择 MySQL / MariaDB 连接'; return }
   const name = String(ui.name || '').trim()
   if (!name) { createError.value = '请输入表空间名'; return }
+  if (allRows.value.some(r => r.name === name)) {
+    createError.value = '表空间已存在：' + name
+    return
+  }
   const path = formEffectivePath.value
   if (!path) { createError.value = '数据文件路径不能为空'; return }
   busy.value = 'create'
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/create/tablespace', {
+    const j = await reqJson('/api/create/tablespace', {
       method: 'POST',
       body: { connection_id: cid, name, path }
     })
@@ -297,7 +344,7 @@ async function confirmExtend() {
   busy.value = 'extend'
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+    const j = await reqJson('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
     if (!alive) return
     if (!j || j.ok === false) {
       extModal.error = apiErr(j, '扩展表空间失败')
@@ -348,7 +395,7 @@ async function confirmDelete() {
   busy.value = 'delete'
   try {
     const cid = await ensureOpen(c)
-    const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+    const j = await reqJson('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
     if (!alive) return
     if (!j || j.ok === false) {
       delModal.error = apiErr(j, '删除表空间失败')
@@ -493,10 +540,10 @@ loadData()
                   <tr v-for="r in visibleRows" :key="r.name">
                     <td><b class="mono">{{ r.name }}</b></td>
                     <td>
-                      <span v-if="r.type" class="badge" :class="tablespaceTypeBadge(r.type)">{{ r.type }}</span>
+                      <span v-if="r.typeText" class="badge" :class="tablespaceTypeBadge(r.type)" :title="r.type">{{ r.typeText }}</span>
                       <span v-else class="dim">—</span>
                     </td>
-                    <td class="mono tm-file" title="后端 /api/meta/tablespaces 未返回数据文件路径">—</td>
+                    <td class="mono tm-file" :title="r.file || '后端未返回数据文件路径'">{{ r.fileText }}</td>
                     <td class="mono">{{ r.sizeText }}</td>
                     <td class="mono">{{ r.usedText }}</td>
                     <td>
@@ -507,12 +554,12 @@ loadData()
                     </td>
                     <td>{{ r.autoText }}</td>
                     <td>
-                      <span class="badge g" title="列表接口返回的表空间（后端未单独返回 status 字段）">{{ r.statusText }}</span>
+                      <span class="badge" :class="r.statusBadge" :title="r.statusRaw || '列表接口返回的表空间'">{{ r.statusText }}</span>
                     </td>
                     <td style="text-align:right;white-space:nowrap">
                       <button class="btn ghost tm-act" :disabled="!!busy" @click="showRowSql(r.name)">查看 SQL</button>
                       <button class="btn ghost tm-act" :disabled="!!busy" @click="openExtend(r)">扩展…</button>
-                      <button class="btn ghost tm-act" :disabled="!!busy" @click="setDefault(r)">设为默认</button>
+                      <button class="btn ghost tm-act" :disabled="!!busy" title="MySQL / MariaDB 不支持设为默认表空间" @click="setDefault(r)">设为默认</button>
                       <button class="btn ghost tm-act" :disabled="!!busy" @click="openDelete(r)">删除</button>
                     </td>
                   </tr>

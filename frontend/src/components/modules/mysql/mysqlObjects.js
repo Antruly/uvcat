@@ -1,4 +1,5 @@
 /** MySQL / MariaDB 表空间、事件、触发器模块的纯函数与真实接口辅助 */
+import { rawFetch } from '../../../api'
 
 export const ENGINE_NAME = { mysql: 'MySQL', mariadb: 'MariaDB' }
 
@@ -12,6 +13,23 @@ export function engineLabel(c) {
   return ENGINE_NAME[k] || 'MySQL'
 }
 
+/** 真实后端请求：解析 JSON 并保留 HTTP 状态码（__status）供错误原文展示。 */
+export async function reqJson(path, opts = {}) {
+  const r = await rawFetch(path, opts)
+  let text = ''
+  try { text = await r.text() } catch (e) { text = '' }
+  let j
+  try {
+    j = text ? JSON.parse(text) : {}
+  } catch (e) {
+    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
+  }
+  if (!j || typeof j !== 'object') j = { ok: false, error: '服务端返回非对象 JSON（HTTP ' + r.status + '）' }
+  if (!r.ok && j.ok === undefined) j.ok = false
+  j.__status = r.status
+  return j
+}
+
 export function errText(e) {
   if (e == null) return '操作失败'
   if (typeof e === 'string') return e
@@ -20,11 +38,18 @@ export function errText(e) {
   return String(e)
 }
 
-/** 优先后端返回的 error 原文 */
+/** 后端错误原文：优先原样返回 error / message，非 2xx 时保留 HTTP 状态码。 */
 export function apiErr(j, fallback) {
-  if (j && j.error != null && String(j.error) !== '') return String(j.error)
-  if (j && j.message != null && String(j.message) !== '') return String(j.message)
-  return fallback || '后端返回失败'
+  const st = j && j.__status ? Number(j.__status) : 0
+  let msg = ''
+  if (j && j.error != null && String(j.error) !== '') msg = String(j.error)
+  else if (j && j.message != null && String(j.message) !== '') msg = String(j.message)
+  if (!msg) {
+    const base = fallback || '后端返回失败'
+    return st >= 400 ? base + '（HTTP ' + st + '）' : base
+  }
+  if (st >= 400 && msg.indexOf('HTTP') < 0) msg += '（HTTP ' + st + '）'
+  return msg
 }
 
 export function quoteIdent(name) {
@@ -85,8 +110,27 @@ export function normalizeSchemaList(j) {
 
 /* ---------- 表空间 ---------- */
 
-export function normalizeTablespace(row) {
+/** 表空间类型标签：把后端 SPACE_TYPE 映射为参考页的「系统 / 用户 / 临时」。 */
+export function tablespaceTypeLabel(type) {
+  const s = String(type || '').trim()
+  const low = s.toLowerCase()
+  if (!s) return ''
+  if (low === 'system') return '系统'
+  if (low === 'undo' || low === 'temporary' || low === 'temp') return '临时'
+  if (low === 'general' || low === 'single' || low === 'user') return '用户'
+  return s
+}
+
+export function tablespaceStatusText(rawStatus) {
+  const s = String(rawStatus || '').trim()
+  if (!s) return '在线'
+  if (s.toUpperCase() === 'NORMAL') return '在线'
+  return s
+}
+
+export function normalizeTablespace(row, fileInfo) {
   const r = row || {}
+  const fi = fileInfo || {}
   const hasSize = r.size_bytes !== undefined && r.size_bytes !== null && r.size_bytes !== ''
   const size = hasSize ? Number(r.size_bytes) : 0
   const hasUsed = r.used_bytes !== undefined && r.used_bytes !== null && r.used_bytes !== ''
@@ -94,9 +138,16 @@ export function normalizeTablespace(row) {
   const pct = (hasUsed && size > 0)
     ? Math.max(0, Math.min(100, Math.round((used / size) * 100)))
     : null
+  const type = String(r.type || '')
+  const file = String(fi.file || '')
+  const statusRaw = String(fi.status || '')
+  const statusText = tablespaceStatusText(statusRaw)
   return {
     name: String(r.name || ''),
-    type: String(r.type || ''),
+    type,
+    typeText: tablespaceTypeLabel(type),
+    file,
+    fileText: file || '—',
     size: Number.isFinite(size) ? size : 0,
     used: used != null && Number.isFinite(used) ? used : null,
     pct,
@@ -104,7 +155,9 @@ export function normalizeTablespace(row) {
     usedText: hasUsed ? fmtBytes(used) : '—',
     autoText: r.autoextend ? '是' : '否',
     autoextend: !!r.autoextend,
-    statusText: '在线',
+    statusText,
+    statusBadge: (!statusRaw || statusRaw.toUpperCase() === 'NORMAL') ? 'g' : 'n',
+    statusRaw,
     raw: r
   }
 }
@@ -112,24 +165,55 @@ export function normalizeTablespace(row) {
 export function tablespaceTypeBadge(type) {
   const s = String(type || '').toLowerCase()
   if (s === 'system') return 'y'
-  if (s === 'undo' || s === 'temporary') return 'n'
+  if (s === 'undo' || s === 'temporary' || s === 'temp') return 'n'
   return 'g'
 }
 
-export function createTablespaceSql(name, path) {
-  return 'CREATE TABLESPACE ' + quoteIdent(String(name || '').trim() || 'ts_new') +
-    ' ADD DATAFILE ' + quoteLiteral(path)
+export function createTablespaceSql(name, path, engine) {
+  const nm = String(name || '').trim() || 'ts_new'
+  const eng = String(engine || '').trim().toLowerCase()
+  const qn = quoteIdent(nm)
+  const file = quoteLiteral(path)
+  const nextFile = quoteLiteral(nm + '_02.ibd')
+  const head = 'CREATE TABLESPACE ' + qn + '\n  ADD DATAFILE ' + file
+  if (eng === 'mariadb') {
+    return head + '\n  ENGINE = InnoDB;\n\n' +
+      '-- 如需扩容，可追加数据文件：\n' +
+      '-- ALTER TABLESPACE ' + qn + ' ADD DATAFILE ' + nextFile + ';\n' +
+      '-- 查看：SELECT * FROM INFORMATION_SCHEMA.INNODB_SYS_TABLESPACES WHERE NAME = ' + quoteLiteral(nm) + ';'
+  }
+  return head + '\n  FILE_BLOCK_SIZE = 16384\n  ENGINE = InnoDB;\n\n' +
+    '-- 自动扩展由数据文件选项控制；如需扩容：\n' +
+    '-- ALTER TABLESPACE ' + qn + ' ADD DATAFILE ' + nextFile + ';\n' +
+    '-- 查看：SELECT * FROM INFORMATION_SCHEMA.INNODB_TABLESPACES WHERE NAME = ' + quoteLiteral(nm) + ';'
 }
 
-export function inspectTablespaceSql(name) {
+export function inspectTablespaceSql(name, engine) {
   const nm = String(name || '')
+  const eng = String(engine || '').trim().toLowerCase()
+  const ext = quoteLiteral(nm + '_02.ibd')
+  if (eng === 'mariadb') {
+    return '-- 表空间 ' + nm + '\n' +
+      'SELECT NAME, SPACE_TYPE, FILE_SIZE, ALLOCATED_SIZE, AUTOEXTEND_SIZE\n' +
+      '  FROM INFORMATION_SCHEMA.INNODB_SYS_TABLESPACES\n' +
+      ' WHERE NAME = ' + quoteLiteral(nm) + ';\n' +
+      '-- 扩展数据文件（执行结果以后端返回为准）：\n' +
+      'ALTER TABLESPACE ' + quoteIdent(nm) + ' ADD DATAFILE ' + ext + ';\n' +
+      '-- 数据文件位置：\n' +
+      'SELECT TABLESPACE_NAME, FILE_NAME, STATUS\n' +
+      '  FROM INFORMATION_SCHEMA.FILES\n' +
+      ' WHERE TABLESPACE_NAME = ' + quoteLiteral(nm) + ';'
+  }
   return '-- 表空间 ' + nm + '\n' +
-    'SELECT NAME, SPACE_TYPE, FILE_SIZE, ALLOCATED_SIZE, AUTOEXTEND_SIZE\n' +
+    'SELECT NAME, SPACE_TYPE, FILE_SIZE, ALLOCATED_SIZE, AUTOEXTEND_SIZE, STATE\n' +
     '  FROM INFORMATION_SCHEMA.INNODB_TABLESPACES\n' +
     ' WHERE NAME = ' + quoteLiteral(nm) + ';\n' +
-    '-- 扩展数据文件（MySQL 8.4 InnoDB 通用表空间可能不支持在线 ADD DATAFILE，执行结果以后端返回为准）：\n' +
-    'ALTER TABLESPACE ' + quoteIdent(nm) + ' ADD DATAFILE ' +
-    quoteLiteral(nm + '_02.ibd') + ';'
+    '-- 扩展数据文件（MySQL 8.4 通用表空间可能不支持在线 ADD DATAFILE，执行结果以后端返回为准）：\n' +
+    'ALTER TABLESPACE ' + quoteIdent(nm) + ' ADD DATAFILE ' + ext + ';\n' +
+    '-- 数据文件位置：\n' +
+    'SELECT TABLESPACE_NAME, FILE_NAME, STATUS\n' +
+    '  FROM INFORMATION_SCHEMA.FILES\n' +
+    ' WHERE TABLESPACE_NAME = ' + quoteLiteral(nm) + ';'
 }
 
 export function alterTablespaceAddFileSql(name, path) {
@@ -171,14 +255,18 @@ export function normalizeEvent(ev) {
   const statusRaw = String(e.status || '').trim()
   const statusUpper = statusRaw.toUpperCase()
   const enabled = statusUpper === 'ENABLED' || statusUpper === 'ENABLE'
+  const disabled = statusUpper === 'DISABLED' || statusUpper === 'DISABLE' ||
+    statusUpper === 'SLAVESIDE_DISABLED'
+  const statusText = enabled ? 'ENABLE' : (disabled ? 'DISABLE' : (statusRaw || '—'))
   return {
     name: String(e.name || ''),
     schedule: eventScheduleText(e) || '—',
-    status: statusRaw || '—',
+    status: statusText,
+    rawStatus: statusRaw,
     statusEnabled: enabled,
     statusBadge: enabled ? 'g' : 'n',
     lastExecuted: cleanTime(e.last_executed) || '—',
-    nextExecuted: '—',
+    nextExecuted: cleanTime(e.execute_at) || '—',
     ddl: String(e.ddl || ''),
     body: String(e.body || ''),
     comment: String(e.comment || ''),
