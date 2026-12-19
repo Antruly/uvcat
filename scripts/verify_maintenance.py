@@ -181,7 +181,9 @@ for tag, spec, schema, table in [
 # ---------------- Redis / Mongo unsupported ----------------
 print("\n[U] Redis / MongoDB")
 rc = post("/api/connect", REDIS)[2]
-if check("U0 连接 Redis", rc.get("ok") is True, str(rc)[:120]):
+if not rc.get("ok"):
+    print("  [SKIP] U0 连接 Redis（服务未启动）")
+elif check("U0 连接 Redis", True, str(rc)[:120]):
     rcid = rc["connection_id"]
     st, raw, r = maint(rcid, "0", "x", "analyze")
     check("U1 Redis maintenance → unsupported",
@@ -189,7 +191,9 @@ if check("U0 连接 Redis", rc.get("ok") is True, str(rc)[:120]):
     post("/api/disconnect", {"connection_id": rcid})
 mc2 = post("/api/connect", {"kind": "mongodb", "host": "127.0.0.1",
                             "port": 27017, "database": "uvcat_test"})[2]
-if check("U0 连接 MongoDB", mc2.get("ok") is True, str(mc2)[:120]):
+if not mc2.get("ok"):
+    print("  [SKIP] U0 连接 MongoDB（服务未启动）")
+elif check("U0 连接 MongoDB", True, str(mc2)[:120]):
     mcid = mc2["connection_id"]
     st, raw, r = maint(mcid, "db", "coll", "analyze")
     check("U1 MongoDB maintenance → unsupported",

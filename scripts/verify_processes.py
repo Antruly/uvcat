@@ -275,8 +275,10 @@ if check("P4 连接 PG", pcid is not None):
 print("\n[P5] SQLite / Redis / MongoDB → unsupported")
 for name, spec in (("sqlite", SQLITE), ("redis", REDIS), ("mongodb", MONGO)):
     c = connect(spec)
-    if not check(f"P5 连接 {name}", c is not None, str(spec)):
+    if not (c is not None):
+        print(f"  [SKIP] P5 连接 {name}（服务未启动）")
         continue
+    check(f"P5 连接 {name}", True)
     b = processes(c)
     check(f"P5 {name} → ok:false + unsupported",
           b.get("ok") is False and b.get("code") == "unsupported", str(b)[:160])

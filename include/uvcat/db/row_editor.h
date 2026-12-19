@@ -7,11 +7,12 @@
  * 1. **必须能唯一定位一行**：优先用主键；无主键时要求调用方显式确认
  *    （`force=true`），否则拒绝 —— 否则一条 UPDATE 可能改掉多行。
  * 2. 所有值走参数化，不做字符串拼接。
- * 3. 生成 UPDATE 时带 `LIMIT 1`，双重保险。
+ * 3. MySQL/MariaDB 的 UPDATE 时带 `LIMIT 1`，双重保险；
+ *    PG / SQL Server / Oracle / SQLite 不支持 UPDATE ... LIMIT，靠 affected>1 校验。
  *
  * 各后端的差异
  * ------------
- * MySQL/Postgres/SQLite：UPDATE ... WHERE pk = ? LIMIT 1
+ * MySQL/MariaDB：UPDATE ... WHERE pk = ? LIMIT 1
  * Redis：SET key value（键即主键，天然唯一）
  * MongoDB：updateOne 按 _id
  */

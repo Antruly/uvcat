@@ -65,4 +65,6 @@ exec python3 scripts/lib/suite_runner.py --ci --title "CI 汇总" \
   scripts/verify_bi.py \
   scripts/verify_model.py \
   scripts/verify_profiles.py \
-  scripts/verify_ui_smoke.py
+  scripts/verify_ui_smoke.py \
+  scripts/verify_auth_required.py \
+  scripts/verify_windows_service.py

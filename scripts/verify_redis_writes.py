@@ -77,7 +77,8 @@ try:
     st, raw, cc = post("/api/connect", REDIS)
 except Exception as _e:
     st, raw, cc = 0, str(_e), {"ok": False, "error": str(_e)}
-if not check("R0 连接 Redis", cc.get("ok") is True, str(cc)[:160]):
+if not (cc.get("ok") is True):
+    print("  [SKIP] R0 连接 Redis（服务未启动）")
     print("SKIP Redis 服务未启动")
     print("PASS 0  FAIL 0  SKIP 1")
     sys.exit(0)

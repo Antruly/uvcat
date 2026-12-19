@@ -37,6 +37,8 @@ SELF_SUITES = {
     "verify_job_delete.py",
     "verify_storage_cleaner.py",
     "verify_server_settings.py",
+    "verify_ux_fixes.py",
+    "verify_windows_service.py",
 }
 
 # 需要临时实例但自带令牌 / 验证未登录 401，不经过认证注入代理
@@ -48,6 +50,7 @@ DIRECT_ENV_SUITES = {
     "verify_terminal.py",
     "verify_mask_template.py",
     "verify_realistic_env.py",
+    "verify_auth_required.py",
 }
 
 # 明确跳过的脚本（不计 PASS，单独列出并计数）

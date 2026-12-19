@@ -81,6 +81,8 @@ jobs:
 
       - name: 起测试库（容器名与脚本一致）
         run: |
+          # 验收脚本（如 verify_sync / verify_tasks）直接调用 docker exec，需当前用户可访问 socket
+          sudo chmod 666 /var/run/docker.sock || true
           sudo docker run -d --name devdb-mysql -e MYSQL_ROOT_PASSWORD="$UVDB_MYSQL_ROOT_PASS" \
             -e MYSQL_DATABASE=uvcat_test -e MYSQL_USER=dev -e MYSQL_PASSWORD="$UVCAT_MYSQL_PASSWORD" \
             -p 3306:3306 mysql:8.4 --character-set-server=utf8mb4

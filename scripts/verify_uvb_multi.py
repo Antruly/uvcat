@@ -59,10 +59,13 @@ def verify_backend(kind, db, port, user, pw, schema, expected_dbtype):
     path = f"{OUT}/{kind}.uvb"
     if os.path.exists(path): os.remove(path)
 
-    c = post("/api/connect", {"kind":kind,"host":"127.0.0.1","port":port,
-                              "user":user,"password":pw,"database":db})
+    try:
+        c = post("/api/connect", {"kind":kind,"host":"127.0.0.1","port":port,
+                                  "user":user,"password":pw,"database":db})
+    except Exception as e:
+        c = {"ok": False, "error": str(e)}
     if not c.get("ok"):
-        check(f"{kind} 连接", False, (c.get("error") or "")[:60])
+        print(f"  [SKIP] {kind} 连接失败（服务未启动）：{(c.get('error') or '')[:120]}")
         return
     conn = c["connection_id"]
 

@@ -534,11 +534,12 @@ class UvcatTestEnv:
             "--data-dir", str(self.data_dir),
         ] + self.extra_args
         env = build_server_env()
-        self.proc = subprocess.Popen(
-            cmd, cwd=str(self.binary.parent),
-            stdout=open(self.server_log, "ab"),
-            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            start_new_session=True, env=env)
+        with open(self.server_log, "ab") as log_fh:
+            self.proc = subprocess.Popen(
+                cmd, cwd=str(self.binary.parent),
+                stdout=log_fh, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True, env=env)
         self._write_pid(self.proc.pid)
         if not self._wait_health(self.direct_url, 20.0):
             tail = self._log_tail()
@@ -798,11 +799,11 @@ def start_managed_server(extra_args=None, wait: float = 15.0,
     ] + list(extra_args or [])
     env = build_server_env(env_overrides)
     log_path = data_dir / "uvcat-test.log"
-    log = open(log_path, "ab")
-    proc = subprocess.Popen(
-        cmd, cwd=str(binary.parent),
-        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        start_new_session=True, env=env)
+    with open(log_path, "ab") as log:
+        proc = subprocess.Popen(
+            cmd, cwd=str(binary.parent),
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            start_new_session=True, env=env)
     pf = managed_pid_file()
     if pf:
         try:
