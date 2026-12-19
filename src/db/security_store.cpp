@@ -230,6 +230,9 @@ bool SecurityStore::load(std::string* err) {
   if (cit != root.end() && cit->is_object()) {
     if (cit->contains("auth_enabled") && (*cit)["auth_enabled"].is_boolean())
       cfg_.auth_enabled = (*cit)["auth_enabled"].get<bool>();
+    if (cit->contains("local_login_enabled") &&
+        (*cit)["local_login_enabled"].is_boolean())
+      cfg_.local_login_enabled = (*cit)["local_login_enabled"].get<bool>();
     if (cit->contains("privacy_mode") && (*cit)["privacy_mode"].is_boolean())
       cfg_.privacy_mode = (*cit)["privacy_mode"].get<bool>();
     if (cit->contains("active_template") && (*cit)["active_template"].is_string())
@@ -344,6 +347,7 @@ bool SecurityStore::save_locked(std::string* err) const {
   root["version"] = 1;
   json cfg;
   cfg["auth_enabled"] = cfg_.auth_enabled;
+  cfg["local_login_enabled"] = cfg_.local_login_enabled;
   cfg["privacy_mode"] = cfg_.privacy_mode;
   cfg["active_template"] = cfg_.active_template;
   cfg["guard_enabled"] = cfg_.guard_enabled;

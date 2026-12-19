@@ -75,12 +75,37 @@ def skip(name, reason):
     print(f"  [SKIP] {name}  {reason}")
 
 
+_LOCAL_TOKEN = None
+
+
+def _local_token():
+    """本机回环用 /api/auth/local-login 获取 local/admin 令牌（登录页始终生效）。"""
+    global _LOCAL_TOKEN
+    if _LOCAL_TOKEN is not None:
+        return _LOCAL_TOKEN
+    data = b"{}"
+    req = urllib.request.Request(
+        API + "/api/auth/local-login", data=data,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            _LOCAL_TOKEN = (json.loads(r.read().decode("utf-8", "replace")) or {}).get("token") or ""
+    except Exception:
+        _LOCAL_TOKEN = ""
+    return _LOCAL_TOKEN
+
+
 def _request(path, payload=None, method=None, timeout=120):
     data = (json.dumps(payload, ensure_ascii=False).encode("utf-8")
             if payload is not None else None)
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if path not in ("/api/health", "/api/auth/local-login", "/api/auth/login"):
+        tok = _local_token()
+        if tok:
+            headers["Authorization"] = "Bearer " + tok
     req = urllib.request.Request(
-        API + path, data=data,
-        headers={"Content-Type": "application/json; charset=utf-8"},
+        API + path, data=data, headers=headers,
         method=method or ("POST" if data is not None else "GET"))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:

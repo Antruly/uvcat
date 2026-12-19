@@ -89,6 +89,7 @@
 #include <limits.h>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -2196,8 +2197,8 @@ class UvcatServer::Impl {
 
   AuthInfo auth_for(const uvcpp_web_request& req) const {
     AuthInfo a;
-    const SecurityConfig cfg = security_.config();
-    a.auth_required = cfg.auth_enabled;
+    // 登录页/令牌始终生效；auth_enabled 仅作为兼容配置保留，不再绕过登录
+    a.auth_required = true;
     std::string token;
     std::string h = req.header("authorization");
     if (!h.empty()) {
@@ -2237,16 +2238,105 @@ class UvcatServer::Impl {
       }
     }
     if (!token.empty()) {
+      const SecurityConfig cfg = security_.config();
+      {
+        std::lock_guard<std::mutex> lk(local_login_tokens_mu_);
+        if (local_login_tokens_.count(token)) {
+          if (cfg.local_login_enabled) {
+            a.username = "local";
+            a.role = "admin";
+            a.permissions = SecurityStore::default_permissions("admin");
+            a.authenticated = true;
+            return a;
+          }
+          a.invalid_token = true;
+          return a;
+        }
+      }
       a.invalid_token = true;
       return a;
     }
-    if (!cfg.auth_enabled) {
-      a.username = "local";
-      a.role = "admin";
-      a.permissions = SecurityStore::default_permissions("admin");
-      a.authenticated = true;
-    }
     return a;
+  }
+
+  static std::string strip_ws_lower(std::string s) {
+    size_t b = 0, e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    s = s.substr(b, e - b);
+    for (size_t i = 0; i < s.size(); ++i)
+      if (s[i] >= 'A' && s[i] <= 'Z') s[i] = static_cast<char>(s[i] - 'A' + 'a');
+    return s;
+  }
+
+  static bool is_loopback_ip(std::string ip) {
+    ip = strip_ws_lower(ip);
+    if (!ip.empty() && ip.front() == '[' && ip.back() == ']')
+      ip = ip.substr(1, ip.size() - 2);
+    const size_t zone = ip.find('%');
+    if (zone != std::string::npos) ip = ip.substr(0, zone);
+    if (ip == "localhost" || ip == "::1" || ip == "127.0.0.1" ||
+        ip == "::ffff:127.0.0.1" || ip == "0:0:0:0:0:0:0:1") return true;
+    return false;
+  }
+
+  /// 真实对端地址是否为本机回环（不读取 X-Forwarded-For 等可伪造头）
+  static bool is_local_request(const uvcpp_web_request& req) {
+    return is_loopback_ip(req.peer_ip());
+  }
+
+  bool perms_have_security_manage(const std::vector<std::string>& perms) const {
+    for (size_t i = 0; i < perms.size(); ++i)
+      if (perms[i] == "security:manage") return true;
+    return false;
+  }
+
+  bool user_is_admin_capable(const UvcatUser& u) const {
+    if (!u.enabled) return false;
+    if (u.role == "admin") return true;
+    return perms_have_security_manage(security_.effective_permissions(u));
+  }
+
+  bool has_enabled_admin_capable() const {
+    const std::vector<UvcatUser> users = security_.list_users();
+    for (size_t i = 0; i < users.size(); ++i)
+      if (user_is_admin_capable(users[i])) return true;
+    return false;
+  }
+
+  /// 用候选用户替换同名用户（replacement 为空表示删除）后是否仍有启用管理员
+  bool has_admin_capable_after_user(const std::string& username,
+                                    const UvcatUser* replacement) const {
+    const std::vector<UvcatUser> users = security_.list_users();
+    for (size_t i = 0; i < users.size(); ++i) {
+      if (users[i].username == username) continue;
+      if (user_is_admin_capable(users[i])) return true;
+    }
+    if (replacement && replacement->username == username &&
+        user_is_admin_capable(*replacement))
+      return true;
+    return false;
+  }
+
+  /// 按候选角色权限（不落盘）模拟：是否仍有启用管理员
+  bool has_admin_capable_after_role(const std::string& role_name,
+                                    const std::vector<std::string>& role_perms) const {
+    const std::vector<UvcatUser> users = security_.list_users();
+    for (size_t i = 0; i < users.size(); ++i) {
+      const UvcatUser& u = users[i];
+      if (!u.enabled) continue;
+      if (u.role == "admin") return true;
+      std::vector<std::string> perms;
+      if (u.custom_permissions) perms = u.permissions;
+      else if (u.role == role_name) perms = role_perms;
+      else perms = security_.effective_permissions(u);
+      if (perms_have_security_manage(perms)) return true;
+    }
+    return false;
+  }
+
+  static const char* kLockoutMsg() {
+    return "关闭本地 local 登录前，请先添加至少一个启用且具有管理权限（如 admin/security:manage）的用户";
   }
 
   static bool auth_has_perm(const AuthInfo& a, const char* perm) {
@@ -2919,12 +3009,19 @@ class UvcatServer::Impl {
         resp.status(status).json_str(b);
         resp.end();
       };
-      if (path == "/api/health" || path == "/api/auth/login") { next(); return; }
-      if (a.auth_required && !a.authenticated) {
-        if ((path == "/api/security/status" || path == "/api/auth/me") &&
-            (req.method() == uvcpp::http_method::HTTP_GET ||
-             req.method() == uvcpp::http_method::HTTP_HEAD)) {
-          next(); return;
+      if (path == "/api/health" || path == "/api/auth/login" ||
+          path == "/api/auth/local-login") { next(); return; }
+      const bool is_get_or_head =
+          req.method() == uvcpp::http_method::HTTP_GET ||
+          req.method() == uvcpp::http_method::HTTP_HEAD;
+      if (is_get_or_head &&
+          (path == "/api/security/status" || path == "/api/auth/me")) {
+        next(); return;
+      }
+      if (!a.authenticated) {
+        if (a.invalid_token) {
+          deny(401, "unauthorized", "无效的令牌 / API Key");
+          return;
         }
         deny(401, "unauthorized", "需要认证令牌（Authorization: Bearer <token>）");
         return;
@@ -11785,6 +11882,8 @@ class UvcatServer::Impl {
       nlohmann::json r;
       r["ok"] = true;
       r["auth_enabled"] = cfg.auth_enabled;
+      r["local_login_enabled"] = cfg.local_login_enabled;
+      r["is_local_request"] = is_local_request(req);
       r["privacy_mode"] = cfg.privacy_mode;
       r["active_template"] = cfg.active_template;
       r["guard_enabled"] = cfg.guard_enabled;
@@ -11956,6 +12055,11 @@ class UvcatServer::Impl {
         u.token = SecurityStore::generate_token();
         token_changed = true;
       }
+      const SecurityConfig cur_cfg = security_.config();
+      if (!cur_cfg.local_login_enabled &&
+          !has_admin_capable_after_user(u.username, &u)) {
+        bad(kLockoutMsg()); return;
+      }
       std::string err;
       if (!security_.set_user(u, &err)) { bad(err); return; }
       UvcatUser saved;
@@ -11985,10 +12089,10 @@ class UvcatServer::Impl {
       }
       UvcatUser u;
       if (security_.get_user(username, &u)) {
-        if (security_.config().auth_enabled && u.enabled && u.role == "admin" &&
-            security_.count_enabled_admins() <= 1) {
-          resp.status(400).json_str(
-              "{\"ok\":false,\"error\":\"不能删除最后一个启用的管理员\"}");
+        if (!security_.config().local_login_enabled &&
+            !has_admin_capable_after_user(username, nullptr)) {
+          resp.status(400).json_str("{\"ok\":false,\"error\":\"" +
+                                    json_escape(kLockoutMsg()) + "\"}");
           resp.end(); return;
         }
       }
@@ -12003,6 +12107,28 @@ class UvcatServer::Impl {
       r["ok"] = true;
       r["removed"] = removed;
       r["username"] = username;
+      resp.json_str(r.dump());
+      resp.end();
+    });
+
+    app_.get("/api/security/config", [this](uvcpp_web_request&,
+                                            uvcpp_web_response& resp,
+                                            uvcpp_web_next) {
+      const SecurityConfig cfg = security_.config();
+      nlohmann::json r;
+      r["ok"] = true;
+      r["config"] = {{"auth_enabled", cfg.auth_enabled},
+                     {"local_login_enabled", cfg.local_login_enabled},
+                     {"privacy_mode", cfg.privacy_mode},
+                     {"active_template", cfg.active_template},
+                     {"guard_enabled", cfg.guard_enabled},
+                     {"guard_block_drop_database", cfg.guard_block_drop_database},
+                     {"guard_block_delete_without_where", cfg.guard_block_delete_without_where},
+                     {"guard_block_update_without_where", cfg.guard_block_update_without_where},
+                     {"guard_block_truncate", cfg.guard_block_truncate},
+                     {"guard_block_system_settings", cfg.guard_block_system_settings}};
+      r["auth_enabled"] = cfg.auth_enabled;
+      r["local_login_enabled"] = cfg.local_login_enabled;
       resp.json_str(r.dump());
       resp.end();
     });
@@ -12028,10 +12154,12 @@ class UvcatServer::Impl {
       auto ait = doc.find("auth_enabled");
       if (ait != doc.end()) {
         if (!ait->is_boolean()) { bad("auth_enabled 必须是布尔值"); return; }
-        if (ait->get<bool>() && security_.count_enabled_admins() == 0) {
-          bad("启用认证前请先创建至少一个启用的 admin 用户"); return;
-        }
         cfg.auth_enabled = ait->get<bool>();
+      }
+      auto llit = doc.find("local_login_enabled");
+      if (llit != doc.end()) {
+        if (!llit->is_boolean()) { bad("local_login_enabled 必须是布尔值"); return; }
+        cfg.local_login_enabled = llit->get<bool>();
       }
       auto pit = doc.find("privacy_mode");
       if (pit != doc.end()) {
@@ -12064,15 +12192,23 @@ class UvcatServer::Impl {
       if (cfg.privacy_mode && cfg.active_template.empty()) {
         bad("启用隐私模式前请先设置 active_template"); return;
       }
+      if (!cfg.local_login_enabled && !has_enabled_admin_capable()) {
+        bad(kLockoutMsg()); return;
+      }
       std::string err;
       if (!security_.set_config(cfg, &err)) {
         resp.status(500).json_str("{\"ok\":false,\"error\":\"" +
                                   json_escape(err) + "\"}");
         resp.end(); return;
       }
+      if (!cfg.local_login_enabled) {
+        std::lock_guard<std::mutex> lk(local_login_tokens_mu_);
+        local_login_tokens_.clear();
+      }
       nlohmann::json r;
       r["ok"] = true;
       r["config"] = {{"auth_enabled", cfg.auth_enabled},
+                     {"local_login_enabled", cfg.local_login_enabled},
                      {"privacy_mode", cfg.privacy_mode},
                      {"active_template", cfg.active_template},
                      {"guard_enabled", cfg.guard_enabled},
@@ -12081,6 +12217,8 @@ class UvcatServer::Impl {
                      {"guard_block_update_without_where", cfg.guard_block_update_without_where},
                      {"guard_block_truncate", cfg.guard_block_truncate},
                      {"guard_block_system_settings", cfg.guard_block_system_settings}};
+      r["auth_enabled"] = cfg.auth_enabled;
+      r["local_login_enabled"] = cfg.local_login_enabled;
       resp.json_str(r.dump());
       resp.end();
     });
@@ -12124,6 +12262,10 @@ class UvcatServer::Impl {
           }
           role.permissions.push_back(pv.get<std::string>());
         }
+      }
+      if (!security_.config().local_login_enabled &&
+          !has_admin_capable_after_role(role.name, role.permissions)) {
+        bad(kLockoutMsg()); return;
       }
       bool created = false;
       std::string err;
@@ -12360,13 +12502,74 @@ class UvcatServer::Impl {
       resp.end();
     });
 
+    // 本地 local 直接登录：仅本机回环 + local_login_enabled=true 时签发 local/admin 令牌
+    app_.post("/api/auth/local-login", [this](uvcpp_web_request& req,
+                                              uvcpp_web_response& resp,
+                                              uvcpp_web_next) {
+      auto deny = [&resp](const std::string& code, const std::string& msg) {
+        nlohmann::json e;
+        e["ok"] = false;
+        e["code"] = code;
+        e["error"] = msg;
+        resp.status(403).json_str(e.dump());
+        resp.end();
+      };
+      if (!is_local_request(req)) {
+        deny("not_local_request", "仅本机回环地址（127.0.0.1 / ::1 / localhost）允许本地 local 直接登录");
+        return;
+      }
+      const SecurityConfig cfg = security_.config();
+      if (!cfg.local_login_enabled) {
+        deny("local_login_disabled", "本地 local 直接登录已关闭，请使用账号密码登录");
+        return;
+      }
+      const std::string tok = SecurityStore::generate_token();
+      {
+        std::lock_guard<std::mutex> lk(local_login_tokens_mu_);
+        local_login_tokens_.insert(tok);
+      }
+      AuthInfo la;
+      la.username = "local";
+      la.role = "admin";
+      la.permissions = SecurityStore::default_permissions("admin");
+      la.authenticated = true;
+      audit_event(la, "login", "", "", "", true, "", "", 0, "local");
+      nlohmann::json r;
+      r["ok"] = true;
+      r["token"] = tok;
+      r["user"] = {{"username", "local"},
+                   {"role", "admin"},
+                   {"permissions", la.permissions}};
+      r["auth_enabled"] = true;
+      r["local_login_enabled"] = true;
+      resp.json_str(r.dump());
+      resp.end();
+    });
+
     app_.post("/api/auth/logout", [this](uvcpp_web_request& req,
                                          uvcpp_web_response& resp,
                                          uvcpp_web_next) {
       const AuthInfo a = auth_for(req);
-      if (!a.authenticated || a.username == "local") {
-        resp.status(400).json_str(
-            "{\"ok\":false,\"error\":\"当前为本地无认证模式\"}");
+      if (!a.authenticated) {
+        resp.status(401).json_str(
+            "{\"ok\":false,\"code\":\"unauthorized\",\"error\":\"需要认证令牌\"}");
+        resp.end(); return;
+      }
+      if (a.username == "local") {
+        std::string tok = trim_ws2(req.header("authorization"));
+        const std::string lh = lower_str(tok);
+        if (lh.size() > 7 && lh.compare(0, 7, "bearer ") == 0)
+          tok = trim_ws2(tok.substr(7));
+        if (tok.empty()) tok = trim_ws2(req.header("x-uvcat-token"));
+        {
+          std::lock_guard<std::mutex> lk(local_login_tokens_mu_);
+          if (!tok.empty()) local_login_tokens_.erase(tok);
+        }
+        audit_event(a, "logout", "", "", "", true, "", "", 0, "local_token_removed");
+        nlohmann::json r;
+        r["ok"] = true;
+        r["token_rotated"] = true;
+        resp.json_str(r.dump());
         resp.end(); return;
       }
       UvcatUser u;
@@ -12472,6 +12675,8 @@ class UvcatServer::Impl {
       nlohmann::json r;
       r["ok"] = true;
       r["auth_enabled"] = cfg.auth_enabled;
+      r["local_login_enabled"] = cfg.local_login_enabled;
+      r["is_local_request"] = is_local_request(req);
       r["authenticated"] = a.authenticated;
       if (a.authenticated) {
         r["username"] = a.username;
@@ -21486,6 +21691,9 @@ class UvcatServer::Impl {
   MaskTemplateStore templates_;
   TransferTemplateStore transfer_templates_;
   SecurityStore security_;
+  // 仅本机「本地 local 直接登录」签发的内存令牌（关闭开关或登出即失效）
+  mutable std::set<std::string> local_login_tokens_;
+  mutable std::mutex local_login_tokens_mu_;
   ApiKeyStore api_keys_;
   ApprovalStore approvals_;
   AuditStore audit_;

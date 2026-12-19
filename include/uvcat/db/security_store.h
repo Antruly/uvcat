@@ -11,7 +11,10 @@
  *   / mask:manage / security:manage
  * 角色可自定义 CRUD（roles 持久化在 security.json）；用户支持 password 登录
  * （salted SHA-256）、token、启用/禁用、按角色取权限或用户级 permissions 覆盖。
- * auth_enabled=false 时保持旧行为（无需令牌，本地管理员）。
+ * 登录页始终生效：未携带有效 token 的 /api 请求一律 401（公开接口除外）。
+ * auth_enabled 为兼容旧配置保留，不再作为绕过登录的开关；
+ * local_login_enabled=true 时，仅本机回环请求可通过「本地 local 直接登录」获取
+ * local/admin 令牌（关闭前必须至少保留一个启用且有管理权限的用户）。
  * 认证令牌：Authorization: Bearer <token> 或 X-Uvcat-Token: <token>。
  */
 #include <mutex>
@@ -43,7 +46,9 @@ struct UvcatUser {
 };
 
 struct SecurityConfig {
-  bool auth_enabled = false;
+  bool auth_enabled = true;
+  // 是否允许本机回环请求使用「本地 local 直接登录」（默认开启，旧配置缺省按 true）
+  bool local_login_enabled = true;
   bool privacy_mode = false;
   std::string active_template;
   // 危险命令拦截配置（默认总开关关闭以兼容旧行为；开启后各规则可按配置生效）

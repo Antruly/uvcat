@@ -45,12 +45,39 @@ def check(name, cond, detail=""):
     return cond
 
 
+_LOCAL_TOKEN = None
+
+
+def _local_token():
+    global _LOCAL_TOKEN
+    if _LOCAL_TOKEN is not None:
+        return _LOCAL_TOKEN
+    req = urllib.request.Request(
+        API + "/api/auth/local-login",
+        data=b"{}",
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            _LOCAL_TOKEN = (json.loads(r.read().decode("utf-8", "replace")) or {}).get("token") or ""
+    except Exception:
+        _LOCAL_TOKEN = ""
+    return _LOCAL_TOKEN
+
+
 def _request(path, payload=None, method=None, timeout=30, headers=None):
     data = (json.dumps(payload, ensure_ascii=False).encode("utf-8")
             if payload is not None else None)
     h = {"Content-Type": "application/json; charset=utf-8"}
     if headers:
         h.update(headers)
+    if path not in ("/api/health", "/api/auth/local-login", "/api/auth/login"):
+        has_auth = any(k.lower() in ("authorization", "x-api-key", "x-uvcat-token")
+                       for k in h)
+        if not has_auth:
+            tok = _local_token()
+            if tok:
+                h["Authorization"] = "Bearer " + tok
     req = urllib.request.Request(
         API + path, data=data, headers=h,
         method=method or ("POST" if data is not None else "GET"))

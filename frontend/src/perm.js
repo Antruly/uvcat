@@ -138,10 +138,12 @@ export const P = reactive({
   loading: false,
   error: '',
   auth_enabled: null,
+  local_login_enabled: null,
+  is_local_request: false,
   authenticated: false,
   user: 'local',
   role: '',
-  me: { username: '', role: '', auth_enabled: null, authenticated: false, permissions: [], ok: false, source: '' },
+  me: { username: '', role: '', auth_enabled: null, local_login_enabled: null, is_local_request: false, authenticated: false, permissions: [], ok: false, source: '' },
   rawPermissions: [],
   expandedPermissions: [],
   needLogin: false,
@@ -191,6 +193,8 @@ function isFullIdentity(username, role) {
 
 function setBackendState(j) {
   const authEnabled = j && j.auth_enabled === false ? false : (j && j.auth_enabled === true ? true : null)
+  const localLoginEnabled = j && j.local_login_enabled === false ? false : (j && j.local_login_enabled === true ? true : null)
+  const isLocalRequest = !!(j && j.is_local_request === true)
   const nested = j && j.user && typeof j.user === 'object' ? j.user : null
   let rawPerms = null
   if (j && Array.isArray(j.permissions)) rawPerms = j.permissions
@@ -198,27 +202,27 @@ function setBackendState(j) {
   else if (nested && Array.isArray(nested.permissions)) rawPerms = nested.permissions
   const username = String((j && (j.username || (nested && nested.username))) || 'local')
   const role = String((j && (j.role || (nested && nested.role))) || '')
-  const authenticated = !!(j && j.authenticated !== false)
+  const authenticated = !!(j && j.authenticated === true)
   const rawList = rawPerms ? rawPerms.map(x => String(x)) : []
   let expanded
-  if (authEnabled === false) expanded = ALL.slice()
+  if (!authenticated) expanded = []
   else if (isFullIdentity(username, role)) expanded = ALL.slice()
-  else if (rawPerms === null) expanded = authenticated ? [] : []
+  else if (rawPerms === null) expanded = []
   else expanded = expandBackendPerms(rawList)
   basePerms = permsFromList(expanded)
-  if (expanded.length === ALL.length && (authEnabled === false || isFullIdentity(username, role))) basePerms = fullPerms()
+  if (authenticated && expanded.length === ALL.length && isFullIdentity(username, role)) basePerms = fullPerms()
   P.auth_enabled = authEnabled
+  P.local_login_enabled = localLoginEnabled
+  P.is_local_request = isLocalRequest
   P.authenticated = authenticated
-  P.needLogin = (authEnabled === true && !authenticated)
+  P.needLogin = !authenticated
   P.user = username
   P.role = role
-  P.me = { username, role, auth_enabled: authEnabled, authenticated, permissions: rawList, ok: !!(j && j.ok !== false), source: 'GET /api/auth/me' }
+  P.me = { username, role, auth_enabled: authEnabled, local_login_enabled: localLoginEnabled, is_local_request: isLocalRequest, authenticated, permissions: rawList, ok: !!(j && j.ok !== false), source: 'GET /api/auth/me' }
   P.rawPermissions = rawList
   P.expandedPermissions = expanded.slice()
   P.error = ''
-  P.backendSource = authEnabled === false
-    ? 'GET /api/auth/me（真实后端 · auth_enabled:false，本地免认证全权限）'
-    : 'GET /api/auth/me（真实后端）'
+  P.backendSource = 'GET /api/auth/me（真实后端）'
   recomputeEffective()
 }
 
@@ -226,11 +230,13 @@ function degrade(msg) {
   basePerms = fullPerms()
   P.error = msg
   P.auth_enabled = null
+  P.local_login_enabled = null
+  P.is_local_request = false
   P.authenticated = false
   P.needLogin = true
   P.user = '—'
   P.role = '—'
-  P.me = { username: '—', role: '—', auth_enabled: null, authenticated: false, permissions: [], ok: false, source: msg }
+  P.me = { username: '—', role: '—', auth_enabled: null, local_login_enabled: null, is_local_request: false, authenticated: false, permissions: [], ok: false, source: msg }
   P.rawPermissions = []
   P.expandedPermissions = ALL.slice()
   P.backendSource = msg

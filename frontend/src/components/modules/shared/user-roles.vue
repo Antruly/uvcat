@@ -24,6 +24,7 @@ const busy = reactive({
   addRole: false,
   delRole: false,
   auth: false,
+  localLogin: false,
   userAction: ''
 })
 
@@ -145,8 +146,8 @@ async function onAuthToggle(e) {
     }
     if (me.value) me.value.auth_enabled = want
     markAction({ op: 'auth_toggle', ok: true, auth_enabled: want })
-    setMsg(want ? '认证已启用，请使用已创建的账号重新登录' : '认证已关闭，当前为本地免认证模式', true)
-    toast(want ? '认证已启用，请使用已创建的账号重新登录' : '认证已关闭，当前为本地免认证模式', want ? 'i-check' : 'i-x')
+    setMsg(want ? '认证开关已启用（登录页始终生效）' : '认证开关已关闭（兼容开关；登录页仍始终需要登录）', true)
+    toast(want ? '认证开关已启用（登录页始终生效）' : '认证开关已关闭（兼容开关；登录页仍始终需要登录）', want ? 'i-check' : 'i-x')
     setTimeout(() => { try { window.location.reload() } catch (err) {} }, 700)
   } catch (err) {
     if (el) el.checked = !want
@@ -155,6 +156,38 @@ async function onAuthToggle(e) {
     toast(msg, 'i-x')
   } finally {
     busy.auth = false
+  }
+}
+
+async function onLocalLoginToggle(e) {
+  if (busy.localLogin) return
+  const el = e && e.target
+  const want = !!(el && el.checked)
+  busy.localLogin = true
+  loadErr.value = ''
+  try {
+    const j = await saveSecurityConfig({ local_login_enabled: want })
+    if (!j || j.ok !== true) {
+      if (el) el.checked = !want
+      const msg = rawErr(j, '保存本地 local 登录设置失败')
+      loadErr.value = msg
+      toast(msg, 'i-x')
+      markAction({ op: 'local_login_toggle', ok: false, local_login_enabled: want, error: msg })
+      return
+    }
+    if (me.value) me.value.local_login_enabled = want
+    markAction({ op: 'local_login_toggle', ok: true, local_login_enabled: want })
+    const okText = want ? '已开启本地 local 直接登录' : '已关闭本地 local 直接登录，请使用账号密码登录'
+    setMsg(okText, true)
+    toast(okText, want ? 'i-check' : 'i-x')
+  } catch (err) {
+    if (el) el.checked = !want
+    const msg = fmtErr(err)
+    loadErr.value = msg
+    toast(msg, 'i-x')
+    markAction({ op: 'local_login_toggle', ok: false, local_login_enabled: want, error: msg })
+  } finally {
+    busy.localLogin = false
   }
 }
 
@@ -174,6 +207,8 @@ async function loadAll(opts = {}) {
         role: u.role || sj.role || '',
         permissions: Array.isArray(u.permissions) ? u.permissions : (Array.isArray(sj.permissions) ? sj.permissions : []),
         auth_enabled: !!sj.auth_enabled,
+        local_login_enabled: sj.local_login_enabled !== false,
+        is_local_request: !!sj.is_local_request,
         authenticated: !!sj.authenticated
       }
     } else {
@@ -279,6 +314,7 @@ async function onRoleChange(u, ev) {
     const j = await saveUser({ username: u.username, role: newRole })
     if (!j || j.ok !== true) {
       err = rawErr(j, '修改角色失败')
+      if (ev && ev.target) ev.target.value = u.role
       toast('修改角色失败：' + err.slice(0, 120), 'i-x')
     } else {
       toast('已变更 ' + u.username + ' 的角色 → ' + newRole)
@@ -286,6 +322,7 @@ async function onRoleChange(u, ev) {
     markAction({ op: 'setUserRole', ok: !err, username: u.username, role: newRole, error: err })
   } catch (e) {
     err = fmtErr(e)
+    if (ev && ev.target) ev.target.value = u.role
     toast('修改角色失败：' + err.slice(0, 120), 'i-x')
     markAction({ op: 'setUserRole', ok: false, username: u.username, role: newRole, error: err })
   }
@@ -479,6 +516,7 @@ async function persistSelectedRole(successText) {
     if (!alive) return false
     if (!j || j.ok !== true) {
       const m = rawErr(j, '保存权限失败')
+      syncEditPerms()
       rolesErr.value = m
       toast('保存权限失败：' + m.slice(0, 120), 'i-x')
       markAction({ op: 'saveRole', ok: false, name: r.name, permissions: perms, error: m })
@@ -491,6 +529,7 @@ async function persistSelectedRole(successText) {
   } catch (e) {
     if (!alive) return false
     const m = fmtErr(e)
+    syncEditPerms()
     rolesErr.value = m
     toast('保存权限失败：' + m.slice(0, 120), 'i-x')
     markAction({ op: 'saveRole', ok: false, name: r.name, permissions: perms, error: m })
@@ -673,10 +712,15 @@ onBeforeUnmount(() => {
             <span class="badge y">{{ me.role || '—' }}</span>
             <span class="badge" :class="me.auth_enabled ? 'g' : 'n'">auth_enabled · {{ me.auth_enabled ? '已启用' : '未启用' }}</span>
           </span>
-          <label class="ur-auth-switch" id="urAuthSwitch" title="POST /api/security/config · 开启后访问工作台需要账号密码登录" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--fg-muted);white-space:nowrap;cursor:pointer;padding:0 4px">
+          <label class="ur-auth-switch" id="urAuthSwitch" title="POST /api/security/config · 兼容开关：登录页始终需要登录/令牌，不能绕过" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--fg-muted);white-space:nowrap;cursor:pointer;padding:0 4px">
             <input type="checkbox" id="urAuthEnabled" :checked="!!(me && me.auth_enabled)" :disabled="busy.auth || busy.load" @change="onAuthToggle" style="accent-color:var(--accent);width:14px;height:14px;margin:0">
             <span>启用登录认证</span>
             <span v-if="busy.auth" class="spin"></span>
+          </label>
+          <label class="ur-auth-switch" id="urLocalLoginSwitch" title="POST /api/security/config · 允许本机回环请求通过「本地 local 直接登录」获取 local/admin 令牌" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--fg-muted);white-space:nowrap;cursor:pointer;padding:0 4px">
+            <input type="checkbox" id="urLocalLogin" :checked="!!(me && me.local_login_enabled)" :disabled="busy.localLogin || busy.load" @change="onLocalLoginToggle" style="accent-color:var(--accent);width:14px;height:14px;margin:0">
+            <span>允许本地 local 直接登录</span>
+            <span v-if="busy.localLogin" class="spin"></span>
           </label>
           <button type="button" class="btn ghost" title="修改当前登录用户口令" @click="openSelfPwd">
             <svg class="ic"><use href="#i-key"/></svg>改口令
@@ -687,6 +731,9 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <div v-if="loadErr" id="urHeadErr" class="ur-err">{{ loadErr }}</div>
+        <div id="urLocalLoginHint" class="muted" style="font-size:11.5px;line-height:1.55;padding:6px 2px 2px">
+          登录页始终生效（未登录不能进入工作台）。关闭「允许本地 local 直接登录」后，本机也只能使用账号密码登录；关闭前必须保留至少一个启用且具有管理权限（如 admin / security:manage）的用户，否则后端会拒绝并保持原配置。
+        </div>
 
         <template v-if="UI.tab === 'users'">
           <div class="card">

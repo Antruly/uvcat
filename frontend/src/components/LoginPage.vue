@@ -17,6 +17,9 @@ const userRef = ref(null)
 const passRef = ref(null)
 const err = computed(() => form.err || P.error || '')
 const isEn = computed(() => lang.value === 'en')
+const localLoginEnabled = ref(false)
+const isLocalRequest = ref(false)
+const localBusy = ref(false)
 
 function storedToken(tk) {
   try {
@@ -78,6 +81,57 @@ async function submit() {
   }
 }
 
+async function localLogin() {
+  if (form.busy || localBusy.value) return
+  form.err = ''
+  localBusy.value = true
+  try {
+    const r = await fetch('/api/auth/local-login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'Accept-Language': getLang() === 'en' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9'
+      },
+      credentials: 'same-origin',
+      body: '{}'
+    })
+    let text = ''
+    try { text = await r.text() } catch (e) {}
+    let j = null
+    try { j = text ? JSON.parse(text) : null } catch (e) {}
+    if (!r.ok || !j || j.ok !== true) {
+      if (!j) form.err = t('连接服务端失败，请检查服务是否运行', 'Unable to reach the server. Check that the service is running.')
+      else form.err = String(j.error || j.message || t('本地直接登录失败', 'Local sign-in failed'))
+      return
+    }
+    storedToken(String(j.token || ''))
+    await refresh()
+    if (P.authenticated) {
+      toast(t('已通过本地 local 直接登录', 'Signed in as local admin'))
+      emit('logged-in')
+    } else {
+      form.err = t('登录失败', 'Sign in failed') + ' · /api/auth/me'
+    }
+  } catch (e) {
+    form.err = t('连接服务端失败，请检查服务是否运行', 'Unable to reach the server. Check that the service is running.') + '：' + (e && e.message ? e.message : String(e))
+  } finally {
+    localBusy.value = false
+  }
+}
+
+async function loadLoginOptions() {
+  try {
+    const r = await fetch('/api/auth/me', { headers: { 'Accept': 'application/json' }, credentials: 'same-origin' })
+    if (!r.ok) return
+    const j = await r.json()
+    if (j && typeof j === 'object') {
+      isLocalRequest.value = j.is_local_request === true
+      localLoginEnabled.value = j.local_login_enabled !== false
+    }
+  } catch (e) {}
+}
+
 function toggleTheme() {
   const cur = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'
   const next = cur === 'dark' ? 'light' : 'dark'
@@ -86,6 +140,7 @@ function toggleTheme() {
 }
 
 onMounted(() => {
+  loadLoginOptions()
   nextTick(() => {
     const el = form.username ? passRef.value : userRef.value
     if (el) el.focus()
@@ -154,6 +209,16 @@ onMounted(() => {
           <span>{{ form.busy ? t('登录中…', 'Signing in…') : t('登录', 'Sign in') }}</span>
         </button>
       </form>
+
+      <div v-if="isLocalRequest && localLoginEnabled" class="login-local-wrap">
+        <div class="login-local-sep"><span>{{ t('或', 'or') }}</span></div>
+        <button id="loginLocal" class="login-btn login-local-btn" type="button" :disabled="localBusy || form.busy" @click="localLogin">
+          <span v-if="localBusy" class="login-spin" aria-hidden="true"></span>
+          <span>{{ localBusy ? t('正在本地登录…', 'Signing in locally…') : t('本地 local 登录（超级管理员）', 'Local admin sign-in') }}</span>
+        </button>
+        <p class="login-local-note">{{ t('仅本机回环地址可用；以 local / admin 身份直接进入工作台。', 'Available from loopback only; signs in as local / admin.') }}</p>
+      </div>
+      <p v-else-if="isLocalRequest && !localLoginEnabled" id="loginLocalDisabled" class="login-local-note login-local-disabled">{{ t('本地 local 直接登录已关闭，请使用账号密码登录。', 'Local direct sign-in is disabled. Use your username and password.') }}</p>
 
       <p class="login-note">{{ t('使用 uvcat 账号登录；若忘记密码，请联系管理员在「用户角色」中重置。', 'Sign in with your uvcat account. Ask an administrator to reset your password if you forget it.') }}</p>
     </section>
@@ -242,6 +307,12 @@ onMounted(() => {
 .login-btn:disabled { opacity: .68; cursor: default; }
 .login-spin { width: 13px; height: 13px; border: 2px solid rgba(11,18,32,.3); border-top-color: #0b1220; border-radius: 50%; animation: lspin .7s linear infinite; }
 @keyframes lspin { to { transform: rotate(360deg); } }
+.login-local-wrap { margin-top: 14px; display: flex; flex-direction: column; gap: 9px; }
+.login-local-sep { display: flex; align-items: center; gap: 10px; color: var(--fg-dim, #7d8996); font-size: 11px; }
+.login-local-sep::before, .login-local-sep::after { content: ''; flex: 1; height: 1px; background: var(--border, rgba(148,163,184,.22)); }
+.login-local-btn { background: color-mix(in srgb, var(--panel, #161b22) 88%, var(--accent) 12%); color: var(--fg, #e6edf3); border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); box-shadow: none; margin-top: 0; }
+.login-local-note { margin: 0; font-size: 11px; line-height: 1.55; color: var(--fg-dim, #7d8996); }
+.login-local-disabled { margin-top: 12px; text-align: center; }
 .login-note { margin: 16px 0 0; font-size: 11px; line-height: 1.6; color: var(--fg-dim, #7d8996); }
 .login-foot { position: fixed; bottom: 12px; left: 0; right: 0; text-align: center; font-size: 10.5px; color: var(--fg-dim, #7d8996); pointer-events: none; }
 [data-theme="light"] .login-card { background: rgba(255,255,255,.94); box-shadow: 0 22px 60px rgba(15,23,42,.14); }

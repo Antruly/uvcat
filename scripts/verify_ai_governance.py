@@ -53,11 +53,33 @@ def check(name, cond, detail=""):
     return cond
 
 
+_LOCAL_TOKEN = None
+
+
+def _local_token():
+    global _LOCAL_TOKEN
+    if _LOCAL_TOKEN is not None:
+        return _LOCAL_TOKEN
+    req = urllib.request.Request(
+        API + "/api/auth/local-login", data=b"{}",
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            _LOCAL_TOKEN = (json.loads(r.read().decode("utf-8", "replace")) or {}).get("token") or ""
+    except Exception:
+        _LOCAL_TOKEN = ""
+    return _LOCAL_TOKEN
+
+
 def request(path, payload=None, token=None, method="POST", timeout=90,
             raw=False, api_key=None):
     data = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if (token is None and not api_key and
+            path not in ("/api/auth/local-login", "/api/auth/login") and
+            not path.startswith("/mcp")):
+        token = _local_token()
     req = urllib.request.Request(API + path, data=data,
                                  headers={"Content-Type": "application/json"},
                                  method=method)
@@ -616,7 +638,8 @@ try:
     CLEANUP["auth_token"] = admin_tok
     st, raw, r = post("/api/security/config", {"auth_enabled": True}, token=admin_tok)
     check("A7 启用认证", r.get("ok") is True, raw[:140])
-    st, raw, r = post("/api/query", {"connection_id": cid, "sql": "SELECT 1"})
+    st, raw, r = post("/api/query", {"connection_id": cid, "sql": "SELECT 1"},
+                      token="")
     check("A7 无令牌访问 API → 401", st == 401, raw[:140])
     st, body, res, parsed = tool_call(real_key2, "uvcat_query", {
         "connection_id": cid, "sql": "SELECT phone FROM users WHERE id=1"}, 40)
