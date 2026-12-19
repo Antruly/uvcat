@@ -1,6 +1,7 @@
 <script setup>
 import { reactive, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { S, ensureOpen, toast } from '../../../store'
+import DbIcon from '../../DbIcon.vue'
 import {
   txt, engineOf, isSqlConn, connLabel, schemaNames,
   fmtTime, fmtElapsed, fmtErr, rawErr, stateColor, stateLabel,
@@ -62,12 +63,12 @@ const st = reactive({
   previewBusy: false, applyBusy: false, errorMsg: '', staleHint: '',
   jobs: [], jobsRendered: false, jobsErr: '', jobsRefreshing: false,
   detailId: '', detailJson: null, detailErr: '',
-  tpls: [], tplsRendered: false, tplsErr: '', tplsStorage: '', tplsBusy: false,
+  tpls: [], tplsRendered: false, tplsErr: '', tplsActErr: '', tplsStorage: '', tplsBusy: false,
   loadedTpl: null, tplActionBusy: false, pvShow: 30,
   optStructure: true, optData: true, optCreate: true, optTruncate: false,
   optAutoMap: true, optVerify: false, optConflict: 'insert',
   where: '', maxRows: 0, batchRows: 1000, saveAs: '',
-  sourceLoadErr: ''
+  sourceLoadErr: '', tgtLoadErr: '', jobAct: {}
 })
 
 /* ---------- 二次确认弹窗 ---------- */
@@ -274,6 +275,13 @@ function previewColumnTotal(tb) {
 function tableWarnings(tb) {
   return tb && Array.isArray(tb.warnings) ? tb.warnings : []
 }
+function tablePk(tb) {
+  const pk = tb && tb.primary_key
+  if (Array.isArray(pk)) {
+    return pk.filter(x => x != null && String(x) !== '').join(', ')
+  }
+  return pk == null ? '' : String(pk)
+}
 function previewDdl(tb) {
   const raw = tb && tb.create_ddl != null ? String(tb.create_ddl) : ''
   const lines = raw.split('\n')
@@ -292,6 +300,7 @@ const sortedJobs = computed(() => st.jobs.slice().sort((a, b) => {
 
 const tplCountText = computed(() => (st.tpls.length ? '(' + st.tpls.length + ')' : ''))
 const shownTpls = computed(() => st.tpls.slice(0, 100))
+const tplsErrText = computed(() => [st.tplsErr, st.tplsActErr].filter(Boolean).join('\n'))
 
 const jobDetailResultText = computed(() => {
   const j = st.detailJson
@@ -489,16 +498,22 @@ async function loadSource(initial) {
 
 async function loadTarget(initial) {
   const conn = findConn(st.tgt)
-  if (!conn) return
+  if (!conn) {
+    st.tgtLoadErr = ''
+    return
+  }
   const seq = ++seqTgt
+  st.tgtLoadErr = ''
   let list
   try {
     list = await loadSchemas(conn)
   } catch (e) {
     if (!alive || seq !== seqTgt) return
+    st.tgtLoadErr = fmtErr(e)
     return
   }
   if (!alive || seq !== seqTgt) return
+  st.tgtLoadErr = ''
   const names = schemaNames(list)
   let def = ''
   const sc = srcConn.value
@@ -553,6 +568,7 @@ function onSrcChange(val) {
 function onTgtChange(val) {
   st.tgt = val || ''
   st.tgtDb = ''
+  st.tgtLoadErr = ''
   markStale()
   loadTarget(true)
 }
@@ -624,6 +640,7 @@ function initConnections() {
   st.tgtDb = ''
   inited = true
   st.sourceLoadErr = ''
+  st.tgtLoadErr = ''
   loadSource(true)
   loadTarget(true)
 }
@@ -727,6 +744,13 @@ async function doPreview() {
     st.previewStale = false
     st.pvShow = 30
     st.staleHint = ''
+    try {
+      let sumCopy = null
+      try { sumCopy = st.previewSummary ? JSON.parse(JSON.stringify(st.previewSummary)) : null } catch (e2) {}
+      window.__uvLastTransferPreview = {
+        ok: true, summary: sumCopy, saved_as: st.savedAs, at: Date.now()
+      }
+    } catch (e) {}
     setErr('')
     const sm = st.previewSummary || {}
     toast('预览已生成：表 ' + txt(sm.tables_total != null ? sm.tables_total : 0) +
@@ -740,7 +764,12 @@ async function doPreview() {
 }
 
 function startJobThenGoJobs(j) {
-  toast('已创建后台传输任务 ' + txt(j.job_id), 'i-check')
+  try {
+    window.__uvLastTransfer = {
+      kind: 'start', job_id: txt(j && j.job_id), ok: true, at: Date.now()
+    }
+  } catch (e) {}
+  toast('已创建后台传输任务 ' + txt(j && j.job_id), 'i-check')
   switchTab('jobs')
 }
 
@@ -797,12 +826,22 @@ async function doApply() {
   }
 }
 
+function showTemplateActionErr(msg, prefix) {
+  const m = msg ? String(msg) : ''
+  if (!m) return
+  const text = prefix ? prefix + m : m
+  if (st.tab === 'templates') st.tplsActErr = text
+  else setErr(text)
+}
+
 async function runTemplateApply(name) {
   if (!name || st.applyBusy) return
   const sc = findConn(st.src)
   const tc = findConn(st.tgt)
   if (!sc || !tc) {
-    toast('请先在“新建传输”页选择源/目标连接', 'i-x')
+    const msg = '请先在“新建传输”页选择源/目标连接'
+    showTemplateActionErr(msg)
+    toast(msg, 'i-x')
     return
   }
   const yes = await confirmDlg({
@@ -815,6 +854,7 @@ async function runTemplateApply(name) {
   })
   if (!yes || !alive) return
   st.applyBusy = true
+  st.tplsActErr = ''
   setErr('')
   try {
     const ids = await Promise.all([ensureOpen(sc), ensureOpen(tc)])
@@ -833,12 +873,15 @@ async function runTemplateApply(name) {
     } else {
       const msg = rawErr(j, '执行模板失败')
       setErr(msg)
+      showTemplateActionErr(msg)
       toast('执行模板失败：' + msg.slice(0, 120), 'i-x')
     }
   } catch (e) {
     if (!alive) return
     st.applyBusy = false
-    setErr('执行模板失败：' + fmtErr(e))
+    const msg = fmtErr(e)
+    setErr('执行模板失败：' + msg)
+    showTemplateActionErr(msg, '执行模板失败：')
   }
 }
 
@@ -930,27 +973,41 @@ async function loadJobDetail(id) {
 }
 
 async function jobCancel(id) {
+  if (!id || st.jobAct['cancel:' + id]) return
+  st.jobAct['cancel:' + id] = true
   try {
     const j = await cancelJob(id)
     if (!alive) return
     if (!j || j.ok !== true) {
-      toast('取消失败：' + rawErr(j, '取消失败').slice(0, 120), 'i-x')
+      const msg = rawErr(j, '取消失败')
+      st.jobsErr = msg
+      toast('取消失败：' + msg.slice(0, 120), 'i-x')
       return
     }
+    st.jobsErr = ''
     toast(j.already_finished
       ? ('任务已结束（' + stateLabel(txt(j.state)) + '）')
       : '已请求取消，等待批次边界停止', 'i-check')
     loadJobs(true)
   } catch (e) {
-    if (alive) toast('取消失败：' + fmtErr(e), 'i-x')
+    if (alive) {
+      const msg = fmtErr(e)
+      st.jobsErr = msg
+      toast('取消失败：' + msg, 'i-x')
+    }
+  } finally {
+    st.jobAct['cancel:' + id] = false
   }
 }
 
 async function jobResume(id) {
+  if (!id || st.jobAct['resume:' + id]) return
+  st.jobAct['resume:' + id] = true
   try {
     const j = await resumeJob(id)
     if (!alive) return
     if (j && j.ok === true) {
+      st.jobsErr = ''
       toast('已从检查点续传 ' + id, 'i-check')
       st.detailId = ''
       loadJobs(true)
@@ -969,20 +1026,34 @@ async function jobResume(id) {
         })
         if (!alive) return
         if (j2 && j2.ok === true) {
+          st.jobsErr = ''
           toast('已从检查点续传 ' + id, 'i-check')
           st.detailId = ''
           loadJobs(true)
         } else {
-          toast('续传失败：' + rawErr(j2, '续传失败').slice(0, 120), 'i-x')
+          const msg2 = rawErr(j2, '续传失败')
+          st.jobsErr = msg2
+          toast('续传失败：' + msg2.slice(0, 120), 'i-x')
         }
       } catch (e2) {
-        if (alive) toast('续传失败：' + fmtErr(e2), 'i-x')
+        if (alive) {
+          const msg2 = fmtErr(e2)
+          st.jobsErr = msg2
+          toast('续传失败：' + msg2, 'i-x')
+        }
       }
     } else {
+      st.jobsErr = msg
       toast('续传失败：' + msg.slice(0, 120), 'i-x')
     }
   } catch (e) {
-    if (alive) toast('续传失败：' + fmtErr(e), 'i-x')
+    if (alive) {
+      const msg = fmtErr(e)
+      st.jobsErr = msg
+      toast('续传失败：' + msg, 'i-x')
+    }
+  } finally {
+    st.jobAct['resume:' + id] = false
   }
 }
 
@@ -990,6 +1061,7 @@ async function jobResume(id) {
 async function loadTpls() {
   if (st.tplsBusy) return
   st.tplsBusy = true
+  st.tplsActErr = ''
   try {
     const j = await listTemplates()
     if (!alive) return
@@ -1000,6 +1072,7 @@ async function loadTpls() {
       return
     }
     st.tplsErr = ''
+    st.tplsActErr = ''
     st.tpls = Array.isArray(j.templates) ? j.templates : []
     st.tplsStorage = txt(j.storage)
   } catch (e) {
@@ -1013,13 +1086,15 @@ async function loadTpls() {
 async function tplLoad(name) {
   if (st.tplActionBusy) return
   st.tplActionBusy = true
+  st.tplsActErr = ''
   try {
     const j = await getTemplate(name)
     if (!alive) return
     st.tplActionBusy = false
     if (!j || j.ok !== true) {
-      st.tplsErr = rawErr(j, '加载模板失败')
-      toast('载入模板失败：' + st.tplsErr.slice(0, 120), 'i-x')
+      const msg = rawErr(j, '加载模板失败')
+      st.tplsActErr = msg
+      toast('载入模板失败：' + msg.slice(0, 120), 'i-x')
       return
     }
     st.loadedTpl = { name: name, template: j.template || {} }
@@ -1032,7 +1107,9 @@ async function tplLoad(name) {
   } catch (e) {
     if (!alive) return
     st.tplActionBusy = false
-    toast('载入模板失败：' + fmtErr(e), 'i-x')
+    const msg = fmtErr(e)
+    st.tplsActErr = msg
+    toast('载入模板失败：' + msg, 'i-x')
   }
 }
 
@@ -1048,13 +1125,15 @@ async function tplDelete(name) {
   if (!yes || !alive) return
   if (st.tplActionBusy) return
   st.tplActionBusy = true
+  st.tplsActErr = ''
   try {
     const j = await deleteTemplate(name)
     if (!alive) return
     st.tplActionBusy = false
     if (!j || j.ok !== true) {
-      st.tplsErr = rawErr(j, '删除模板失败')
-      toast('删除模板失败：' + st.tplsErr.slice(0, 120), 'i-x')
+      const msg = rawErr(j, '删除模板失败')
+      st.tplsActErr = msg
+      toast('删除模板失败：' + msg.slice(0, 120), 'i-x')
       return
     }
     if (st.loadedTpl && st.loadedTpl.name === name) st.loadedTpl = null
@@ -1063,8 +1142,9 @@ async function tplDelete(name) {
   } catch (e) {
     if (!alive) return
     st.tplActionBusy = false
-    st.tplsErr = fmtErr(e)
-    toast('删除模板失败：' + st.tplsErr.slice(0, 120), 'i-x')
+    const msg = fmtErr(e)
+    st.tplsActErr = msg
+    toast('删除模板失败：' + msg, 'i-x')
   }
 }
 
@@ -1128,10 +1208,13 @@ initConnections()
             <div class="card-b">
               <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
                 <label class="field">源连接
-                  <select id="sdSrc" style="min-width:190px;max-width:100%" :value="st.src" @change="onSrcChange($event.target.value)">
-                    <option v-if="!conns.length" value="">没有可用的 SQL 连接</option>
-                    <option v-for="c in conns" :key="c.id" :value="c.id">{{ connLabel(c) }}</option>
-                  </select>
+                  <span class="sd-conn-wrap">
+                    <DbIcon v-if="srcConn" :kind="srcConn.db || 'mysql'" />
+                    <select id="sdSrc" class="sd-conn-sel" :value="st.src" @change="onSrcChange($event.target.value)">
+                      <option v-if="!conns.length" value="">没有可用的 SQL 连接</option>
+                      <option v-for="c in conns" :key="c.id" :value="c.id">{{ connLabel(c) }}</option>
+                    </select>
+                  </span>
                 </label>
                 <label class="field">源库
                   <select id="sdSrcDb" style="min-width:140px;max-width:100%" :value="srcDbSelect" @change="onSrcDbChange($event.target.value)">
@@ -1140,10 +1223,13 @@ initConnections()
                 </label>
                 <button type="button" class="btn ghost" id="sdSwap" @click="onSwap">⇄ 交换</button>
                 <label class="field">目标连接
-                  <select id="sdTgt" style="min-width:190px;max-width:100%" :value="st.tgt" @change="onTgtChange($event.target.value)">
-                    <option v-if="!conns.length" value="">没有可用的 SQL 连接</option>
-                    <option v-for="c in conns" :key="c.id" :value="c.id">{{ connLabel(c) }}</option>
-                  </select>
+                  <span class="sd-conn-wrap">
+                    <DbIcon v-if="tgtConn" :kind="tgtConn.db || 'mysql'" />
+                    <select id="sdTgt" class="sd-conn-sel" :value="st.tgt" @change="onTgtChange($event.target.value)">
+                      <option v-if="!conns.length" value="">没有可用的 SQL 连接</option>
+                      <option v-for="c in conns" :key="c.id" :value="c.id">{{ connLabel(c) }}</option>
+                    </select>
+                  </span>
                 </label>
                 <label class="field">目标库
                   <select id="sdTgtDb" style="min-width:140px;max-width:100%" :value="tgtDbSelect" @change="onTgtDbChange($event.target.value)">
@@ -1151,6 +1237,7 @@ initConnections()
                   </select>
                 </label>
               </div>
+              <div v-if="st.tgtLoadErr" class="sd-err mono" style="margin:6px 0 0">目标库加载失败：{{ st.tgtLoadErr }}</div>
 
               <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                 <span style="font-size:12px;font-weight:600">表选择</span>
@@ -1268,7 +1355,7 @@ initConnections()
                           <span class="spacer"></span>
                           <span v-if="tb.target_exists" class="badge y">已存在</span>
                           <span v-else class="badge g">将新建</span>
-                          <span v-if="tb.primary_key" class="badge n">PK {{ txt(tb.primary_key) }}</span>
+                          <span v-if="tablePk(tb)" class="badge n">PK {{ tablePk(tb) }}</span>
                           <span class="muted" style="font-size:11px">{{ previewColumnTotal(tb) }} 列</span>
                         </div>
                         <div class="card-b">
@@ -1357,7 +1444,7 @@ initConnections()
                           <span v-else class="dim">—</span>
                         </td>
                         <td class="right" style="white-space:nowrap">
-                          <button type="button" class="btn ghost sd-job-detail" :data-id="x.job_id" @click="loadJobDetail(x.job_id)">详情</button> <button v-if="x.state === 'running' && !x.cancel_requested" type="button" class="btn ghost sd-job-cancel" :data-id="x.job_id" @click="jobCancel(x.job_id)">取消</button> <button v-if="x.resumable === true || x.state === 'cancelled'" type="button" class="btn ghost sd-job-resume" :data-id="x.job_id" @click="jobResume(x.job_id)">续传</button>
+                          <button type="button" class="btn ghost sd-job-detail" :data-id="x.job_id" @click="loadJobDetail(x.job_id)">详情</button> <button v-if="x.state === 'running' && !x.cancel_requested" type="button" class="btn ghost sd-job-cancel" :data-id="x.job_id" :disabled="!!st.jobAct['cancel:' + x.job_id]" @click="jobCancel(x.job_id)">取消</button> <button v-if="x.resumable === true || x.state === 'cancelled'" type="button" class="btn ghost sd-job-resume" :data-id="x.job_id" :disabled="!!st.jobAct['resume:' + x.job_id]" @click="jobResume(x.job_id)">续传</button>
                         </td>
                       </tr>
                     </template>
@@ -1414,7 +1501,7 @@ initConnections()
               </button>
             </div>
             <div class="card-b">
-              <div id="sdTplsErr" class="sd-err mono" v-show="!!st.tplsErr">{{ st.tplsErr }}</div>
+              <div id="sdTplsErr" class="sd-err mono" v-show="!!tplsErrText">{{ tplsErrText }}</div>
               <div class="sd-tblwrap">
                 <table class="mini">
                   <thead><tr><th>名称</th><th>描述</th><th>源 → 目标</th><th>表数</th><th>脱敏</th><th>更新时间</th><th></th></tr></thead>
@@ -1482,6 +1569,11 @@ initConnections()
 </template>
 
 <style>
+.sd-conn-wrap{display:inline-flex;align-items:center;gap:6px;height:28px;min-width:190px;max-width:100%;padding-left:7px;border-radius:var(--r-sm);border:1px solid var(--border);background:var(--bg);box-sizing:border-box}
+.sd-conn-wrap:focus-within{border-color:var(--accent)}
+.sd-conn-wrap .db-ico{width:16px;height:16px;flex:none}
+.sd-conn-wrap .db-ico svg{width:15px;height:15px}
+.sd-conn-wrap select.sd-conn-sel{flex:1;min-width:0;width:100%;height:26px;border:0;background:transparent;padding:0 6px 0 0;outline:none;color:var(--fg);font-size:12px}
 .sd-tables{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:2px 10px;max-height:190px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px;margin:6px 0;background:var(--bg)}
 .sd-tables label.sd-tbl{display:flex;gap:6px;align-items:center;font-size:12px;padding:2px 4px;border-radius:6px;cursor:pointer;min-width:0}
 .sd-tables label.sd-tbl:hover{background:var(--hover, rgba(148,163,184,.12))}
