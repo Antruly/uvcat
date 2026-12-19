@@ -2,10 +2,11 @@
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { S, ensureOpen, toast } from '../../../store'
 import {
-  MODES, PREVIEW_MAX_LINES,
-  txt, fmtDateTime, fileNameFor, exportSql, clipPreview, fmtErr,
-  engineOf, engineName, connLabel, defaultSchema,
-  fetchSchemas, fetchTables, downloadText, copyText
+  MODES, PREVIEW_MAX_ROWS,
+  txt, asDate, fmtDateTime, fileNameFor, exportSql, annotatePreview,
+  clipPreview, fmtErr, engineOf, engineName, connLabel, defaultSchema,
+  isDumpConn, fetchSchemas, fetchTableList, fetchColumns,
+  downloadText, copyText
 } from './sqldump/sqldumpApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
@@ -15,11 +16,12 @@ let started = false
 let seqDbs = 0
 let seqTables = 0
 let seqPreview = 0
+let colsSeq = 0
 
-/* ---------- 连接（与参考页一致：列出已保存连接） ---------- */
+/* ---------- 连接（与参考页一致：不列出 Redis；MongoDB 保留以展示真实不支持错误） ---------- */
 const conns = computed(() => {
-  const base = (S.connections || []).filter(c => c && c.id)
-  if (props.conn && props.conn.id && !base.some(c => c.id === props.conn.id)) {
+  const base = (S.connections || []).filter(c => c && c.id && isDumpConn(c))
+  if (props.conn && props.conn.id && isDumpConn(props.conn) && !base.some(c => c.id === props.conn.id)) {
     return base.concat([props.conn])
   }
   return base
@@ -57,8 +59,9 @@ const st = reactive({
   schema: '',
   schemaState: 'idle', // idle | loading | ready | error | empty
   engineTag: 'SQL',
-  tables: [],
+  tables: [],          // [{ name, rows, type, engine, comment, collection }]
   selTables: {},
+  tableCols: {},       // { tableName: columnCount }
   tableLoading: false,
   tableError: '',
   mode: 'both',
@@ -71,13 +74,22 @@ const st = reactive({
   actionError: ''
 })
 
-const selectedTables = computed(() => st.tables.filter(n => !!st.selTables[n]))
+const selectedTables = computed(() => st.tables.filter(t => !!st.selTables[t.name]).map(t => t.name))
+
 const dbPlaceholder = computed(() => {
   if (st.schemaState === 'loading') return '加载中…'
   if (st.schemaState === 'error') return '—'
+  if (st.schemaState === 'empty') return '（无库/模式）'
   if (!conns.value.length) return '—'
   return '—'
 })
+
+function tableMetaText(t) {
+  const cols = st.tableCols[t.name]
+  const colsTxt = (cols == null ? '—' : String(cols)) + ' 列'
+  const rowsTxt = (t.rows == null ? '—' : String(t.rows)) + ' 行'
+  return colsTxt + ' · ' + rowsTxt
+}
 
 function clearSelection() {
   for (const k of Object.keys(st.selTables)) delete st.selTables[k]
@@ -103,6 +115,7 @@ function exportOpts() {
 function resetTablesView() {
   st.tables = []
   clearSelection()
+  st.tableCols = {}
   st.tableError = ''
   st.preview = ''
   st.previewMeta = ''
@@ -110,20 +123,47 @@ function resetTablesView() {
   st.actionError = ''
 }
 
-/* ---------- 元数据：库列表 / 表列表 ---------- */
-async function fillDbs() {
+/* ---------- 元数据：库列表 / 表列表 / 列数 ---------- */
+async function loadColumnCounts(cid, schema, my, infos) {
+  const token = ++colsSeq
+  if (!infos || !infos.length) return
+  const list = infos.filter(t => !t.collection)
+  if (!list.length) return
+  let idx = 0
+  const runOne = async () => {
+    while (idx < list.length) {
+      if (!alive || token !== colsSeq || my !== seqTables) return
+      const t = list[idx++]
+      try {
+        const cols = await fetchColumns(cid, schema, t.name)
+        if (!alive || token !== colsSeq || my !== seqTables) return
+        st.tableCols[t.name] = cols.length
+      } catch (e) {
+        /* 列数只用于列表展示，失败时保留「— 列」占位 */
+      }
+    }
+  }
+  const workers = Math.min(6, list.length)
+  await Promise.all(Array.from({ length: workers }, runOne))
+}
+
+async function fillDbs(keepSchema) {
   const conn = findConn(st.connId)
+  const prevSchema = st.schema
   const myDb = ++seqDbs
   ++seqTables
   ++seqPreview
+  ++colsSeq
   st.schemas = []
   st.schema = ''
   st.schemaState = 'loading'
+  st.engineTag = conn ? engineName(conn) : 'SQL'
   resetTablesView()
   st.tableLoading = true
   if (!conn) {
     st.schemaState = conns.value.length ? 'error' : 'idle'
     st.tableLoading = false
+    if (conns.value.length) st.tableError = '未找到所选连接'
     return
   }
   try {
@@ -132,7 +172,9 @@ async function fillDbs() {
     const names = await fetchSchemas(cid, conn)
     if (!alive || myDb !== seqDbs) return
     st.schemas = names
-    const def = defaultSchema(conn, names, S.treeCurDb)
+    const def = keepSchema && prevSchema && names.indexOf(prevSchema) >= 0
+      ? prevSchema
+      : defaultSchema(conn, names, S.treeCurDb)
     st.schema = def
     st.schemaState = names.length ? 'ready' : 'empty'
     st.engineTag = engineName(conn)
@@ -149,6 +191,7 @@ async function fillDbs() {
     st.tableError = '读取数据库列表失败：' + msg
     st.tables = []
     clearSelection()
+    st.tableCols = {}
     st.preview = ''
     st.previewMeta = ''
     st.previewErr = ''
@@ -160,8 +203,10 @@ async function fillTables() {
   const db = st.schema
   const my = ++seqTables
   ++seqPreview
+  ++colsSeq
   st.tables = []
   clearSelection()
+  st.tableCols = {}
   st.tableError = ''
   st.preview = ''
   st.previewMeta = ''
@@ -175,22 +220,24 @@ async function fillTables() {
   try {
     const cid = txt(await ensureOpen(conn))
     if (!alive || my !== seqTables || st.connId !== conn.id || st.schema !== db) return
-    const names = await fetchTables(cid, conn, db)
+    const infos = await fetchTableList(cid, conn, db)
     if (!alive || my !== seqTables || st.connId !== conn.id || st.schema !== db) return
     st.tableLoading = false
-    st.tables = names
-    selectTables(names)
-    if (!names.length) {
+    st.tables = infos
+    selectTables(infos.map(t => t.name))
+    if (!infos.length) {
       st.preview = ''
       st.previewMeta = ''
       return
     }
+    loadColumnCounts(cid, db, my, infos)
     await refreshPreview()
   } catch (e) {
     if (!alive || my !== seqTables) return
     st.tableLoading = false
     st.tables = []
     clearSelection()
+    st.tableCols = {}
     st.tableError = '读取表列表失败：' + fmtErr(e)
     st.preview = ''
     st.previewMeta = ''
@@ -201,17 +248,15 @@ async function fillTables() {
 /* ---------- 预览 / 复制 / 下载 ---------- */
 async function refreshPreview() {
   const o = exportOpts()
-  const now = fmtDateTime(new Date())
-  const fn = fileNameFor(o.schema, o.tables, o.mode)
   const my = ++seqPreview
+  const startedAt = new Date()
   st.actionError = ''
+  st.previewErr = ''
   if (!o.conn || !o.tables.length || !o.schema) {
     st.preview = ''
     st.previewMeta = ''
-    st.previewErr = ''
     return
   }
-  st.previewErr = ''
   st.previewMeta = '正在从后台生成预览…'
   st.preview = '正在读取后台导出内容…'
   try {
@@ -226,19 +271,21 @@ async function refreshPreview() {
     })
     if (!alive || my !== seqPreview) return
     const full = txt(j.content)
-    const clipped = clipPreview(full)
+    const maxRows = Number(j.preview_rows_per_table != null ? j.preview_rows_per_table : PREVIEW_MAX_ROWS)
+    const annotated = annotatePreview(full, maxRows)
+    const clipped = clipPreview(annotated)
+    const when = asDate(j.generated_at, startedAt)
+    const fn = fileNameFor(o.schema, o.tables, o.mode, when)
+    const tableCount = Number(j.tables != null ? j.tables : o.tables.length) || 0
     st.preview = clipped.text
-    st.previewMeta = '导出时间：' + (j.generated_at || now) + ' · ' +
-      (j.tables || o.tables.length) + ' 张表 · 预览 ' +
-      Math.min(clipped.linesAll, PREVIEW_MAX_LINES) + ' 行 / 预览显示 ' +
-      clipped.text.length.toLocaleString() + ' 字节（完整 ' +
-      (j.bytes || full.length).toLocaleString() + ' 字节） · ' + fn
+    st.previewMeta = '导出时间：' + fmtDateTime(when) + ' · ' + tableCount + ' 张表 · 预览 ' +
+      clipped.lines + ' 行 / ' + clipped.bytes.toLocaleString() + ' 字节 · ' + fn
   } catch (e) {
     if (!alive || my !== seqPreview) return
     const msg = fmtErr(e)
     st.previewErr = msg
     st.preview = ''
-    st.previewMeta = '导出时间：' + now + ' · 后台导出失败：' + msg
+    st.previewMeta = '导出时间：' + fmtDateTime(startedAt) + ' · 后台导出失败：' + msg
     st.actionError = msg
   }
 }
@@ -294,8 +341,6 @@ async function download() {
     toast('后台导出失败：未找到连接', 'i-x')
     return
   }
-  const now = fmtDateTime(new Date())
-  const fn = fileNameFor(o.schema, o.tables, o.mode)
   st.downloading = true
   st.actionError = ''
   try {
@@ -310,11 +355,16 @@ async function download() {
     })
     if (!alive) return
     const content = txt(j.content)
-    const stamp3 = String(j.generated_at || now).replace(/[^0-9]/g, '').slice(0, 14) || 'export'
-    const fn2 = fn.replace(/\d{8}_\d{6}\.sql$/, stamp3 + '.sql')
-    downloadText(fn2, content)
-    toast('已从后台导出 SQL 文件：' + (j.tables || o.tables.length) + ' 张表 → ' + fn2 +
-      '（' + (j.rows || 0) + ' 行 · ' + (j.bytes || content.length).toLocaleString() + ' 字节）', 'i-down')
+    const when = asDate(j.generated_at, new Date())
+    const fn = fileNameFor(o.schema, o.tables, o.mode, when)
+    const info = downloadText(fn, content)
+    if (info) {
+      info.generatedAt = fmtDateTime(when)
+      info.tables = Number(j.tables != null ? j.tables : o.tables.length) || 0
+      info.rows = Number(j.rows || 0)
+    }
+    toast('已导出 SQL 文件：' + (j.tables != null ? j.tables : o.tables.length) + ' 张表 → ' + fn +
+      '（' + fmtDateTime(when) + '）', 'i-down')
   } catch (e) {
     if (!alive) return
     const msg = fmtErr(e)
@@ -333,17 +383,23 @@ function onConnChange(val) {
 }
 
 function onDbChange(val) {
-  st.schema = val || ''
+  const next = val || ''
+  if (st.schema === next) return
+  st.schema = next
   fillTables()
 }
 
 function onModeChange(val) {
-  st.mode = val || 'both'
+  const next = val || 'both'
+  if (st.mode === next) return
+  st.mode = next
   refreshPreview()
 }
 
 function onDropChange(checked) {
-  st.drop = !!checked
+  const next = !!checked
+  if (st.drop === next) return
+  st.drop = next
   refreshPreview()
 }
 
@@ -353,12 +409,12 @@ function onTableToggle(name, checked) {
 }
 
 function selectAll() {
-  st.tables.forEach(n => { st.selTables[n] = true })
+  st.tables.forEach(t => { st.selTables[t.name] = true })
   refreshPreview()
 }
 
 function selectNone() {
-  st.tables.forEach(n => { st.selTables[n] = false })
+  st.tables.forEach(t => { st.selTables[t.name] = false })
   refreshPreview()
 }
 
@@ -366,7 +422,7 @@ function onRefresh() {
   if (!conns.value.length) return
   const c = findConn(st.connId) || pickConn()
   if (c && st.connId !== c.id) st.connId = c.id
-  fillDbs()
+  fillDbs(true)
   toast('已刷新导出预览', 'i-refresh')
 }
 
@@ -381,7 +437,25 @@ function initPage() {
 
 watch(() => conns.value.map(c => c.id).join('|'), () => {
   if (!alive) return
-  if (!conns.value.length) return
+  if (!conns.value.length) {
+    started = false
+    st.connId = ''
+    st.schemas = []
+    st.schema = ''
+    st.schemaState = 'idle'
+    st.engineTag = 'SQL'
+    st.tables = []
+    st.selTables = {}
+    st.tableCols = {}
+    st.tableLoading = false
+    st.tableError = ''
+    st.preview = ''
+    st.previewMeta = ''
+    st.previewErr = ''
+    st.actionError = ''
+    ++seqDbs; ++seqTables; ++seqPreview; ++colsSeq
+    return
+  }
   if (!started) {
     initPage()
     return
@@ -392,6 +466,13 @@ watch(() => conns.value.map(c => c.id).join('|'), () => {
   }
 })
 
+watch(() => (props.conn && props.conn.id) || '', (id) => {
+  if (!alive || !started || !id) return
+  if (st.connId === id || !findConn(id)) return
+  st.connId = id
+  fillDbs()
+})
+
 onMounted(() => {
   alive = true
   initPage()
@@ -399,9 +480,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   alive = false
-  seqDbs++
-  seqTables++
-  seqPreview++
+  ++seqDbs
+  ++seqTables
+  ++seqPreview
+  ++colsSeq
 })
 </script>
 
@@ -419,6 +501,7 @@ onBeforeUnmount(() => {
           <div class="sqld-row">
             <label class="fld">连接
               <select class="inp" id="sqldConn" :value="st.connId" :disabled="!conns.length" @change="onConnChange($event.target.value)">
+                <option v-if="!conns.length" value="">—</option>
                 <option v-for="c in conns" :key="c.id" :value="c.id">{{ connLabel(c) }}</option>
               </select>
             </label>
@@ -441,13 +524,13 @@ onBeforeUnmount(() => {
           <div class="sqld-tables" id="sqldTables">
             <div v-if="!conns.length" class="sqld-empty">没有可导出的连接</div>
             <div v-else-if="st.tableLoading" class="sqld-empty">正在从后台读取表列表…</div>
-            <div v-else-if="st.tableError" class="sqld-empty">{{ st.tableError }}</div>
+            <div v-else-if="st.tableError" class="idx-error-box" id="sqldTablesError" style="grid-column:1/-1;margin-top:0">{{ st.tableError }}</div>
             <template v-else-if="st.tables.length">
-              <label v-for="n in st.tables" :key="n" class="sqld-tbl" :class="{ on: !!st.selTables[n] }">
-                <input type="checkbox" class="sqld-tbl-chk" :value="n" :checked="!!st.selTables[n]"
-                       @change="onTableToggle(n, $event.target.checked)">
-                <span class="nm mono">{{ n }}</span>
-                <span class="sqld-tbl-meta">后台读取</span>
+              <label v-for="t in st.tables" :key="t.name" class="sqld-tbl" :class="{ on: !!st.selTables[t.name] }">
+                <input type="checkbox" class="sqld-tbl-chk" :value="t.name" :checked="!!st.selTables[t.name]"
+                       @change="onTableToggle(t.name, $event.target.checked)">
+                <span class="nm mono">{{ t.name }}</span>
+                <span class="sqld-tbl-meta">{{ tableMetaText(t) }}</span>
               </label>
             </template>
             <div v-else class="sqld-empty">当前数据库没有可导出的表或集合</div>
