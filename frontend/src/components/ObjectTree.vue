@@ -219,7 +219,12 @@ const DB_CAPS = {
   redis: { redis: true, newDb: false },
   mongo: { mongo: true, collections: true, newDb: true }
 }
-function engOf(conn) { return normDesignEngine((conn && conn.db) || 'mysql') }
+function engOf(conn) {
+  const raw = String((conn && conn.db) || 'mysql').toLowerCase()
+  // Redis 不是 SQL 设计方言，normDesignEngine 会把它归一化成 mysql，导致右键菜单落进 SQL 分支
+  if (raw === 'redis') return 'redis'
+  return normDesignEngine(raw)
+}
 function capsOf(conn) { return DB_CAPS[engOf(conn)] || DB_CAPS.mysql }
 function qid(eng, n) { return designQIdent(eng, n) }
 function qtable(eng, schema, table) {
