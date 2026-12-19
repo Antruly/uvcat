@@ -61,6 +61,8 @@ class LogStore {
   bool set_settings(const LogSettings& s, std::string* err);
   size_t prune_expired();
   void prune_if_due();
+  /// 磁盘文件被外部删除后清空内存条目（不触碰文件），后续写入会重建文件。
+  void forget_file();
   std::string path() const { return path_; }
   std::string settings_path() const { return settings_path_; }
   size_t size() const;

@@ -21,7 +21,7 @@ export const ALL = [
   'security.users', 'security.roles', 'audit.read', 'audit.clear', 'approvals', 'privacy',
   'skills.manage', 'api-keys.manage', 'server.settings',
   'mcp.connect', 'mcp.query', 'mcp.approval', 'mcp.resources',
-  'terminal.execute'
+  'terminal.execute', 'system.storage'
 ]
 
 export const LABELS = {
@@ -41,6 +41,7 @@ export const LABELS = {
   'skills.manage': 'Skills / MCP 管理', 'api-keys.manage': 'API Keys 管理',
   'server.settings': '服务监听与访问控制设置',
   'terminal.execute': '终端命令窗口',
+  'system.storage': '资源清理（数据目录文件管理 / 清理）',
   'mcp.connect': 'MCP 连接', 'mcp.query': 'MCP 查询', 'mcp.approval': 'MCP 审批', 'mcp.resources': 'MCP 资源'
 }
 
@@ -52,7 +53,8 @@ export const MOD_PERM = {
   'api-keys': 'api-keys.manage', 'mcp-skills': 'skills.manage', 'user-roles': 'security.roles',
   'tablespace': 'ddl:maintenance', 'events': 'schedule', 'triggers': 'ddl:alter',
   'terminal': 'terminal.execute', 'sqlcmd': 'query.execute', 'rediscli': 'query.execute', 'mongosh': 'query.execute',
-  'server-settings': 'server.settings'
+  'server-settings': 'server.settings',
+  'storage-cleaner': 'system.storage'
 }
 
 /** 关键按钮门控映射（与参考原型一致，并覆盖编辑/删除/工作台等关键按钮） */
@@ -109,7 +111,7 @@ function addAll(out, arr) {
 export function expandBackendPerms(raw) {
   if (!Array.isArray(raw)) return []
   const list = raw.map(p => String(p))
-  const coarse = list.some(p => /^(data:|ddl:|mask:|security:|approval:|admin:|sync\.|backup$|restore$)/.test(p))
+  const coarse = list.some(p => /^(data:|ddl:|mask:|security:|approval:|admin:|system:|sync\.|backup$|restore$)/.test(p))
   if (!coarse) return list.filter(p => ALL_SET.has(p))
   const out = {}
   if (list.indexOf('data:real') >= 0) addAll(out, READ_EXPANSION)
@@ -123,6 +125,7 @@ export function expandBackendPerms(raw) {
     addAll(out, ['security.users', 'security.roles', 'audit.read', 'audit.clear', 'api-keys.manage', 'skills.manage', 'server.settings'])
   }
   if (list.indexOf('approval:request') >= 0) { out['approvals'] = true; out['mcp.approval'] = true }
+  if (list.indexOf('system:storage') >= 0) out['system.storage'] = true
   list.forEach(p => {
     if (p.indexOf(':') < 0 || /^[a-z]+\./.test(p)) {
       if (ALL_SET.has(p)) out[p] = true

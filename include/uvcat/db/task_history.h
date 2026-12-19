@@ -78,6 +78,9 @@ class TaskHistory {
   /// 清空内存与文件。返回 true 表示文件已截断。
   bool clear();
 
+  /// 磁盘文件被外部删除后清空内存（不触碰文件）。
+  void forget_file();
+
   std::string path() const { return path_; }
 
  private:

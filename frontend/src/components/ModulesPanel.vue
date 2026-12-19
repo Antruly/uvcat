@@ -2,6 +2,7 @@
 import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { S, MODS, SYS_MODS, DB_CAPS, activeConn, curWs, ctxOf, SYS_ID, activateCtx, openModuleTab, openDockMenuFor, startDrag, endDrag, activeTab } from '../store'
 import { TYPE_NAME } from '../dbicons'
+import { can as permCan } from '../perm'
 
 const isBar = computed(() => S.layout.modules === 'top' || S.layout.modules === 'bottom')
 const listEl = ref(null)
@@ -39,7 +40,7 @@ const dbList = computed(() => {
   const caps = DB_CAPS[engine.value] || DB_CAPS.mysql
   return MODS.filter(m => caps.includes(m[0]))
 })
-const sysList = computed(() => SYS_MODS.map(k => MODS.find(m => m[0] === k)).filter(Boolean))
+const sysList = computed(() => SYS_MODS.map(k => MODS.find(m => m[0] === k)).filter(Boolean).filter(m => m[0] !== 'storage-cleaner' || permCan('system.storage')))
 const list = computed(() => effMode.value === 'sys' ? sysList.value : dbList.value)
 watch([list, isBar, () => S.layout.modules], () => nextTick(measure))
 

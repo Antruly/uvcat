@@ -115,6 +115,8 @@ class QueryHistory {
 
   /// 清空内存并截断文件；返回清掉的条数。
   size_t clear();
+  /// 磁盘文件被外部删除后清空内存（不触碰文件）。
+  void forget_file();
 
   size_t size() const;
   size_t capacity() const { return capacity_; }

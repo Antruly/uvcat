@@ -8,7 +8,7 @@
  *   masked —— 脱敏只读用户：查询/导出/备份强制脱敏，禁止任何编辑写操作
  * 细粒度权限（permissions）：
  *   data:real / data:edit / ddl:create / ddl:alter / ddl:drop / ddl:maintenance
- *   / mask:manage / security:manage
+ *   / mask:manage / security:manage / terminal.execute / system:storage
  * 角色可自定义 CRUD（roles 持久化在 security.json）；用户支持 password 登录
  * （salted SHA-256）、token、启用/禁用、按角色取权限或用户级 permissions 覆盖。
  * 登录页始终生效：未携带有效 token 的 /api 请求一律 401（公开接口除外）。

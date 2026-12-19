@@ -668,6 +668,12 @@ bool QueryHistory::at(size_t index_from_newest, QueryHistoryEntry* out) const {
   return true;
 }
 
+void QueryHistory::forget_file() {
+  std::lock_guard<std::mutex> lk(mu_);
+  entries_.clear();
+  next_id_ = 1;
+}
+
 size_t QueryHistory::clear() {
   std::lock_guard<std::mutex> lk(mu_);
   const size_t n = entries_.size();

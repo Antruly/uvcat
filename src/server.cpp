@@ -2677,6 +2677,8 @@ class UvcatServer::Impl {
         path == "/api/search" || path == "/api/complete" ||
         path == "/api/quick_search")
       return is_get;
+    if (path.rfind("/api/storage/", 0) == 0 || path == "/api/storage")
+      return true;
     if (path.rfind("/api/meta/", 0) == 0) return is_get;
     if (path == "/api/ping" || path == "/api/connect" || path == "/api/disconnect" ||
         path == "/api/connections/open" || path == "/api/terminal/exec" ||
@@ -3494,6 +3496,9 @@ class UvcatServer::Impl {
       }
       if (path.rfind("/api/logs", 0) == 0) {
         if (!require_perm("security:manage")) return;
+      }
+      if (path.rfind("/api/storage/", 0) == 0 || path == "/api/storage") {
+        if (!require_perm("system:storage")) return;
       }
       if (path.rfind("/api/skills", 0) == 0) {
         const bool write = req.method() != uvcpp::http_method::HTTP_GET &&
@@ -6854,6 +6859,7 @@ class UvcatServer::Impl {
     register_profile_routes();
     register_security_routes();
     register_server_routes();
+    register_storage_routes();
     register_auth_routes();
     register_terminal_routes();
     register_meta_extra_routes();
@@ -12314,6 +12320,1145 @@ class UvcatServer::Impl {
 #endif
   }
 
+  // ---- 总文件资源清理中心（data_dir 下全部文件的查询 / 统计 / 删除 / 清理）----
+  static bool storage_within_root(const std::string& root,
+                                  const std::string& p) {
+    if (root.empty() || p.size() <= root.size()) return false;
+    if (p.compare(0, root.size(), root) != 0) return false;
+    return p[root.size()] == '/';
+  }
+
+  static std::string storage_trim_norm(const std::string& in) {
+    std::string out;
+    for (size_t i = 0; i < in.size(); ++i) {
+      const char c = in[i];
+      if (c == '/' && !out.empty() && out[out.size() - 1] == '/') continue;
+      out.push_back(c);
+    }
+    while (out.size() > 1 && out[out.size() - 1] == '/') out.resize(out.size() - 1);
+    return out;
+  }
+
+  std::string storage_data_root() const {
+    char buf[PATH_MAX];
+    if (realpath(cfg_.data_dir.c_str(), buf)) return std::string(buf);
+    std::string r = cfg_.data_dir;
+    while (r.size() > 1 && r[r.size() - 1] == '/') r.resize(r.size() - 1);
+    return r;
+  }
+
+  static std::string storage_lower_copy(std::string s) {
+    for (size_t i = 0; i < s.size(); ++i)
+      s[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+    return s;
+  }
+
+  static bool storage_ends_with(const std::string& s, const std::string& suf) {
+    return s.size() >= suf.size() &&
+           s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+  }
+
+  static std::string storage_category(const std::string& rel) {
+    const std::string low = storage_lower_copy(rel);
+    const size_t slash = low.find_last_of('/');
+    const std::string base =
+        slash == std::string::npos ? low : low.substr(slash + 1);
+    const std::string top =
+        low.find('/') == std::string::npos ? low : low.substr(0, low.find('/'));
+    // 缓存 / 临时文件（优先识别 .part-* / *.tmp / *.cache）
+    if (base.compare(0, 6, ".part-") == 0 || storage_ends_with(base, ".tmp") ||
+        storage_ends_with(base, ".part") || storage_ends_with(base, ".cache") ||
+        storage_ends_with(base, ".temp") || base.find(".tmp.") != std::string::npos ||
+        base.find(".part.") != std::string::npos ||
+        top == "cache" || top == ".cache" || top == "tmp" || top == "temp")
+      return "cache";
+    if (top == "backups") return "backup";
+    if (top == "uploads") return "upload";
+    if (top == "exports") return "export";
+    if (top == "jobs" || top == "backup_jobs" || top == "transfer_jobs" ||
+        top == "import_jobs")
+      return "job";
+    if (top == "logs") return "log";
+    if (base == "logs.jsonl" || base == "audit.jsonl" ||
+        base == "task_runs.jsonl" || base == "slow_queries.jsonl" ||
+        base == "logs_settings.json" ||
+        storage_ends_with(base, ".log"))
+      return "log";
+    if (storage_ends_with(base, ".uvb") || storage_ends_with(base, ".uvbak") ||
+        storage_ends_with(base, ".nb3") || storage_ends_with(base, ".uvb.zip") ||
+        storage_ends_with(base, ".nb3.zip"))
+      return "backup";
+    if (slash == std::string::npos &&
+        (storage_ends_with(base, ".sql") || storage_ends_with(base, ".dump") ||
+         storage_ends_with(base, ".bak") || storage_ends_with(base, ".zip")))
+      return "backup";
+    if (low.find('/') != std::string::npos &&
+        (top.compare(0, 7, "backup-") == 0 ||
+         top.compare(0, 9, "schedule-") == 0))
+      return "backup";
+    if (storage_ends_with(base, ".jsonl") &&
+        base.find("log") != std::string::npos)
+      return "log";
+    return "data";
+  }
+
+  struct StorageLockMap {
+    std::unordered_map<std::string, std::string> by_abs;
+  };
+
+  static void storage_add_lock_key(StorageLockMap& locks,
+                                   const std::string& abs,
+                                   const std::string& reason) {
+    if (abs.empty() || abs[0] != '/') return;
+    const std::string norm = storage_trim_norm(abs);
+    if (norm.size() <= 1) return;
+    locks.by_abs[norm] = reason;
+    char rb[PATH_MAX];
+    if (realpath(norm.c_str(), rb)) locks.by_abs[std::string(rb)] = reason;
+  }
+
+  static void storage_collect_json_paths(const nlohmann::json& j,
+                                         std::vector<std::string>* out,
+                                         int depth = 0) {
+    if (!out || depth > 4) return;
+    if (j.is_object()) {
+      static const char* path_keys[] = {
+          "input_path", "output_path", "zip_path", "_uploaded_file",
+          "uploaded_file", "source_path", "target_path", "output_file",
+          "sql_path", "uvb_path", "file_path", "dir", "output_dir",
+          "source_dir", "dest_dir", "save_path", "dest_path",
+          "checkpoint_path", nullptr};
+      for (auto it = j.begin(); it != j.end(); ++it) {
+        const std::string k = it.key();
+        bool is_path_key = false;
+        for (int i = 0; path_keys[i]; ++i)
+          if (k == path_keys[i]) is_path_key = true;
+        if (is_path_key) {
+          if (it->is_string()) out->push_back(it->get<std::string>());
+        } else if (k == "result" || k == "items" || k == "paths" ||
+                   k == "files" || k == "file") {
+          if (it->is_string()) {
+            if (k == "file") out->push_back(it->get<std::string>());
+          } else {
+            storage_collect_json_paths(*it, out, depth + 1);
+          }
+        }
+      }
+    } else if (j.is_array()) {
+      for (auto it = j.begin(); it != j.end(); ++it)
+        storage_collect_json_paths(*it, out, depth + 1);
+    }
+  }
+
+  StorageLockMap storage_collect_locks() {
+    StorageLockMap locks;
+    const std::string root = storage_data_root();
+    std::vector<nlohmann::json> active;
+    // 注意：这里不调用 ensure_backup_jobs_loaded()，避免把磁盘上仍标记
+    // running/paused 的任务记录改写为“服务重启已中断”，从而丢失软锁信息；
+    // 任务记录落盘在创建时立即持久化，下面的磁盘扫描可完整覆盖。
+    {
+      std::lock_guard<std::mutex> lk(backup_jobs_mu_);
+      for (auto it = backup_jobs_.begin(); it != backup_jobs_.end(); ++it) {
+        if (!it->second) continue;
+        nlohmann::json j = it->second->to_json(false);
+        const std::string st = tf_str(j, "state", "");
+        if (st == "running" || st == "paused") active.push_back(j);
+      }
+    }
+    // 直接读取持久任务记录：覆盖尚未载入内存的任务及测试样例
+    const char* dirs[] = {"jobs", "backup_jobs", "transfer_jobs", nullptr};
+    for (int di = 0; dirs[di]; ++di) {
+      const std::string dir = root + "/" + dirs[di];
+      DIR* d = opendir(dir.c_str());
+      if (!d) continue;
+      int scanned = 0;
+      struct dirent* e;
+      while ((e = readdir(d)) != nullptr) {
+        const std::string name = e->d_name;
+        if (name.size() < 6 ||
+            name.compare(name.size() - 5, 5, ".json") != 0)
+          continue;
+        if (++scanned > 500) break;
+        const std::string p = dir + "/" + name;
+        struct stat st;
+        if (::lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        std::string raw;
+        if (!tf_read_file(p, &raw) || raw.size() > 4 * 1024 * 1024) continue;
+        nlohmann::json j;
+        try { j = nlohmann::json::parse(raw); } catch (...) { continue; }
+        if (!j.is_object()) continue;
+        const std::string state = tf_str(j, "state", "");
+        if (state == "running" || state == "paused") active.push_back(j);
+      }
+      closedir(d);
+    }
+    for (size_t i = 0; i < active.size(); ++i) {
+      const nlohmann::json& j = active[i];
+      std::string id = tf_str(j, "id", tf_str(j, "job_id", ""));
+      if (id.empty()) id = "?";
+      const std::string state = tf_str(j, "state", "");
+      const std::string kind = tf_str(j, "kind", "");
+      std::string reason =
+          std::string(state == "paused" ? "被已暂停的任务占用" : "被运行中的任务占用") +
+          "（job_id=" + id +
+          (kind.empty() ? std::string() : std::string(", kind=") + kind) + "）";
+      std::vector<std::string> paths;
+      storage_collect_json_paths(j, &paths);
+      for (size_t p = 0; p < paths.size(); ++p) {
+        const std::string& rawp = paths[p];
+        if (rawp.empty()) continue;
+        std::string abs = rawp;
+        if (abs[0] != '/') abs = root + "/" + abs;
+        storage_add_lock_key(locks, abs, reason);
+      }
+      if (id != "?") {
+        storage_add_lock_key(locks, root + "/jobs/" + id + ".json", reason);
+        storage_add_lock_key(locks, root + "/backup_jobs/" + id + ".json", reason);
+      }
+    }
+    // 上传元数据显式 in_use 标记
+    const std::string udir = root + "/uploads";
+    DIR* ud = opendir(udir.c_str());
+    if (ud) {
+      struct dirent* e;
+      int scanned = 0;
+      while ((e = readdir(ud)) != nullptr) {
+        const std::string name = e->d_name;
+        if (name.size() < 6 ||
+            name.compare(name.size() - 5, 5, ".json") != 0)
+          continue;
+        if (++scanned > 1000) break;
+        std::string raw;
+        if (!tf_read_file(udir + "/" + name, &raw) ||
+            raw.size() > 1024 * 1024)
+          continue;
+        nlohmann::json m;
+        try { m = nlohmann::json::parse(raw); } catch (...) { continue; }
+        if (!m.is_object()) continue;
+        const std::string stored = tf_str(m, "file_name", "");
+        const std::string id = tf_str(m, "id", "");
+        const bool in_use = tf_bool(m, "in_use", false);
+        std::string reason;
+        if (in_use) {
+          reason = std::string("上传文件正在使用中（upload_id=") +
+                   (id.empty() ? name : id) + "）";
+          if (!stored.empty() && stored.find('/') == std::string::npos &&
+              stored.find("..") == std::string::npos)
+            storage_add_lock_key(locks, udir + "/" + stored, reason);
+          storage_add_lock_key(locks, udir + "/" + name, reason);
+        } else if (!stored.empty() && stored.find('/') == std::string::npos &&
+                   stored.find("..") == std::string::npos) {
+          // 被运行中还原任务引用的上传文件（input_path 命中）也需锁定其元数据
+          const std::string fr = storage_lock_reason_for(locks, udir + "/" + stored);
+          if (!fr.empty()) storage_add_lock_key(locks, udir + "/" + name, fr);
+        }
+      }
+      closedir(ud);
+    }
+    return locks;
+  }
+
+  struct StorageFileInfo {
+    std::string rel;
+    std::string name;
+    uint64_t size;
+    long long mtime;
+    long long mtime_ms;
+    std::string category;
+    bool is_symlink;
+    bool locked;
+    std::string lock_reason;
+    StorageFileInfo()
+        : size(0), mtime(0), mtime_ms(0), is_symlink(false), locked(false) {}
+  };
+
+  struct StorageScanResult {
+    std::string root;
+    std::vector<StorageFileInfo> files;
+    uint64_t total_bytes;
+    std::unordered_map<std::string, std::pair<uint64_t, uint64_t> > cats;
+    bool truncated;
+    size_t max_files;
+    std::vector<std::pair<std::string, std::string> > errors;
+    StorageScanResult() : total_bytes(0), truncated(false), max_files(50000) {}
+  };
+
+  StorageScanResult storage_scan(const StorageLockMap& locks,
+                                 size_t max_files = 50000) {
+    StorageScanResult res;
+    res.root = storage_data_root();
+    res.max_files = max_files;
+    static const char* all_cats[] = {"backup", "upload", "export", "job",
+                                     "log", "cache", "data", nullptr};
+    for (int i = 0; all_cats[i]; ++i)
+      res.cats[all_cats[i]] = std::make_pair(0ULL, 0ULL);
+    const std::string root = res.root;
+    std::vector<std::string> stack;
+    stack.push_back("");
+    while (!stack.empty() && !res.truncated) {
+      const std::string rel_dir = stack.back();
+      stack.pop_back();
+      const std::string abs_dir =
+          rel_dir.empty() ? root : root + "/" + rel_dir;
+      DIR* d = opendir(abs_dir.c_str());
+      if (!d) {
+        if (res.errors.size() < 50)
+          res.errors.push_back(std::make_pair(
+              rel_dir.empty() ? std::string(".") : rel_dir,
+              std::string(std::strerror(errno))));
+        continue;
+      }
+      struct dirent* e;
+      while ((e = readdir(d)) != nullptr) {
+        const std::string name = e->d_name;
+        if (name == "." || name == "..") continue;
+        const std::string rel =
+            rel_dir.empty() ? name : rel_dir + "/" + name;
+        const std::string abs = root + "/" + rel;
+        struct stat st;
+        if (::lstat(abs.c_str(), &st) != 0) {
+          if (res.errors.size() < 50)
+            res.errors.push_back(
+                std::make_pair(rel, std::string(std::strerror(errno))));
+          continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+          // 不跟随符号链接目录（lstat 下符号链接不是 S_ISDIR）
+          stack.push_back(rel);
+          continue;
+        }
+        if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) continue;
+        if (res.files.size() >= max_files) {
+          res.truncated = true;
+          break;
+        }
+        StorageFileInfo fi;
+        fi.rel = rel;
+        fi.name = name;
+        fi.size =
+            st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0ULL;
+        fi.mtime = static_cast<long long>(st.st_mtime);
+        fi.mtime_ms = fi.mtime * 1000LL;
+        fi.category = storage_category(rel);
+        fi.is_symlink = S_ISLNK(st.st_mode) != 0;
+        const std::string lr = storage_lock_reason_for(locks, abs);
+        if (!lr.empty()) {
+          fi.locked = true;
+          fi.lock_reason = lr;
+        }
+        res.total_bytes += fi.size;
+        res.cats[fi.category].first += 1;
+        res.cats[fi.category].second += fi.size;
+        res.files.push_back(fi);
+      }
+      closedir(d);
+    }
+    return res;
+  }
+
+  static std::string storage_lock_reason_for(const StorageLockMap& locks,
+                                             const std::string& abs) {
+    if (locks.by_abs.empty()) return std::string();
+    auto lookup = [&locks](const std::string& p) -> std::string {
+      std::string cur = p;
+      for (int depth = 0; depth < 64; ++depth) {
+        auto it = locks.by_abs.find(cur);
+        if (it != locks.by_abs.end()) return it->second;
+        const size_t slash = cur.find_last_of('/');
+        if (slash == std::string::npos || slash == 0) break;
+        cur = cur.substr(0, slash);
+      }
+      return std::string();
+    };
+    std::string r = lookup(abs);
+    if (!r.empty()) return r;
+    char rb[PATH_MAX];
+    if (realpath(abs.c_str(), rb)) {
+      r = lookup(std::string(rb));
+      if (!r.empty()) return r;
+    }
+    return std::string();
+  }
+
+  static std::string storage_norm_category(const std::string& raw) {
+    const std::string c = storage_lower_copy(raw);
+    if (c == "backups") return "backup";
+    if (c == "uploads") return "upload";
+    if (c == "exports") return "export";
+    if (c == "jobs" || c == "job_records") return "job";
+    if (c == "logs") return "log";
+    if (c == "caches") return "cache";
+    return c;
+  }
+
+  static bool storage_valid_rel(const std::string& rel, std::string* code,
+                                std::string* err) {
+    auto bad = [code, err](const char* c, const char* m) {
+      if (code) *code = c;
+      if (err) *err = m;
+      return false;
+    };
+    if (rel.empty()) return bad("invalid_path", "路径不能为空");
+    if (rel.size() > 4000) return bad("invalid_path", "路径过长");
+    for (size_t i = 0; i < rel.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(rel[i]);
+      if (c == 0 || c < 0x20 || c == 0x7f)
+        return bad("invalid_path", "路径包含控制字符");
+      if (c == '\\') return bad("invalid_path", "路径必须使用 POSIX 分隔符");
+    }
+    if (rel[0] == '/') return bad("absolute_path", "不允许绝对路径");
+    size_t pos = 0;
+    while (pos <= rel.size()) {
+      const size_t slash = rel.find('/', pos);
+      const std::string part =
+          slash == std::string::npos ? rel.substr(pos)
+                                     : rel.substr(pos, slash - pos);
+      if (part.empty() || part == "." || part == "..")
+        return bad("invalid_path", "路径包含非法片段（空 / . / ..）");
+      if (slash == std::string::npos) break;
+      pos = slash + 1;
+    }
+    return true;
+  }
+
+  void storage_post_delete_sync(const std::string& rel,
+                                const std::string& root,
+                                bool* audit_deleted) {
+    (void)root;
+    if (rel == "logs.jsonl") {
+      logs_.forget_file();
+    } else if (rel == "audit.jsonl") {
+      audit_.forget_file();
+      if (audit_deleted) *audit_deleted = true;
+    } else if (rel == "history.jsonl") {
+      history_.forget_file();
+    } else if (rel == "task_runs.jsonl") {
+      task_runs_.forget_file();
+    } else if (rel.rfind("jobs/", 0) == 0 ||
+               rel.rfind("backup_jobs/", 0) == 0) {
+      const size_t slash = rel.find('/');
+      const std::string base = rel.substr(slash + 1);
+      if (base.find('/') == std::string::npos && base.size() > 5 &&
+          base.compare(base.size() - 5, 5, ".json") == 0) {
+        const std::string id = base.substr(0, base.size() - 5);
+        std::lock_guard<std::mutex> lk(backup_jobs_mu_);
+        auto it = backup_jobs_.find(id);
+        if (it != backup_jobs_.end()) backup_jobs_.erase(it);
+      }
+    } else if (rel.rfind("transfer_jobs/", 0) == 0) {
+      const size_t slash = rel.find('/');
+      const std::string base = rel.substr(slash + 1);
+      if (base.find('/') == std::string::npos &&
+          storage_ends_with(base, ".state.json")) {
+        const std::string id = base.substr(0, base.size() - 11);
+        std::lock_guard<std::mutex> lk(transfer_jobs_mu_);
+        transfer_jobs_.erase(id);
+      }
+    }
+  }
+
+  nlohmann::json storage_delete_paths(const std::vector<std::string>& paths,
+                                      bool dry_run, const StorageLockMap& locks,
+                                      int* http_status,
+                                      bool* audit_was_deleted) {
+    const std::string root = storage_data_root();
+    nlohmann::json deleted = nlohmann::json::array();
+    nlohmann::json failed = nlohmann::json::array();
+    uint64_t freed = 0;
+    bool any_locked = false;
+    bool any_other = false;
+    bool all_not_found = !paths.empty();
+    bool audit_deleted = false;
+    for (size_t i = 0; i < paths.size(); ++i) {
+      const std::string& rel_in = paths[i];
+      auto fail = [&](const std::string& code, const std::string& msg) {
+        nlohmann::json f;
+        f["path"] = rel_in;
+        f["code"] = code;
+        f["error"] = msg;
+        failed.push_back(f);
+        if (code == "locked") any_locked = true;
+        else any_other = true;
+        if (code != "not_found") all_not_found = false;
+      };
+      std::string code, verr;
+      if (!storage_valid_rel(rel_in, &code, &verr)) {
+        fail(code, verr);
+        continue;
+      }
+      const std::string rel = rel_in;
+      const size_t slash = rel.find_last_of('/');
+      const std::string parent_rel =
+          slash == std::string::npos ? std::string() : rel.substr(0, slash);
+      const std::string base =
+          slash == std::string::npos ? rel : rel.substr(slash + 1);
+      const std::string parent_abs =
+          parent_rel.empty() ? root : root + "/" + parent_rel;
+      char pbuf[PATH_MAX];
+      if (!realpath(parent_abs.c_str(), pbuf)) {
+        fail("not_found", "文件不存在或父目录不存在");
+        continue;
+      }
+      const std::string parent_real = pbuf;
+      if (parent_real != root &&
+          !storage_within_root(root, parent_real)) {
+        fail("outside_data_dir", "路径超出数据目录范围");
+        continue;
+      }
+      const std::string abs = parent_real + "/" + base;
+      if (!storage_within_root(root, abs)) {
+        fail("outside_data_dir", "路径超出数据目录范围");
+        continue;
+      }
+      struct stat st;
+      if (::lstat(abs.c_str(), &st) != 0) {
+        if (errno == ENOENT) fail("not_found", "文件不存在");
+        else
+          fail("io_error", std::string("无法访问文件: ") + std::strerror(errno));
+        continue;
+      }
+      if (S_ISDIR(st.st_mode)) {
+        fail("is_directory", "仅支持删除文件，不能删除目录");
+        continue;
+      }
+      if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
+        fail("not_a_file", "不是普通文件");
+        continue;
+      }
+      if (S_ISLNK(st.st_mode)) {
+        char tbuf[PATH_MAX];
+        if (realpath(abs.c_str(), tbuf)) {
+          const std::string target = tbuf;
+          if (target != root && !storage_within_root(root, target)) {
+            fail("outside_data_dir", "符号链接指向数据目录之外，拒绝删除");
+            continue;
+          }
+        }
+        const std::string lr = storage_lock_reason_for(locks, abs);
+        if (!lr.empty()) {
+          fail("locked", lr);
+          continue;
+        }
+        const uint64_t sz =
+            st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0ULL;
+        if (!dry_run && ::unlink(abs.c_str()) != 0) {
+          fail("io_error", std::string("删除失败: ") + std::strerror(errno));
+          continue;
+        }
+        nlohmann::json d;
+        d["path"] = rel;
+        d["size"] = static_cast<long long>(sz);
+        deleted.push_back(d);
+        freed += sz;
+        continue;
+      }
+      char rbuf[PATH_MAX];
+      if (!realpath(abs.c_str(), rbuf)) {
+        fail("not_found", "文件不存在");
+        continue;
+      }
+      const std::string real = rbuf;
+      if (real != root && !storage_within_root(root, real)) {
+        fail("outside_data_dir", "路径超出数据目录范围");
+        continue;
+      }
+      const std::string lr = storage_lock_reason_for(locks, abs);
+      if (!lr.empty()) {
+        fail("locked", lr);
+        continue;
+      }
+      const uint64_t sz =
+          st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0ULL;
+      if (!dry_run && ::unlink(abs.c_str()) != 0) {
+        fail("io_error", std::string("删除失败: ") + std::strerror(errno));
+        continue;
+      }
+      nlohmann::json d;
+      d["path"] = rel;
+      d["size"] = static_cast<long long>(sz);
+      deleted.push_back(d);
+      freed += sz;
+      if (!dry_run) storage_post_delete_sync(rel, root, &audit_deleted);
+    }
+    bool ok = failed.empty();
+    int status = 200;
+    if (!dry_run) {
+      if (deleted.empty()) {
+        if (paths.empty()) status = 400;
+        else if (any_locked && !any_other) status = 409;
+        else if (all_not_found) status = 404;
+        else status = 400;
+      } else if (!failed.empty()) {
+        status = 207;
+      }
+    }
+    if (http_status) *http_status = status;
+    if (audit_was_deleted) *audit_was_deleted = audit_deleted;
+    nlohmann::json out;
+    out["ok"] = ok;
+    out["deleted"] = deleted;
+    out["failed"] = failed;
+    out["freed_bytes"] = static_cast<long long>(freed);
+    out["count"] = deleted.size();
+    out["failed_count"] = failed.size();
+    out["dry_run"] = dry_run;
+    if (!ok && failed.is_array() && !failed.empty()) {
+      out["code"] = failed[0].value("code", "");
+      out["error"] = failed[0].value("error", "");
+    }
+    return out;
+  }
+
+  nlohmann::json storage_cats_json(const StorageScanResult& scan) {
+    static const char* all_cats[] = {"backup", "upload", "export", "job",
+                                     "log", "cache", "data", nullptr};
+    nlohmann::json o = nlohmann::json::object();
+    for (int i = 0; all_cats[i]; ++i) {
+      const std::string k = all_cats[i];
+      nlohmann::json c;
+      auto it = scan.cats.find(k);
+      const uint64_t f = it == scan.cats.end() ? 0ULL : it->second.first;
+      const uint64_t b = it == scan.cats.end() ? 0ULL : it->second.second;
+      c["files"] = static_cast<long long>(f);
+      c["bytes"] = static_cast<long long>(b);
+      o[k] = c;
+    }
+    return o;
+  }
+
+  nlohmann::json storage_file_json(const StorageFileInfo& fi) {
+    nlohmann::json o;
+    o["path"] = fi.rel;
+    o["name"] = fi.name;
+    o["size"] = static_cast<long long>(fi.size);
+    o["mtime"] = fi.mtime;
+    o["mtime_ms"] = fi.mtime_ms;
+    o["category"] = fi.category;
+    o["locked"] = fi.locked;
+    o["lock_reason"] = fi.lock_reason;
+    o["protected"] = false;
+    o["is_symlink"] = fi.is_symlink;
+    o["type"] = fi.is_symlink ? "symlink" : "file";
+    return o;
+  }
+
+  void storage_fill_disk_json(const std::string& root, nlohmann::json* out) {
+    uint64_t total = 0, used = 0, freeb = 0;
+#ifndef _WIN32
+    struct statvfs sv;
+    if (::statvfs(root.c_str(), &sv) == 0) {
+      const uint64_t frs = static_cast<uint64_t>(sv.f_frsize);
+      total = static_cast<uint64_t>(sv.f_blocks) * frs;
+      const uint64_t bfree = static_cast<uint64_t>(sv.f_bfree) * frs;
+      freeb = static_cast<uint64_t>(sv.f_bavail) * frs;
+      used = total > bfree ? total - bfree : 0;
+    }
+#endif
+    (*out)["disk_total"] = static_cast<long long>(total);
+    (*out)["disk_used"] = static_cast<long long>(used);
+    (*out)["disk_free"] = static_cast<long long>(freeb);
+    (*out)["disk_available"] = static_cast<long long>(freeb);
+  }
+
+  static nlohmann::json storage_errors_json(
+      const StorageScanResult& scan) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (size_t i = 0; i < scan.errors.size(); ++i) {
+      nlohmann::json o;
+      o["path"] = scan.errors[i].first;
+      o["error"] = scan.errors[i].second;
+      arr.push_back(o);
+    }
+    return arr;
+  }
+
+  void storage_audit(const AuthInfo& a, const std::string& action, bool ok,
+                     const std::string& code, const std::string& error,
+                     const std::string& detail) {
+    AuditEntry e;
+    e.actor = a.username.empty() ? std::string("anonymous") : a.username;
+    e.actor_type = a.is_api_key ? "api_key"
+                                : (a.username == "local" ? "local" : "user");
+    e.action = action;
+    e.ok = ok;
+    e.code = code;
+    e.error = error;
+    e.detail = detail;
+    audit_.record(&e);
+  }
+
+  static bool storage_json_bool(const nlohmann::json& j, const char* key,
+                                bool fallback) {
+    if (!j.is_object() || !j.contains(key)) return fallback;
+    const nlohmann::json& v = j[key];
+    if (v.is_boolean()) return v.get<bool>();
+    if (v.is_number_integer()) return v.get<long long>() != 0;
+    if (v.is_string()) {
+      const std::string s = storage_lower_copy(v.get<std::string>());
+      return s == "1" || s == "true" || s == "yes" || s == "on";
+    }
+    return fallback;
+  }
+
+  static bool storage_parse_u64(const std::string& s, uint64_t* out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    if (errno == ERANGE || end == s.c_str() || *end != '\0') return false;
+    if (out) *out = static_cast<uint64_t>(v);
+    return true;
+  }
+
+  void register_storage_routes() {
+    auto send_json = [](uvcpp_web_response& resp, int status,
+                        const nlohmann::json& j) {
+      resp.status(status).json_str(
+          j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+      resp.end();
+    };
+    auto fail_json = [send_json](uvcpp_web_response& resp, int status,
+                                 const std::string& code,
+                                 const std::string& msg) {
+      nlohmann::json e;
+      e["ok"] = false;
+      if (!code.empty()) e["code"] = code;
+      e["error"] = msg;
+      send_json(resp, status, e);
+    };
+    auto check_perm = [this, fail_json](uvcpp_web_request& req,
+                                        uvcpp_web_response& resp) -> bool {
+      const AuthInfo a = auth_for(req);
+      if (!a.authenticated) {
+        fail_json(resp, 401, "unauthorized", "需要认证令牌");
+        return false;
+      }
+      if (!auth_has_perm(a, "system:storage")) {
+        audit_event(a, "storage_denied", "", "", "", false, "forbidden",
+                    "需要 资源清理（system:storage）权限");
+        fail_json(resp, 403, "forbidden",
+                  "需要 资源清理（system:storage）权限");
+        return false;
+      }
+      return true;
+    };
+
+    app_.get("/api/storage/summary", [this, check_perm, send_json](
+                                         uvcpp_web_request& req,
+                                         uvcpp_web_response& resp,
+                                         uvcpp_web_next) {
+      if (!check_perm(req, resp)) return;
+      const StorageLockMap locks = storage_collect_locks();
+      const StorageScanResult scan = storage_scan(locks, 50000);
+      nlohmann::json r;
+      r["ok"] = true;
+      r["data_dir"] = scan.root;
+      storage_fill_disk_json(scan.root, &r);
+      r["total_files"] = static_cast<long long>(scan.files.size());
+      r["total_bytes"] = static_cast<long long>(scan.total_bytes);
+      r["files"] = static_cast<long long>(scan.files.size());
+      r["bytes"] = static_cast<long long>(scan.total_bytes);
+      nlohmann::json disk;
+      disk["total_bytes"] = r["disk_total"];
+      disk["used_bytes"] = r["disk_used"];
+      disk["free_bytes"] = r["disk_free"];
+      disk["avail_bytes"] = r["disk_available"];
+      r["disk"] = disk;
+      size_t locked = 0;
+      uint64_t locked_bytes = 0;
+      for (size_t i = 0; i < scan.files.size(); ++i)
+        if (scan.files[i].locked) {
+          ++locked;
+          locked_bytes += scan.files[i].size;
+        }
+      r["locked_files"] = static_cast<long long>(locked);
+      r["locked_bytes"] = static_cast<long long>(locked_bytes);
+      r["categories"] = storage_cats_json(scan);
+      r["truncated"] = scan.truncated;
+      r["max_scan_files"] = static_cast<long long>(scan.max_files);
+      r["errors"] = storage_errors_json(scan);
+      r["error_count"] = static_cast<long long>(scan.errors.size());
+      send_json(resp, 200, r);
+    });
+
+    app_.get("/api/storage/files", [this, check_perm, send_json, fail_json](
+                                       uvcpp_web_request& req,
+                                       uvcpp_web_response& resp,
+                                       uvcpp_web_next) {
+      if (!check_perm(req, resp)) return;
+      const std::string q = qparam(req, "q");
+      std::string category = qparam(req, "category");
+      category = storage_norm_category(category);
+      const std::string sort = qparam(req, "sort");
+      const std::string min_s = qparam(req, "min_size");
+      const std::string max_s = qparam(req, "max_size");
+      const std::string older_s = qparam(req, "older_than_days");
+      const std::string limit_s = qparam(req, "limit");
+      const std::string offset_s = qparam(req, "offset");
+      bool has_min = false, has_max = false, has_older = false;
+      uint64_t min_size = 0, max_size = 0, older_days = 0, limit = 200,
+               offset = 0;
+      if (!min_s.empty()) {
+        if (!storage_parse_u64(min_s, &min_size)) {
+          fail_json(resp, 400, "invalid_min_size", "min_size 必须是非负整数");
+          return;
+        }
+        has_min = true;
+      }
+      if (!max_s.empty()) {
+        if (!storage_parse_u64(max_s, &max_size)) {
+          fail_json(resp, 400, "invalid_max_size", "max_size 必须是非负整数");
+          return;
+        }
+        has_max = true;
+      }
+      if (!older_s.empty()) {
+        if (!storage_parse_u64(older_s, &older_days)) {
+          fail_json(resp, 400, "invalid_older_than_days",
+                    "older_than_days 必须是非负整数");
+          return;
+        }
+        has_older = true;
+      }
+      if (!limit_s.empty()) {
+        if (!storage_parse_u64(limit_s, &limit)) {
+          fail_json(resp, 400, "invalid_limit", "limit 必须是非负整数");
+          return;
+        }
+        if (limit == 0) limit = 200;
+        if (limit > 2000) limit = 2000;
+      }
+      if (!offset_s.empty()) {
+        if (!storage_parse_u64(offset_s, &offset)) {
+          fail_json(resp, 400, "invalid_offset", "offset 必须是非负整数");
+          return;
+        }
+      }
+      const StorageLockMap locks = storage_collect_locks();
+      const StorageScanResult scan = storage_scan(locks, 50000);
+      const std::string ql = storage_lower_copy(q);
+      const long long now = static_cast<long long>(std::time(nullptr));
+      const long long cutoff = has_older
+                                   ? now - static_cast<long long>(older_days) * 86400LL
+                                   : 0;
+      std::vector<const StorageFileInfo*> matched;
+      uint64_t filtered_bytes = 0;
+      for (size_t i = 0; i < scan.files.size(); ++i) {
+        const StorageFileInfo& fi = scan.files[i];
+        if (!category.empty() && category != "all" &&
+            fi.category != category)
+          continue;
+        if (!ql.empty() &&
+            storage_lower_copy(fi.rel).find(ql) == std::string::npos)
+          continue;
+        if (has_min && fi.size < min_size) continue;
+        if (has_max && fi.size > max_size) continue;
+        if (has_older && fi.mtime >= cutoff) continue;
+        matched.push_back(&fi);
+        filtered_bytes += fi.size;
+      }
+      std::string srt = storage_lower_copy(sort);
+      if (srt.empty()) srt = "path";
+      std::sort(matched.begin(), matched.end(),
+                [&srt](const StorageFileInfo* a, const StorageFileInfo* b) {
+                  if (srt == "size_desc") {
+                    if (a->size != b->size) return a->size > b->size;
+                  } else if (srt == "size_asc") {
+                    if (a->size != b->size) return a->size < b->size;
+                  } else if (srt == "mtime_desc") {
+                    if (a->mtime != b->mtime) return a->mtime > b->mtime;
+                  } else if (srt == "mtime_asc") {
+                    if (a->mtime != b->mtime) return a->mtime < b->mtime;
+                  }
+                  return a->rel < b->rel;
+                });
+      const size_t total = matched.size();
+      nlohmann::json arr = nlohmann::json::array();
+      const size_t start =
+          offset > total ? total : static_cast<size_t>(offset);
+      const size_t end = std::min(total, start + static_cast<size_t>(limit));
+      for (size_t i = start; i < end; ++i)
+        arr.push_back(storage_file_json(*matched[i]));
+      nlohmann::json r;
+      r["ok"] = true;
+      r["data_dir"] = scan.root;
+      storage_fill_disk_json(scan.root, &r);
+      r["files"] = arr;
+      r["count"] = static_cast<long long>(arr.size());
+      r["total"] = static_cast<long long>(total);
+      r["filtered_bytes"] = static_cast<long long>(filtered_bytes);
+      r["total_files"] = static_cast<long long>(scan.files.size());
+      r["total_bytes"] = static_cast<long long>(scan.total_bytes);
+      r["all_files"] = static_cast<long long>(scan.files.size());
+      r["all_bytes"] = static_cast<long long>(scan.total_bytes);
+      r["categories"] = storage_cats_json(scan);
+      r["truncated"] = scan.truncated;
+      r["max_scan_files"] = static_cast<long long>(scan.max_files);
+      r["limit"] = static_cast<long long>(limit);
+      r["offset"] = static_cast<long long>(offset);
+      r["errors"] = storage_errors_json(scan);
+      send_json(resp, 200, r);
+    });
+
+    app_.post("/api/storage/delete", [this, check_perm, send_json, fail_json](
+                                         uvcpp_web_request& req,
+                                         uvcpp_web_response& resp,
+                                         uvcpp_web_next) {
+      if (!check_perm(req, resp)) return;
+      const AuthInfo auth = auth_for(req);
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc;
+      try { doc = nlohmann::json::parse(body); }
+      catch (...) {
+        fail_json(resp, 400, "invalid_json", "请求体不是合法 JSON");
+        return;
+      }
+      if (!doc.is_object()) {
+        fail_json(resp, 400, "invalid_json", "请求体必须是 JSON 对象");
+        return;
+      }
+      std::vector<std::string> paths;
+      if (doc.contains("paths")) {
+        if (!doc["paths"].is_array()) {
+          fail_json(resp, 400, "invalid_paths", "paths 必须是字符串数组");
+          return;
+        }
+        for (auto it = doc["paths"].begin(); it != doc["paths"].end(); ++it) {
+          if (it->is_string()) paths.push_back(it->get<std::string>());
+          else if (it->is_null()) paths.push_back(std::string());
+          else paths.push_back(it->dump());
+        }
+      } else if (doc.contains("path") && doc["path"].is_string()) {
+        paths.push_back(doc["path"].get<std::string>());
+      } else {
+        fail_json(resp, 400, "missing_paths", "缺少 paths");
+        return;
+      }
+      if (paths.empty()) {
+        fail_json(resp, 400, "missing_paths", "paths 不能为空");
+        return;
+      }
+      if (paths.size() > 5000) {
+        fail_json(resp, 400, "too_many_paths", "单次最多删除 5000 个文件");
+        return;
+      }
+      const bool dry_run = storage_json_bool(doc, "dry_run", false);
+      const StorageLockMap locks = storage_collect_locks();
+      int status = 200;
+      bool audit_deleted = false;
+      nlohmann::json out =
+          storage_delete_paths(paths, dry_run, locks, &status, &audit_deleted);
+      if (!dry_run && !audit_deleted) {
+        const int st = status;
+        const bool ok = (st == 200);
+        std::string code = ok ? "" : (st == 409 ? "locked" : "partial_or_failed");
+        std::string detail =
+            "action=storage_delete;requested=" + std::to_string(paths.size()) +
+            ";deleted=" + std::to_string(out["count"].get<long long>()) +
+            ";failed=" +
+            std::to_string(out["failed_count"].get<long long>()) +
+            ";freed_bytes=" +
+            std::to_string(out["freed_bytes"].get<long long>());
+        storage_audit(auth, "storage_delete", ok, code, ok ? "" : code,
+                      detail);
+      }
+      send_json(resp, status, out);
+    });
+
+    app_.post("/api/storage/cleanup", [this, check_perm, send_json, fail_json](
+                                          uvcpp_web_request& req,
+                                          uvcpp_web_response& resp,
+                                          uvcpp_web_next) {
+      if (!check_perm(req, resp)) return;
+      const AuthInfo auth = auth_for(req);
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc;
+      if (!body.empty()) {
+        try { doc = nlohmann::json::parse(body); }
+        catch (...) {
+          fail_json(resp, 400, "invalid_json", "请求体不是合法 JSON");
+          return;
+        }
+      } else {
+        doc = nlohmann::json::object();
+      }
+      if (!doc.is_object()) {
+        fail_json(resp, 400, "invalid_json", "请求体必须是 JSON 对象");
+        return;
+      }
+      std::string category;
+      if (doc.contains("category") && doc["category"].is_string())
+        category = storage_norm_category(doc["category"].get<std::string>());
+      const bool cat_selected = !category.empty() && category != "all";
+      if (cat_selected) {
+        static const char* valid_cats[] = {"backup", "upload", "export",
+                                           "job", "log", "cache", "data",
+                                           nullptr};
+        bool okc = false;
+        for (int i = 0; valid_cats[i]; ++i)
+          if (category == valid_cats[i]) okc = true;
+        if (!okc) {
+          fail_json(resp, 400, "invalid_category",
+                    "未知类别（可选 backup/upload/export/job/log/cache/data/all）");
+          return;
+        }
+      }
+      bool has_days = false;
+      uint64_t days = 0;
+      const char* day_keys[] = {"older_than_days", "keep_days", nullptr};
+      for (int i = 0; day_keys[i]; ++i) {
+        if (!doc.contains(day_keys[i]) || doc[day_keys[i]].is_null()) continue;
+        const nlohmann::json& v = doc[day_keys[i]];
+        unsigned long long dv = 0;
+        if (v.is_number_unsigned()) dv = v.get<unsigned long long>();
+        else if (v.is_number_integer()) {
+          const long long sv = v.get<long long>();
+          if (sv < 0) {
+            fail_json(resp, 400, "invalid_days", "保留天数必须是非负整数");
+            return;
+          }
+          dv = static_cast<unsigned long long>(sv);
+        } else if (v.is_string()) {
+          if (!storage_parse_u64(v.get<std::string>(), &days)) {
+            fail_json(resp, 400, "invalid_days", "保留天数必须是非负整数");
+            return;
+          }
+          has_days = true;
+          break;
+        } else {
+          fail_json(resp, 400, "invalid_days", "保留天数必须是非负整数");
+          return;
+        }
+        days = static_cast<uint64_t>(dv);
+        has_days = true;
+        break;
+      }
+      const std::string q = doc.contains("q") && doc["q"].is_string()
+                                ? doc["q"].get<std::string>()
+                                : std::string();
+      const bool dry_run = storage_json_bool(doc, "dry_run", false);
+      std::vector<std::string> paths;
+      if (doc.contains("paths") && !doc["paths"].is_null()) {
+        if (!doc["paths"].is_array()) {
+          fail_json(resp, 400, "invalid_paths", "paths 必须是字符串数组");
+          return;
+        }
+        for (auto it = doc["paths"].begin(); it != doc["paths"].end(); ++it) {
+          if (it->is_string()) paths.push_back(it->get<std::string>());
+          else paths.push_back(it->dump());
+        }
+      }
+      const bool has_filter = cat_selected || has_days || !q.empty() ||
+                              !paths.empty() || doc.contains("min_size") ||
+                              doc.contains("max_size");
+      if (!has_filter) {
+        fail_json(resp, 400, "missing_filter",
+                  "请指定 category / older_than_days / q / paths 等清理条件");
+        return;
+      }
+      bool has_min = false, has_max = false;
+      uint64_t min_size = 0, max_size = 0;
+      if (doc.contains("min_size") && !doc["min_size"].is_null()) {
+        const nlohmann::json& v = doc["min_size"];
+        if (v.is_number_unsigned())
+          min_size = v.get<unsigned long long>();
+        else if (v.is_number_integer() && v.get<long long>() >= 0)
+          min_size = static_cast<uint64_t>(v.get<long long>());
+        else if (v.is_string() && storage_parse_u64(v.get<std::string>(), &min_size)) {}
+        else {
+          fail_json(resp, 400, "invalid_min_size", "min_size 必须是非负整数");
+          return;
+        }
+        has_min = true;
+      }
+      if (doc.contains("max_size") && !doc["max_size"].is_null()) {
+        const nlohmann::json& v = doc["max_size"];
+        if (v.is_number_unsigned())
+          max_size = v.get<unsigned long long>();
+        else if (v.is_number_integer() && v.get<long long>() >= 0)
+          max_size = static_cast<uint64_t>(v.get<long long>());
+        else if (v.is_string() && storage_parse_u64(v.get<std::string>(), &max_size)) {}
+        else {
+          fail_json(resp, 400, "invalid_max_size", "max_size 必须是非负整数");
+          return;
+        }
+        has_max = true;
+      }
+      const StorageLockMap locks = storage_collect_locks();
+      std::vector<std::string> candidates;
+      const long long now = static_cast<long long>(std::time(nullptr));
+      const long long cutoff =
+          has_days ? now - static_cast<long long>(days) * 86400LL : 0;
+      const std::string ql = storage_lower_copy(q);
+      const bool only_paths = !paths.empty() && !cat_selected &&
+                              !has_days && ql.empty() && !has_min && !has_max;
+      if (only_paths) {
+        candidates = paths;
+      } else {
+        const StorageScanResult scan = storage_scan(locks, 50000);
+        std::vector<std::string> filtered;
+        for (size_t i = 0; i < scan.files.size(); ++i) {
+          const StorageFileInfo& fi = scan.files[i];
+          if (cat_selected && fi.category != category) continue;
+          if (has_days && fi.mtime >= cutoff) continue;
+          if (!ql.empty() &&
+              storage_lower_copy(fi.rel).find(ql) == std::string::npos)
+            continue;
+          if (has_min && fi.size < min_size) continue;
+          if (has_max && fi.size > max_size) continue;
+          filtered.push_back(fi.rel);
+        }
+        if (!paths.empty()) {
+          std::unordered_map<std::string, bool> allowed;
+          for (size_t i = 0; i < filtered.size(); ++i)
+            allowed[filtered[i]] = true;
+          for (size_t i = 0; i < paths.size(); ++i)
+            if (allowed.count(paths[i])) candidates.push_back(paths[i]);
+        } else {
+          candidates = filtered;
+        }
+      }
+      int status = 200;
+      bool audit_deleted = false;
+      nlohmann::json out;
+      if (candidates.empty()) {
+        out = nlohmann::json::object();
+        out["ok"] = true;
+        out["deleted"] = nlohmann::json::array();
+        out["failed"] = nlohmann::json::array();
+        out["freed_bytes"] = 0;
+        out["count"] = 0;
+        out["failed_count"] = 0;
+        out["dry_run"] = dry_run;
+      } else {
+        out = storage_delete_paths(candidates, dry_run, locks, &status,
+                                   &audit_deleted);
+      }
+      out["category"] = category;
+      if (has_days) out["older_than_days"] = static_cast<long long>(days);
+      out["mode"] = "cleanup";
+      if (!dry_run && !audit_deleted) {
+        const int st = status;
+        const bool ok = (st == 200);
+        const std::string code =
+            ok ? "" : (st == 409 ? "locked" : "partial_or_failed");
+        std::string detail =
+            "action=storage_cleanup;category=" + category +
+            ";days=" + (has_days ? std::to_string(days) : std::string("-")) +
+            ";candidates=" + std::to_string(candidates.size()) +
+            ";deleted=" + std::to_string(out["count"].get<long long>()) +
+            ";failed=" +
+            std::to_string(out["failed_count"].get<long long>()) +
+            ";freed_bytes=" +
+            std::to_string(out["freed_bytes"].get<long long>());
+        storage_audit(auth, "storage_cleanup", ok, code, ok ? "" : code,
+                      detail);
+      }
+      send_json(resp, status, out);
+    });
+  }
+
   /// 服务器监控增强：锁视图 + 指标快照/历史
   void register_server_routes() {
     auto access_json = [](const AccessRules& a) {
@@ -12590,7 +13735,7 @@ class UvcatServer::Impl {
       r["all_permissions"] = nlohmann::json::array(
           {"data:real", "data:edit", "ddl:create", "ddl:alter", "ddl:drop",
            "ddl:maintenance", "mask:manage", "security:manage",
-           "approval:request", "terminal.execute"});
+           "approval:request", "terminal.execute", "system:storage"});
       resp.json_str(r.dump());
       resp.end();
     });
@@ -12686,6 +13831,12 @@ class UvcatServer::Impl {
         }
         u.permissions = perms;
         u.custom_permissions = true;
+      } else if (doc.contains("custom_permissions") &&
+                 doc["custom_permissions"].is_boolean() &&
+                 !doc["custom_permissions"].get<bool>()) {
+        // 显式恢复“跟随角色权限”
+        u.permissions.clear();
+        u.custom_permissions = false;
       } else if (!exists) {
         u.permissions.clear();
         u.custom_permissions = false;

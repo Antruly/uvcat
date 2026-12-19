@@ -27,7 +27,9 @@ export const PERMISSION_GROUPS = [
     items: [
       ['mask:manage', '脱敏模板 / 隐私模式管理'],
       ['security:manage', '用户 / 角色 / 审计 / Skills 管理'],
-      ['approval:request', '危险操作审批申请']
+      ['approval:request', '危险操作审批申请'],
+      ['terminal.execute', '终端命令窗口'],
+      ['system:storage', '资源清理（数据目录文件管理 / 清理）']
     ]
   }
 ]

@@ -141,6 +141,12 @@ std::vector<AuditEntry> AuditStore::list(const AuditFilter& f, size_t limit,
   return out;
 }
 
+void AuditStore::forget_file() {
+  std::lock_guard<std::mutex> lk(mu_);
+  entries_.clear();
+  next_id_ = 1;
+}
+
 bool AuditStore::clear(std::string* err) {
   std::lock_guard<std::mutex> lk(mu_);
   entries_.clear();

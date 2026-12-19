@@ -229,6 +229,12 @@ bool LogStore::rewrite_locked(std::string* err) {
   return true;
 }
 
+void LogStore::forget_file() {
+  std::lock_guard<std::mutex> lk(mu_);
+  entries_.clear();
+  next_id_ = 1;
+}
+
 bool LogStore::clear(const std::string& category, std::string* err,
                      size_t* removed) {
   std::lock_guard<std::mutex> lk(mu_);

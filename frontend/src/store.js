@@ -37,10 +37,11 @@ export const MODS = [
   ['mongosh', 'MongoDB 命令窗口', 'i-db', '#6ee7a8'],
   ['help-about', '帮助与关于', 'i-github', '#8ea2ff'],
   ['server-settings', '服务设置', 'i-key', '#38bdf8'],
+  ['storage-cleaner', '资源清理', 'i-storage', '#34d399'],
   ['sqldump', '导出 SQL 文件', 'i-down', '#f59e0b']
 ]
 
-export const SYS_MODS = ['user-roles', 'api-keys', 'mcp-skills', 'security', 'schedule', 'snippets', 'models', 'bi', 'terminal', 'server-settings', 'help-about']
+export const SYS_MODS = ['user-roles', 'api-keys', 'mcp-skills', 'security', 'schedule', 'snippets', 'models', 'bi', 'terminal', 'server-settings', 'storage-cleaner', 'help-about']
 
 export const DB_CAPS = {
   mysql: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'events', 'triggers', 'sqlcmd', 'help-about'],

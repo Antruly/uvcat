@@ -335,6 +335,12 @@ size_t TaskHistory::size() const {
   return entries_.size();
 }
 
+void TaskHistory::forget_file() {
+  std::lock_guard<std::mutex> lk(mu_);
+  entries_.clear();
+  next_id_ = 0;
+}
+
 bool TaskHistory::clear() {
   std::lock_guard<std::mutex> lk(mu_);
   entries_.clear();

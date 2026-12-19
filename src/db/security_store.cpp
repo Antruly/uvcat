@@ -107,16 +107,34 @@ std::string sha256_hex_s(const std::string& msg) {
     for (int sh = 28; sh >= 0; sh -= 4) out.push_back(tab[(h[i] >> sh) & 0xf]);
   return out;
 }
-// 旧版内置角色默认权限（不含 terminal.execute），用于加载时兼容旧 security.json
+// 旧版内置角色默认权限（不含 terminal.execute / system:storage），用于加载时兼容旧 security.json
 std::vector<std::string> legacy_default_permissions(const std::string& role) {
   std::vector<std::string> p = SecurityStore::default_permissions(role);
   if (role == "admin") {
     for (std::vector<std::string>::iterator it = p.begin(); it != p.end();) {
-      if (*it == "terminal.execute") it = p.erase(it);
+      if (*it == "terminal.execute" || *it == "system:storage") it = p.erase(it);
       else ++it;
     }
   }
   return p;
+}
+
+// 新增 system:storage 之前的 admin 默认权限（含 terminal.execute）
+std::vector<std::string> pre_storage_default_permissions(const std::string& role) {
+  std::vector<std::string> p = SecurityStore::default_permissions(role);
+  if (role == "admin") {
+    for (std::vector<std::string>::iterator it = p.begin(); it != p.end();) {
+      if (*it == "system:storage") it = p.erase(it);
+      else ++it;
+    }
+  }
+  return p;
+}
+
+bool has_perm_key(const std::vector<std::string>& list, const std::string& key) {
+  for (size_t i = 0; i < list.size(); ++i)
+    if (list[i] == key) return true;
+  return false;
 }
 }  // namespace
 
@@ -137,6 +155,7 @@ std::vector<std::string> SecurityStore::default_permissions(const std::string& r
     p.push_back("security:manage");
     p.push_back("approval:request");
     p.push_back("terminal.execute");
+    p.push_back("system:storage");
   } else if (role == "real") {
     p.push_back("data:real");
     p.push_back("data:edit");
@@ -160,7 +179,8 @@ bool SecurityStore::valid_permission(const std::string& p) {
   return p == "data:real" || p == "data:edit" || p == "ddl:create" ||
          p == "ddl:alter" || p == "ddl:drop" || p == "ddl:maintenance" ||
          p == "mask:manage" || p == "security:manage" ||
-         p == "approval:request" || p == "terminal.execute";
+         p == "approval:request" || p == "terminal.execute" ||
+         p == "system:storage";
 }
 std::string SecurityStore::hash_password(const std::string& password,
                                          const std::string& salt) {
@@ -226,6 +246,12 @@ bool SecurityStore::load(std::string* err) {
     return false;
   }
   if (!root.is_object()) { if (err) *err = "security.json 顶层必须是对象"; return false; }
+  int loaded_version = 1;
+  {
+    auto vit = root.find("version");
+    if (vit != root.end() && vit->is_number_integer())
+      loaded_version = vit->get<int>();
+  }
   auto cit = root.find("config");
   if (cit != root.end() && cit->is_object()) {
     if (cit->contains("auth_enabled") && (*cit)["auth_enabled"].is_boolean())
@@ -292,12 +318,27 @@ bool SecurityStore::load(std::string* err) {
       roles_.push_back(std::move(r));
     }
   }
-  // 兼容旧版 security.json：内置 admin 角色仍为旧默认权限时补入 terminal.execute；
-  // 自定义角色与用户显式权限不受影响。
+  // 兼容旧版 security.json（version < 2）：
+  //   - 内置 admin 角色仍为旧默认权限时升级到当前默认权限（补齐 terminal.execute）；
+  //   - 旧文件中的 admin 角色自动补齐新增的 system:storage 权限（避免升级后管理员
+  //     因旧文件缺字段无法进入资源清理模块）；
+  //   - 自定义角色与用户显式权限不受影响；迁移后写回 version=2，后续在界面
+  //     撤销 admin 的 system:storage 不会被再次自动加回。
+  bool roles_migrated = false;
   for (size_t k = 0; k < roles_.size(); ++k) {
-    if (roles_[k].name == "admin" &&
-        roles_[k].permissions == legacy_default_permissions("admin")) {
+    if (roles_[k].name != "admin" || !roles_[k].builtin) continue;
+    if (loaded_version >= 2) continue;
+    const std::vector<std::string> legacy =
+        legacy_default_permissions("admin");
+    const std::vector<std::string> pre_storage =
+        pre_storage_default_permissions("admin");
+    if (roles_[k].permissions == legacy ||
+        roles_[k].permissions == pre_storage) {
       roles_[k].permissions = default_permissions("admin");
+      roles_migrated = true;
+    } else if (!has_perm_key(roles_[k].permissions, "system:storage")) {
+      roles_[k].permissions.push_back("system:storage");
+      roles_migrated = true;
     }
   }
   auto uit = root.find("users");
@@ -339,12 +380,16 @@ bool SecurityStore::load(std::string* err) {
     }
   }
   ::chmod(path_.c_str(), 0600);
+  if (roles_migrated) {
+    std::string serr;
+    save_locked(&serr);
+  }
   return true;
 }
 
 bool SecurityStore::save_locked(std::string* err) const {
   json root;
-  root["version"] = 1;
+  root["version"] = 2;
   json cfg;
   cfg["auth_enabled"] = cfg_.auth_enabled;
   cfg["local_login_enabled"] = cfg_.local_login_enabled;

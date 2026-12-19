@@ -43,6 +43,8 @@ class AuditStore {
   std::vector<AuditEntry> list(const AuditFilter& f, size_t limit,
                                bool* has_more = nullptr) const;
   bool clear(std::string* err);
+  /// 磁盘文件被外部删除后清空内存条目（不触碰文件），下次记录会重建文件。
+  void forget_file();
   std::string path() const { return path_; }
 
  private:

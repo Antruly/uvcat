@@ -89,6 +89,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | Profile 持久化（`/api/profiles` 保存脱敏/生成配置，`profile` 字段复用，`profiles.json` 0600） | ✅ |
 | 服务器监控增强（`/api/admin/locks` 锁/事务视图、`/api/admin/monitor` 指标快照、`/api/admin/monitor/history` 采样历史） | ✅ |
 | 终端命令窗口（`POST /api/terminal/exec`：本机 shell 真实执行，分别返回 stdout/stderr/退出码/耗时；认证开启时仅管理员或具 `terminal.execute` 权限可用，命令截断写入审计，超时终止进程组） | ✅ |
+| 资源清理中心（系统模块「资源清理」；`GET /api/storage/summary` 数据目录/磁盘/文件分类总览，`GET /api/storage/files` 递归列出 `data_dir` 全部文件并支持关键词/类别/大小/保留天数/排序/分页，`POST /api/storage/delete` 单/批量删除，`POST /api/storage/cleanup` 按类别/保留天数/路径清理与 `dry_run` 预览；独立权限 `system:storage`，默认仅 admin/local，可在用户角色中按角色或用户授予/撤销；不跟随符号链接、realpath 限制在 data_dir 内、删除仅删链接本身；运行中/暂停任务占用的文件返回 409 软锁；删除同步 `/api/jobs`、`/api/backup/list`、`/api/uploads`、`/api/logs`、`/api/audit`） | ✅ |
 | 表维护（`/api/maintenance`：ANALYZE / CHECK / OPTIMIZE / REPAIR / VACUUM / REINDEX，按方言映射） | ✅ |
 | 存储过程 / 函数调用与 Debugger 能力探测（`/api/routine/execute` 参数化 CALL/SELECT，`/api/debug/capabilities` 探测 DBMS_DEBUG / pldbgapi） | ✅ |
 | 数据同步 / 传输 WHERE 过滤（`/api/sync/data` 与 `/api/transfer` 的 `where` 选项） | ✅ |
@@ -258,7 +259,15 @@ OCI 后端在运行时 `dlopen` 本机的 `libclntsh`，没装时该后端返回
 - 备份任务：`POST /api/backup/job/start`（`kind`: `uvb` / `native` / `both` / `sql` / `compress`，入参含 `connection_id`、`schema`、`scope`、`tables`、`max_rows_per_table`、`output_path`/`native_output`、`format`、`extra_opts`、`dump_tool`、`masked`/`mask_template`；立即返回 `{ok:true,job_id,job}`）、`GET /api/backup/jobs`、`GET /api/backup/job?id=<id>`、`POST /api/backup/job/{pause,resume,stop}`（body `{id}` 或 `{job_id}`，已结束任务返回 `already_finished`）、`POST /api/backup/compress`（body `{rel}` 或 `{path}`，仅允许备份/导出目录内文件；返回 `{ok:true,job_id,job}`）。进度统一放在任务的 `progress` 对象：`percent`(0–100 或 -1)、`phase`、`processed_bytes`、`total_bytes`、`tables_done`、`tables_total`、`rows_done`、`rows_total`、`message`
 - 同步/传输：`/api/sync/{structure,data,smart}`、`/api/transfer`、`/api/transfer/{template,apply,templates,status,cancel,resume,jobs}`
 - 对象与用户：`/api/create/:kind`、`/api/object/op`、`/api/user/alter`
-- 运维：`/api/schedule/*`、`/api/tasks/runs*`、`/api/search`、`/api/quick_search`、`/api/health`、`/api/history*`、`/api/admin/slow_queries`、`/api/profile/table`、`/api/dictionary`、`/api/mask/table`、`/api/mask/transfer`、`/api/mask/database`、`/api/mask/templates*`、`/api/privacy`、`/api/security/*`、`/api/auth/*`、`/api/server/*`（服务监听设置、访问白名单/黑名单与重启）、`/api/api-keys*`、`/api/approvals*`、`/api/audit*`、`/api/logs*`、`/api/skills*`、`/mcp`、`/api/snippets*`、`/api/generate/table`、`/api/mongo/aggregate`、`/api/redis/{publish,subscribe,channels}`
+- 运维：`/api/schedule/*`、`/api/tasks/runs*`、`/api/search`、`/api/quick_search`、`/api/health`、`/api/history*`、`/api/admin/slow_queries`、`/api/profile/table`、`/api/dictionary`、`/api/mask/table`、`/api/mask/transfer`、`/api/mask/database`、`/api/mask/templates*`、`/api/privacy`、`/api/security/*`、`/api/auth/*`、`/api/server/*`（服务监听设置、访问白名单/黑名单与重启）、`/api/storage/*`（资源清理：`summary` / `files` / `delete` / `cleanup`，需独立权限 `system:storage`）、`/api/api-keys*`、`/api/approvals*`、`/api/audit*`、`/api/logs*`、`/api/skills*`、`/mcp`、`/api/snippets*`、`/api/generate/table`、`/api/mongo/aggregate`、`/api/redis/{publish,subscribe,channels}`
+
+### 资源清理中心（`/api/storage/*`）
+
+- 权限：独立可配置权限 `system:storage`（粗粒度 key，加入 RBAC `valid_permission`）。默认仅内置 `admin` 角色与本地 `local` 超级管理员拥有；其他内置角色与自定义角色默认不含，持有 `security:manage` 也不会自动获得。旧版 `security.json`（version < 2）中缺少该权限的 admin 角色在加载时自动补齐并写回 version=2。可在「用户角色」界面按角色授予/撤销，或按用户自定义权限授予/撤销；未登录返回 401，无权限返回 403。API Key 按权限体系判断，默认权限不含 `system:storage` 因而被拒绝（显式授予后按该权限放行）。
+- `GET /api/storage/summary`：返回 `data_dir` 绝对路径、磁盘总量/已用/可用（`disk_total` / `disk_used` / `disk_free` / `disk_available` 及 `disk` 对象）、扫描文件总数/总字节、`locked_files` / `locked_bytes`、`categories`（`backup` / `upload` / `export` / `job` / `log` / `cache` / `data` 各类 files/bytes）、`truncated`（扫描上限 50,000 文件）与 `errors`（权限失败等跳过的目录）。
+- `GET /api/storage/files`：查询参数 `q`（相对路径/文件名关键词，不区分大小写）、`category`、`min_size`、`max_size`、`older_than_days`、`sort=path|size_desc|size_asc|mtime_desc|mtime_asc`、`limit`（默认 200，最大 2000）、`offset`。返回 `files[]`（`path`、`name`、`size`、`mtime`、`mtime_ms`、`category`、`locked`、`lock_reason`、`protected:false`、`is_symlink`、`type`）、`total`（过滤后总数）、`total_files`/`total_bytes`（全部扫描结果）、`filtered_bytes`、`categories`、`truncated`、`errors`。递归扫描包含隐藏文件、备份、上传、导出、任务记录、日志、缓存与配置数据；不跟随符号链接目录，符号链接本身作为条目列出。
+- `POST /api/storage/delete`：body `{paths:[相对路径...]}`（也支持单个 `path`，可选 `dry_run`）。拒绝绝对路径、`..`/`.`/空路径段、控制字符、空路径、目录与越出 `data_dir` 的 realpath；符号链接只删除链接本身（指向数据目录外的符号链接按越界拒绝，绝不删除目标文件）。被运行中/暂停的统一任务（`jobs/`）、旧备份/压缩任务（`backup_jobs/`）、传输任务（`transfer_jobs/`）引用的文件或上传文件元数据 `in_use` 标记的文件返回 `locked` 失败项（409 当全部锁定）；响应 `{ok, deleted:[{path,size,...}], failed:[{path,code,error}], freed_bytes, count, dry_run}`，部分失败返回 HTTP 207 且 `ok:false`。删除后同步清理内存索引与相关接口列表（`/api/backup/list`、`/api/uploads`、`/api/jobs`、`/api/backup/jobs`、`/api/logs`、`/api/audit`、`/api/history`、`/api/tasks/runs`）；日志/审计/历史文件可删除，后续写入会重建。
+- `POST /api/storage/cleanup`：body `{category?, older_than_days?|keep_days?, paths?, q?, min_size?, max_size?, dry_run?}`；按类别与/或保留天数（`mtime < now - days*86400`）或显式路径清理；`dry_run:true` 只返回将删除列表（`deleted`）、释放字节与不可删除项（`failed`），不落盘。实际清理写审计日志 `storage_delete` / `storage_cleanup`（删除 `audit.jsonl` 本身时跳过写回）。
 
 ### 定时任务调度（`/api/schedule/*`）
 
@@ -292,6 +301,7 @@ OCI 后端在运行时 `dlopen` 本机的 `libclntsh`，没装时该后端返回
 
 - 默认只监听 `127.0.0.1`；`--allow-remote` 会把整台数据库暴露给能访问该端口的人。
 - **没有身份认证**：这是本地工具，别把它放到公网。
+- 细粒度 RBAC 权限：`data:real` / `data:edit` / `ddl:create|alter|drop|maintenance` / `mask:manage` / `security:manage` / `approval:request` / `terminal.execute` / `system:storage`（资源清理，默认仅 `admin` 与 `local`）。`system:storage` 是独立权限，不从 `security:manage` 推导，可在「用户角色」界面配置。
 - 连接口令只在内存或 `<data-dir>/connections.json`（0600）里；响应体永不返回明文口令。
 - 所有写操作走参数化，不做字符串拼接。
 - Oracle 客户端库由用户自行安装，本仓库与发布产物都不含任何 Oracle 二进制。

@@ -38,6 +38,9 @@ const allPerms = ref(ALL_PERMISSIONS.slice())
 const me = ref(null)
 const msg = reactive({ text: '', ok: true })
 const editPerms = reactive({})
+const userPermModal = reactive({
+  open: false, username: '', role: '', custom: false, perms: {}, busy: false, err: ''
+})
 
 const meUsername = computed(() => (me.value && me.value.username) || '')
 const selectedRole = computed(() => {
@@ -395,6 +398,74 @@ async function removeUser(u) {
     usersErr.value = err
   } else {
     await loadAll({ preserveRole: UI.role })
+  }
+}
+
+/* ---------- 用户自定义权限弹窗 ---------- */
+function openUserPerms(u) {
+  if (!u) return
+  const perms = {}
+  orderedPermKeys.value.forEach(k => { perms[k] = (u.permissions || []).includes(k) })
+  userPermModal.username = u.username
+  userPermModal.role = u.role
+  userPermModal.custom = !!u.custom_permissions
+  userPermModal.perms = perms
+  userPermModal.err = ''
+  userPermModal.busy = false
+  userPermModal.open = true
+}
+function closeUserPerms() {
+  if (userPermModal.busy) return
+  userPermModal.open = false
+  userPermModal.err = ''
+}
+function setUserPermsAll(val) {
+  orderedPermKeys.value.forEach(k => { userPermModal.perms[k] = !!val })
+}
+async function saveUserPerms() {
+  if (userPermModal.busy) return
+  userPermModal.busy = true
+  userPermModal.err = ''
+  try {
+    const perms = orderedPermKeys.value.filter(k => !!userPermModal.perms[k])
+    const j = await saveUser({ username: userPermModal.username, permissions: perms })
+    if (!alive) return
+    if (!j || j.ok !== true) {
+      userPermModal.err = rawErr(j, '保存用户权限失败')
+      return
+    }
+    toast('已保存用户 ' + userPermModal.username + ' 的自定义权限')
+    markAction({ op: 'saveUserPerms', ok: true, username: userPermModal.username,
+                 permissions: perms })
+    userPermModal.open = false
+    await loadAll({ preserveRole: UI.role })
+  } catch (e) {
+    if (!alive) return
+    userPermModal.err = fmtErr(e)
+  } finally {
+    userPermModal.busy = false
+  }
+}
+async function resetUserPerms() {
+  if (userPermModal.busy) return
+  userPermModal.busy = true
+  userPermModal.err = ''
+  try {
+    const j = await saveUser({ username: userPermModal.username, custom_permissions: false })
+    if (!alive) return
+    if (!j || j.ok !== true) {
+      userPermModal.err = rawErr(j, '恢复角色权限失败')
+      return
+    }
+    toast('用户 ' + userPermModal.username + ' 已恢复跟随角色权限')
+    markAction({ op: 'resetUserPerms', ok: true, username: userPermModal.username })
+    userPermModal.open = false
+    await loadAll({ preserveRole: UI.role })
+  } catch (e) {
+    if (!alive) return
+    userPermModal.err = fmtErr(e)
+  } finally {
+    userPermModal.busy = false
   }
 }
 
@@ -767,6 +838,10 @@ onBeforeUnmount(() => {
                     <td class="mono dim" :title="lastLoginTitle(u)">{{ lastLoginText(u) }}</td>
                     <td>{{ u.has_password ? '已设置' : '未设置' }}</td>
                     <td style="text-align:right;white-space:nowrap">
+                      <button type="button" class="btn ghost ur-user-perm" :data-i="i" :data-user="u.username" :disabled="!!busy.userAction" @click="openUserPerms(u)">
+                        <svg class="ic"><use href="#i-key"/></svg>权限
+                        <span v-if="u.custom_permissions" class="badge y" style="margin-left:3px">自定义</span>
+                      </button>
                       <button type="button" class="btn ghost um-pwd ur-pwd" :data-i="i" :disabled="!!busy.userAction" @click="openResetPwd(u)">
                         <svg class="ic"><use href="#i-refresh"/></svg>重置口令
                       </button>
@@ -922,6 +997,46 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </template>
+      </div>
+
+      <!-- 用户自定义权限 -->
+      <div v-if="userPermModal.open" id="urUserPermModal" class="modal-backdrop" style="z-index:280" @click.self="closeUserPerms">
+        <div class="modal" style="width:720px;max-width:96vw" role="dialog" aria-modal="true">
+          <div class="modal-h">
+            <svg class="ic"><use href="#i-key"/></svg>
+            <span>用户权限 · {{ userPermModal.username }}（角色 {{ userPermModal.role }}）</span>
+            <span class="spacer"></span>
+            <button type="button" class="icon-btn" title="关闭" @click="closeUserPerms"><svg class="ic"><use href="#i-x"/></svg></button>
+          </div>
+          <div class="modal-b" style="max-height:62vh;overflow:auto">
+            <div class="muted" style="font-size:12px;margin-bottom:8px">
+              勾选即按用户自定义权限覆盖角色权限（POST /api/security/users，permissions 数组）；「恢复跟随角色」会清除自定义权限覆盖。
+            </div>
+            <div class="ur-pgroups">
+              <div v-for="gr in groups" :key="gr.g" class="ur-pg">
+                <div class="ur-pg-t">{{ gr.g }}</div>
+                <div class="um-perm ur-perms">
+                  <label v-for="pp in gr.items" :key="pp[0]">
+                    <input type="checkbox" class="um-up" :data-p="pp[0]" v-model="userPermModal.perms[pp[0]]" :disabled="userPermModal.busy">
+                    {{ pp[1] }}<span class="muted mono" style="font-size:9.5px">{{ pp[0] }}</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div v-if="userPermModal.err" id="urUserPermMsg" class="ur-err">{{ userPermModal.err }}</div>
+          </div>
+          <div class="modal-f">
+            <button type="button" class="btn ghost" id="urUserPermAll" :disabled="userPermModal.busy" @click="setUserPermsAll(true)">全选</button>
+            <button type="button" class="btn ghost" id="urUserPermNone" :disabled="userPermModal.busy" @click="setUserPermsAll(false)">清空</button>
+            <button type="button" class="btn ghost" id="urUserPermReset" :disabled="userPermModal.busy" @click="resetUserPerms">恢复跟随角色</button>
+            <span class="spacer"></span>
+            <button type="button" class="btn ghost" id="urUserPermCancel" :disabled="userPermModal.busy" @click="closeUserPerms">取消</button>
+            <button type="button" class="btn run" id="urUserPermSave" :disabled="userPermModal.busy" @click="saveUserPerms">
+              <span v-if="userPermModal.busy" class="spin"></span>
+              <svg v-else class="ic"><use href="#i-check"/></svg>保存权限
+            </button>
+          </div>
+        </div>
       </div>
 
       <!-- 重置口令 -->
