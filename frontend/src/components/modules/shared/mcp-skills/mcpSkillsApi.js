@@ -22,7 +22,8 @@ export async function apiCall(path, opts = {}) {
   try {
     j = text ? JSON.parse(text) : {}
   } catch (e) {
-    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
+    const raw = String(text || '').slice(0, 300)
+    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' + (raw ? '：' + raw : '') }
   }
   if (!r.ok && j && j.ok === undefined) j.ok = false
   if (j && typeof j === 'object') j.__status = r.status
@@ -150,6 +151,7 @@ export async function mcpPost(body, key) {
   try { j = text ? JSON.parse(text) : {} } catch (e) { j = { __raw: text, __parseError: true } }
   if (!j || typeof j !== 'object') j = {}
   j.__status = r.status
+  j.__rawText = text
   return j
 }
 
