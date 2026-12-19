@@ -12082,6 +12082,24 @@ class UvcatServer::Impl {
 
   bool exit_requested() const { return exit_flag_->load(); }
 
+  void request_self_exec_restart(std::vector<std::string> argv) {
+    {
+      std::lock_guard<std::mutex> lk(restart_exec_mu_);
+      restart_exec_argv_ = std::move(argv);
+      restart_exec_ready_ = true;
+    }
+    exit_flag_->store(true);
+  }
+
+  bool take_restart_exec(std::vector<std::string>* argv) {
+    std::lock_guard<std::mutex> lk(restart_exec_mu_);
+    if (!restart_exec_ready_ || restart_exec_argv_.empty()) return false;
+    if (argv) *argv = restart_exec_argv_;
+    restart_exec_ready_ = false;
+    restart_exec_argv_.clear();
+    return true;
+  }
+
   static std::string self_exe_path() {
 #ifdef _WIN32
     return uvcat_win_self_exe();
@@ -12208,20 +12226,24 @@ class UvcatServer::Impl {
     return "http://" + host + ":" + std::to_string(port);
   }
 
-  /// 在响应之后 fork detached 子进程：等待旧进程退出/端口释放后 execv 同一可执行文件。
-  static bool spawn_restart_process(const std::string& binary,
-                                    const std::vector<std::string>& raw_args,
-                                    const std::string& data_dir,
-                                    const std::string& bind_raw, int port) {
+  /// systemd 托管环境标记：transient unit / service 会注入这些环境变量。
+  static bool is_systemd_managed() {
 #ifdef _WIN32
-    (void)binary;
-    (void)raw_args;
-    (void)data_dir;
-    (void)bind_raw;
-    (void)port;
     return false;
 #else
-    if (binary.empty()) return false;
+    const char* names[] = {"INVOCATION_ID", "JOURNAL_STREAM", "NOTIFY_SOCKET"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+      const char* v = std::getenv(names[i]);
+      if (v && *v) return true;
+    }
+    return false;
+#endif
+  }
+
+  /// 构造重启后的 argv：保留原参数，去掉 --port/--bind/--allow-remote，追加 data-dir/新监听配置。
+  static std::vector<std::string> build_restart_args(
+      const std::string& binary, const std::vector<std::string>& raw_args,
+      const std::string& data_dir, const std::string& bind_raw, int port) {
     const std::string bind = normalize_bind_text(bind_raw);
     std::vector<std::string> filtered;
     for (size_t i = 0; i < raw_args.size(); ++i) {
@@ -12242,6 +12264,26 @@ class UvcatServer::Impl {
     args.push_back(bind);
     args.push_back("--port");
     args.push_back(std::to_string(port));
+    return args;
+  }
+
+  /// 在响应之后 fork detached 子进程：等待旧进程退出/端口释放后 execv 同一可执行文件。
+  static bool spawn_restart_process(const std::string& binary,
+                                    const std::vector<std::string>& raw_args,
+                                    const std::string& data_dir,
+                                    const std::string& bind_raw, int port) {
+#ifdef _WIN32
+    (void)binary;
+    (void)raw_args;
+    (void)data_dir;
+    (void)bind_raw;
+    (void)port;
+    return false;
+#else
+    if (binary.empty()) return false;
+    const std::string bind = normalize_bind_text(bind_raw);
+    std::vector<std::string> args =
+        build_restart_args(binary, raw_args, data_dir, bind, port);
     std::vector<char*> argv;
     for (size_t i = 0; i < args.size(); ++i)
       argv.push_back(const_cast<char*>(args[i].c_str()));
@@ -13667,13 +13709,24 @@ class UvcatServer::Impl {
       const std::vector<std::string> raw_args = cfg_.raw_args;
       const std::string url = server_url_for(bind, saved.port);
       const int port = saved.port;
-      std::shared_ptr<std::atomic<bool>> exit_flag = exit_flag_;
-      std::thread([binary, raw_args, data_dir, bind, port, exit_flag]() {
-        std::this_thread::sleep_for(std::chrono::milliseconds(350));
-        const bool ok =
-            spawn_restart_process(binary, raw_args, data_dir, bind, port);
-        if (ok) exit_flag->store(true);
-      }).detach();
+      if (is_systemd_managed()) {
+        // systemd 默认 KillMode=control-group：保留同一 PID 自 exec，
+        // 主循环先优雅停止并关闭监听 socket，再 execv 新参数，unit 不会把新进程回收。
+        const std::vector<std::string> exec_args =
+            build_restart_args(binary, raw_args, data_dir, bind, port);
+        std::thread([this, exec_args]() {
+          std::this_thread::sleep_for(std::chrono::milliseconds(400));
+          request_self_exec_restart(exec_args);
+        }).detach();
+      } else {
+        const std::shared_ptr<std::atomic<bool>> exit_flag = exit_flag_;
+        std::thread([binary, raw_args, data_dir, bind, port, exit_flag]() {
+          std::this_thread::sleep_for(std::chrono::milliseconds(350));
+          const bool ok =
+              spawn_restart_process(binary, raw_args, data_dir, bind, port);
+          if (ok) exit_flag->store(true);
+        }).detach();
+      }
       AuthInfo a = auth_for(req);
       audit_event(a, "server_restart", "", "", "", true, "", "", 0,
                   "bind=" + bind + ";port=" + std::to_string(port));
@@ -27184,6 +27237,9 @@ class UvcatServer::Impl {
   // 重启流程：通知主循环退出（共享指针保证后台线程生命周期安全）
   std::shared_ptr<std::atomic<bool>> exit_flag_ =
       std::make_shared<std::atomic<bool>>(false);
+  std::mutex restart_exec_mu_;
+  std::vector<std::string> restart_exec_argv_;
+  bool restart_exec_ready_ = false;
   // 仅本机「本地 local 直接登录」签发的内存令牌（关闭开关或登出即失效）
   mutable std::set<std::string> local_login_tokens_;
   mutable std::mutex local_login_tokens_mu_;
@@ -27208,6 +27264,9 @@ void UvcatServer::join() { impl_->join(); }
 void UvcatServer::stop() { impl_->stop(); }
 bool UvcatServer::exit_requested() const {
   return impl_->exit_requested();
+}
+bool UvcatServer::take_restart_exec(std::vector<std::string>* argv) {
+  return impl_->take_restart_exec(argv);
 }
 
 }  // namespace uvcat

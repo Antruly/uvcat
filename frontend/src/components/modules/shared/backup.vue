@@ -18,7 +18,7 @@ import {
   deleteBackupJob, fetchUploads, uploadBackupFile, deleteUpload
 } from './backup/backupApi'
 import JobPanel from './jobs/JobPanel.vue'
-import { t } from '../../../i18n'
+import { t, translateJobMessage } from '../../../i18n'
 import { startJob } from './jobs/jobApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
@@ -30,9 +30,9 @@ const scheduleDeniedTip = computed(() => canSchedule.value ? '' : permWhy('sched
 function openScheduleForBackup(forcedKind) {
   if (!canSchedule.value) { toast(permWhy('schedule'), 'i-x'); return }
   const c = curConn.value
-  if (!c) { toast('没有可用的连接', 'i-x'); return }
+  if (!c) { toast(t('没有可用的连接', 'No available connection'), 'i-x'); return }
   const schema = String(schemaInput.value || '').trim()
-  if (!schema) { toast('请填写库 / 模式名', 'i-x'); return }
+  if (!schema) { toast(t('请填写库 / 模式名', 'Enter the database / schema name'), 'i-x'); return }
   let kind = forcedKind
   if (!kind) kind = fmt.value === 'native' ? 'native' : 'schema'
   const prefill = {
@@ -207,7 +207,7 @@ function saveTools() {
   }
   saveToolCfg(all)
   toolDirty.value = false
-  toast('已保存 ' + c.name + ' 的工具路径配置')
+  toast(t('已保存 ', 'Saved ') + c.name + t(' 的工具路径配置', ' tool path configuration'))
   updateToolBadges()
 }
 
@@ -218,7 +218,7 @@ function resetTools() {
   delete all[c.id]
   saveToolCfg(all)
   applyToolConfig()
-  toast('已恢复默认工具路径')
+  toast(t('已恢复默认工具路径', 'Restored default tool paths'))
 }
 
 /* ---------- 选定表 ---------- */
@@ -412,6 +412,16 @@ let jobsTimer = null
 let jobsSeq = 0
 let jobsInFlight = false
 const seenJobStates = {}
+const userJobIds = new Set()
+let jobsListInitialized = false
+
+function trackUserJob(j) {
+  if (!j || !j.id) return
+  userJobIds.add(j.id)
+  if (j.state === 'done' || j.state === 'failed' || j.state === 'cancelled') {
+    seenJobStates[j.id] = j.state
+  }
+}
 
 const activeJobs = computed(() => (jobs.value || []).filter(j => j && (j.state === 'running' || j.state === 'paused')))
 const activeCompressJobs = computed(() => activeJobs.value.filter(j => j && j.kind === 'compress'))
@@ -419,19 +429,19 @@ const displayJobs = computed(() => (jobs.value || []).slice(0, 30))
 
 function jobKindLabel(k) {
   if (k === 'uvb') return 'UVB'
-  if (k === 'native') return '原生工具'
-  if (k === 'both') return 'UVB + 原生'
-  if (k === 'sql') return 'SQL 导出'
-  if (k === 'compress') return '压缩 ZIP'
-  return k || '备份'
+  if (k === 'native') return t('原生工具', 'Native tool')
+  if (k === 'both') return t('UVB + 原生', 'UVB + Native')
+  if (k === 'sql') return t('SQL 导出', 'SQL export')
+  if (k === 'compress') return t('压缩 ZIP', 'ZIP archive')
+  return k || t('备份', 'Backup')
 }
 function jobStateLabel(s) {
-  if (s === 'running') return '运行中'
-  if (s === 'paused') return '已暂停'
-  if (s === 'done') return '已完成'
-  if (s === 'failed') return '失败'
-  if (s === 'cancelled') return '已取消'
-  return s || '未知'
+  if (s === 'running') return t('运行中', 'Running')
+  if (s === 'paused') return t('已暂停', 'Paused')
+  if (s === 'done') return t('已完成', 'Completed')
+  if (s === 'failed') return t('失败', 'Failed')
+  if (s === 'cancelled') return t('已取消', 'Cancelled')
+  return s || t('未知', 'Unknown')
 }
 function jobStateClass(s) {
   if (s === 'running') return 'y'
@@ -471,18 +481,18 @@ function jobProgressText(j) {
   const p = jobProgress(j)
   const pct = jobPercent(j)
   const bits = []
-  if (j.state === 'paused') bits.push('已暂停')
-  else if (j.state === 'done') bits.push('已完成')
-  else if (j.kind === 'compress' && j.state === 'running') bits.push('正在压缩中')
-  else if (j.state === 'running') bits.push(p.phase === 'preparing' ? '准备中' : '正在备份')
+  if (j.state === 'paused') bits.push(t('已暂停', 'Paused'))
+  else if (j.state === 'done') bits.push(t('已完成', 'Completed'))
+  else if (j.kind === 'compress' && j.state === 'running') bits.push(t('正在压缩中', 'Compressing'))
+  else if (j.state === 'running') bits.push(p.phase === 'preparing' ? t('准备中', 'Preparing') : t('正在备份', 'Backing up'))
   if (pct >= 0) bits.push(pct + '%')
-  else if (j.state === 'running') bits.push('进行中')
+  else if (j.state === 'running') bits.push(t('进行中', 'In progress'))
   if (p.processed_bytes > 0) {
-    bits.push(p.total_bytes > 0 ? fmtSize(p.processed_bytes) + ' / ' + fmtSize(p.total_bytes) : '已处理 ' + fmtSize(p.processed_bytes))
+    bits.push(p.total_bytes > 0 ? fmtSize(p.processed_bytes) + ' / ' + fmtSize(p.total_bytes) : t('已处理 ', 'Processed ') + fmtSize(p.processed_bytes))
   }
-  if (p.tables_total > 0) bits.push('表 ' + p.tables_done + '/' + p.tables_total)
-  if (p.rows_total > 0) bits.push('行 ' + p.rows_done + '/' + p.rows_total)
-  if (p.message) bits.push(p.message)
+  if (p.tables_total > 0) bits.push(t('表 ', 'Tables ') + p.tables_done + '/' + p.tables_total)
+  if (p.rows_total > 0) bits.push(t('行 ', 'Rows ') + p.rows_done + '/' + p.rows_total)
+  if (p.message) bits.push(translateJobMessage(p.message))
   return bits.join(' · ')
 }
 function replaceJob(j) {
@@ -523,20 +533,35 @@ function onJobCompleted(j) {
 }
 function applyJobsList(list) {
   jobs.value = Array.isArray(list) ? list : []
+  if (!jobsListInitialized) {
+    // 首次加载只记录历史任务状态，不对历史任务弹 toast
+    jobsListInitialized = true
+    for (const j of jobs.value) {
+      if (j && j.id && (j.state === 'done' || j.state === 'failed' || j.state === 'cancelled')) {
+        seenJobStates[j.id] = j.state
+      }
+    }
+    return
+  }
   for (const j of jobs.value) {
     if (!j || !j.id) continue
     if (j.state === 'done' || j.state === 'failed' || j.state === 'cancelled') {
       if (!seenJobStates[j.id]) {
         seenJobStates[j.id] = j.state
+        const notify = userJobIds.has(j.id)
         if (j.state === 'done') {
-          const files = (j.result && j.result.files) || []
-          toast((j.kind === 'compress' ? '压缩完成：' : '备份完成：') + (files.join(' / ') || j.job_id || j.id))
-          onJobCompleted(j)
+          if (notify) {
+            const files = (j.result && j.result.files) || []
+            toast((j.kind === 'compress' ? t('压缩完成：', 'Compression finished: ') : t('备份完成：', 'Backup finished: ')) + (files.join(' / ') || j.job_id || j.id))
+            onJobCompleted(j)
+          }
         } else if (j.state === 'failed') {
-          toast('任务失败：' + (j.error || j.id), 'i-x')
-          if (j.kind !== 'compress') result.value = { mode: 'backup', status: 'err', text: j.error || '备份失败' }
+          if (notify) {
+            toast(t('任务失败：', 'Job failed: ') + translateJobMessage(j.error || j.id), 'i-x')
+            if (j.kind !== 'compress') result.value = { mode: 'backup', status: 'err', text: translateJobMessage(j.error || '') || t('备份失败', 'Backup failed') }
+          }
         } else if (j.state === 'cancelled') {
-          toast('任务已取消：' + (j.job_id || j.id))
+          if (notify) toast(t('任务已取消：', 'Job cancelled: ') + (j.job_id || j.id))
         }
         loadList()
       }
@@ -566,7 +591,7 @@ async function loadJobs(force) {
     applyJobsList(j.jobs)
   } catch (e) {
     if (!alive || seq !== jobsSeq) return
-    jobsError.value = '读取备份任务失败：' + errText(e)
+    jobsError.value = t('读取备份任务失败：', 'Failed to load backup jobs: ') + errText(e)
   } finally {
     if (seq === jobsSeq) {
       jobsInFlight = false
@@ -587,7 +612,7 @@ function onVisibilityChange() {
 async function actOnJob(j, action) {
   if (!j || !j.id) return
   if (action === 'stop') {
-    if (typeof window !== 'undefined' && !window.confirm('确认停止任务 ' + (j.connection || j.job_id || j.id) + '？')) return
+    if (typeof window !== 'undefined' && !window.confirm(t('确认停止任务 ', 'Stop job ') + (j.connection || j.job_id || j.id) + t('？', '?'))) return
   }
   const key = j.id + ':' + action
   if (jobActionBusy.value[key]) return
@@ -596,13 +621,13 @@ async function actOnJob(j, action) {
     const fn = action === 'pause' ? pauseBackupJob : (action === 'resume' ? resumeBackupJob : stopBackupJob)
     const jr = await fn(j.id)
     if (!jr || jr.ok === false) throw new Error(apiErr(jr, '任务操作失败'))
-    if (jr.job) replaceJob(jr.job)
-    if (action === 'pause') toast('已暂停任务')
-    else if (action === 'resume') toast('已继续任务')
-    else { toast('已停止任务'); loadList() }
+    if (jr.job) { replaceJob(jr.job); trackUserJob(jr.job) }
+    if (action === 'pause') toast(t('已暂停任务', 'Job paused'))
+    else if (action === 'resume') toast(t('已继续任务', 'Job resumed'))
+    else { toast(t('已停止任务', 'Job stopped')); loadList() }
     refreshJobsNow()
   } catch (e) {
-    if (alive) toast('操作失败：' + errText(e), 'i-x')
+    if (alive) toast(t('操作失败：', 'Operation failed: ') + errText(e), 'i-x')
   } finally {
     const next = { ...jobActionBusy.value }
     delete next[key]
@@ -679,17 +704,17 @@ async function compressItem(it) {
   if (it.rel) body.rel = it.rel
   else if (it.path) body.path = it.path
   else if (it.name) body.rel = it.name
-  else { toast('没有可压缩的文件', 'i-x'); return }
+  else { toast(t('没有可压缩的文件', 'No file to compress'), 'i-x'); return }
   const c = curConn.value
   if (c) { body.connection_id = c.id; body.connection_name = c.name }
   try {
     const j = await compressBackup(body)
-    if (!j || j.ok === false) throw new Error(apiErr(j, '启动压缩任务失败'))
-    if (j.job) replaceJob(j.job)
+    if (!j || j.ok === false) throw new Error(apiErr(j, t('启动压缩任务失败', 'Failed to start compression job')))
+    if (j.job) { replaceJob(j.job); trackUserJob(j.job) }
     refreshJobsNow()
-    toast('已开始压缩：' + (it.name || it.rel))
+    toast(t('已开始压缩：', 'Compression started: ') + (it.name || it.rel))
   } catch (e) {
-    toast('压缩失败：' + errText(e), 'i-x')
+    toast(t('压缩失败：', 'Compression failed: ') + errText(e), 'i-x')
   }
 }
 function compressResultItem(r) {
@@ -795,20 +820,20 @@ function buildBackupJobBody(kind, c, cidv, schema, scopeVal, selected) {
 async function startBackup() {
   if (backupBusy.value) return
   const c = curConn.value
-  if (!c) { toast('没有可用的连接', 'i-x'); return }
+  if (!c) { toast(t('没有可用的连接', 'No available connection'), 'i-x'); return }
   const schema = String(schemaInput.value || '').trim()
   const selected = Object.keys(selectedTables).filter(k => selectedTables[k])
-  if (!schema) { toast('请填写库 / 模式名', 'i-x'); return }
+  if (!schema) { toast(t('请填写库 / 模式名', 'Enter the database / schema name'), 'i-x'); return }
   if (scope.value === 'tables' && fmt.value !== 'uvb' && !tablesLoaded.value) {
-    toast('表列表还没加载完', 'i-x')
+    toast(t('表列表还没加载完', 'Table list is still loading'), 'i-x')
     return
   }
   if (scope.value === 'tables' && !selected.length) {
-    toast('请至少勾选一张表', 'i-x')
+    toast(t('请至少勾选一张表', 'Select at least one table'), 'i-x')
     return
   }
   if (!backupDir.value) {
-    toast('正在获取服务端备份目录，请稍候重试', 'i-x')
+    toast(t('正在获取服务端备份目录，请稍候重试', 'Fetching the server backup directory, try again shortly'), 'i-x')
     loadList()
     return
   }
@@ -830,14 +855,14 @@ async function startBackup() {
     const kind = fmt.value === 'both' ? 'both' : (fmt.value === 'native' ? 'native' : 'uvb')
     const body = buildBackupJobBody(kind, c, cidv, schema, scope.value, selected.slice())
     const j = await startBackupJob(body)
-    if (!j || j.ok === false) throw new Error(apiErr(j, '启动备份任务失败'))
-    if (j.job) replaceJob(j.job)
+    if (!j || j.ok === false) throw new Error(apiErr(j, t('启动备份任务失败', 'Failed to start backup job')))
+    if (j.job) { replaceJob(j.job); trackUserJob(j.job) }
     refreshJobsNow()
-    toast('备份任务已创建：' + (j.job_id || ''))
+    toast(t('备份任务已创建：', 'Backup job created: ') + (j.job_id || ''))
   } catch (e) {
     if (!alive) return
     result.value = { mode: 'backup', status: 'err', text: errText(e) }
-    toast('备份失败：' + errText(e), 'i-x')
+    toast(t('备份失败：', 'Backup failed: ') + errText(e), 'i-x')
   } finally {
     if (alive) backupBusy.value = false
   }
@@ -846,9 +871,9 @@ async function startBackup() {
 async function runSqlStream() {
   if (streamBusy.value || backupBusy.value) return
   const c = curConn.value
-  if (!c) { toast('没有可用的连接', 'i-x'); return }
+  if (!c) { toast(t('没有可用的连接', 'No available connection'), 'i-x'); return }
   const schema = String(schemaInput.value || '').trim()
-  if (!schema) { toast('请填写库 / 模式名', 'i-x'); return }
+  if (!schema) { toast(t('请填写库 / 模式名', 'Enter the database / schema name'), 'i-x'); return }
   if (scope.value === 'tables') {
     const msg = '流式 SQL 导出不支持按选定表筛选（/api/backup/sql_stream 仅支持整库）；请使用 UVB 或原生备份。'
     result.value = { mode: 'stream', status: 'err', text: msg }
@@ -872,14 +897,14 @@ async function runSqlStream() {
       include_routines: true,
       max_rows_per_table: mx > 0 ? mx : 0
     })
-    if (!j || j.ok === false) throw new Error(apiErr(j, 'SQL 导出任务启动失败'))
-    if (j.job) replaceJob(j.job)
+    if (!j || j.ok === false) throw new Error(apiErr(j, t('SQL 导出任务启动失败', 'Failed to start SQL export job')))
+    if (j.job) { replaceJob(j.job); trackUserJob(j.job) }
     refreshJobsNow()
-    toast('SQL 导出任务已创建：' + (j.job_id || ''))
+    toast(t('SQL 导出任务已创建：', 'SQL export job created: ') + (j.job_id || ''))
   } catch (e) {
     if (!alive) return
     result.value = { mode: 'stream', status: 'err', text: errText(e) }
-    toast('导出失败：' + errText(e), 'i-x')
+    toast(t('导出失败：', 'Export failed: ') + errText(e), 'i-x')
   } finally {
     if (alive) streamBusy.value = false
   }
@@ -893,7 +918,7 @@ function isDownloading(key) {
 async function downloadEntry(item, key) {
   if (!item) return
   if (String(item.format || '') === 'dir') {
-    toast('目录型备份请使用还原，不支持单文件下载', 'i-x')
+    toast(t('目录型备份请使用还原，不支持单文件下载', 'Directory backups must be restored; single-file download is not supported'), 'i-x')
     return
   }
   if (isDownloading(key)) return
@@ -912,9 +937,9 @@ async function downloadEntry(item, key) {
     const blob = await res.blob()
     if (!alive) return
     triggerBlobDownload(item.name || item.rel, blob)
-    toast('已开始下载：' + (item.name || item.rel))
+    toast(t('已开始下载：', 'Download started: ') + (item.name || item.rel))
   } catch (e) {
-    if (alive) toast('下载失败：' + errText(e), 'i-x')
+    if (alive) toast(t('下载失败：', 'Download failed: ') + errText(e), 'i-x')
   } finally {
     if (alive) downloading.value = downloading.value.filter(k => k !== key)
   }
@@ -1028,7 +1053,7 @@ async function startRestore() {
       restore.running = false
       restore.submitted = jr.job_id
       restore.result = { ok: true, dry, submitted: true, summary: ['job_id=' + jr.job_id], errors: [] }
-      toast('已提交还原任务：' + jr.job_id)
+      toast(t('已提交还原任务：', 'Restore job submitted: ') + jr.job_id)
       await nextTick()
       if (restoreJobsRef.value) restoreJobsRef.value.refreshNow()
       return
@@ -1047,15 +1072,15 @@ async function startRestore() {
     restore.result = res
     restore.running = false
     if (res.ok) {
-      toast(dry ? '校验通过：' + it.name : '还原完成：' + it.name)
+      toast(dry ? t('校验通过：', 'Validation passed: ') + it.name : t('还原完成：', 'Restore completed: ') + it.name)
     } else {
-      toast('还原失败：' + (res.errors[0] || it.name), 'i-x')
+      toast(t('还原失败：', 'Restore failed: ') + (res.errors[0] || it.name), 'i-x')
     }
   } catch (e) {
     if (!alive) return
     restore.running = false
     restore.error = '还原失败：' + errText(e)
-    toast('还原失败：' + errText(e), 'i-x')
+    toast(t('还原失败：', 'Restore failed: ') + errText(e), 'i-x')
   } finally {
     if (alive) restore.busy = false
   }
@@ -1086,7 +1111,7 @@ async function confirmDelete() {
   try {
     const j = await deleteBackup(it.rel || it.name)
     if (!j || j.ok === false) throw new Error(apiErr(j, '删除失败'))
-    toast('已删除备份：' + it.name, 'i-x')
+    toast(t('已删除备份：', 'Backup deleted: ') + it.name)
     del.open = false
     del.item = null
     await loadList()
@@ -1146,7 +1171,7 @@ async function loadUploads() {
     uploadsLoaded.value = true
   } catch (e) {
     if (!alive || seq !== loadUploadsSeq) return
-    uploadsError.value = '读取已上传文件失败：' + errText(e)
+    uploadsError.value = t('读取已上传文件失败：', 'Failed to load uploaded files: ') + errText(e)
   } finally {
     if (alive && seq === loadUploadsSeq) uploadsLoading.value = false
   }
@@ -1195,10 +1220,10 @@ async function onFilePicked(e) {
     const j = await uploadBackupFile(f, 'sql')
     if (!alive) return
     if (!j || j.ok === false || !j.upload) throw new Error(apiErr(j, '上传失败'))
-    toast('已上传到服务器：' + (j.upload.name || f.name))
+    toast(t('已上传到服务器：', 'Uploaded to server: ') + (j.upload.name || f.name))
     await loadUploads()
   } catch (err) {
-    if (alive) toast('上传失败：' + errText(err), 'i-x')
+    if (alive) toast(t('上传失败：', 'Upload failed: ') + errText(err), 'i-x')
   } finally {
     if (alive) {
       uploadBusy.value = false
@@ -1213,7 +1238,7 @@ function openUploadRestore(it) {
   const list = sqlConns.value
   const cur = curConn.value
   const target = (cur && list.some(c => c.id === cur.id)) ? cur : (list[0] || null)
-  if (!target) { toast('没有可用的 SQL 连接', 'i-x'); return }
+  if (!target) { toast(t('没有可用的 SQL 连接', 'No SQL connection available'), 'i-x'); return }
   upRestore.item = it
   upRestore.targetConnId = target.id
   upRestore.targetSchema = defaultSchema(target, S.treeCurDb) || target.dbname || ''
@@ -1241,7 +1266,7 @@ async function submitUploadRestore() {
   const target = findConn(upRestore.targetConnId)
   const schema = String(upRestore.targetSchema || '').trim()
   if (!target || !schema) {
-    upRestore.error = '请选择连接并填写目标库'
+    upRestore.error = t('请选择连接并填写目标库', 'Choose a connection and enter the target database')
     return
   }
   upRestore.busy = true
@@ -1260,9 +1285,9 @@ async function submitUploadRestore() {
     })
     if (!alive) return
     if (!j || j.ok === false || !j.job_id) {
-      throw new Error(apiErr(j, '启动还原任务失败'))
+      throw new Error(apiErr(j, t('启动还原任务失败', 'Failed to start restore job')))
     }
-    toast('已提交还原任务：' + j.job_id)
+    toast(t('已提交还原任务：', 'Restore job submitted: ') + j.job_id)
     upRestore.open = false
     upRestore.item = null
     await nextTick()
@@ -1270,8 +1295,8 @@ async function submitUploadRestore() {
     loadUploads()
   } catch (e) {
     if (!alive) return
-    upRestore.error = '还原失败：' + errText(e)
-    toast('还原失败：' + errText(e), 'i-x')
+    upRestore.error = t('还原失败：', 'Restore failed: ') + errText(e)
+    toast(t('还原失败：', 'Restore failed: ') + errText(e), 'i-x')
   } finally {
     if (alive) upRestore.busy = false
   }
@@ -1300,13 +1325,13 @@ async function confirmUploadDelete() {
   try {
     const j = await deleteUpload(it.id)
     if (!j || j.ok === false) throw new Error(apiErr(j, '删除失败'))
-    toast('已删除上传文件：' + (it.name || it.id))
+    toast(t('已删除上传文件：', 'Uploaded file deleted: ') + (it.name || it.id))
     upDel.open = false
     upDel.item = null
     await loadUploads()
   } catch (e) {
     if (!alive) return
-    const msg = '删除失败：' + errText(e)
+    const msg = t('删除失败：', 'Delete failed: ') + errText(e)
     upDel.error = msg
     toast(msg, 'i-x')
   } finally {
@@ -1378,7 +1403,7 @@ function onSchemaCommit() {
 
 async function copyCommand() {
   const ok = await copyText(cmdPreview.value)
-  toast(ok ? '已复制到剪贴板' : '复制失败', ok ? '' : 'i-x')
+  toast(ok ? t('已复制到剪贴板', 'Copied to clipboard') : t('复制失败', 'Copy failed'), ok ? '' : 'i-x')
 }
 
 watch(() => props.conn && props.conn.id, id => {
@@ -1725,16 +1750,16 @@ onBeforeUnmount(() => {
           <div class="card bk-jobs" id="bkJobs">
             <div class="card-h bk-recent-head">
               <svg class="ic"><use href="#i-hist"/></svg>
-              <span class="bk-ttl">备份任务</span>
-              <span class="muted">{{ activeJobs.length ? (activeJobs.length + ' 个进行中') : '无进行中任务' }}</span>
+              <span class="bk-ttl">{{ t('备份任务', 'Backup jobs') }}</span>
+              <span class="muted">{{ activeJobs.length ? (activeJobs.length + t(' 个进行中', ' active')) : t('无进行中任务', 'No active jobs') }}</span>
               <span class="spacer"></span>
               <button class="btn ghost" :disabled="jobsPolling" title="刷新任务列表" @click="refreshJobsNow()">
-                <svg class="ic"><use href="#i-refresh"/></svg>{{ jobsPolling ? '刷新中…' : '刷新' }}
+                <svg class="ic"><use href="#i-refresh"/></svg>{{ jobsPolling ? t('刷新中…', 'Refreshing…') : t('刷新', 'Refresh') }}
               </button>
             </div>
             <div class="card-b" id="bkJobList">
               <div v-if="jobsError" style="color:var(--danger)">{{ jobsError }}</div>
-              <div v-if="!displayJobs.length" class="muted">当前没有备份/压缩任务；点击「开始备份」后任务会显示在这里，刷新页面也不会丢失。</div>
+              <div v-if="!displayJobs.length" class="muted">{{ t('当前没有备份/压缩任务；点击「开始备份」后任务会显示在这里，刷新页面也不会丢失。', 'No backup/compression jobs yet. Jobs appear here after you start a backup and survive a page refresh.') }}</div>
               <div v-for="j in displayJobs" :key="j.id" class="bk-job" :data-job-id="j.id" :data-job-state="j.state">
                 <div class="bk-job-head">
                   <span class="badge" :class="j.kind === 'compress' ? 'n' : 'y'">{{ jobKindLabel(j.kind) }}</span>
@@ -1742,11 +1767,11 @@ onBeforeUnmount(() => {
                   <span v-if="j.schema" class="muted">{{ j.schema }}</span>
                   <span class="badge" :class="jobStateClass(j.state)">{{ jobStateLabel(j.state) }}</span>
                   <span class="spacer"></span>
-                  <span class="muted mono" style="font-size:11px">开始 {{ fmtJobTime(j.started_at_ms) }}<template v-if="j.elapsed_ms"> · {{ (j.elapsed_ms / 1000).toFixed(1) }}s</template></span>
+                  <span class="muted mono" style="font-size:11px">{{ t('开始', 'Started') }} {{ fmtJobTime(j.started_at_ms) }}<template v-if="j.elapsed_ms"> · {{ (j.elapsed_ms / 1000).toFixed(1) }}s</template></span>
                   <template v-if="j.state === 'running' || j.state === 'paused'">
-                    <button class="btn ghost" :disabled="!!jobActionBusy[j.id + ':pause'] || j.state !== 'running'" @click="actOnJob(j, 'pause')">暂停</button>
-                    <button class="btn ghost" :disabled="!!jobActionBusy[j.id + ':resume'] || j.state !== 'paused'" @click="actOnJob(j, 'resume')">继续</button>
-                    <button class="btn ghost" :disabled="!!jobActionBusy[j.id + ':stop']" @click="actOnJob(j, 'stop')">停止</button>
+                    <button class="btn ghost" :disabled="!!jobActionBusy[j.id + ':pause'] || j.state !== 'running'" @click="actOnJob(j, 'pause')">{{ t('暂停', 'Pause') }}</button>
+                    <button class="btn ghost" :disabled="!!jobActionBusy[j.id + ':resume'] || j.state !== 'paused'" @click="actOnJob(j, 'resume')">{{ t('继续', 'Resume') }}</button>
+                    <button class="btn ghost" :disabled="!!jobActionBusy[j.id + ':stop']" @click="actOnJob(j, 'stop')">{{ t('停止', 'Stop') }}</button>
                   </template>
                   <button
                     class="btn ghost bk-job-delete"
@@ -1761,14 +1786,14 @@ onBeforeUnmount(() => {
                   <div class="bk-progress-bar" :style="jobPercent(j) >= 0 ? { width: jobPercent(j) + '%' } : {}"></div>
                 </div>
                 <div class="bk-job-meta muted">
-                  <span>{{ jobProgressText(j) }}</span>
-                  <span v-if="j.error" style="color:var(--danger)"> · {{ j.error }}</span>
+                  <span data-no-i18n>{{ jobProgressText(j) }}</span>
+                  <span v-if="j.error" style="color:var(--danger)" data-no-i18n> · {{ translateJobMessage(j.error) }}</span>
                 </div>
                 <div v-if="j.state === 'done' && j.result && (j.result.items || []).length" class="bk-job-files">
                   <template v-for="(it, idx) in j.result.items" :key="idx">
                     <span class="mono" style="font-size:11.5px">{{ it.file }} · {{ fmtSize(it.bytes || 0) }}</span>
-                    <button v-if="it.rel" class="btn ghost" @click="downloadResultItem(it)">下载</button>
-                    <button v-if="isCompressible(it)" class="btn ghost" @click="compressItem(it)">压缩 ZIP</button>
+                    <button v-if="it.rel" class="btn ghost" @click="downloadResultItem(it)">{{ t('下载', 'Download') }}</button>
+                    <button v-if="isCompressible(it)" class="btn ghost" @click="compressItem(it)">{{ t('压缩 ZIP', 'Compress ZIP') }}</button>
                   </template>
                 </div>
               </div>
@@ -2027,12 +2052,12 @@ onBeforeUnmount(() => {
               {{ upRestore.item && upRestore.item.name }} · {{ fmtSize(upRestore.item && upRestore.item.size) }} · {{ t('服务器端已上传文件', 'server-side uploaded file') }} · SQL
             </div>
             <div class="bk-form bk-modal-form" style="grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:8px">
-              <label class="field">目标连接
+              <label class="field">{{ t('目标连接', 'Target connection') }}
                 <select class="inp" id="bkUpRsConn" v-model="upRestore.targetConnId" :disabled="upRestore.busy" @change="onUploadRestoreConnChange">
                   <option v-for="x in sqlConns" :key="x.id" :value="x.id">{{ x.name }} · {{ x.db }}</option>
                 </select>
               </label>
-              <label class="field">目标库 / 模式
+              <label class="field">{{ t('目标库 / 模式', 'Target schema / database') }}
                 <input class="inp" id="bkUpRsSchema" v-model="upRestore.targetSchema" :disabled="upRestore.busy">
               </label>
             </div>
@@ -2048,7 +2073,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="modal-f">
-            <span class="muted" style="font-size:11.5px">通过 POST /api/jobs/start 提交：kind=restore、subtype=sql、upload_id</span>
+            <span class="muted" style="font-size:11.5px">{{ t('通过 POST /api/jobs/start 提交：kind=restore、subtype=sql、upload_id', 'Submitted via POST /api/jobs/start: kind=restore, subtype=sql, upload_id') }}</span>
             <span class="spacer"></span>
             <button class="btn ghost" id="bkUpRsCancel" :disabled="upRestore.busy" @click="closeUploadRestore">{{ t('取消', 'Cancel') }}</button>
             <button class="btn run" id="bkUpRsGo" :disabled="upRestore.busy" @click="submitUploadRestore">

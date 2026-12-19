@@ -1,11 +1,17 @@
 #include "uvcat/config.h"
 #include "uvcat/server.h"
 
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <chrono>
+#include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
@@ -62,5 +68,21 @@ int main(int argc, char** argv) {
 
   std::printf("uvcat: shutting down\n");
   server.stop();
+  std::vector<std::string> restart_argv;
+  if (server.take_restart_exec(&restart_argv) && !restart_argv.empty()) {
+#ifndef _WIN32
+    // systemd 托管下同一 PID 自 exec：关闭非 stdio fd（含监听 socket），确保新进程可重新 bind。
+    std::fflush(stdout);
+    std::fflush(stderr);
+    for (int fd = 3; fd < 1024; ++fd) ::close(fd);
+    std::vector<char*> argv;
+    for (size_t i = 0; i < restart_argv.size(); ++i)
+      argv.push_back(const_cast<char*>(restart_argv[i].c_str()));
+    argv.push_back(nullptr);
+    ::execv(argv[0], argv.data());
+    std::fprintf(stderr, "uvcat restart: execv 失败: %s\n", std::strerror(errno));
+    return 1;
+#endif
+  }
   return 0;
 }

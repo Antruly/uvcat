@@ -2,7 +2,7 @@
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { fmtSize } from '../../../../api'
 import { toast } from '../../../../store'
-import { t } from '../../../../i18n'
+import { t, translateJobMessage } from '../../../../i18n'
 import {
   fetchJobs, pauseJob, resumeJob, stopJob, downloadJob, deleteJob, errText
 } from './jobApi'
@@ -74,19 +74,19 @@ function subtypeLabel(j) {
   if (!j) return ''
   const sub = String(j.subtype || '')
   if (j.kind === 'restore') {
-    if (sub === 'uvb') return 'UVB 归档'
-    if (sub === 'dir') return '目录备份'
-    if (sub === 'sql') return 'SQL 脚本'
-    return '还原'
+    if (sub === 'uvb') return t('UVB 归档', 'UVB archive')
+    if (sub === 'dir') return t('目录备份', 'Directory backup')
+    if (sub === 'sql') return t('SQL 脚本', 'SQL script')
+    return t('还原', 'Restore')
   }
-  if (j.kind === 'import') return (sub || 'sql').toUpperCase() + ' 导入'
+  if (j.kind === 'import') return (sub || 'sql').toUpperCase() + ' ' + t('导入', 'import')
   if (j.kind === 'export') {
-    if (sub === 'result') return '结果导出'
-    if (sub === 'table_sql') return '表 SQL 导出'
-    if (sub === 'sql_dump') return '库 SQL 导出'
-    return '导出'
+    if (sub === 'result') return t('结果导出', 'Result export')
+    if (sub === 'table_sql') return t('表 SQL 导出', 'Table SQL export')
+    if (sub === 'sql_dump') return t('库 SQL 导出', 'Database SQL export')
+    return t('导出', 'export')
   }
-  return sub || (j.kind || '任务')
+  return sub || t('任务', 'Job')
 }
 function progressOf(j) {
   const p = (j && j.progress) || {}
@@ -128,7 +128,7 @@ function progressText(j) {
   if (p.rows_total > 0) bits.push(t('行 ', 'Rows ') + p.rows_done + '/' + p.rows_total)
   else if (p.rows_done > 0) bits.push(t('行 ', 'Rows ') + p.rows_done)
   if (p.current_table) bits.push(p.current_table)
-  if (p.message) bits.push(p.message)
+  if (p.message) bits.push(translateJobMessage(p.message))
   return bits.join(' · ')
 }
 function fmtTime(ms) {
@@ -144,38 +144,72 @@ function elapsedText(j) {
   if (!ms) return ''
   return ms < 1000 ? ms + 'ms' : (ms / 1000).toFixed(1) + 's'
 }
+function safeJson(v) {
+  try { return JSON.stringify(v) } catch (e) { return String(v) }
+}
+function summarizeResultItem(o) {
+  if (o == null) return ''
+  if (typeof o !== 'object') return String(o)
+  if (Array.isArray(o)) return o.map(summarizeResultItem).join(', ')
+  const kind = o.kind || o.type || ''
+  const name = o.object || o.name || o.table || o.file || ''
+  const status = o.status || (o.ok === false ? 'failed' : (o.ok === true ? 'ok' : ''))
+  const rows = Number(o.rows || 0)
+  let bits = [kind, name].filter(Boolean).join(' ')
+  if (!bits) return safeJson(o)
+  if (status) bits += ': ' + status
+  if (rows > 0) bits += ' (+' + rows + ' rows)'
+  if (o.error) bits += ' (' + translateJobMessage(o.error) + ')'
+  return bits
+}
+function summarizeResultValue(v) {
+  if (v == null) return ''
+  if (Array.isArray(v)) return v.length ? v.map(summarizeResultItem).join(', ') : '0'
+  if (typeof v === 'object') return summarizeResultItem(v)
+  return String(v)
+}
 function resultSummary(j) {
   const r = j && j.result
   if (!r || typeof r !== 'object') return ''
   const bits = []
-  if (r.rows !== undefined) bits.push('rows=' + r.rows)
-  if (r.tables !== undefined) bits.push('tables=' + r.tables)
+  const scalar = v => (v != null && typeof v === 'object') ? summarizeResultValue(v) : String(v)
+  if (r.rows !== undefined) bits.push('rows=' + scalar(r.rows))
+  if (r.tables !== undefined) bits.push('tables=' + scalar(r.tables))
   if (r.tables_done !== undefined && r.tables_total !== undefined)
-    bits.push('tables=' + r.tables_done + '/' + r.tables_total)
-  if (r.objects !== undefined) bits.push('objects=' + r.objects)
-  if (r.executed !== undefined) bits.push('executed=' + r.executed)
-  if (r.failed !== undefined) bits.push('failed=' + r.failed)
-  if (r.bytes !== undefined) bits.push('bytes=' + fmtSize(r.bytes))
-  if (r.statements !== undefined) bits.push('statements=' + r.statements)
+    bits.push('tables=' + scalar(r.tables_done) + '/' + scalar(r.tables_total))
+  if (r.objects !== undefined) {
+    if (Array.isArray(r.objects)) bits.push('objects: ' + summarizeResultValue(r.objects))
+    else bits.push('objects=' + scalar(r.objects))
+  }
+  if (r.items !== undefined) {
+    if (Array.isArray(r.items)) bits.push('items=' + r.items.length + (r.items.length ? ' (' + summarizeResultValue(r.items) + ')' : ''))
+    else bits.push('items=' + scalar(r.items))
+  }
+  if (r.executed !== undefined) bits.push('executed=' + scalar(r.executed))
+  if (r.failed !== undefined) bits.push('failed=' + scalar(r.failed))
+  if (r.bytes !== undefined) bits.push('bytes=' + (typeof r.bytes === 'object' ? scalar(r.bytes) : fmtSize(r.bytes)))
+  if (r.statements !== undefined) bits.push('statements=' + scalar(r.statements))
   if (Array.isArray(r.errors)) bits.push('errors=' + r.errors.length)
+  if (Array.isArray(r.conflicts) && r.conflicts.length)
+    bits.push('conflicts=' + r.conflicts.map(summarizeResultItem).join(', '))
   return bits.join(' · ')
 }
 function errorList(j) {
   const out = []
   if (!j) return out
-  if (j.error) out.push(String(j.error))
+  if (j.error) out.push(translateJobMessage(j.error))
   const r = j.result
   if (r && typeof r === 'object') {
     if (Array.isArray(r.errors)) {
       r.errors.forEach(x => {
-        const s = (x && typeof x === 'object') ? (x.reason || x.error || JSON.stringify(x)) : String(x)
+        const s = (x && typeof x === 'object') ? translateJobMessage(x.reason || x.error || safeJson(x)) : translateJobMessage(String(x))
         if (s && !out.includes(s)) out.push(s)
       })
     }
-    if (r.first_error && !out.includes(String(r.first_error))) out.push(String(r.first_error))
-    if (r.error && !out.includes(String(r.error))) out.push(String(r.error))
+    if (r.first_error) { const s = translateJobMessage(String(r.first_error)); if (!out.includes(s)) out.push(s) }
+    if (r.error) { const s = translateJobMessage(String(r.error)); if (!out.includes(s)) out.push(s) }
     if (Array.isArray(r.conflicts) && r.conflicts.length)
-      out.push('conflicts: ' + r.conflicts.join(', '))
+      out.push('conflicts: ' + r.conflicts.map(summarizeResultItem).join(', '))
   }
   return out.slice(0, 12)
 }
@@ -226,7 +260,7 @@ async function confirmDelete() {
   del.error = ''
   try {
     const r = await deleteJob(j.id, true)
-    if (!r || r.ok === false) throw new Error((r && (r.error || r.code)) || '删除失败')
+    if (!r || r.ok === false) throw new Error((r && (r.error || r.code)) || t('删除失败', 'Delete failed'))
     jobs.value = (jobs.value || []).filter(x => !x || x.id !== j.id)
     if (total.value > 0) total.value -= 1
     toast(t('已删除任务', 'Job deleted'))
@@ -268,9 +302,9 @@ function applyList(list) {
         if (isFresh) {
           if (st === 'done') {
             const f = resultFile(j)
-            toast(kindLabel.value + t('完成', ' completed') + (f ? '：' + f : ''))
+            toast(kindLabel.value + t('完成', ' completed') + (f ? t('：', ': ') + f : ''))
           } else if (st === 'failed') {
-            toast(kindLabel.value + t('失败：', ' failed: ') + (j.error || errorList(j)[0] || j.id), 'i-x')
+            toast(kindLabel.value + t('失败：', ' failed: ') + translateJobMessage(j.error || errorList(j)[0] || j.id), 'i-x')
           } else if (st === 'cancelled') {
             toast(kindLabel.value + t('已停止', ' stopped'))
           }
@@ -302,14 +336,14 @@ async function load(force) {
       offset: 0
     })
     if (!alive || my !== pollSeq) return
-    if (!j || j.ok === false) throw new Error((j && j.error) || '读取任务失败')
+    if (!j || j.ok === false) throw new Error((j && j.error) || t('读取任务失败', 'Failed to load jobs'))
     error.value = ''
     total.value = Number(j.total || 0)
     applyList(j.jobs)
     loaded.value = true
   } catch (e) {
     if (!alive || my !== pollSeq) return
-    error.value = '读取任务失败：' + errText(e)
+    error.value = t('读取任务失败：', 'Failed to load jobs: ') + errText(e)
   } finally {
     if (my === pollSeq) {
       inFlight = false
@@ -342,13 +376,13 @@ async function act(j, action) {
   const key = j.id + ':' + action
   if (actionBusy[key]) return
   if (action === 'stop') {
-    if (typeof window !== 'undefined' && !window.confirm('确认停止任务 ' + (j.file_name || j.connection || j.id) + '？')) return
+    if (typeof window !== 'undefined' && !window.confirm(t('确认停止任务 ', 'Stop job ') + (j.file_name || j.connection || j.id) + t('？', '?'))) return
   }
   actionBusy[key] = true
   try {
     const fn = action === 'pause' ? pauseJob : (action === 'resume' ? resumeJob : stopJob)
     const r = await fn(j.id)
-    if (!r || r.ok === false) throw new Error((r && (r.error || r.code)) || '任务操作失败')
+    if (!r || r.ok === false) throw new Error((r && (r.error || r.code)) || t('任务操作失败', 'Job operation failed'))
     if (r.job) {
       const list = jobs.value.slice()
       const idx = list.findIndex(x => x && x.id === r.job.id)
@@ -360,7 +394,7 @@ async function act(j, action) {
     else toast(t('已停止任务', 'Job stopped'))
     refreshNow()
   } catch (e) {
-    toast('操作失败：' + errText(e), 'i-x')
+    toast(t('操作失败：', 'Operation failed: ') + errText(e), 'i-x')
   } finally {
     delete actionBusy[key]
   }
@@ -374,11 +408,11 @@ async function download(j) {
   try {
     const r = await downloadJob(j.id)
     if (!r.ok) {
-      let msg = '下载失败'
+      let msg = t('下载失败', 'Download failed')
       try {
         const t = await r.text()
         const d = JSON.parse(t)
-        if (d && d.error) msg = d.error
+        if (d && d.error) msg = translateJobMessage(d.error)
       } catch (e) {}
       throw new Error(msg)
     }
@@ -395,7 +429,7 @@ async function download(j) {
     a.click()
     setTimeout(() => { URL.revokeObjectURL(url); a.remove() }, 1000)
   } catch (e) {
-    toast('下载失败：' + errText(e), 'i-x')
+    toast(t('下载失败：', 'Download failed: ') + errText(e), 'i-x')
   } finally {
     delete actionBusy[key]
   }
@@ -437,7 +471,7 @@ defineExpose({ refreshNow, loadMore })
         <option value="cancelled">{{ t('已停止', 'Stopped') }}</option>
       </select>
       <input class="inp jp-filter jp-conn" v-model="filterConn" @keyup.enter="load(true)" :placeholder="t('连接 / 库筛选', 'Filter connection / schema')">
-      <button class="btn ghost" :disabled="loading" @click="load(true)">{{ loading ? '刷新中…' : '刷新' }}</button>
+      <button class="btn ghost" :disabled="loading" @click="load(true)">{{ loading ? t('刷新中…', 'Refreshing…') : t('刷新', 'Refresh') }}</button>
       <button v-if="filterState || filterConn" class="btn ghost" @click="resetFilters">{{ t('清除筛选', 'Clear filters') }}</button>
     </div>
     <div class="card-b jp-body">
@@ -456,7 +490,7 @@ defineExpose({ refreshNow, loadMore })
           <span v-if="j.file_name" class="muted mono jp-file">{{ j.file_name }}</span>
           <span class="badge" :class="stateClass(j)">{{ stateLabel(j.state, j.status) }}</span>
           <span class="spacer"></span>
-          <span class="muted mono jp-time">开始 {{ fmtTime(j.started_at_ms || j.created_at_ms) }}<template v-if="elapsedText(j)"> · {{ elapsedText(j) }}</template></span>
+          <span class="muted mono jp-time">{{ t('开始', 'Started') }} {{ fmtTime(j.started_at_ms || j.created_at_ms) }}<template v-if="elapsedText(j)"> · {{ elapsedText(j) }}</template></span>
           <template v-if="j.state === 'running' || j.state === 'paused'">
             <button
               v-if="j.state === 'running'"
@@ -488,34 +522,34 @@ defineExpose({ refreshNow, loadMore })
           >
             <svg class="ic"><use href="#i-tr"/></svg>{{ t('删除', 'Delete') }}
           </button>
-          <button class="btn ghost" @click="toggleLogs(j)">{{ isExpanded(j) ? '收起' : '详情' }}</button>
+          <button class="btn ghost" @click="toggleLogs(j)">{{ isExpanded(j) ? t('收起', 'Hide') : t('详情', 'Details') }}</button>
         </div>
         <div class="jp-progress" :class="{ indet: percentOf(j) < 0 && j.state === 'running' }">
           <div class="jp-progress-bar" :style="percentOf(j) >= 0 ? { width: percentOf(j) + '%' } : {}"></div>
         </div>
         <div class="jp-meta muted">
-          <span>{{ progressText(j) }}</span>
-          <span v-if="j.state === 'done' && resultSummary(j)"> · {{ resultSummary(j) }}</span>
-          <span v-if="j.operator" class="jp-op"> · 操作人 {{ j.operator }}</span>
+          <span data-no-i18n>{{ progressText(j) }}</span>
+          <span v-if="j.state === 'done' && resultSummary(j)" data-no-i18n> · {{ resultSummary(j) }}</span>
+          <span v-if="j.operator" class="jp-op"> · {{ t('操作人', 'Operator') }} {{ j.operator }}</span>
         </div>
         <div v-if="j.state === 'done' && resultFile(j)" class="jp-result-files">
           <span class="mono jp-file">{{ resultFile(j) }}<template v-if="resultBytes(j)"> · {{ fmtSize(resultBytes(j)) }}</template></span>
           <button v-if="j.downloadable" class="btn ghost" :disabled="!!actionBusy[j.id + ':download']" @click="download(j)">{{ t('下载', 'Download') }}</button>
         </div>
-        <div v-if="j.error" class="jp-error-text">{{ j.error }}</div>
+        <div v-if="j.error" class="jp-error-text" data-no-i18n>{{ translateJobMessage(j.error) }}</div>
         <div v-if="isExpanded(j)" class="jp-detail">
           <div class="jp-detail-row"><span class="muted">{{ t('任务 ID', 'Job ID') }}</span><span class="mono">{{ j.id }}</span></div>
           <div class="jp-detail-row"><span class="muted">{{ t('文件', 'File') }}</span><span class="mono">{{ j.file_name || '—' }}<template v-if="j.file_size"> · {{ fmtSize(j.file_size) }}</template></span></div>
-          <div class="jp-detail-row"><span class="muted">{{ t('时间', 'Time') }}</span><span class="mono">开始 {{ fmtTime(j.started_at_ms || j.created_at_ms) }} · 结束 {{ fmtTime(j.finished_at_ms) }}</span></div>
+          <div class="jp-detail-row"><span class="muted">{{ t('时间', 'Time') }}</span><span class="mono">{{ t('开始', 'Started') }} {{ fmtTime(j.started_at_ms || j.created_at_ms) }} · {{ t('结束', 'End') }} {{ fmtTime(j.finished_at_ms) }}</span></div>
           <div v-if="errorList(j).length" class="jp-detail-errors">
-            <div v-for="(line, idx) in errorList(j)" :key="idx">{{ line }}</div>
+            <div v-for="(line, idx) in errorList(j)" :key="idx" data-no-i18n>{{ line }}</div>
           </div>
           <pre v-if="Array.isArray(j.logs) && j.logs.length" class="jp-logs mono">{{ j.logs.join('\n') }}</pre>
           <pre v-if="j.result" class="jp-logs mono">{{ JSON.stringify(j.result, null, 2) }}</pre>
         </div>
       </div>
       <div v-if="canMore" class="jp-more">
-        <button class="btn ghost" :disabled="loading" @click="loadMore">{{ t('加载更多', 'Load more') }}（{{ jobs.length }} / {{ total }}）</button>
+        <button class="btn ghost" :disabled="loading" @click="loadMore">{{ t('加载更多', 'Load more') }} ({{ jobs.length }} / {{ total }})</button>
       </div>
     </div>
   </div>
