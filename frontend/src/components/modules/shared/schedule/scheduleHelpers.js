@@ -32,6 +32,9 @@ export const KIND_OPTIONS = [
   ['transfer_template', '模板传输']
 ]
 
+/** 参考页头部「kind 支持 ...」提示，与后端 /api/schedule/add 接受的值一致 */
+export const KIND_SUPPORT_TEXT = 'kind 支持 ' + KIND_OPTIONS.map(o => o[0]).join(' / ')
+
 export function kindInfo(kind) {
   return KIND_INFO[txt(kind)] || null
 }

@@ -23,7 +23,7 @@ export async function apiCall(path, opts = {}) {
   } catch (e) {
     j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
   }
-  if (!r.ok && j && j.ok === undefined) j.ok = false
+  if (!r.ok && j && typeof j === 'object' && j.ok === undefined) j.ok = false
   if (j && typeof j === 'object') j.__status = r.status
   return j
 }
