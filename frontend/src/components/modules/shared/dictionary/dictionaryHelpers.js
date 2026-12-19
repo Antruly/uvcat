@@ -1,7 +1,7 @@
-/** 通用「数据字典」模块的常量、数据整形与下载工具（与参考页真实化脚本一致） */
+/** 通用「数据字典」模块的常量、数据整形与下载/复制工具（与参考页真实化脚本一致） */
 import { txt } from './dictionaryApi'
 
-export const SQL_KINDS = ['mysql', 'mariadb', 'postgres', 'sqlserver', 'oracle', 'sqlite']
+export const SQL_KINDS = ['mysql', 'mariadb', 'postgres', 'postgresql', 'sqlserver', 'mssql', 'oracle', 'sqlite']
 
 export function isSqlConn(c) {
   return !!c && SQL_KINDS.indexOf(String(c.db || '').toLowerCase()) >= 0
@@ -36,8 +36,10 @@ export function buildData(doc) {
       name: txt(t.name),
       type: txt(t.type) || 'BASE TABLE',
       engine: txt(t.engine),
+      collation: txt(t.collation),
       columns: Array.isArray(t.columns) ? t.columns : [],
-      comment: txt(t.comment)
+      comment: txt(t.comment),
+      columnsError: txt(t.columns_error)
     })
   })
   const views = Array.isArray(doc.views) ? doc.views : []
@@ -47,8 +49,10 @@ export function buildData(doc) {
       name: txt(v.name),
       type: 'VIEW',
       engine: '',
+      collation: '',
       columns: Array.isArray(v.columns) ? v.columns : [],
-      comment: txt(v.comment)
+      comment: txt(v.comment),
+      columnsError: txt(v.columns_error)
     })
   })
   const fields = []
@@ -57,6 +61,7 @@ export function buildData(doc) {
       c = c || {}
       fields.push({
         obj: ob.name,
+        objType: ob.type,
         name: txt(c.name),
         type: txt(c.column_type || c.data_type || c.type || ''),
         nullable: (c.nullable == null ? '' : String(c.nullable)),
@@ -91,4 +96,28 @@ export function downloadTextFile(filename, content, mime) {
   a.click()
   if (a.parentNode) a.parentNode.removeChild(a)
   URL.revokeObjectURL(url)
+}
+
+export async function copyToClipboard(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', 'readonly')
+    ta.style.position = 'fixed'
+    ta.style.left = '-9999px'
+    ta.style.top = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    if (ta.parentNode) ta.parentNode.removeChild(ta)
+    return ok !== false
+  } catch (e) {
+    return false
+  }
 }
