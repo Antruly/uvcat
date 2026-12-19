@@ -10,9 +10,14 @@
  *   POST /api/table/export_sql      { connection_id, schema, tables:[], mode,
  *                                     drop, preview }
  *   返回 { ok, engine, schema, mode, preview, generated_at, content, bytes,
- *          tables, rows, preview_rows_per_table?, error? }
+ *          tables, rows, preview_rows_per_table?, preview_truncated?,
+ *          preview_skipped_tables?, preview_skipped_columns?,
+ *          preview_truncated_columns?, preview_max_bytes?, error? }
  *
- * 预览返回每表最多 12 行数据；下载走 preview:false 拿完整文件内容。
+ * rows = 本次响应 content 中实际输出的 INSERT 数据行数（预览时受每表 12 行、
+ *   总字节预算与跳列影响；下载时为完整行数）。
+ * 预览跳过二进制/LOB 列、在 SQL 层截断大文本列，总 content 预算 512 KiB；
+ * 下载走 preview:false 拿完整文件内容。
  */
 import { rawFetch, enc } from '../../../../api'
 
@@ -281,6 +286,35 @@ export async function exportSql(connectionId, opts) {
   })
   if (!j || j.ok !== true) throw new Error(rawErr(j, '导出失败'))
   return j
+}
+
+/** 预览边界提示：把后端的跳列 / 文本截断 / 总量截断信息拼成一行说明 */
+export function previewNotice(j) {
+  if (!j || typeof j !== 'object') return ''
+  const parts = []
+  const skippedCols = Array.isArray(j.preview_skipped_columns) ? j.preview_skipped_columns : []
+  const truncCols = Array.isArray(j.preview_truncated_columns) ? j.preview_truncated_columns : []
+  if (skippedCols.length) {
+    const tables = {}
+    skippedCols.forEach(x => {
+      const s = String(x == null ? '' : x)
+      const i = s.lastIndexOf('.')
+      const t = i > 0 ? s.slice(0, i) : s
+      if (t) tables[t] = true
+    })
+    const n = Object.keys(tables).length
+    parts.push('已跳过 ' + skippedCols.length + ' 个二进制/大字段列' +
+      (n ? '（' + n + ' 张表）' : ''))
+  }
+  if (truncCols.length) {
+    parts.push('已截断 ' + truncCols.length + ' 个大文本列（最多 256 字符）')
+  }
+  if (j.preview_truncated) {
+    const n = Number(j.preview_skipped_tables || 0) || 0
+    parts.push('预览已截断' + (n > 0 ? '（剩余 ' + n + ' 张表未展示）' : '') +
+      '，下载为完整文件')
+  }
+  return parts.join(' · ')
 }
 
 /**

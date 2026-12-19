@@ -4,6 +4,7 @@ import { connById, ensureOpen, toast } from '../store'
 import { api } from '../api'
 import { fmtDateTime, pad2 } from '../format'
 import { DESIGN_ENGINE_NAMES, normDesignEngine, designQTable } from '../design'
+import { previewNotice } from './modules/shared/sqldump/sqldumpApi'
 
 const props = defineProps({ opts: Object })
 const emit = defineEmits(['close'])
@@ -16,6 +17,7 @@ const bytes = ref(0)
 const rowCount = ref(0)
 const tableCount = ref(0)
 const previewRows = ref(12)
+const previewInfo = ref({})
 const generatedAt = ref('')
 const filename = ref('')
 const exporting = ref(false)
@@ -78,12 +80,20 @@ function applyMeta(j, preview) {
   tableCount.value = Number(j.tables || 0)
   generatedAt.value = j.generated_at || fmtDateTime(Date.now())
   if (j.preview_rows_per_table) previewRows.value = Number(j.preview_rows_per_table)
+  if (preview) {
+    previewInfo.value = {
+      preview_truncated: !!j.preview_truncated,
+      preview_skipped_tables: j.preview_skipped_tables,
+      preview_skipped_columns: j.preview_skipped_columns,
+      preview_truncated_columns: j.preview_truncated_columns
+    }
+  }
   filename.value = fileNameFor(schema.value, table.value, mode.value, j.generated_at)
 }
 
 async function loadPreview() {
   const my = ++seq
-  loading.value = true; error.value = ''
+  loading.value = true; error.value = ''; previewInfo.value = {}
   try {
     const j = await request(true)
     if (my !== seq) return
@@ -156,9 +166,11 @@ const previewLines = computed(() => (content.value ? content.value.split('\n').l
 const metaText = computed(() => {
   if (loading.value && !content.value) return '正在从后台生成预览…'
   if (error.value && !content.value) return '生成失败：' + error.value
+  const notice = previewNotice(previewInfo.value)
   return '导出时间：' + (generatedAt.value || '—') + ' · 文件：' + (filename.value || '—') +
     ' · 预览 ' + previewLines.value + ' 行 / ' + Number(bytes.value).toLocaleString() + ' 字节' +
-    ' · ' + tableCount.value + ' 表 · ' + rowCount.value + ' 行（预览每表最多 ' + previewRows.value + ' 行；下载为完整文件）'
+    ' · ' + tableCount.value + ' 表 · ' + rowCount.value + ' 行（响应输出行数；预览每表最多 ' +
+    previewRows.value + ' 行，下载为完整文件）' + (notice ? ' · ' + notice : '')
 })
 const previewError = computed(() => error.value)
 

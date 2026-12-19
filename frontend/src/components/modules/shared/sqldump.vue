@@ -6,7 +6,7 @@ import {
   txt, asDate, fmtDateTime, fileNameFor, exportSql, annotatePreview,
   clipPreview, fmtErr, engineOf, engineName, connLabel, defaultSchema,
   isDumpConn, fetchSchemas, fetchTableList, fetchColumns,
-  downloadText, copyText
+  downloadText, copyText, previewNotice
 } from './sqldump/sqldumpApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
@@ -277,9 +277,11 @@ async function refreshPreview() {
     const when = asDate(j.generated_at, startedAt)
     const fn = fileNameFor(o.schema, o.tables, o.mode, when)
     const tableCount = Number(j.tables != null ? j.tables : o.tables.length) || 0
+    const notice = previewNotice(j)
     st.preview = clipped.text
     st.previewMeta = '导出时间：' + fmtDateTime(when) + ' · ' + tableCount + ' 张表 · 预览 ' +
-      clipped.lines + ' 行 / ' + clipped.bytes.toLocaleString() + ' 字节 · ' + fn
+      clipped.lines + ' 行 / ' + clipped.bytes.toLocaleString() + ' 字节 · ' + fn +
+      (notice ? ' · ' + notice : '')
   } catch (e) {
     if (!alive || my !== seqPreview) return
     const msg = fmtErr(e)
