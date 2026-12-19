@@ -28,9 +28,21 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 API = os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
-API_PORT = urlparse(API).port or 80
+
+try:
+    from lib.uvcat_test_env import (managed_active, managed_data_dir,
+                                    managed_direct_port, managed_server_pid,
+                                    start_managed_server)
+except Exception:  # 独立运行且 scripts/lib 不可见时保持旧行为
+    def managed_active(): return False
+    def managed_data_dir(default=None): return default
+    def managed_direct_port(): return 0
+    def managed_server_pid(): return None
+    def start_managed_server(*a, **k): return None
+
+API_PORT = managed_direct_port() or (urlparse(API).port or 80)
 ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = os.environ.get("UVCAT_SCHED_DATA_DIR", str(ROOT / "build" / "data"))
+DATA_DIR = str(managed_data_dir(os.environ.get("UVCAT_SCHED_DATA_DIR", str(ROOT / "build" / "data"))))
 OUT = "/tmp/uvcat-schedmodes-out"
 MYSQL_PASS = _vc("UVCAT_MYSQL_PASSWORD")
 MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
@@ -182,6 +194,9 @@ def health_ok():
 
 
 def restart_server():
+    if managed_active():
+        return bool(start_managed_server([], wait=20)) and bool(
+            wait_for(health_ok, 20, step=0.3))
     env = service_env()
     for pid in _uvcat_pids_for_port():
         try:

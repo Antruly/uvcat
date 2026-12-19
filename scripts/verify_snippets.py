@@ -28,9 +28,21 @@ from pathlib import Path
 
 import os as _uvc_os
 API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+
+try:
+    from lib.uvcat_test_env import (managed_active, managed_data_dir,
+                                    managed_direct_port, managed_server_pid,
+                                    start_managed_server)
+except Exception:  # 独立运行且 scripts/lib 不可见时保持旧行为
+    def managed_active(): return False
+    def managed_data_dir(default=None): return default
+    def managed_direct_port(): return 0
+    def managed_server_pid(): return None
+    def start_managed_server(*a, **k): return None
+
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-DATA_DIR = BUILD / "data"
+DATA_DIR = managed_data_dir(BUILD / "data")
 STORE = DATA_DIR / "snippets.json"
 PASS, FAIL = [], []
 
@@ -123,6 +135,8 @@ def health_ok(timeout=5):
 
 
 def start_server(wait=10):
+    if managed_active():
+        return bool(start_managed_server([], wait=wait)) and health_ok(wait)
     env = _server_env()
     subprocess.run(["pkill", "-x", "uvcat"], check=False)
     for _ in range(50):

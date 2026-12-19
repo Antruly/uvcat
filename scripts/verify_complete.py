@@ -318,7 +318,9 @@ if check("S0 连接 SQLite", sc.get("ok") is True, raw[:160]):
 # ======================= Redis =======================
 print("\n[R] Redis")
 rc = post("/api/connect", REDIS)[2]
-if check("R0 连接 Redis", rc.get("ok") is True, str(rc)[:120]):
+if not rc.get("ok"):
+    print("  [SKIP] R0 Redis 不可用（服务未启动）")
+elif check("R0 连接 Redis", True, str(rc)[:120]):
     rcid = rc["connection_id"]
     st, raw, r = complete(rcid, "0", "SELECT ")
     check("R1 Redis → UNSUPPORTED",

@@ -282,8 +282,8 @@ def run_odbc_suite(label, spec, create_sql, insert_sql, table,
     """
     print(f"\n[{label}]")
     cid = connect(spec)
-    if not check(f"{label}-0 连接", cid is not None):
-        print("  (跳过：数据库不可用)")
+    if cid is None:
+        print(f"  [SKIP] {label} 数据库不可用（SQL Server / Oracle / ODBC 未就绪）")
         return
     other = connect(spec)
     if not check(f"{label}-0 第二条连接", other is not None):
@@ -459,16 +459,43 @@ def run_exit_rollback_case():
 
     base = f"http://127.0.0.1:{port}"
 
-    def bpost(path, payload):
-        req = urllib.request.Request(
-            base + path, data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST")
+    _own_token = [""]
+
+    def _relogin():
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return json.loads(r.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            return json.loads(e.read().decode("utf-8", "replace"))
+            lr = urllib.request.Request(
+                base + "/api/auth/local-login", data=b"{}",
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(lr, timeout=10) as rr:
+                _own_token[0] = (json.loads(rr.read().decode("utf-8")) or {}).get("token") or ""
+        except Exception:
+            _own_token[0] = ""
+
+    def bpost(path, payload):
+        for attempt in range(2):
+            h = {"Content-Type": "application/json; charset=utf-8"}
+            if not _own_token[0] and path not in ("/api/auth/local-login",
+                                                  "/api/auth/login"):
+                _relogin()
+            if _own_token[0]:
+                h["Authorization"] = "Bearer " + _own_token[0]
+            req = urllib.request.Request(
+                base + path, data=json.dumps(payload).encode("utf-8"),
+                headers=h, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                raw = e.read().decode("utf-8", "replace")
+                try:
+                    body = json.loads(raw)
+                except Exception:
+                    body = {"ok": False, "error": raw[:200]}
+                # 本用例会重启独立实例：旧 local token 失效后重新登录重试一次
+                if e.code == 401 and attempt == 0 and _own_token[0]:
+                    _own_token[0] = ""
+                    continue
+                return body
 
     def wait_health(proc):
         for _ in range(150):

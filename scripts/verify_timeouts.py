@@ -37,6 +37,18 @@ import urllib.request
 
 import os as _uvc_os
 API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+
+try:
+    from lib.uvcat_test_env import (managed_active, managed_data_dir,
+                                    managed_direct_port, managed_server_pid,
+                                    start_managed_server)
+except Exception:  # 独立运行且 scripts/lib 不可见时保持旧行为
+    def managed_active(): return False
+    def managed_data_dir(default=None): return default
+    def managed_direct_port(): return 0
+    def managed_server_pid(): return None
+    def start_managed_server(*a, **k): return None
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 BLACKHOLE = "10.255.255.1"
@@ -140,10 +152,13 @@ def health_ok(timeout=8):
 
 
 def start_server(extra=None, wait=10):
+    if managed_active():
+        return bool(start_managed_server(extra or [], wait=wait)) and health_ok(wait)
     # 显式 --data-dir：默认目录是 ~/.local/share/uvcat，别把验收数据写进主目录。
     subprocess.run(["pkill", "-x", "uvcat"], check=False)
     time.sleep(0.8)
-    cmd = [str(BUILD / "uvcat"), "--data-dir", str(BUILD / "data")] + (extra or [])
+    cmd = [str(BUILD / "uvcat"), "--data-dir",
+           str(managed_data_dir(BUILD / "data"))] + (extra or [])
     subprocess.Popen(cmd, cwd=str(BUILD),
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True, env=_server_env())

@@ -30,9 +30,21 @@ from pathlib import Path
 
 import os as _uvc_os
 API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+
+try:
+    from lib.uvcat_test_env import (managed_active, managed_data_dir,
+                                    managed_direct_port, managed_server_pid,
+                                    start_managed_server)
+except Exception:  # 独立运行且 scripts/lib 不可见时保持旧行为
+    def managed_active(): return False
+    def managed_data_dir(default=None): return default
+    def managed_direct_port(): return 0
+    def managed_server_pid(): return None
+    def start_managed_server(*a, **k): return None
+
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-DATA_DIR = BUILD / "data"
+DATA_DIR = managed_data_dir(BUILD / "data")
 HISTORY_FILE = DATA_DIR / "history.jsonl"
 PASSWORD = _vc("UVCAT_MYSQL_PASSWORD")
 PASS, FAIL = [], []
@@ -110,6 +122,8 @@ def health_ok(timeout=8):
 
 
 def start_server(extra=None, wait=12):
+    if managed_active():
+        return bool(start_managed_server(extra or [], wait=wait)) and health_ok(wait)
     subprocess.run(["pkill", "-x", "uvcat"], check=False)
     time.sleep(0.8)
     cmd = [str(BUILD / "uvcat"), "--data-dir", str(DATA_DIR)] + (extra or [])
@@ -140,6 +154,8 @@ def clear():
 
 
 def server_pid():
+    if managed_active():
+        return managed_server_pid()
     for p in Path("/proc").glob("[0-9]*/status"):
         try:
             head = p.read_text(errors="replace")[:2000]

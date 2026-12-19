@@ -24,9 +24,21 @@ from pathlib import Path
 
 import os as _uvc_os
 API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+
+try:
+    from lib.uvcat_test_env import (managed_active, managed_data_dir,
+                                    managed_direct_port, managed_server_pid,
+                                    start_managed_server)
+except Exception:  # 独立运行且 scripts/lib 不可见时保持旧行为
+    def managed_active(): return False
+    def managed_data_dir(default=None): return default
+    def managed_direct_port(): return 0
+    def managed_server_pid(): return None
+    def start_managed_server(*a, **k): return None
+
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-DATA_DIR = BUILD / "data"
+DATA_DIR = managed_data_dir(BUILD / "data")
 MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
          "user": "dev", "password": _vc("UVCAT_MYSQL_PASSWORD"), "database": "uvcat_test"}
 PASS, FAIL = [], []
@@ -104,6 +116,8 @@ def health_ok(timeout=5):
 
 
 def start_server(wait=8):
+    if managed_active():
+        return bool(start_managed_server([], wait=wait)) and health_ok(wait)
     subprocess.run(["pkill", "-x", "uvcat"], check=False)
     time.sleep(0.8)
     subprocess.Popen(

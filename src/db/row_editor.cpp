@@ -82,10 +82,10 @@ EditResult RowEditor::update_cell(const std::string& schema,
   }
 
   std::ostringstream sql;
-  // 注意：PG / SQL Server / Oracle 都不支持 UPDATE ... LIMIT；where 已按主键/
-  // 唯一索引唯一确定一行，由下面的 affected>1 检查兜底。
+  // 注意：PG / SQL Server / Oracle / SQLite 都不支持 UPDATE ... LIMIT；
+  // where 已按主键/唯一索引唯一确定一行，由下面的 affected>1 检查兜底。
   const std::string be = sess_.backend();
-  const bool limit_ok = (be == "mysql" || be == "mariadb" || be == "sqlite");
+  const bool limit_ok = (be == "mysql" || be == "mariadb");
   sql << "UPDATE " << meta_.table_ref(schema, table)
       << " SET " << meta_.quote_ident(column) << " = "
       << (value_is_null ? "NULL" : meta_.placeholder(set_ordinal));
@@ -136,7 +136,7 @@ EditResult RowEditor::delete_row(const std::string& schema,
   }
 
   const std::string be = sess_.backend();
-  const bool limit_ok = (be == "mysql" || be == "mariadb" || be == "sqlite");
+  const bool limit_ok = (be == "mysql" || be == "mariadb");
   std::ostringstream sql;
   sql << "DELETE FROM " << meta_.table_ref(schema, table);
   if (!no_where) sql << " WHERE " << where_sql;

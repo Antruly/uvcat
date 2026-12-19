@@ -30,9 +30,21 @@ from pathlib import Path
 
 import os as _uvc_os
 API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+
+try:
+    from lib.uvcat_test_env import (managed_active, managed_data_dir,
+                                    managed_direct_port, managed_server_pid,
+                                    start_managed_server)
+except Exception:  # 独立运行且 scripts/lib 不可见时保持旧行为
+    def managed_active(): return False
+    def managed_data_dir(default=None): return default
+    def managed_direct_port(): return 0
+    def managed_server_pid(): return None
+    def start_managed_server(*a, **k): return None
+
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-DATA_DIR = BUILD / "data"
+DATA_DIR = managed_data_dir(BUILD / "data")
 RUNS_FILE = DATA_DIR / "task_runs.jsonl"
 OUT = "/tmp/uvcat-taskruns-test"
 SCHEMA = "devdb"
@@ -140,6 +152,9 @@ def service_env():
 
 
 def restart(extra_args=None):
+    if managed_active():
+        return bool(start_managed_server(extra_args or [], wait=25)) and bool(
+            wait_for(health_ok, 25))
     env = service_env()
     subprocess.run(["pkill", "-x", "uvcat"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

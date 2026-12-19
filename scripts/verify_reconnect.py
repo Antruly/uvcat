@@ -156,7 +156,9 @@ if check("M3 连接 PG", pc.get("ok") is True, raw[:160]):
 # M4 Redis
 print("\n[M4] Redis 重连")
 st, raw, rc = post("/api/connect", REDIS)
-if check("M4 连接 Redis", rc.get("ok") is True, raw[:160]):
+if not rc.get("ok"):
+    print("  [SKIP] M4 Redis 不可用（服务未启动）")
+elif check("M4 连接 Redis", True, raw[:160]):
     rcid = rc["connection_id"]
     q(rcid, "SET uv_recon_val hello")
     r = post("/api/reconnect", {"connection_id": rcid})[2]

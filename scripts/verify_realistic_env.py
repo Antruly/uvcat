@@ -34,6 +34,23 @@ import urllib.request
 from verify_creds import cred as _vc
 
 API = os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+_LOCAL_TOKEN = None
+
+
+def _local_token():
+    """本机回环用 /api/auth/local-login 取得 local/admin 令牌（认证始终生效）。"""
+    global _LOCAL_TOKEN
+    if _LOCAL_TOKEN is not None:
+        return _LOCAL_TOKEN
+    req = urllib.request.Request(
+        API + "/api/auth/local-login", data=b"{}",
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            _LOCAL_TOKEN = (json.loads(r.read().decode("utf-8", "replace")) or {}).get("token") or ""
+    except Exception:
+        _LOCAL_TOKEN = ""
+    return _LOCAL_TOKEN
 SRC_DB = "uv_real_src"
 DST_DB = "uv_real_dst"
 MASK_DB = "uv_real_mask"
@@ -47,6 +64,9 @@ def request(path, payload=None, token=None, api_key=None, method=None,
             timeout=300, raw=False):
     data = None if payload is None else json.dumps(
         payload, ensure_ascii=False).encode("utf-8")
+    if (token is None and not api_key and
+            path not in ("/api/auth/local-login", "/api/auth/login")):
+        token = _local_token()
     req = urllib.request.Request(
         API + path, data=data,
         headers={"Content-Type": "application/json"},
@@ -450,12 +470,15 @@ try:
             [sys.executable, "-c", "while True: pass"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     time.sleep(0.6)
-    rows(c_src, f"UPDATE `{SRC_DB}`.customers SET address = CONCAT(address, '#CPU') WHERE id <= 1500")
+    rows(c_src, f"UPDATE `{SRC_DB}`.orders SET status = CONCAT(status, '#CPU') WHERE id <= {NO}")
     try:
-        st, raw, r = smart(apply=True, tables=["customers"], verify_after=True,
+        # 用 3000 行 orders 且批大小从 50 起步，保证有足够批次跨越自适应 CPU
+        # 采样窗口（服务端按 >=50ms 的 /proc/stat 差值计算负载；表太小/同步
+        # 太快时采样不到 CPU 指标）。
+        st, raw, r = smart(apply=True, tables=["orders"], verify_after=True,
                            max_cpu_percent=5, min_free_mem_mb=0,
-                           max_io_util_percent=1000, initial_batch_size=200,
-                           max_batch_size=400, min_batch_size=50,
+                           max_io_util_percent=1000, initial_batch_size=50,
+                           max_batch_size=100, min_batch_size=20,
                            pause_ms=20, max_pause_ms_total=200,
                            latency_slow_factor=1000000.0,
                            slow_threshold_ms_per_row=0,
@@ -474,7 +497,7 @@ try:
         burners.clear()
     ad = r.get("adaptive") or {}
     ck("R3.1 源/目标本机 CPU 高负载：触发暂停 + 降批大小，数据仍同步成功",
-       r.get("ok") is True and r.get("rows_written") == 1000 and
+       r.get("ok") is True and r.get("rows_written") == NO and
        r.get("verify_ok") is True and ad.get("throttles", 0) >= 1 and
        ad.get("pauses", 0) >= 1 and ad.get("total_pause_ms", 0) > 0 and
        ad.get("total_pause_ms", 0) <= 200 and
@@ -722,7 +745,8 @@ try:
        bool(t_admin and t_real and t_masked) and r.get("ok") is True,
        str(r)[:120])
     st, raw, r = post("/api/query", {"connection_id": c_src,
-                                     "sql": f"SELECT COUNT(*) FROM `{SRC_DB}`.customers"})
+                                     "sql": f"SELECT COUNT(*) FROM `{SRC_DB}`.customers"},
+                      token="")
     ck("R6.6 开启认证后无令牌查询 → 401", st == 401, f"status={st}")
     real_val = rows(c_src, f"SELECT phone FROM `{SRC_DB}`.customers WHERE id=7",
                     token=t_real)[0][0]

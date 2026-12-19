@@ -22,6 +22,8 @@ import time
 import urllib.error
 import urllib.request
 
+from verify_creds import cred as _vc
+
 API = os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
 CONN_NAME = os.environ.get("UVCAT_CONN_NAME", "local-mysql")
 SCHEMA = os.environ.get("UVCAT_PREVIEW_SCHEMA", "devdb")
@@ -101,7 +103,24 @@ print("=" * 70)
 # ---------- 连接 ----------
 status, r = post_json("/api/connections/open", {"name": CONN_NAME})
 if not (r.get("ok") is True and r.get("connection_id")):
-    skip_suite(f"连接 {CONN_NAME} 不可用：{r.get('error') or r}")
+    # 临时实例没有预置 local-mysql 保存连接时，用同一套 MySQL 凭据直接连接；
+    # 优先 devdb，缺失时退回测试库里已有的 uvcat_test（两者都缺才 SKIP）。
+    try:
+        mysql_pw = _vc("UVCAT_MYSQL_PASSWORD")
+    except Exception:
+        mysql_pw = ""
+    for candidate in ([SCHEMA] if SCHEMA == "uvcat_test"
+                      else [SCHEMA, "uvcat_test"]):
+        if not mysql_pw:
+            break
+        status, r = post_json("/api/connect", {
+            "kind": "mysql", "host": "127.0.0.1", "port": 3306,
+            "user": "dev", "password": mysql_pw, "database": candidate})
+        if r.get("ok") is True and r.get("connection_id"):
+            SCHEMA = candidate
+            break
+    if not (r.get("ok") is True and r.get("connection_id")):
+        skip_suite(f"连接 {CONN_NAME} 不可用且无法连接 MySQL：{r.get('error') or r}")
 CID = r["connection_id"]
 print(f"连接 {CONN_NAME} -> {CID} (HTTP {status})")
 
