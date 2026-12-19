@@ -2,7 +2,7 @@
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { S, ensureOpen, toast } from '../../../store'
 import {
-  errText, apiErr, isSqliteConn, sqliteConnections, findSqliteConn,
+  errText, apiErr, metaErr, isSqliteConn, sqliteConnections, findSqliteConn,
   fetchSchemas, fetchTables, fetchTriggers, alterTrigger, normalizeTriggerRow
 } from './sqliteApi'
 
@@ -16,6 +16,7 @@ let schemasSeq = 0
 let tablesSeq = 0
 let listSeq = 0
 let formSeq = 0
+let actionSeq = 0
 
 /* ---------- 连接 ---------- */
 const conns = computed(() => sqliteConnections(S.connections || [], props.conn))
@@ -162,7 +163,7 @@ async function loadList(schemaName) {
       limit.value = 200
       ddlName.value = ''
     } else {
-      listErr.value = apiErr(j, '读取触发器列表失败')
+      listErr.value = metaErr(j, '读取触发器列表失败')
       rows.value = []
     }
   } catch (e) {
@@ -207,7 +208,9 @@ async function loadSchemas(opts) {
     schemas.value = names
     schemasErr.value = ''
     let selected = ''
+    const treeCur = S.treeCurDb
     if (opts.keepSchema && schemaBefore && names.includes(schemaBefore)) selected = schemaBefore
+    else if (treeCur && treeCur.connId === conn.id && treeCur.name && names.includes(treeCur.name)) selected = treeCur.name
     else if (names.includes('main')) selected = 'main'
     else selected = names[0] || ''
     schema.value = selected
@@ -270,6 +273,7 @@ function onConnChange(id) {
   tablesSeq++
   listSeq++
   formSeq++
+  actionSeq++
   schemas.value = []
   schemasLoaded.value = false
   schemasLoading.value = false
@@ -386,15 +390,16 @@ async function confirmDelete() {
   if (!conn || !schema.value) return
   const schemaUsed = schema.value
   const target = modal.target
+  const seq = ++actionSeq
   modal.busy = true
   modal.error = ''
   actionErr.value = ''
   try {
     const cid = currentCid.value || await ensureOpen(conn)
-    if (!alive) return
+    if (!alive || seq !== actionSeq) return
     currentCid.value = cid
     const j = await alterTrigger(cid, { schema: schemaUsed, name: target, action: 'drop' })
-    if (!alive) return
+    if (!alive || seq !== actionSeq) return
     if (!j || j.ok !== true) throw new Error(apiErr(j, '删除触发器失败'))
     modal.open = false
     modal.busy = false
@@ -403,7 +408,7 @@ async function confirmDelete() {
     toast('已删除触发器：' + target, 'i-tr')
     await loadList(schemaUsed)
   } catch (e) {
-    if (!alive) return
+    if (!alive || seq !== actionSeq) return
     modal.error = errText(e)
     actionErr.value = modal.error
     modal.busy = false
@@ -434,6 +439,7 @@ onBeforeUnmount(() => {
   tablesSeq++
   listSeq++
   formSeq++
+  actionSeq++
 })
 </script>
 
