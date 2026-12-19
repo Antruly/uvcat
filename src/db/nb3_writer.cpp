@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -223,6 +224,57 @@ bool Nb3Writer::write_schema(const std::string& schema,
   std::vector<Obj> objs;
   std::string tar;                          // 累积 tar 内容
 
+  const std::shared_ptr<JobControl> ctl = opt.control;
+  const uint64_t tables_total = static_cast<uint64_t>(tables.size());
+  uint64_t rows_total = 0;
+  for (size_t i = 0; i < tables.size(); ++i) {
+    if (tables[i].type != "BASE TABLE" || !opt.include_data) continue;
+    if (ctl && !ctl->checkpoint()) {
+      report->cancelled = true;
+      if (err) *err = "已取消";
+      return false;
+    }
+    ResultSet cr = sess_.query("SELECT COUNT(*) FROM " +
+                               meta_.quote_ident(schema) + "." +
+                               meta_.quote_ident(tables[i].name));
+    if (cr.ok && !cr.rows.empty() && !cr.rows[0].empty()) {
+      long long n = std::atoll(cr.rows[0][0].c_str());
+      if (n > 0) rows_total += static_cast<uint64_t>(n);
+    }
+  }
+  uint64_t tables_done = 0;
+  uint64_t rows_done = 0;
+  auto emit_progress = [&](const std::string& phase, const std::string& table,
+                           const std::string& msg) {
+    if (!opt.on_progress) return;
+    double f = 0.0;
+    if (rows_total > 0)
+      f = static_cast<double>(rows_done) / static_cast<double>(rows_total);
+    else if (tables_total > 0)
+      f = static_cast<double>(tables_done) / static_cast<double>(tables_total);
+    int pc = static_cast<int>(f * 100.0);
+    if (pc < 0) pc = 0;
+    if (pc > 99) pc = 99;
+    TaskProgress p;
+    p.percent = pc;
+    p.phase = phase;
+    p.message = msg;
+    p.current_table = table;
+    p.processed_bytes = static_cast<uint64_t>(tar.size());
+    p.total_bytes = 0;
+    p.tables_done = tables_done;
+    p.tables_total = tables_total;
+    p.rows_done = rows_done;
+    p.rows_total = rows_total;
+    opt.on_progress(p);
+  };
+  if (ctl && !ctl->checkpoint()) {
+    report->cancelled = true;
+    if (err) *err = "已取消";
+    return false;
+  }
+  emit_progress("preparing", "", "正在准备 UVB 备份");
+
   // 序列（PG 的 SERIAL 列 DDL 里引用 nextval('xxx_id_seq')，序列必须先建）
   {
     if (sess_.backend() == "postgres") {
@@ -287,6 +339,11 @@ bool Nb3Writer::write_schema(const std::string& schema,
   }
 
   for (const auto& t : tables) {
+    if (ctl && !ctl->checkpoint()) {
+      report->cancelled = true;
+      if (err) *err = "已取消";
+      return false;
+    }
     const bool is_view = (t.type != "BASE TABLE");
     if (is_view && !opt.include_views) continue;
 
@@ -363,6 +420,11 @@ bool Nb3Writer::write_schema(const std::string& schema,
       const size_t batch = opt.rows_per_shard ? opt.rows_per_shard : 1000;
       if (opt.include_data) {
       while (true) {
+        if (ctl && !ctl->checkpoint()) {
+          report->cancelled = true;
+          if (err) *err = "已取消";
+          return false;
+        }
         std::ostringstream sql;
         sql << "SELECT ";
         for (size_t i = 0; i < o.fields.size(); ++i) {
@@ -379,7 +441,14 @@ bool Nb3Writer::write_schema(const std::string& schema,
         // 拼 VALUES 行
         std::ostringstream vals;
         bool first_row_in_shard = true;
+        size_t row_idx = 0;
         for (const auto& row : rs.rows) {
+          if ((row_idx & 63) == 0 && ctl && !ctl->checkpoint()) {
+            report->cancelled = true;
+            if (err) *err = "已取消";
+            return false;
+          }
+          ++row_idx;
           if (!first_row_in_shard) vals << "\x1e\n";   // 行间分隔（末行不加）
           first_row_in_shard = false;
           vals << '(';
@@ -408,6 +477,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
           }
           vals << ')';
           ++report->rows;
+          ++rows_done;
         }
         const std::string text = vals.str();
         const std::string gz = gzip_compress(text);
@@ -419,6 +489,7 @@ bool Nb3Writer::write_schema(const std::string& schema,
         ++shard;
 
         offset += rs.rows.size();
+        emit_progress("backup", t.name, "正在备份表 " + t.name);
         if (rs.rows.size() < batch) break;
       }
       // 每表行数单独统计
@@ -467,6 +538,8 @@ bool Nb3Writer::write_schema(const std::string& schema,
             ++report->objects;
           }
         }
+    ++tables_done;
+    emit_progress("backup", t.name, "已备份表 " + t.name);
 
   }
 
@@ -570,9 +643,23 @@ bool Nb3Writer::write_schema(const std::string& schema,
 
   tar_finish(&tar);
 
+  if (ctl && !ctl->checkpoint()) {
+    report->cancelled = true;
+    if (err) *err = "已取消";
+    return false;
+  }
+  emit_progress("backup", "", "正在写入备份文件");
+
   std::ofstream out(out_path, std::ios::binary);
   if (!out) { if (err) *err = "无法写入 " + out_path; return false; }
   out.write(tar.data(), static_cast<std::streamsize>(tar.size()));
+  out.flush();
+  if (!out.good()) {
+    if (err) *err = "写入备份文件失败（磁盘满或配额不足）: " + out_path;
+    out.close();
+    ::unlink(out_path.c_str());
+    return false;
+  }
   out.close();
 
   report->bytes = tar.size();

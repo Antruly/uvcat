@@ -784,6 +784,76 @@ bool BackupService::restore(const std::string& backup_dir,
 bool BackupService::dump_sql(const std::string& schema, const std::string& out_file,
                              const BackupOptions& opt, BackupReport* report,
                              std::string* err) {
+  report->output_dir = out_file;
+  report->schema = schema;
+  std::shared_ptr<JobControl> ctl = opt.control;
+  auto cancelled = [&]() -> bool {
+    return ctl && ctl->is_cancelled();
+  };
+  auto calc_percent = [](uint64_t rows_done, uint64_t rows_total,
+                         uint64_t tables_done, uint64_t tables_total) -> int {
+    double f = 0.0;
+    if (rows_total > 0)
+      f = static_cast<double>(rows_done) / static_cast<double>(rows_total);
+    else if (tables_total > 0)
+      f = static_cast<double>(tables_done) / static_cast<double>(tables_total);
+    int pc = static_cast<int>(f * 100.0);
+    if (pc < 0) pc = 0;
+    if (pc > 99) pc = 99;
+    return pc;
+  };
+  auto emit = [&](const std::string& phase, const std::string& table,
+                  uint64_t rows_done, uint64_t rows_total,
+                  uint64_t tables_done, uint64_t tables_total,
+                  uint64_t processed_bytes, const std::string& msg) {
+    if (!opt.on_progress) return;
+    TaskProgress p;
+    p.percent = calc_percent(rows_done, rows_total, tables_done, tables_total);
+    p.phase = phase;
+    p.message = msg;
+    p.current_table = table;
+    p.processed_bytes = processed_bytes;
+    p.total_bytes = 0;
+    p.tables_done = tables_done;
+    p.tables_total = tables_total;
+    p.rows_done = rows_done;
+    p.rows_total = rows_total;
+    opt.on_progress(p);
+  };
+  auto fail_cancel = [&]() -> bool {
+    report->cancelled = true;
+    report->code = "cancelled";
+    if (err) *err = "已取消";
+    return false;
+  };
+  if (ctl && !ctl->checkpoint()) return fail_cancel();
+
+  std::vector<TableInfo> all_tables;
+  if (!meta_.list_tables(schema, &all_tables, err)) return false;
+  std::vector<TableInfo> tables;
+  for (size_t i = 0; i < all_tables.size(); ++i)
+    if (all_tables[i].type == "BASE TABLE") tables.push_back(all_tables[i]);
+  const uint64_t tables_total = tables.size();
+
+  // 统计总行数（算不出则退回按表数估算百分比）
+  uint64_t rows_total = 0;
+  for (size_t i = 0; i < tables.size(); ++i) {
+    if (ctl && !ctl->checkpoint()) return fail_cancel();
+    emit("preparing", tables[i].name, 0, rows_total, 0, tables_total, 0,
+         "正在统计行数");
+    ResultSet cr = sess_.query("SELECT COUNT(*) FROM " +
+                               meta_.quote_ident(schema) + "." +
+                               meta_.quote_ident(tables[i].name));
+    if (cr.ok && !cr.rows.empty() && !cr.rows[0].empty()) {
+      long long n = std::atoll(cr.rows[0][0].c_str());
+      if (n > 0) rows_total += static_cast<uint64_t>(n);
+    }
+  }
+  if (opt.max_rows_per_table > 0 && !tables.empty() &&
+      rows_total > tables.size() * opt.max_rows_per_table)
+    rows_total = tables.size() * opt.max_rows_per_table;
+
+  if (ctl && !ctl->checkpoint()) return fail_cancel();
   std::ofstream out(out_file, std::ios::binary);
   if (!out) { if (err) *err = "无法写入 " + out_file; return false; }
 
@@ -792,11 +862,16 @@ bool BackupService::dump_sql(const std::string& schema, const std::string& out_f
       << "-- created: " << now_iso8601() << "\n\n"
       << "SET NAMES utf8mb4;\n\n";
 
-  std::vector<TableInfo> tables;
-  if (!meta_.list_tables(schema, &tables, err)) return false;
+  uint64_t tables_done = 0;
+  uint64_t rows_done = 0;
+  std::streamoff last_emit_bytes = 0;
+  const std::string phase = "backup";
+  emit(phase, "", rows_done, rows_total, tables_done, tables_total,
+       static_cast<uint64_t>(out.tellp()), "开始导出 SQL");
 
-  for (const auto& t : tables) {
-    if (t.type != "BASE TABLE") continue;
+  for (size_t ti = 0; ti < tables.size(); ++ti) {
+    const TableInfo& t = tables[ti];
+    if (ctl && !ctl->checkpoint()) { out.close(); return fail_cancel(); }
     ++report->tables;
 
     std::string ddl;
@@ -804,39 +879,75 @@ bool BackupService::dump_sql(const std::string& schema, const std::string& out_f
       out << "DROP TABLE IF EXISTS " << meta_.quote_ident(t.name) << ";\n";
       out << ddl << ";\n\n";
     }
-    if (!opt.include_data) continue;
-
-    std::vector<ColumnInfo> cols;
-    if (!meta_.list_columns(schema, t.name, &cols, err)) continue;
-
-    ResultSet rs = sess_.query("SELECT * FROM " +
-                               meta_.quote_ident(schema) + "." +
-                               meta_.quote_ident(t.name));
-    if (!rs.ok) { report->errors.push_back(t.name + ": " + rs.error); continue; }
-
-    for (const auto& row : rs.rows) {
-      out << "INSERT INTO " << meta_.quote_ident(t.name) << " (";
-      for (size_t i = 0; i < cols.size(); ++i) {
-        if (i) out << ", ";
-        out << meta_.quote_ident(cols[i].name);
-      }
-      out << ") VALUES (";
-      for (size_t i = 0; i < row.size(); ++i) {
-        if (i) out << ", ";
-        if (row[i] == "\\N") {
-          out << "NULL";
+    if (opt.include_data) {
+      std::vector<ColumnInfo> cols;
+      if (meta_.list_columns(schema, t.name, &cols, err)) {
+        ResultSet rs = sess_.query("SELECT * FROM " +
+                                   meta_.quote_ident(schema) + "." +
+                                   meta_.quote_ident(t.name));
+        if (!rs.ok) {
+          report->errors.push_back(t.name + ": " + rs.error);
         } else {
-          std::string v = row[i];
-          if (opt.mask_value && i < cols.size())
-            v = opt.mask_value(t.name, cols[i].name, v);
-          out << meta_.quote_literal(v);
+          uint64_t rows_in_table = 0;
+          for (size_t ri = 0; ri < rs.rows.size(); ++ri) {
+            const auto& row = rs.rows[ri];
+            if ((ri & 15) == 0) {
+              if (ctl && !ctl->checkpoint()) {
+                out.close();
+                return fail_cancel();
+              }
+            }
+            out << "INSERT INTO " << meta_.quote_ident(t.name) << " (";
+            for (size_t i = 0; i < cols.size(); ++i) {
+              if (i) out << ", ";
+              out << meta_.quote_ident(cols[i].name);
+            }
+            out << ") VALUES (";
+            for (size_t i = 0; i < row.size(); ++i) {
+              if (i) out << ", ";
+              if (row[i] == "\\N") {
+                out << "NULL";
+              } else {
+                std::string v = row[i];
+                if (opt.mask_value && i < cols.size())
+                  v = opt.mask_value(t.name, cols[i].name, v);
+                out << meta_.quote_literal(v);
+              }
+            }
+            out << ");\n";
+            ++report->total_rows;
+            ++rows_done;
+            ++rows_in_table;
+            std::streamoff cur = out.tellp();
+            if (cur - last_emit_bytes >= 65536) {
+              last_emit_bytes = cur;
+              emit(phase, t.name, rows_done, rows_total, tables_done,
+                   tables_total, static_cast<uint64_t>(cur),
+                   "正在导出 " + t.name);
+            }
+            if (opt.max_rows_per_table > 0 &&
+                rows_in_table >= opt.max_rows_per_table)
+              break;
+          }
         }
       }
-      out << ");\n";
-      ++report->total_rows;
+      out << "\n";
     }
-    out << "\n";
+    ++tables_done;
+    report->bytes_written = static_cast<uint64_t>(out.tellp());
+    last_emit_bytes = out.tellp();
+    emit(phase, t.name, rows_done, rows_total, tables_done, tables_total,
+         report->bytes_written, "已导出表 " + t.name);
+    if (ctl && !ctl->checkpoint()) { out.close(); return fail_cancel(); }
   }
+  out.flush();
+  if (!out.good()) {
+    report->errors.push_back("写入 SQL 失败: " + out_file);
+    if (err) *err = "写入 SQL 文件失败（磁盘满或配额不足）: " + out_file;
+    out.close();
+    return false;
+  }
+  report->bytes_written = static_cast<uint64_t>(out.tellp());
   return true;
 }
 

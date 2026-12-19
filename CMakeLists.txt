@@ -100,6 +100,7 @@ add_library(uvcat_core STATIC
   src/db/ssh_tunnel.cpp
   src/schedule.cpp
   src/xlsx_writer.cpp
+  src/zip_writer.cpp
   src/terminal.cpp
   src/server.cpp
 )

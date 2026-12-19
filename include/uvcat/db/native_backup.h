@@ -16,8 +16,12 @@
  *   - 密码通过环境变量传（不进命令行，不进进程列表）
  *   - 所有操作为阻塞调用，调用方负责放到工作线程
  */
+#include <functional>
+#include <memory>
 #include <string>
 #include <vector>
+
+#include "uvcat/db/job_control.h"
 
 #include "uvcat/db/session.h"
 #include "uvcat/types.h"
@@ -56,10 +60,15 @@ struct NativeBackupOptions {
   std::string oracle_directory;
   /// 超时（秒）
   int timeout_sec = 1800;
+  /// 协作式暂停/取消控制（可为空）
+  std::shared_ptr<JobControl> control;
+  /// 进度回调（外部工具备份：实时输出文件增长字节数）
+  std::function<void(const TaskProgress&)> on_progress;
 };
 
 struct NativeResult {
   bool ok = false;
+  bool cancelled = false;
   std::string output;
   uint64_t bytes = 0;
   std::string command;      ///< 实际执行的命令（密码已脱敏）
@@ -91,14 +100,22 @@ class NativeBackupService {
   NativeResult run_tool(const std::vector<std::string>& argv,
                         const std::vector<std::pair<std::string, std::string>>& env,
                         const std::string& output_path,
-                        int timeout_sec);
+                        int timeout_sec,
+                        const std::shared_ptr<JobControl>& control =
+                            std::shared_ptr<JobControl>(),
+                        const std::function<void(uint64_t)>& on_bytes =
+                            std::function<void(uint64_t)>());
 
   /// 同上，但从 stdin 喂入内容（tsql 需要）
   NativeResult run_tool_with_stdin(
       const std::vector<std::string>& argv,
       const std::vector<std::pair<std::string, std::string>>& env,
       const std::string& output_path, const std::string& stdin_data,
-      int timeout_sec);
+      int timeout_sec,
+      const std::shared_ptr<JobControl>& control =
+          std::shared_ptr<JobControl>(),
+      const std::function<void(uint64_t)>& on_bytes =
+          std::function<void(uint64_t)>());
 
   DbSession& sess_;
   ConnectionSpec spec_;

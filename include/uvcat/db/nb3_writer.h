@@ -14,8 +14,11 @@
  * 结构严格遵循逆向结论；若 参考实现拒绝，需要对照真实样本逐字段核对。
  */
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
+
+#include "uvcat/db/job_control.h"
 
 #include "uvcat/db/metadata.h"
 #include "uvcat/db/session.h"
@@ -38,6 +41,10 @@ struct Nb3WriteOptions {
   /// 可选单元格脱敏回调 (table, column, value) -> 新值；NULL 不回调。
   std::function<std::string(const std::string&, const std::string&,
                             const std::string&)> mask_value;
+  /// 协作式暂停/取消控制（可为空）
+  std::shared_ptr<JobControl> control;
+  /// 详细进度回调
+  std::function<void(const TaskProgress&)> on_progress;
 };
 
 struct Nb3WriteReport {
@@ -45,6 +52,7 @@ struct Nb3WriteReport {
   uint64_t objects = 0;
   uint64_t rows = 0;
   uint64_t bytes = 0;
+  bool cancelled = false;
   std::vector<std::string> warnings;
 };
 

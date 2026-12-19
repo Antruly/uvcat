@@ -11,6 +11,7 @@
 #include "uvcat/db/nb3_writer.h"
 #include "uvcat/db/export.h"
 #include "xlsx_writer.h"
+#include "zip_writer.h"
 #include "uvcat/db/create.h"
 #include "uvcat/db/alter.h"
 #include "uvcat/db/sync.h"
@@ -80,10 +81,12 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <limits.h>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -1635,6 +1638,453 @@ nlohmann::json tf_job_status_json(const TransferJob::Snapshot& sn,
   return j;
 }
 
+// ---------------------------------------------------------------- 备份任务
+std::string bk_jobs_dir(const std::string& data_dir) {
+  return data_dir + "/backup_jobs";
+}
+
+void bk_mkdir_p(const std::string& dir) {
+  std::string cur;
+  for (size_t i = 0; i < dir.size(); ++i) {
+    if (dir[i] == '/' && i > 0) ::mkdir(cur.c_str(), 0755);
+    cur.push_back(dir[i]);
+  }
+  if (!cur.empty()) ::mkdir(cur.c_str(), 0755);
+}
+
+std::string bk_safe_token(const std::string& s) {
+  std::string out;
+  for (size_t i = 0; i < s.size() && out.size() < 48; ++i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (std::isalnum(c) || c == '_' || c == '-' || c == '.') out.push_back(static_cast<char>(c));
+    else out.push_back('_');
+  }
+  return out.empty() ? std::string("x") : out;
+}
+
+std::string bk_basename(const std::string& p) {
+  size_t pos = p.find_last_of('/');
+  return pos == std::string::npos ? p : p.substr(pos + 1);
+}
+
+void bk_remove_path(const std::string& p) {
+  if (p.empty()) return;
+  struct stat st;
+  if (::lstat(p.c_str(), &st) != 0) return;
+  if (!S_ISDIR(st.st_mode)) { ::unlink(p.c_str()); return; }
+  DIR* d = opendir(p.c_str());
+  if (d) {
+    struct dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+      std::string n = e->d_name;
+      if (n == "." || n == "..") continue;
+      bk_remove_path(p + "/" + n);
+    }
+    closedir(d);
+  }
+  ::rmdir(p.c_str());
+}
+
+std::string bk_rel_if_backups(const std::string& data_dir, const std::string& abs) {
+  const std::string root = data_dir + "/backups/";
+  if (abs.compare(0, root.size(), root) == 0) {
+    std::string rel = abs.substr(root.size());
+    if (!rel.empty() && rel.find('/') == std::string::npos &&
+        rel.find("..") == std::string::npos)
+      return rel;
+  }
+  return std::string();
+}
+
+class BackupJob {
+ public:
+  BackupJob(const std::string& id, const std::string& kind)
+      : id_(id), kind_(kind), ctl_(std::make_shared<JobControl>()) {
+    started_at_ms_ = tf_wall_ms();
+  }
+
+  const std::string& id() const { return id_; }
+  const std::string& kind() const { return kind_; }
+  std::shared_ptr<JobControl> control() const { return ctl_; }
+
+  void set_meta(const std::string& conn_id, const std::string& conn_name,
+                const std::string& schema, const std::string& scope) {
+    std::lock_guard<std::mutex> lk(mu_);
+    connection_id_ = conn_id;
+    connection_name_ = conn_name;
+    schema_ = schema;
+    scope_ = scope;
+  }
+  void set_paths(const std::string& input_path, const std::string& output_path) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!input_path.empty()) input_path_ = input_path;
+    if (!output_path.empty()) output_path_ = output_path;
+  }
+  void set_pausable(bool b) {
+    std::lock_guard<std::mutex> lk(mu_);
+    pausable_ = b;
+  }
+  void add_log(const std::string& line) {
+    std::lock_guard<std::mutex> lk(mu_);
+    logs_.push_back(line);
+    if (logs_.size() > 60) logs_.erase(logs_.begin(), logs_.begin() + (logs_.size() - 60));
+  }
+  void set_progress(const TaskProgress& p) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (finished_locked()) return;
+    if (!p.phase.empty()) progress_.phase = p.phase;
+    if (!p.message.empty()) progress_.message = p.message;
+    if (!p.current_table.empty()) progress_.current_table = p.current_table;
+    progress_.percent = p.percent;
+    progress_.processed_bytes = p.processed_bytes;
+    if (p.total_bytes > 0 || progress_.total_bytes == 0)
+      progress_.total_bytes = p.total_bytes;
+    if (p.tables_total > 0) {
+      progress_.tables_total = p.tables_total;
+      progress_.tables_done = p.tables_done;
+    } else if (progress_.tables_total == 0) {
+      progress_.tables_done = p.tables_done;
+    }
+    if (p.rows_total > 0) {
+      progress_.rows_total = p.rows_total;
+      progress_.rows_done = p.rows_done;
+    } else if (progress_.rows_total == 0) {
+      progress_.rows_done = p.rows_done;
+    }
+  }
+
+  bool is_finished() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return finished_locked();
+  }
+
+  /// 返回 false 表示任务已结束或不可暂停。
+  bool request_pause(bool* already_finished, bool* not_pausable) {
+    if (already_finished) *already_finished = false;
+    if (not_pausable) *not_pausable = false;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (finished_locked()) {
+      if (already_finished) *already_finished = true;
+      return false;
+    }
+    if (!pausable_) {
+      if (not_pausable) *not_pausable = true;
+      return false;
+    }
+    state_ = "paused";
+    ctl_->pause();
+    return true;
+  }
+  bool request_resume(bool* already_finished) {
+    if (already_finished) *already_finished = false;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (finished_locked()) {
+      if (already_finished) *already_finished = true;
+      return false;
+    }
+    if (state_ == "paused") {
+      state_ = "running";
+      ctl_->resume();
+    }
+    return true;
+  }
+  bool request_cancel(bool* already_finished) {
+    if (already_finished) *already_finished = false;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (finished_locked()) {
+      if (already_finished) *already_finished = true;
+      return false;
+    }
+    cancel_requested_ = true;
+    ctl_->cancel();
+    return true;
+  }
+  void finish_done(const nlohmann::json& result) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (finished_locked()) return;
+    state_ = "done";
+    finished_at_ms_ = tf_wall_ms();
+    progress_.percent = 100;
+    progress_.phase = "done";
+    progress_.message = "任务完成";
+    result_json_ = result.dump(-1, ' ', false,
+                               nlohmann::json::error_handler_t::replace);
+    ctl_->finish();
+  }
+  void finish_failed(const std::string& error) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (finished_locked()) return;
+    state_ = "failed";
+    finished_at_ms_ = tf_wall_ms();
+    error_ = sanitize_error(error);
+    progress_.message = error_;
+    ctl_->finish();
+  }
+  void finish_cancelled(const std::string& message) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (finished_locked()) return;
+    state_ = "cancelled";
+    finished_at_ms_ = tf_wall_ms();
+    error_ = sanitize_error(message.empty() ? "已取消" : message);
+    progress_.message = error_;
+    ctl_->finish();
+  }
+
+  nlohmann::json to_json(bool include_logs) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    nlohmann::json j;
+    j["id"] = id_;
+    j["job_id"] = id_;
+    j["kind"] = kind_;
+    j["state"] = state_;
+    j["connection_id"] = connection_id_;
+    j["connection"] = connection_name_;
+    j["schema"] = schema_;
+    j["scope"] = scope_;
+    j["pausable"] = pausable_;
+    j["cancel_requested"] = cancel_requested_;
+    j["started_at_ms"] = started_at_ms_;
+    j["finished_at_ms"] = finished_at_ms_;
+    const uint64_t end = finished_at_ms_ ? finished_at_ms_ : tf_wall_ms();
+    j["elapsed_ms"] = end >= started_at_ms_ ? end - started_at_ms_ : 0;
+    nlohmann::json pj;
+    pj["percent"] = progress_.percent;
+    pj["phase"] = progress_.phase;
+    pj["message"] = progress_.message;
+    pj["current_table"] = progress_.current_table;
+    pj["processed_bytes"] = progress_.processed_bytes;
+    pj["total_bytes"] = progress_.total_bytes;
+    pj["tables_done"] = progress_.tables_done;
+    pj["tables_total"] = progress_.tables_total;
+    pj["rows_done"] = progress_.rows_done;
+    pj["rows_total"] = progress_.rows_total;
+    j["progress"] = pj;
+    // 顶层也放一份常用字段，便于脚本直接读
+    j["percent"] = progress_.percent;
+    j["phase"] = progress_.phase;
+    j["processed_bytes"] = progress_.processed_bytes;
+    j["total_bytes"] = progress_.total_bytes;
+    j["tables_done"] = progress_.tables_done;
+    j["tables_total"] = progress_.tables_total;
+    j["rows_done"] = progress_.rows_done;
+    j["rows_total"] = progress_.rows_total;
+    j["progress_message"] = progress_.message;
+    j["error"] = sanitize_error(error_);
+    if (!input_path_.empty()) j["input_path"] = input_path_;
+    if (!output_path_.empty()) j["output_path"] = output_path_;
+    if (!result_json_.empty()) {
+      try {
+        j["result"] = nlohmann::json::parse(result_json_);
+        if (j["result"].is_object() && j["result"].contains("items") &&
+            j["result"]["items"].is_array()) {
+          nlohmann::json files = nlohmann::json::array();
+          for (auto it = j["result"]["items"].begin();
+               it != j["result"]["items"].end(); ++it) {
+            if (it->is_object() && it->contains("file"))
+              files.push_back((*it)["file"]);
+          }
+          j["result_files"] = files;
+        }
+      } catch (...) {}
+    }
+    if (include_logs) j["logs"] = logs_;
+    return j;
+  }
+
+  static std::shared_ptr<BackupJob> from_json(const nlohmann::json& j,
+                                              bool* changed) {
+    if (!j.is_object()) return std::shared_ptr<BackupJob>();
+    std::string id = tf_str(j, "id", tf_str(j, "job_id", ""));
+    if (id.empty()) return std::shared_ptr<BackupJob>();
+    std::string kind = tf_str(j, "kind", "backup");
+    std::shared_ptr<BackupJob> job(new BackupJob(id, kind));
+    job->state_ = tf_str(j, "state", "failed");
+    job->connection_id_ = tf_str(j, "connection_id", "");
+    job->connection_name_ = tf_str(j, "connection", "");
+    job->schema_ = tf_str(j, "schema", "");
+    job->scope_ = tf_str(j, "scope", "");
+    job->input_path_ = tf_str(j, "input_path", "");
+    job->output_path_ = tf_str(j, "output_path", "");
+    job->error_ = tf_str(j, "error", "");
+    job->pausable_ = tf_bool(j, "pausable", true);
+    job->cancel_requested_ = tf_bool(j, "cancel_requested", false);
+    job->started_at_ms_ = static_cast<uint64_t>(
+        std::max<long long>(0, tf_num(j, "started_at_ms", 0)));
+    job->finished_at_ms_ = static_cast<uint64_t>(
+        std::max<long long>(0, tf_num(j, "finished_at_ms", 0)));
+    if (j.contains("progress") && j["progress"].is_object()) {
+      const nlohmann::json& p = j["progress"];
+      job->progress_.percent = static_cast<int>(tf_num(p, "percent", -1));
+      job->progress_.phase = tf_str(p, "phase", "");
+      job->progress_.message = tf_str(p, "message", "");
+      job->progress_.current_table = tf_str(p, "current_table", "");
+      job->progress_.processed_bytes = static_cast<uint64_t>(
+          std::max<long long>(0, tf_num(p, "processed_bytes", 0)));
+      job->progress_.total_bytes = static_cast<uint64_t>(
+          std::max<long long>(0, tf_num(p, "total_bytes", 0)));
+      job->progress_.tables_done = static_cast<uint64_t>(
+          std::max<long long>(0, tf_num(p, "tables_done", 0)));
+      job->progress_.tables_total = static_cast<uint64_t>(
+          std::max<long long>(0, tf_num(p, "tables_total", 0)));
+      job->progress_.rows_done = static_cast<uint64_t>(
+          std::max<long long>(0, tf_num(p, "rows_done", 0)));
+      job->progress_.rows_total = static_cast<uint64_t>(
+          std::max<long long>(0, tf_num(p, "rows_total", 0)));
+    }
+    if (j.contains("logs") && j["logs"].is_array()) {
+      for (auto it = j["logs"].begin(); it != j["logs"].end(); ++it)
+        if (it->is_string()) job->logs_.push_back(it->get<std::string>());
+    }
+    if (j.contains("result")) {
+      job->result_json_ = j["result"].dump(-1, ' ', false,
+                                          nlohmann::json::error_handler_t::replace);
+    }
+    if (job->state_ == "running" || job->state_ == "paused") {
+      job->state_ = "failed";
+      job->error_ = "服务重启，任务已中断";
+      if (job->finished_at_ms_ == 0) job->finished_at_ms_ = tf_wall_ms();
+      job->progress_.message = job->error_;
+      job->cancel_requested_ = false;
+      if (changed) *changed = true;
+    }
+    return job;
+  }
+
+ private:
+  struct SnapshotState {};
+  bool finished_locked() const {
+    return state_ == "done" || state_ == "failed" || state_ == "cancelled";
+  }
+
+  std::string id_;
+  std::string kind_;
+  mutable std::mutex mu_;
+  std::string state_ = "running";
+  std::string connection_id_, connection_name_, schema_, scope_;
+  std::string error_;
+  std::string input_path_, output_path_;
+  TaskProgress progress_;
+  std::vector<std::string> logs_;
+  std::string result_json_;
+  uint64_t started_at_ms_ = 0;
+  uint64_t finished_at_ms_ = 0;
+  bool cancel_requested_ = false;
+  bool pausable_ = true;
+  std::shared_ptr<JobControl> ctl_;
+};
+
+bool bk_persist(const std::string& jobs_dir, const std::shared_ptr<BackupJob>& job) {
+  if (!job) return false;
+  bk_mkdir_p(jobs_dir);
+  const nlohmann::json j = job->to_json(true);
+  const std::string path = jobs_dir + "/" + job->id() + ".json";
+  static std::mutex tmp_mu;
+  static uint64_t seq = 0;
+  std::string tmp;
+  {
+    std::lock_guard<std::mutex> lk(tmp_mu);
+    tmp = path + ".tmp." + std::to_string(static_cast<long long>(::getpid())) +
+          "." + std::to_string(++seq);
+  }
+  const std::string data = j.dump(-1, ' ', false,
+                                  nlohmann::json::error_handler_t::replace);
+  {
+    std::ofstream out(tmp.c_str(), std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    if (!out.good()) { out.close(); ::unlink(tmp.c_str()); return false; }
+  }
+  ::chmod(tmp.c_str(), 0600);
+  if (::rename(tmp.c_str(), path.c_str()) != 0) {
+    ::unlink(tmp.c_str());
+    return false;
+  }
+  return true;
+}
+
+void bk_prune_jobs(const std::string& jobs_dir, size_t max_keep) {
+  DIR* d = opendir(jobs_dir.c_str());
+  if (!d) return;
+  struct Ent { std::string path; long long mtime; };
+  std::vector<Ent> ents;
+  struct dirent* e;
+  while ((e = readdir(d)) != nullptr) {
+    std::string name = e->d_name;
+    if (name.size() < 6 ||
+        name.compare(name.size() - 5, 5, ".json") != 0)
+      continue;
+    const std::string p = jobs_dir + "/" + name;
+    struct stat st;
+    if (::stat(p.c_str(), &st) != 0) continue;
+    Ent en;
+    en.path = p;
+    en.mtime = static_cast<long long>(st.st_mtime);
+    ents.push_back(en);
+  }
+  closedir(d);
+  if (ents.size() <= max_keep) return;
+  std::sort(ents.begin(), ents.end(), [](const Ent& a, const Ent& b) {
+    return a.mtime > b.mtime;
+  });
+  for (size_t i = max_keep; i < ents.size(); ++i)
+    ::unlink(ents[i].path.c_str());
+}
+
+std::function<void(const TaskProgress&)> bk_progress_cb(
+    const std::shared_ptr<BackupJob>& job, const std::string& jobs_dir) {
+  struct State {
+    uint64_t last_save = 0;
+    std::string last_message;
+  };
+  std::shared_ptr<State> st = std::make_shared<State>();
+  return [job, jobs_dir, st](const TaskProgress& p) {
+    job->set_progress(p);
+    if (!p.message.empty() && p.message != st->last_message) {
+      st->last_message = p.message;
+      job->add_log(p.message);
+    }
+    const uint64_t now = tf_steady_ms();
+    if (now - st->last_save >= 200) {
+      st->last_save = now;
+      bk_persist(jobs_dir, job);
+    }
+  };
+}
+
+struct BackupJobRequest {
+  std::string kind;  // uvb / native / both / sql / compress
+  DbKind dbkind = DbKind::MySQL;
+  ConnectionSpec spec;
+  std::string connection_id;
+  std::string connection_name;
+  std::string schema;
+  std::string scope;
+  bool include_data = true;
+  bool include_schema = true;
+  bool include_routines = true;
+  size_t max_rows_per_table = 0;
+  std::vector<std::string> tables;
+  std::string uvb_path;
+  std::string native_path;
+  std::string sql_path;
+  std::string extra_opts;
+  std::string dump_tool;
+  std::string native_format;
+  bool do_mask = false;
+  MaskRuntime mask_rt;
+  std::string input_path;
+  std::string zip_path;
+};
+
+NativeFormat bk_parse_native_format(const std::string& s) {
+  if (s == "pg_custom") return NativeFormat::PgCustom;
+  if (s == "mssql_bak") return NativeFormat::SqlServerBak;
+  if (s == "mongo_archive") return NativeFormat::MongoArchive;
+  if (s == "mongo_dir") return NativeFormat::MongoDir;
+  if (s == "sqlite_file") return NativeFormat::SqliteFile;
+  return NativeFormat::SqlDump;
+}
+
 }  // namespace
 
 namespace {
@@ -2021,7 +2471,10 @@ class UvcatServer::Impl {
         "/api/mongo/delete", "/api/mongo/collection", "/api/mongo/index",
         "/api/mask/table", "/api/mask/transfer", "/api/mask/database",
         "/api/backup/restore", "/api/backup/native", "/api/backup/delete",
-        "/api/backup/uvb/restore", "/api/routine/execute", "/api/redis/publish",
+        "/api/backup/uvb/restore", "/api/backup/job/start",
+        "/api/backup/job/pause", "/api/backup/job/resume",
+        "/api/backup/job/stop", "/api/backup/compress",
+        "/api/routine/execute", "/api/redis/publish",
         "/api/schedule/add", "/api/schedule/remove", "/api/schedule/enable",
         "/api/schedule/run_now", nullptr};
     for (int i = 0; prefixes[i]; ++i)
@@ -16518,6 +16971,470 @@ class UvcatServer::Impl {
     });
   }
 
+  // ---- 备份任务（持久化 / 暂停继续停止 / 压缩） ----
+  std::string backup_jobs_path() const {
+    return bk_jobs_dir(cfg_.data_dir);
+  }
+
+  void ensure_backup_jobs_loaded() {
+    std::lock_guard<std::mutex> lk(backup_jobs_mu_);
+    if (backup_jobs_loaded_) return;
+    backup_jobs_loaded_ = true;
+    const std::string dir = backup_jobs_path();
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+      std::string name = e->d_name;
+      if (name.size() < 6 ||
+          name.compare(name.size() - 5, 5, ".json") != 0)
+        continue;
+      std::string raw;
+      if (!tf_read_file(dir + "/" + name, &raw)) continue;
+      nlohmann::json j;
+      try { j = nlohmann::json::parse(raw); } catch (...) { continue; }
+      bool changed = false;
+      auto job = BackupJob::from_json(j, &changed);
+      if (!job) continue;
+      if (backup_jobs_.count(job->id()) == 0) backup_jobs_[job->id()] = job;
+      if (changed) bk_persist(dir, job);
+    }
+    closedir(d);
+  }
+
+  std::shared_ptr<BackupJob> backup_job_create(const std::string& kind) {
+    ensure_backup_jobs_loaded();
+    std::lock_guard<std::mutex> lk(backup_jobs_mu_);
+    const std::string dir = backup_jobs_path();
+    const uint64_t now = tf_wall_ms();
+    std::string id;
+    for (int tries = 0; tries < 1000; ++tries) {
+      const uint64_t n = ++backup_job_seq_;
+      id = "bk" + std::to_string(now) + "-" + std::to_string(n);
+      if (backup_jobs_.find(id) == backup_jobs_.end() &&
+          access((dir + "/" + id + ".json").c_str(), F_OK) != 0)
+        break;
+      id.clear();
+    }
+    if (id.empty()) {
+      id = "bk" + std::to_string(now) + "-x" +
+           std::to_string(++backup_job_seq_);
+    }
+    auto job = std::make_shared<BackupJob>(id, kind);
+    backup_jobs_[id] = job;
+    return job;
+  }
+
+  std::shared_ptr<BackupJob> backup_job_lookup(const std::string& id) {
+    if (!tf_valid_job_id(id)) return std::shared_ptr<BackupJob>();
+    ensure_backup_jobs_loaded();
+    std::lock_guard<std::mutex> lk(backup_jobs_mu_);
+    auto it = backup_jobs_.find(id);
+    if (it != backup_jobs_.end()) return it->second;
+    return std::shared_ptr<BackupJob>();
+  }
+
+  void backup_job_persist(const std::shared_ptr<BackupJob>& job) {
+    const std::string dir = backup_jobs_path();
+    bk_mkdir_p(dir);
+    bk_persist(dir, job);
+    bk_prune_jobs(dir, 50);
+  }
+
+  nlohmann::json backup_jobs_list_json(bool include_logs) {
+    ensure_backup_jobs_loaded();
+    std::vector<std::shared_ptr<BackupJob>> jobs;
+    {
+      std::lock_guard<std::mutex> lk(backup_jobs_mu_);
+      for (auto it = backup_jobs_.begin(); it != backup_jobs_.end(); ++it)
+        jobs.push_back(it->second);
+    }
+    struct Row {
+      nlohmann::json j;
+      uint64_t started;
+      int active;
+    };
+    std::vector<Row> rows;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+      nlohmann::json j = jobs[i]->to_json(include_logs);
+      Row r;
+      r.started = static_cast<uint64_t>(
+          std::max<long long>(0, tf_num(j, "started_at_ms", 0)));
+      const std::string st = tf_str(j, "state", "");
+      r.active = (st == "running" || st == "paused") ? 1 : 0;
+      r.j = j;
+      rows.push_back(r);
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+      if (a.active != b.active) return a.active > b.active;
+      return a.started > b.started;
+    });
+    nlohmann::json arr = nlohmann::json::array();
+    for (size_t i = 0; i < rows.size(); ++i) arr.push_back(rows[i].j);
+    return arr;
+  }
+
+  static bool bk_allowed_input(const std::string& data_dir,
+                               const std::string& abs,
+                               std::string* resolved, std::string* err) {
+    char rbuf[PATH_MAX];
+    if (!realpath(abs.c_str(), rbuf)) {
+      if (err) *err = "文件不存在或路径非法";
+      return false;
+    }
+    const std::string rp = rbuf;
+    char dbuf[PATH_MAX];
+    if (!realpath(data_dir.c_str(), dbuf)) {
+      if (err) *err = "数据目录不可用";
+      return false;
+    }
+    const std::string rd = dbuf;
+    const std::string backups = rd + "/backups/";
+    const std::string exports = rd + "/exports/";
+    bool allowed = false;
+    if (rp.compare(0, backups.size(), backups) == 0) {
+      allowed = true;
+    } else if (rp.compare(0, exports.size(), exports) == 0) {
+      allowed = true;
+    } else if (rp.compare(0, rd.size() + 1, rd + "/") == 0) {
+      const size_t slash = rp.find('/', rd.size() + 1);
+      if (slash == std::string::npos) {
+        // data_dir 根目录下的文件：只允许常见备份/导出扩展名，排除配置/安全 JSON
+        const std::string base = bk_basename(rp);
+        const size_t dot = base.rfind('.');
+        std::string ext = dot == std::string::npos ? "" : base.substr(dot + 1);
+        for (size_t i = 0; i < ext.size(); ++i)
+          ext[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(ext[i])));
+        if (ext == "sql" || ext == "uvb" || ext == "uvbak" || ext == "nb3" ||
+            ext == "dump" || ext == "bak" || ext == "db" || ext == "rdb" ||
+            ext == "zip")
+          allowed = true;
+      } else {
+        const std::string top =
+            rp.substr(rd.size() + 1, slash - rd.size() - 1);
+        if (top.rfind("backup-", 0) == 0) allowed = true;
+      }
+    }
+    if (!allowed) {
+      if (err) *err = "只允许压缩备份目录或已生成导出目录内的文件";
+      return false;
+    }
+    struct stat st;
+    if (::stat(rp.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+      if (err) *err = "输入路径不是普通文件";
+      return false;
+    }
+    if (resolved) *resolved = rp;
+    return true;
+  }
+
+  static std::string bk_unique_zip_path(const std::string& input) {
+    struct stat st;
+    const std::string base = input + ".zip";
+    if (::stat(base.c_str(), &st) != 0) return base;
+    for (int i = 1; i < 1000; ++i) {
+      const std::string cand = input + "." + std::to_string(i) + ".zip";
+      if (::stat(cand.c_str(), &st) != 0) return cand;
+    }
+    return input + "." + std::to_string(tf_wall_ms()) + ".zip";
+  }
+
+  void start_backup_job_worker(std::shared_ptr<BackupJob> job,
+                               BackupJobRequest req) {
+    const std::string jobs_dir = backup_jobs_path();
+    const std::string data_dir = cfg_.data_dir;
+    DbSession* sess =
+        (req.kind == "compress") ? nullptr : sessions_.get(req.connection_id);
+    bk_mkdir_p(jobs_dir);
+    auto* w = new uvcpp_work();
+    w->init();
+    w->queue_work(
+        app_.loop(),
+        [job, req, jobs_dir, data_dir, sess](uvcpp::uvcpp_work*) {
+          auto on_progress = bk_progress_cb(job, jobs_dir);
+          auto persist = [&]() { bk_persist(jobs_dir, job); };
+          auto prune = [&]() { bk_prune_jobs(jobs_dir, 50); };
+          std::vector<std::string> cleanup_paths;
+          auto fail_job = [&](const std::string& err) {
+            for (size_t i = 0; i < cleanup_paths.size(); ++i)
+              bk_remove_path(cleanup_paths[i]);
+            job->finish_failed(err);
+            persist();
+            prune();
+          };
+          auto cancel_job = [&]() {
+            for (size_t i = 0; i < cleanup_paths.size(); ++i)
+              bk_remove_path(cleanup_paths[i]);
+            job->finish_cancelled("已取消");
+            persist();
+            prune();
+          };
+          auto item_add_rel = [&](nlohmann::json& item, const std::string& p,
+                                  const char* key) {
+            const std::string rel = bk_rel_if_backups(data_dir, p);
+            if (!rel.empty()) item[key] = rel;
+          };
+
+          // ---------- 压缩 ZIP ----------
+          if (req.kind == "compress") {
+            cleanup_paths.push_back(req.zip_path);
+            struct stat ist;
+            uint64_t total_in = 0;
+            if (::stat(req.input_path.c_str(), &ist) == 0)
+              total_in = static_cast<uint64_t>(ist.st_size);
+            {
+              TaskProgress p;
+              p.percent = total_in > 0 ? 0 : -1;
+              p.phase = "compressing";
+              p.processed_bytes = 0;
+              p.total_bytes = total_in;
+              p.message = "正在压缩 " + bk_basename(req.input_path);
+              on_progress(p);
+            }
+            std::shared_ptr<uint64_t> last_save = std::make_shared<uint64_t>(0);
+            auto zcb = [&](uint64_t processed, uint64_t total) {
+              TaskProgress p;
+              p.phase = "compressing";
+              p.processed_bytes = processed;
+              p.total_bytes = total;
+              p.percent = total > 0 ? static_cast<int>(processed * 100 / total) : -1;
+              if (p.percent > 99 && processed < total) p.percent = 99;
+              p.message = "正在压缩 " + bk_basename(req.input_path);
+              job->set_progress(p);
+              const uint64_t now = tf_steady_ms();
+              if (now - *last_save >= 200) {
+                *last_save = now;
+                persist();
+              }
+            };
+            ZipWriteResult zr;
+            std::string zerr;
+            const bool ok = zip_single_file(req.input_path, req.zip_path,
+                                            job->control(), zcb, &zr, &zerr);
+            if (ok) {
+              cleanup_paths.clear();
+              nlohmann::json item;
+              item["kind"] = "compress";
+              item["file"] = bk_basename(req.zip_path);
+              item["name"] = bk_basename(req.zip_path);
+              item["path"] = req.zip_path;
+              item_add_rel(item, req.zip_path, "rel");
+              item["bytes"] = zr.output_bytes;
+              item["source_file"] = bk_basename(req.input_path);
+              item["source_path"] = req.input_path;
+              item["source_bytes"] = zr.input_bytes;
+              item_add_rel(item, req.input_path, "source_rel");
+              nlohmann::json res;
+              res["ok"] = true;
+              res["kind"] = "compress";
+              res["zip_path"] = req.zip_path;
+              res["zip_file"] = item["file"];
+              res["zip_bytes"] = zr.output_bytes;
+              res["source_path"] = req.input_path;
+              res["source_bytes"] = zr.input_bytes;
+              if (item.contains("rel")) {
+                res["zip_rel"] = item["rel"];
+                res["rel"] = item["rel"];
+              }
+              res["file"] = item["file"];
+              res["bytes"] = zr.output_bytes;
+              nlohmann::json items = nlohmann::json::array();
+              items.push_back(item);
+              res["items"] = items;
+              job->finish_done(res);
+              persist();
+              prune();
+            } else if (zr.cancelled || job->control()->is_cancelled()) {
+              cancel_job();
+            } else {
+              fail_job(zerr.empty() ? (zr.error.empty() ? "压缩失败" : zr.error)
+                                    : zerr);
+            }
+            return;
+          }
+
+          if (!sess) {
+            fail_job("连接不存在或已断开");
+            return;
+          }
+          const bool want_uvb = (req.kind == "uvb" || req.kind == "both");
+          const bool want_native = (req.kind == "native" || req.kind == "both");
+          const bool want_sql = (req.kind == "sql");
+          if (want_uvb) cleanup_paths.push_back(req.uvb_path);
+          if (want_native) cleanup_paths.push_back(req.native_path);
+          if (want_sql) cleanup_paths.push_back(req.sql_path);
+          nlohmann::json items = nlohmann::json::array();
+
+          // ---------- UVB ----------
+          if (!job->control()->checkpoint()) { cancel_job(); return; }
+          if (want_uvb) {
+            auto meta = make_metadata_provider(req.dbkind, *sess);
+            if (!meta) { fail_job("该后端暂不支持元数据浏览"); return; }
+            Nb3Writer wr(*sess, *meta);
+            Nb3WriteOptions opt;
+            opt.include_routines = req.include_routines;
+            opt.include_data = req.include_data;
+            opt.tables = req.tables;
+            opt.control = job->control();
+            opt.on_progress = on_progress;
+            if (req.do_mask) {
+              MaskRuntime rt = req.mask_rt;
+              std::string sch = req.schema;
+              opt.mask_value = [rt, sch](const std::string& table,
+                                         const std::string& column,
+                                         const std::string& val) {
+                return rt.mask_cell(sch, table, column, val);
+              };
+            }
+            Nb3WriteReport rep;
+            std::string err;
+            const bool ok = wr.write_schema(req.schema, req.uvb_path, opt,
+                                            &rep, &err);
+            if (!ok) {
+              if (rep.cancelled || job->control()->is_cancelled()) {
+                cancel_job();
+              } else {
+                fail_job(err.empty() ? "UVB 备份失败" : err);
+              }
+              return;
+            }
+            if (job->control()->is_cancelled()) { cancel_job(); return; }
+            nlohmann::json item;
+            item["kind"] = "uvb";
+            item["file"] = bk_basename(req.uvb_path);
+            item["path"] = req.uvb_path;
+            item_add_rel(item, req.uvb_path, "rel");
+            item["bytes"] = rep.bytes;
+            item["objects"] = rep.objects;
+            item["rows"] = rep.rows;
+            nlohmann::json warns = nlohmann::json::array();
+            for (size_t i = 0; i < rep.warnings.size(); ++i)
+              warns.push_back(sanitize_error(rep.warnings[i]));
+            item["warnings"] = warns;
+            items.push_back(item);
+          }
+
+          // ---------- 原生工具 ----------
+          if (!job->control()->checkpoint()) { cancel_job(); return; }
+          if (want_native) {
+            NativeBackupService svc(*sess, req.spec);
+            NativeBackupOptions nopt;
+            nopt.format = bk_parse_native_format(req.native_format);
+            nopt.output = req.native_path;
+            nopt.tables = req.tables;
+            nopt.with_schema = req.include_schema;
+            nopt.with_data = req.include_data;
+            nopt.with_routines = req.include_routines;
+            nopt.extra_opts = req.extra_opts;
+            nopt.dump_tool = req.dump_tool;
+            nopt.control = job->control();
+            nopt.on_progress = on_progress;
+            {
+              TaskProgress p;
+              p.phase = "preparing";
+              p.percent = -1;
+              p.tables_total = 0;
+              p.message = "正在准备原生备份工具";
+              on_progress(p);
+            }
+            NativeResult r = svc.backup(req.schema, nopt);
+            if (!r.ok) {
+              if (r.cancelled || job->control()->is_cancelled()) {
+                cancel_job();
+              } else {
+                fail_job(r.error.empty() ? "原生工具备份失败" : r.error);
+              }
+              return;
+            }
+            if (job->control()->is_cancelled()) { cancel_job(); return; }
+            nlohmann::json item;
+            item["kind"] = "native";
+            item["file"] = bk_basename(r.output.empty() ? req.native_path : r.output);
+            item["path"] = r.output.empty() ? req.native_path : r.output;
+            item_add_rel(item, item["path"].get<std::string>(), "rel");
+            item["bytes"] = r.bytes;
+            item["command"] = sanitize_error(r.command);
+            item["stderr"] = sanitize_error(r.stderr_tail);
+            items.push_back(item);
+          }
+
+          // ---------- SQL 导出 ----------
+          if (!job->control()->checkpoint()) { cancel_job(); return; }
+          if (want_sql) {
+            auto meta = make_metadata_provider(req.dbkind, *sess);
+            if (!meta) { fail_job("该后端暂不支持元数据浏览"); return; }
+            BackupService bs(*sess, *meta);
+            BackupOptions bopt;
+            bopt.include_data = req.include_data;
+            bopt.include_schema = req.include_schema;
+            bopt.max_rows_per_table = req.max_rows_per_table;
+            bopt.control = job->control();
+            bopt.on_progress = on_progress;
+            if (req.do_mask) {
+              MaskRuntime rt = req.mask_rt;
+              std::string sch = req.schema;
+              bopt.mask_value = [rt, sch](const std::string& table,
+                                          const std::string& column,
+                                          const std::string& val) {
+                return rt.mask_cell(sch, table, column, val);
+              };
+            }
+            BackupReport rep;
+            std::string err;
+            const bool ok = bs.dump_sql(req.schema, req.sql_path, bopt, &rep,
+                                        &err);
+            if (!ok) {
+              if (rep.cancelled || job->control()->is_cancelled()) {
+                cancel_job();
+              } else {
+                fail_job(err.empty() ? "SQL 导出失败" : err);
+              }
+              return;
+            }
+            if (job->control()->is_cancelled()) { cancel_job(); return; }
+            struct stat st;
+            uint64_t bytes = 0;
+            if (::stat(req.sql_path.c_str(), &st) == 0)
+              bytes = static_cast<uint64_t>(st.st_size);
+            nlohmann::json item;
+            item["kind"] = "sql";
+            item["file"] = bk_basename(req.sql_path);
+            item["path"] = req.sql_path;
+            item["output_file"] = req.sql_path;
+            item_add_rel(item, req.sql_path, "rel");
+            item["bytes"] = bytes;
+            item["tables"] = rep.tables;
+            item["rows"] = rep.total_rows;
+            items.push_back(item);
+          }
+
+          if (job->control()->is_cancelled()) { cancel_job(); return; }
+          cleanup_paths.clear();
+          nlohmann::json res;
+          res["ok"] = true;
+          res["kind"] = req.kind;
+          res["items"] = items;
+          nlohmann::json files = nlohmann::json::array();
+          for (auto it = items.begin(); it != items.end(); ++it)
+            if (it->is_object() && it->contains("file"))
+              files.push_back((*it)["file"]);
+          res["files"] = files;
+          if (items.size() == 1 && items[0].is_object()) {
+            const nlohmann::json& it = items[0];
+            static const char* kCopy[] = {
+                "file", "path", "rel", "bytes", "objects", "rows", "tables",
+                "output_file", "warnings", "command", "stderr", nullptr};
+            for (int i = 0; kCopy[i]; ++i)
+              if (it.contains(kCopy[i])) res[kCopy[i]] = it[kCopy[i]];
+            if (it.contains("path")) res["output_path"] = it["path"];
+          }
+          job->finish_done(res);
+          persist();
+          prune();
+        },
+        [w](uvcpp::uvcpp_work*, int) { delete w; });
+  }
+
   /// 备份路由
   void register_backup_routes() {
     // 备份整个 schema
@@ -17276,6 +18193,436 @@ class UvcatServer::Impl {
       app_.post(base + "/write", uvb_write);
       app_.post(base + "/verify", uvb_verify);
     }
+
+    // ---- 备份任务：立即返回 job_id，后台线程执行；状态落盘、可暂停/继续/停止 ----
+    auto do_compress = [this](const nlohmann::json& doc,
+                              uvcpp_web_response& resp) {
+      auto doc_str = [&doc](const char* k, const std::string& def) -> std::string {
+        auto it = doc.find(k);
+        if (it != doc.end() && it->is_string()) return it->get<std::string>();
+        return def;
+      };
+      const std::string rel = doc_str("rel", "");
+      std::string path = doc_str("path", "");
+      if (path.empty()) path = doc_str("input_path", "");
+      if (path.empty()) path = doc_str("file", "");
+      std::string abs;
+      if (!rel.empty()) {
+        if (rel.find('/') != std::string::npos ||
+            rel.find("..") != std::string::npos) {
+          resp.status(400).json_str(
+              "{\"ok\":false,\"error\":\"非法备份文件名\"}");
+          resp.end();
+          return;
+        }
+        abs = cfg_.data_dir + "/backups/" + rel;
+      } else if (!path.empty()) {
+        abs = path;
+      } else {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"缺少待压缩文件 path 或 rel\"}");
+        resp.end();
+        return;
+      }
+      std::string resolved, perr;
+      if (!bk_allowed_input(cfg_.data_dir, abs, &resolved, &perr)) {
+        nlohmann::json e;
+        e["ok"] = false;
+        e["code"] = "forbidden_path";
+        e["error"] = perr;
+        resp.status(400).json_str(e.dump(-1, ' ', false,
+                                         nlohmann::json::error_handler_t::replace));
+        resp.end();
+        return;
+      }
+      const std::string zip_path = bk_unique_zip_path(resolved);
+      auto job = backup_job_create("compress");
+      const std::string cid = doc_str("connection_id", "");
+      std::string cname = doc_str("connection_name", "");
+      if (cname.empty()) cname = doc_str("connection", "");
+      const std::string schema = doc_str("schema", "");
+      job->set_meta(cid, cname, schema, "file");
+      job->set_paths(resolved, zip_path);
+      job->set_pausable(true);
+      TaskProgress init;
+      init.phase = "preparing";
+      init.percent = 0;
+      init.message = "准备压缩 " + bk_basename(resolved);
+      job->set_progress(init);
+      job->add_log("开始压缩任务: " + bk_basename(resolved));
+      BackupJobRequest jr;
+      jr.kind = "compress";
+      jr.connection_id = cid;
+      jr.connection_name = cname;
+      jr.schema = schema;
+      jr.scope = "file";
+      jr.input_path = resolved;
+      jr.zip_path = zip_path;
+      backup_job_persist(job);
+      start_backup_job_worker(job, jr);
+      nlohmann::json out;
+      out["ok"] = true;
+      out["job_id"] = job->id();
+      out["state"] = "running";
+      out["job"] = job->to_json(true);
+      resp.json_str(out.dump(-1, ' ', false,
+                             nlohmann::json::error_handler_t::replace));
+      resp.end();
+    };
+
+    app_.post("/api/backup/job/start", [this, do_compress](
+        uvcpp_web_request& req, uvcpp_web_response& resp, uvcpp_web_next) {
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc;
+      try { doc = nlohmann::json::parse(body); }
+      catch (...) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"请求体不是合法 JSON\"}");
+        resp.end();
+        return;
+      }
+      if (!doc.is_object()) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"请求体必须是 JSON 对象\"}");
+        resp.end();
+        return;
+      }
+      auto doc_str = [&doc](const char* k, const std::string& def) -> std::string {
+        auto it = doc.find(k);
+        if (it != doc.end() && it->is_string()) return it->get<std::string>();
+        return def;
+      };
+      auto doc_bool = [&doc](const char* k, bool def) -> bool {
+        auto it = doc.find(k);
+        if (it != doc.end() && it->is_boolean()) return it->get<bool>();
+        return def;
+      };
+      auto doc_num = [&doc](const char* k, long long def) -> long long {
+        auto it = doc.find(k);
+        if (it != doc.end() && it->is_number()) return it->get<long long>();
+        return def;
+      };
+
+      std::string kind = doc_str("kind", "");
+      if (kind == "dump_sql" || kind == "sql_stream") kind = "sql";
+      if (kind.empty()) kind = "uvb";
+      if (kind == "compress") { do_compress(doc, resp); return; }
+      if (kind != "uvb" && kind != "native" && kind != "both" &&
+          kind != "sql") {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"kind 必须是 uvb / native / both / sql / compress\"}");
+        resp.end();
+        return;
+      }
+      const std::string id = doc_str("connection_id", "");
+      std::string schema = doc_str("schema", "");
+      if (id.empty() || schema.empty()) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"缺少 connection_id 或 schema\"}");
+        resp.end();
+        return;
+      }
+      auto* sess = sessions_.get(id);
+      if (!sess) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"unknown connection\"}");
+        resp.end();
+        return;
+      }
+      const DbKind dbkind = sessions_.kind_of(id);
+      const ConnectionSpec spec = sessions_.spec_of(id);
+      const AuthInfo auth = auth_for(req);
+      const bool req_masked = doc_bool("masked", false);
+      const std::string req_mask_template = doc_str("mask_template", "");
+      if (kind != "uvb" && kind != "sql" &&
+          (req_masked || !req_mask_template.empty())) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"code\":\"unsupported\",\"error\":"
+            "\"官方工具备份不支持脱敏，请使用 /api/backup/dump_sql 或 /api/backup/uvb/write\"}");
+        resp.end();
+        return;
+      }
+      MaskRuntime mask_rt;
+      std::string mask_tname, mcode, merr;
+      bool do_mask = false;
+      if (kind == "uvb" || kind == "sql") {
+        if (!resolve_mask_runtime(auth, req_mask_template, req_masked, true,
+                                  &mask_rt, &mask_tname, &do_mask, &mcode,
+                                  &merr)) {
+          nlohmann::json e;
+          e["ok"] = false;
+          e["code"] = mcode;
+          e["error"] = merr;
+          resp.status(400).json_str(e.dump());
+          resp.end();
+          return;
+        }
+      }
+      std::string scope = doc_str("scope", "full");
+      if (scope != "full" && scope != "structure" && scope != "tables")
+        scope = "full";
+      const bool include_data = doc_bool("include_data", scope != "structure");
+      const bool include_schema = doc_bool("include_schema", true);
+      const bool include_routines = doc_bool("include_routines", true);
+      long long max_rows_ll = doc_num("max_rows_per_table", 0);
+      if (max_rows_ll < 0) max_rows_ll = 0;
+      const size_t max_rows = static_cast<size_t>(max_rows_ll);
+      std::vector<std::string> tables;
+      auto tit = doc.find("tables");
+      if (tit != doc.end() && tit->is_array()) {
+        for (auto it = tit->begin(); it != tit->end(); ++it)
+          if (it->is_string()) tables.push_back(it->get<std::string>());
+      }
+
+      const std::string backups_dir = cfg_.data_dir + "/backups";
+      bk_mkdir_p(backups_dir);
+      std::string conn_name = spec.name.empty() ? id : spec.name;
+      const std::string conn_tok = bk_safe_token(conn_name);
+      const std::string schema_tok = bk_safe_token(schema);
+      const std::string ts = std::to_string(tf_wall_ms());
+      auto first_key = [&doc_str](const std::vector<std::string>& keys,
+                                  const std::string& def) -> std::string {
+        for (size_t i = 0; i < keys.size(); ++i) {
+          const std::string v = doc_str(keys[i].c_str(), "");
+          if (!v.empty()) return v;
+        }
+        return def;
+      };
+      const std::string native_format = doc_str(
+          "native_format", doc_str("format", ""));
+      auto native_ext = [&](const std::string& fmt) -> std::string {
+        if (fmt == "pg_custom") return "dump";
+        if (fmt == "mssql_bak") return "bak";
+        if (fmt == "mongo_archive") return "archive";
+        if (fmt == "mongo_dir") return "dir";
+        if (fmt == "sqlite_file") return "db";
+        const std::string be = to_string(dbkind);
+        if (be == "postgres") return "sql";
+        if (be == "sqlserver") return "bak";
+        if (be == "mongodb") return "archive";
+        if (be == "sqlite") return "db";
+        if (be == "oracle") return "dmp";
+        if (be == "redis") return "rdb";
+        return "sql";
+      };
+      const std::string uvb_path = first_key(
+          {"output_path", "uvb_path", "uvb_output", "path", "output"},
+          backups_dir + "/" + conn_tok + "__" + schema_tok + "__uvb__" + ts +
+              ".uvbak");
+      const std::string native_path = first_key(
+          {"native_output", "native_path", "output", "path"},
+          backups_dir + "/" + conn_tok + "__" + schema_tok + "__native__" + ts +
+              "." + native_ext(native_format));
+      const std::string sql_path = first_key(
+          {"output_file", "sql_path", "output_path", "path"},
+          backups_dir + "/" + conn_tok + "__" + schema_tok + "__sql__" + ts +
+              ".sql");
+
+      auto job = backup_job_create(kind);
+      job->set_meta(id, conn_name, schema, scope);
+      std::string primary_out = uvb_path;
+      if (kind == "native") primary_out = native_path;
+      else if (kind == "sql") primary_out = sql_path;
+      job->set_paths("", primary_out);
+      job->set_pausable(true);
+      TaskProgress init;
+      init.phase = "preparing";
+      init.percent = 0;
+      init.message = "任务已创建，等待工作线程";
+      job->set_progress(init);
+      job->add_log("创建备份任务: kind=" + kind + " schema=" + schema);
+
+      BackupJobRequest jr;
+      jr.kind = kind;
+      jr.dbkind = dbkind;
+      jr.spec = spec;
+      jr.connection_id = id;
+      jr.connection_name = conn_name;
+      jr.schema = schema;
+      jr.scope = scope;
+      jr.include_data = include_data;
+      jr.include_schema = include_schema;
+      jr.include_routines = include_routines;
+      jr.max_rows_per_table = max_rows;
+      jr.tables = tables;
+      jr.uvb_path = uvb_path;
+      jr.native_path = native_path;
+      jr.sql_path = sql_path;
+      jr.extra_opts = doc_str("extra_opts", doc_str("args", ""));
+      jr.dump_tool = doc_str("dump_tool", "");
+      jr.native_format = native_format;
+      jr.do_mask = do_mask;
+      jr.mask_rt = mask_rt;
+      backup_job_persist(job);
+      start_backup_job_worker(job, jr);
+
+      nlohmann::json out;
+      out["ok"] = true;
+      out["job_id"] = job->id();
+      out["state"] = "running";
+      out["job"] = job->to_json(true);
+      resp.json_str(out.dump(-1, ' ', false,
+                             nlohmann::json::error_handler_t::replace));
+      resp.end();
+    });
+
+    app_.get("/api/backup/jobs", [this](uvcpp_web_request&,
+                                        uvcpp_web_response& resp,
+                                        uvcpp_web_next) {
+      nlohmann::json arr = backup_jobs_list_json(false);
+      nlohmann::json out;
+      out["ok"] = true;
+      out["count"] = arr.size();
+      out["jobs"] = arr;
+      resp.json_str(out.dump(-1, ' ', false,
+                             nlohmann::json::error_handler_t::replace));
+      resp.end();
+    });
+
+    app_.get("/api/backup/job", [this](uvcpp_web_request& req,
+                                       uvcpp_web_response& resp,
+                                       uvcpp_web_next) {
+      std::string id = qparam(req, "id");
+      if (id.empty()) id = qparam(req, "job_id");
+      if (id.empty()) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"缺少 id\"}");
+        resp.end();
+        return;
+      }
+      auto job = backup_job_lookup(id);
+      if (!job) {
+        resp.status(404).json_str(
+            "{\"ok\":false,\"error\":\"未知的 job_id\"}");
+        resp.end();
+        return;
+      }
+      nlohmann::json j = job->to_json(true);
+      nlohmann::json out = j;
+      out["ok"] = true;
+      out["job"] = j;
+      resp.json_str(out.dump(-1, ' ', false,
+                             nlohmann::json::error_handler_t::replace));
+      resp.end();
+    });
+
+    auto job_action = [this](uvcpp_web_request& req,
+                             uvcpp_web_response& resp,
+                             const std::string& action) {
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc;
+      try { doc = nlohmann::json::parse(body); }
+      catch (...) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"请求体不是合法 JSON\"}");
+        resp.end();
+        return;
+      }
+      std::string id;
+      if (doc.is_object()) {
+        if (doc.contains("id") && doc["id"].is_string())
+          id = doc["id"].get<std::string>();
+        else if (doc.contains("job_id") && doc["job_id"].is_string())
+          id = doc["job_id"].get<std::string>();
+      }
+      if (id.empty()) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"缺少 id 或 job_id\"}");
+        resp.end();
+        return;
+      }
+      auto job = backup_job_lookup(id);
+      if (!job) {
+        resp.status(404).json_str(
+            "{\"ok\":false,\"error\":\"未知的 job_id\"}");
+        resp.end();
+        return;
+      }
+      bool already = false;
+      if (job->is_finished()) already = true;
+      if (!already) {
+        if (action == "pause") {
+          bool not_pausable = false;
+          const bool ok = job->request_pause(&already, &not_pausable);
+          if (!ok && not_pausable) {
+            nlohmann::json out;
+            out["ok"] = false;
+            out["code"] = "not_pausable";
+            out["error"] = "该任务不支持暂停";
+            out["job_id"] = id;
+            out["job"] = job->to_json(true);
+            resp.status(400).json_str(out.dump(-1, ' ', false,
+                nlohmann::json::error_handler_t::replace));
+            resp.end();
+            return;
+          }
+        } else if (action == "resume") {
+          job->request_resume(&already);
+        } else if (action == "stop") {
+          job->request_cancel(&already);
+          // 给 worker 一小段时间完成清理并落盘 cancelled
+          for (int i = 0; i < 25 && !job->is_finished(); ++i)
+            ::usleep(20000);
+        }
+      }
+      backup_job_persist(job);
+      nlohmann::json j = job->to_json(true);
+      const std::string state = tf_str(j, "state", "");
+      if (already && (state == "done" || state == "failed" ||
+                      state == "cancelled")) {
+        nlohmann::json out;
+        out["ok"] = true;
+        out["job_id"] = id;
+        out["state"] = state;
+        out["already_finished"] = true;
+        out["job"] = j;
+        resp.json_str(out.dump(-1, ' ', false,
+                               nlohmann::json::error_handler_t::replace));
+        resp.end();
+        return;
+      }
+      nlohmann::json out;
+      out["ok"] = true;
+      out["job_id"] = id;
+      out["state"] = state;
+      out["already_finished"] = false;
+      out["cancel_requested"] = tf_bool(j, "cancel_requested", false);
+      out["job"] = j;
+      resp.json_str(out.dump(-1, ' ', false,
+                             nlohmann::json::error_handler_t::replace));
+      resp.end();
+    };
+    app_.post("/api/backup/job/pause", [this, job_action](
+        uvcpp_web_request& req, uvcpp_web_response& resp, uvcpp_web_next) {
+      job_action(req, resp, "pause");
+    });
+    app_.post("/api/backup/job/resume", [this, job_action](
+        uvcpp_web_request& req, uvcpp_web_response& resp, uvcpp_web_next) {
+      job_action(req, resp, "resume");
+    });
+    app_.post("/api/backup/job/stop", [this, job_action](
+        uvcpp_web_request& req, uvcpp_web_response& resp, uvcpp_web_next) {
+      job_action(req, resp, "stop");
+    });
+
+    app_.post("/api/backup/compress", [this, do_compress](
+        uvcpp_web_request& req, uvcpp_web_response& resp, uvcpp_web_next) {
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc;
+      try { doc = nlohmann::json::parse(body); }
+      catch (...) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"请求体不是合法 JSON\"}");
+        resp.end();
+        return;
+      }
+      if (!doc.is_object()) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"请求体必须是 JSON 对象\"}");
+        resp.end();
+        return;
+      }
+      do_compress(doc, resp);
+    });
   }
 
   /// 会话级事务：BEGIN / COMMIT / ROLLBACK / autocommit / status。
@@ -20127,6 +21474,10 @@ class UvcatServer::Impl {
   std::mutex transfer_jobs_mu_;
   std::unordered_map<std::string, std::shared_ptr<TransferJob>> transfer_jobs_;
   std::atomic<uint64_t> transfer_job_seq_{0};
+  std::mutex backup_jobs_mu_;
+  std::unordered_map<std::string, std::shared_ptr<BackupJob>> backup_jobs_;
+  bool backup_jobs_loaded_ = false;
+  std::atomic<uint64_t> backup_job_seq_{0};
   ScheduleService schedule_;
   ConnectionStore connections_;
   FavoriteStore favorites_;

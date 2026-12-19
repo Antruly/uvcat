@@ -59,3 +59,31 @@ export function fetchTables(cid, schema) {
 export function fetchMongoCollections(cid, database) {
   return api('/api/mongo/collections?' + enc({ connection_id: cid, database }))
 }
+
+export function startBackupJob(body) {
+  return api('/api/backup/job/start', { method: 'POST', body })
+}
+
+export function fetchBackupJobs() {
+  return api('/api/backup/jobs')
+}
+
+export function fetchBackupJob(id) {
+  return api('/api/backup/job?' + enc({ id }))
+}
+
+export function pauseBackupJob(id) {
+  return api('/api/backup/job/pause', { method: 'POST', body: { id } })
+}
+
+export function resumeBackupJob(id) {
+  return api('/api/backup/job/resume', { method: 'POST', body: { id } })
+}
+
+export function stopBackupJob(id) {
+  return api('/api/backup/job/stop', { method: 'POST', body: { id } })
+}
+
+export function compressBackup(body) {
+  return api('/api/backup/compress', { method: 'POST', body })
+}

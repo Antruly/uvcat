@@ -20,8 +20,11 @@
  * （文件名保留 nb3 是内部实现名）。读取按内容判断，两种扩展名都接受。
  */
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
+
+#include "uvcat/db/job_control.h"
 
 #include "uvcat/db/metadata.h"
 #include "uvcat/db/session.h"
@@ -40,6 +43,10 @@ struct BackupOptions {
   /// 可选单元格脱敏回调 (table, column, value) -> 新值；NULL 不回调。
   std::function<std::string(const std::string&, const std::string&,
                             const std::string&)> mask_value;
+  /// 协作式暂停/取消控制（可为空）
+  std::shared_ptr<JobControl> control;
+  /// 详细进度回调（阶段 / 字节 / 表 / 行）
+  std::function<void(const TaskProgress&)> on_progress;
 };
 
 struct BackupReport {
@@ -48,6 +55,8 @@ struct BackupReport {
   uint64_t tables = 0;
   uint64_t total_rows = 0;
   uint64_t bytes_written = 0;
+  bool cancelled = false;
+  std::string code;
   std::vector<std::string> errors;
 };
 

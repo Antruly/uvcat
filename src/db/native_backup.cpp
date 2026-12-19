@@ -92,7 +92,9 @@ bool NativeBackupService::tool_available(const std::string& name) {
 NativeResult NativeBackupService::run_tool(
     const std::vector<std::string>& argv,
     const std::vector<std::pair<std::string, std::string>>& env,
-    const std::string& output_path, int timeout_sec) {
+    const std::string& output_path, int timeout_sec,
+    const std::shared_ptr<JobControl>& control,
+    const std::function<void(uint64_t)>& on_bytes) {
   NativeResult r;
   r.command = redact(argv);
 
@@ -118,7 +120,6 @@ NativeResult NativeBackupService::run_tool(
     const std::string& k = pair.first;
     const std::string& v = pair.second;
     std::string kv = k + "=" + v;
-    // 移除同名旧值
     for (auto it = envs.begin(); it != envs.end();) {
       if (it->rfind(k + "=", 0) == 0) it = envs.erase(it);
       else ++it;
@@ -142,8 +143,14 @@ NativeResult NativeBackupService::run_tool(
                                    O_WRONLY | O_CREAT | O_TRUNC, 0644);
   posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 2);   // stderr → pipe
 
+  posix_spawnattr_t attr;
+  posix_spawnattr_init(&attr);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+  posix_spawnattr_setpgroup(&attr, 0);   // 子进程自成进程组，pgid == pid
+
   pid_t pid = -1;
-  int rc = posix_spawnp(&pid, argvp[0], &fa, nullptr, argvp.data(), envp.data());
+  int rc = posix_spawnp(&pid, argvp[0], &fa, &attr, argvp.data(), envp.data());
+  posix_spawnattr_destroy(&attr);
   posix_spawn_file_actions_destroy(&fa);
   close(out_pipe[1]);
 
@@ -152,36 +159,78 @@ NativeResult NativeBackupService::run_tool(
     r.error = std::string("启动失败: ") + std::strerror(rc) + " (" + argv[0] + ")";
     return r;
   }
+  const pid_t child = pid;
+  if (control) control->register_child(child);
 
-  // 读 stderr，带超时
+  // 边读 stderr 边轮询子进程；支持暂停 / 取消 / 超时。
   std::string err_output;
   char buf[4096];
   auto deadline = time(nullptr) + timeout_sec;
+  bool pipe_open = true;
+  bool cancel_sent = false;
+  time_t cancel_deadline = 0;
+  int status = 0;
   while (true) {
-    struct pollfd pfd{out_pipe[0], POLLIN, 0};
-    int pr = poll(&pfd, 1, 1000);
-    if (pr > 0) {
-      ssize_t n = read(out_pipe[0], buf, sizeof buf);
-      if (n <= 0) break;
-      if (err_output.size() < 65536) err_output.append(buf, n);
-    } else if (pr == 0) {
-      if (time(nullptr) > deadline) {
-        kill(pid, SIGKILL);
-        r.error = "超时";
-        break;
+    if (pipe_open) {
+      struct pollfd pfd{out_pipe[0], POLLIN, 0};
+      int pr = poll(&pfd, 1, 150);
+      if (pr > 0) {
+        ssize_t n = read(out_pipe[0], buf, sizeof buf);
+        if (n > 0) {
+          if (err_output.size() < 65536) err_output.append(buf, n);
+        } else if (n == 0) {
+          pipe_open = false;
+        } else if (errno != EINTR && errno != EAGAIN) {
+          pipe_open = false;
+        }
+      } else if (pr < 0 && errno != EINTR) {
+        pipe_open = false;
       }
-      int status;
-      if (waitpid(pid, &status, WNOHANG) == pid) { pid = -1; break; }
-    } else break;
+    } else {
+      struct pollfd dummy;
+      dummy.fd = -1;
+      dummy.events = 0;
+      dummy.revents = 0;
+      poll(&dummy, 1, 100);
+    }
+
+    if (control && control->is_cancelled() && !cancel_sent) {
+      cancel_sent = true;
+      r.cancelled = true;
+      r.error = "已取消";
+      cancel_deadline = time(nullptr) + 2;
+      ::kill(-child, SIGTERM);
+      ::kill(-child, SIGCONT);
+    }
+    if (cancel_sent && time(nullptr) >= cancel_deadline)
+      ::kill(-child, SIGKILL);
+
+    if (!cancel_sent && r.error.empty() && time(nullptr) > deadline &&
+        !(control && control->is_paused())) {
+      ::kill(-child, SIGKILL);
+      r.error = "超时";
+    }
+
+    int st = 0;
+    pid_t wr = waitpid(child, &st, WNOHANG);
+    if (wr == child) { status = st; break; }
+    if (wr < 0 && errno != EINTR) break;
+
+    if (on_bytes && !(control && (control->is_paused() || control->is_cancelled()))) {
+      uint64_t sz = 0;
+      if (file_size(output_path, &sz)) on_bytes(sz);
+    }
   }
   close(out_pipe[0]);
-
-  int status = 0;
-  if (pid > 0) waitpid(pid, &status, 0);
+  if (control) control->clear_child(child);
 
   // 保留 stderr 最后 2KB
   if (err_output.size() > 2048) err_output = err_output.substr(err_output.size() - 2048);
   r.stderr_tail = err_output;
+  if (on_bytes && !r.cancelled && !(control && control->is_paused())) {
+    uint64_t sz = 0;
+    if (file_size(output_path, &sz)) on_bytes(sz);
+  }
 
   if (!r.error.empty()) { r.ok = false; return r; }
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
@@ -198,7 +247,8 @@ NativeResult NativeBackupService::run_tool_with_stdin(
     const std::vector<std::string>& argv,
     const std::vector<std::pair<std::string, std::string>>& env,
     const std::string& output_path, const std::string& stdin_data,
-    int timeout_sec) {
+    int timeout_sec, const std::shared_ptr<JobControl>& control,
+    const std::function<void(uint64_t)>& on_bytes) {
   NativeResult r;
   r.command = redact(argv);
 
@@ -251,8 +301,14 @@ NativeResult NativeBackupService::run_tool_with_stdin(
                                    O_WRONLY | O_CREAT | O_TRUNC, 0644);
   posix_spawn_file_actions_adddup2(&fa, err_pipe[1], 2);
 
+  posix_spawnattr_t attr;
+  posix_spawnattr_init(&attr);
+  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+  posix_spawnattr_setpgroup(&attr, 0);
+
   pid_t pid = -1;
-  int rc = posix_spawnp(&pid, argvp[0], &fa, nullptr, argvp.data(), envp.data());
+  int rc = posix_spawnp(&pid, argvp[0], &fa, &attr, argvp.data(), envp.data());
+  posix_spawnattr_destroy(&attr);
   posix_spawn_file_actions_destroy(&fa);
   close(err_pipe[1]);
 
@@ -262,26 +318,65 @@ NativeResult NativeBackupService::run_tool_with_stdin(
     r.error = std::string("启动失败: ") + std::strerror(rc);
     return r;
   }
+  const pid_t child = pid;
+  if (control) control->register_child(child);
 
   std::string err_output;
   char buf[4096];
   auto deadline = time(nullptr) + timeout_sec;
+  bool pipe_open = true;
+  bool cancel_sent = false;
+  time_t cancel_deadline = 0;
+  int status = 0;
   while (true) {
-    struct pollfd pfd{err_pipe[0], POLLIN, 0};
-    int pr = poll(&pfd, 1, 1000);
-    if (pr > 0) {
-      ssize_t n = read(err_pipe[0], buf, sizeof buf);
-      if (n <= 0) break;
-      if (err_output.size() < 65536) err_output.append(buf, n);
-    } else if (pr == 0) {
-      if (time(nullptr) > deadline) { kill(pid, SIGKILL); r.error = "超时"; break; }
-      int st;
-      if (waitpid(pid, &st, WNOHANG) == pid) { pid = -1; break; }
-    } else break;
+    if (pipe_open) {
+      struct pollfd pfd{err_pipe[0], POLLIN, 0};
+      int pr = poll(&pfd, 1, 150);
+      if (pr > 0) {
+        ssize_t n = read(err_pipe[0], buf, sizeof buf);
+        if (n > 0) {
+          if (err_output.size() < 65536) err_output.append(buf, n);
+        } else if (n == 0) {
+          pipe_open = false;
+        } else if (errno != EINTR && errno != EAGAIN) {
+          pipe_open = false;
+        }
+      } else if (pr < 0 && errno != EINTR) {
+        pipe_open = false;
+      }
+    } else {
+      struct pollfd dummy;
+      dummy.fd = -1;
+      dummy.events = 0;
+      dummy.revents = 0;
+      poll(&dummy, 1, 100);
+    }
+    if (control && control->is_cancelled() && !cancel_sent) {
+      cancel_sent = true;
+      r.cancelled = true;
+      r.error = "已取消";
+      cancel_deadline = time(nullptr) + 2;
+      ::kill(-child, SIGTERM);
+      ::kill(-child, SIGCONT);
+    }
+    if (cancel_sent && time(nullptr) >= cancel_deadline)
+      ::kill(-child, SIGKILL);
+    if (!cancel_sent && r.error.empty() && time(nullptr) > deadline &&
+        !(control && control->is_paused())) {
+      ::kill(-child, SIGKILL);
+      r.error = "超时";
+    }
+    int st = 0;
+    pid_t wr = waitpid(child, &st, WNOHANG);
+    if (wr == child) { status = st; break; }
+    if (wr < 0 && errno != EINTR) break;
+    if (on_bytes && !(control && (control->is_paused() || control->is_cancelled()))) {
+      uint64_t sz = 0;
+      if (file_size(output_path, &sz)) on_bytes(sz);
+    }
   }
   close(err_pipe[0]);
-  int status = 0;
-  if (pid > 0) waitpid(pid, &status, 0);
+  if (control) control->clear_child(child);
   unlink(tmp.c_str());
 
   if (err_output.size() > 2048) err_output = err_output.substr(err_output.size() - 2048);
@@ -300,7 +395,6 @@ NativeResult NativeBackupService::run_tool_with_stdin(
     bool has_error = false;
     for (const char* m : kErrMarkers) {
       if (err_output.find(m) != std::string::npos) {
-        // "Msg 3014 (severity 0" 是信息消息，不算错误
         if (std::string(m) == "Msg ") {
           size_t p = err_output.find("Msg ");
           while (p != std::string::npos) {
@@ -310,7 +404,6 @@ NativeResult NativeBackupService::run_tool_with_stdin(
               if (s_val >= 11) { has_error = true; break; }
             } else if (err_output.compare(p, 4, "Msg ") == 0 &&
                        err_output.find("Level ", p) != std::string::npos) {
-              // sqlcmd 风格 "Msg 208, Level 16"
               int lv = std::atoi(err_output.c_str() +
                                  err_output.find("Level ", p) + 6);
               if (lv >= 11) { has_error = true; break; }
@@ -351,6 +444,16 @@ NativeResult NativeBackupService::backup(const std::string& schema,
               " 不可执行；默认目录 " + tdir + "）";
     return r;
   };
+  auto on_bytes = [&opt](uint64_t bytes) {
+    if (!opt.on_progress) return;
+    TaskProgress p;
+    p.percent = -1;
+    p.phase = "backup";
+    p.processed_bytes = bytes;
+    p.total_bytes = 0;
+    p.message = "正在执行原生备份工具，已写入 " + std::to_string(bytes) + " 字节";
+    opt.on_progress(p);
+  };
 
   // ---------- MySQL / MariaDB ----------
   if (backend == "mysql" || backend == "mariadb") {
@@ -366,7 +469,8 @@ NativeResult NativeBackupService::backup(const std::string& schema,
     if (!opt.with_routines) argv.push_back("--skip-routines");
     for (const auto& t : opt.tables) { argv.push_back("--tables"); argv.push_back(t); }
     for (const auto& tok : split_extra_opts(opt.extra_opts)) argv.push_back(tok);
-    return run_tool(argv, {{"MYSQL_PWD", spec_.password}}, opt.output, opt.timeout_sec);
+    return run_tool(argv, {{"MYSQL_PWD", spec_.password}}, opt.output,
+                    opt.timeout_sec, opt.control, on_bytes);
   }
 
   // ---------- PostgreSQL ----------
@@ -394,7 +498,8 @@ NativeResult NativeBackupService::backup(const std::string& schema,
     for (const auto& tok : split_extra_opts(opt.extra_opts)) argv.push_back(tok);
     // 自定义格式自己写文件，stdout 为空 → 用 /dev/null 承载
     const std::string out = custom ? "/dev/null" : opt.output;
-    auto r = run_tool(argv, {{"PGPASSWORD", spec_.password}}, out, opt.timeout_sec);
+    auto r = run_tool(argv, {{"PGPASSWORD", spec_.password}}, out,
+                      opt.timeout_sec, opt.control, on_bytes);
     if (r.ok) {
       r.output = opt.output;
       file_size(opt.output, &r.bytes);   // custom 写的是 --file，不是 stdout
@@ -405,11 +510,57 @@ NativeResult NativeBackupService::backup(const std::string& schema,
   // ---------- SQLite ----------
   if (backend == "sqlite") {
     NativeResult r;
-    std::error_code ec;
-    uvcat::fs::copy_file(spec_.database, opt.output);
-    if (ec) { r.error = "复制失败: " + ec.message(); return r; }
+    std::ifstream in(spec_.database.c_str(), std::ios::binary);
+    if (!in) { r.error = "打不开 " + spec_.database; return r; }
+    std::ofstream out(opt.output.c_str(), std::ios::binary | std::ios::trunc);
+    if (!out) { r.error = "无法写入 " + opt.output; return r; }
+    uint64_t total = 0;
+    file_size(spec_.database, &total);
+    uint64_t done = 0;
+    std::vector<char> buf(65536);
+    while (in) {
+      if (opt.control && !opt.control->checkpoint()) {
+        r.cancelled = true;
+        r.error = "已取消";
+        out.close();
+        in.close();
+        ::unlink(opt.output.c_str());
+        return r;
+      }
+      in.read(&buf[0], static_cast<std::streamsize>(buf.size()));
+      std::streamsize n = in.gcount();
+      if (n <= 0) break;
+      out.write(&buf[0], n);
+      if (!out) {
+        r.error = "写入失败: " + opt.output;
+        out.close();
+        in.close();
+        ::unlink(opt.output.c_str());
+        return r;
+      }
+      done += static_cast<uint64_t>(n);
+      if (opt.on_progress) {
+        TaskProgress p;
+        p.phase = "backup";
+        p.percent = total > 0 ? static_cast<int>(done * 100 / total) : -1;
+        if (p.percent > 99 && done < total) p.percent = 99;
+        p.processed_bytes = done;
+        p.total_bytes = total;
+        p.tables_done = 0;
+        p.tables_total = 1;
+        p.message = "正在复制 SQLite 文件";
+        opt.on_progress(p);
+      }
+    }
+    out.close();
+    if (opt.control && opt.control->is_cancelled()) {
+      r.cancelled = true;
+      r.error = "已取消";
+      ::unlink(opt.output.c_str());
+      return r;
+    }
     r.ok = true; r.output = opt.output;
-    file_size(opt.output, &r.bytes);
+    r.bytes = done;
     return r;
   }
 
@@ -427,8 +578,8 @@ NativeResult NativeBackupService::backup(const std::string& schema,
       std::vector<std::string> argv = {tool_path("tsql"),
         "-H", spec_.host, "-p", std::to_string(spec_.effective_port()),
         "-U", spec_.user, "-P", spec_.password};
-      auto r = run_tool_with_stdin(argv, {},
-                                   "/dev/null", in, opt.timeout_sec);
+      auto r = run_tool_with_stdin(argv, {}, "/dev/null", in, opt.timeout_sec,
+                                   opt.control, on_bytes);
       r.command = "tsql: " + sql;
       // .bak 在服务器侧，客户端量不到大小
       r.output = opt.output;
@@ -464,7 +615,8 @@ NativeResult NativeBackupService::backup(const std::string& schema,
     for (const auto& c : opt.tables) { argv.push_back("--collection=" + c); }
     for (const auto& tok : split_extra_opts(opt.extra_opts)) argv.push_back(tok);
     const std::string out = archive ? opt.output : "/dev/null";
-    auto r = run_tool(argv, {{"MONGO_PASSWORD", spec_.password}}, out, opt.timeout_sec);
+    auto r = run_tool(argv, {{"MONGO_PASSWORD", spec_.password}}, out,
+                      opt.timeout_sec, opt.control, on_bytes);
     if (r.ok) r.output = opt.output;
     return r;
   }

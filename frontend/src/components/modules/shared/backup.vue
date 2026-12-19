@@ -12,7 +12,8 @@ import {
 import {
   fetchBackupList, fetchBackupTools, writeUvb, writeNative, restoreUvb, restoreDir,
   importSql, deleteBackup, downloadBackupFetch, sqlStreamFetch, fetchSchemas,
-  fetchTables, fetchMongoCollections
+  fetchTables, fetchMongoCollections, startBackupJob, fetchBackupJobs,
+  fetchBackupJob, pauseBackupJob, resumeBackupJob, stopBackupJob, compressBackup
 } from './backup/backupApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
@@ -361,6 +362,251 @@ const backupBusy = ref(false)
 const streamBusy = ref(false)
 const downloading = ref([])
 
+/* ---------- 服务端备份任务（持久化 / 进度 / 暂停继续停止 / 压缩） ---------- */
+const jobs = ref([])
+const jobsLoaded = ref(false)
+const jobsError = ref('')
+const jobsPolling = ref(false)
+const jobActionBusy = ref({})
+let jobsTimer = null
+let jobsSeq = 0
+let jobsInFlight = false
+const seenJobStates = {}
+
+const activeJobs = computed(() => (jobs.value || []).filter(j => j && (j.state === 'running' || j.state === 'paused')))
+const activeCompressJobs = computed(() => activeJobs.value.filter(j => j && j.kind === 'compress'))
+const displayJobs = computed(() => (jobs.value || []).slice(0, 30))
+
+function jobKindLabel(k) {
+  if (k === 'uvb') return 'UVB'
+  if (k === 'native') return '原生工具'
+  if (k === 'both') return 'UVB + 原生'
+  if (k === 'sql') return 'SQL 导出'
+  if (k === 'compress') return '压缩 ZIP'
+  return k || '备份'
+}
+function jobStateLabel(s) {
+  if (s === 'running') return '运行中'
+  if (s === 'paused') return '已暂停'
+  if (s === 'done') return '已完成'
+  if (s === 'failed') return '失败'
+  if (s === 'cancelled') return '已取消'
+  return s || '未知'
+}
+function jobStateClass(s) {
+  if (s === 'running') return 'y'
+  if (s === 'paused') return 'n'
+  if (s === 'done') return 'g'
+  if (s === 'failed') return 'r'
+  return 'n'
+}
+function jobProgress(j) {
+  const p = (j && j.progress) || {}
+  return {
+    percent: p.percent !== undefined ? p.percent : (j && j.percent !== undefined ? j.percent : -1),
+    phase: p.phase || (j && j.phase) || '',
+    message: p.message || (j && j.progress_message) || '',
+    processed_bytes: Number(p.processed_bytes || (j && j.processed_bytes) || 0),
+    total_bytes: Number(p.total_bytes || (j && j.total_bytes) || 0),
+    tables_done: Number(p.tables_done || (j && j.tables_done) || 0),
+    tables_total: Number(p.tables_total || (j && j.tables_total) || 0),
+    rows_done: Number(p.rows_done || (j && j.rows_done) || 0),
+    rows_total: Number(p.rows_total || (j && j.rows_total) || 0)
+  }
+}
+function jobPercent(j) {
+  const p = Number(jobProgress(j).percent)
+  if (!isFinite(p) || p < 0) return -1
+  return Math.max(0, Math.min(100, Math.round(p)))
+}
+function fmtJobTime(ms) {
+  if (!ms) return '—'
+  try {
+    const d = new Date(Number(ms))
+    const p = n => (n < 10 ? '0' : '') + n
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds())
+  } catch (e) { return '—' }
+}
+function jobProgressText(j) {
+  const p = jobProgress(j)
+  const pct = jobPercent(j)
+  const bits = []
+  if (j.state === 'paused') bits.push('已暂停')
+  else if (j.state === 'done') bits.push('已完成')
+  else if (j.kind === 'compress' && j.state === 'running') bits.push('正在压缩中')
+  else if (j.state === 'running') bits.push(p.phase === 'preparing' ? '准备中' : '正在备份')
+  if (pct >= 0) bits.push(pct + '%')
+  else if (j.state === 'running') bits.push('进行中')
+  if (p.processed_bytes > 0) {
+    bits.push(p.total_bytes > 0 ? fmtSize(p.processed_bytes) + ' / ' + fmtSize(p.total_bytes) : '已处理 ' + fmtSize(p.processed_bytes))
+  }
+  if (p.tables_total > 0) bits.push('表 ' + p.tables_done + '/' + p.tables_total)
+  if (p.rows_total > 0) bits.push('行 ' + p.rows_done + '/' + p.rows_total)
+  if (p.message) bits.push(p.message)
+  return bits.join(' · ')
+}
+function replaceJob(j) {
+  if (!j || !j.id) return
+  const list = jobs.value.slice()
+  const idx = list.findIndex(x => x && x.id === j.id)
+  if (idx >= 0) list[idx] = j
+  else list.unshift(j)
+  jobs.value = list
+}
+function onJobCompleted(j) {
+  if (!j || j.kind === 'compress') return
+  const items = (j.result && j.result.items) || []
+  if (!items.length) return
+  if (j.kind === 'sql') {
+    const it = items[0]
+    result.value = {
+      mode: 'stream',
+      status: 'ok',
+      stream: {
+        name: it.file, rel: it.rel || '', path: it.path || '',
+        tables: Number(it.tables || 0), rows: Number(it.rows || 0),
+        bytes: Number(it.bytes || 0), elapsed: Number(j.elapsed_ms || 0), maxRows: 0
+      }
+    }
+  } else {
+    result.value = {
+      mode: 'backup',
+      status: 'ok',
+      items: items.map(it => ({
+        kind: it.kind, file: it.file, path: it.path, rel: it.rel || '',
+        bytes: Number(it.bytes || 0), objects: Number(it.objects || 0),
+        rows: Number(it.rows || 0), warnings: Array.isArray(it.warnings) ? it.warnings : [],
+        command: it.command || '', elapsed: Number(j.elapsed_ms || 0)
+      }))
+    }
+  }
+}
+function applyJobsList(list) {
+  jobs.value = Array.isArray(list) ? list : []
+  for (const j of jobs.value) {
+    if (!j || !j.id) continue
+    if (j.state === 'done' || j.state === 'failed' || j.state === 'cancelled') {
+      if (!seenJobStates[j.id]) {
+        seenJobStates[j.id] = j.state
+        if (j.state === 'done') {
+          const files = (j.result && j.result.files) || []
+          toast((j.kind === 'compress' ? '压缩完成：' : '备份完成：') + (files.join(' / ') || j.job_id || j.id))
+          onJobCompleted(j)
+        } else if (j.state === 'failed') {
+          toast('任务失败：' + (j.error || j.id), 'i-x')
+          if (j.kind !== 'compress') result.value = { mode: 'backup', status: 'err', text: j.error || '备份失败' }
+        } else if (j.state === 'cancelled') {
+          toast('任务已取消：' + (j.job_id || j.id))
+        }
+        loadList()
+      }
+    }
+  }
+}
+function scheduleJobsPoll() {
+  clearTimeout(jobsTimer)
+  jobsTimer = null
+  if (!alive) return
+  const active = activeJobs.value.length > 0
+  let delay = 5000
+  if (active) delay = (typeof document !== 'undefined' && document.hidden) ? 6000 : 1500
+  jobsTimer = setTimeout(() => { if (alive) loadJobs(false) }, delay)
+}
+async function loadJobs(force) {
+  if (jobsInFlight && !force) return
+  jobsInFlight = true
+  if (jobsPolling.value !== true) jobsPolling.value = true
+  const seq = ++jobsSeq
+  try {
+    const j = await fetchBackupJobs()
+    if (!alive || seq !== jobsSeq) return
+    if (!j || j.ok === false) throw new Error((j && j.error) || '读取任务失败')
+    jobsError.value = ''
+    jobsLoaded.value = true
+    applyJobsList(j.jobs)
+  } catch (e) {
+    if (!alive || seq !== jobsSeq) return
+    jobsError.value = '读取备份任务失败：' + errText(e)
+  } finally {
+    if (seq === jobsSeq) {
+      jobsInFlight = false
+      jobsPolling.value = false
+    }
+    scheduleJobsPoll()
+  }
+}
+function refreshJobsNow() {
+  clearTimeout(jobsTimer)
+  jobsTimer = null
+  loadJobs(true)
+}
+function onVisibilityChange() {
+  if (typeof document !== 'undefined' && !document.hidden) refreshJobsNow()
+  else scheduleJobsPoll()
+}
+async function actOnJob(j, action) {
+  if (!j || !j.id) return
+  if (action === 'stop') {
+    if (typeof window !== 'undefined' && !window.confirm('确认停止任务 ' + (j.connection || j.job_id || j.id) + '？')) return
+  }
+  const key = j.id + ':' + action
+  if (jobActionBusy.value[key]) return
+  jobActionBusy.value = { ...jobActionBusy.value, [key]: true }
+  try {
+    const fn = action === 'pause' ? pauseBackupJob : (action === 'resume' ? resumeBackupJob : stopBackupJob)
+    const jr = await fn(j.id)
+    if (!jr || jr.ok === false) throw new Error(apiErr(jr, '任务操作失败'))
+    if (jr.job) replaceJob(jr.job)
+    if (action === 'pause') toast('已暂停任务')
+    else if (action === 'resume') toast('已继续任务')
+    else { toast('已停止任务'); loadList() }
+    refreshJobsNow()
+  } catch (e) {
+    if (alive) toast('操作失败：' + errText(e), 'i-x')
+  } finally {
+    const next = { ...jobActionBusy.value }
+    delete next[key]
+    jobActionBusy.value = next
+  }
+}
+function isCompressible(it) {
+  if (!it) return false
+  if (String(it.format || '') === 'dir') return false
+  return !String(it.name || it.file || '').toLowerCase().endsWith('.zip')
+}
+function compressJobForItem(it) {
+  const name = it && (it.rel || it.name)
+  if (!name) return null
+  return activeCompressJobs.value.find(j => {
+    if (!j || j.kind !== 'compress') return false
+    const inp = j.input_path ? basename(j.input_path) : ''
+    return inp === name || inp === (it.name || '')
+  }) || null
+}
+async function compressItem(it) {
+  if (!it) return
+  const body = { schema: (typeof recentSchema === 'function' ? recentSchema(it) : '') || '' }
+  if (it.rel) body.rel = it.rel
+  else if (it.path) body.path = it.path
+  else if (it.name) body.rel = it.name
+  else { toast('没有可压缩的文件', 'i-x'); return }
+  const c = curConn.value
+  if (c) { body.connection_id = c.id; body.connection_name = c.name }
+  try {
+    const j = await compressBackup(body)
+    if (!j || j.ok === false) throw new Error(apiErr(j, '启动压缩任务失败'))
+    if (j.job) replaceJob(j.job)
+    refreshJobsNow()
+    toast('已开始压缩：' + (it.name || it.rel))
+  } catch (e) {
+    toast('压缩失败：' + errText(e), 'i-x')
+  }
+}
+function compressResultItem(r) {
+  if (!r) return
+  return compressItem({ rel: r.rel || '', path: r.path || '', name: r.file || r.name, format: 'native' })
+}
+
 function parseMaxRows() {
   const v = parseInt(String(maxRows.value == null ? '0' : maxRows.value), 10)
   return isFinite(v) && v > 0 ? Math.floor(v) : 0
@@ -424,6 +670,38 @@ async function backupOne(kind, c, cidv, schema, scopeVal, selected) {
   }
 }
 
+function buildBackupJobBody(kind, c, cidv, schema, scopeVal, selected) {
+  const m = connMeta(c.db)
+  const dir = String(backupDir.value || '').replace(/\/$/, '')
+  const ts = stamp()
+  const connSafe = safe(c.name)
+  const schemaSafe = safe(schema)
+  const args = String(argsInput.value || '').trim()
+  const body = {
+    connection_id: cidv,
+    connection_name: c.name,
+    schema,
+    kind,
+    scope: scopeVal,
+    tables: scopeVal === 'tables' ? selected : [],
+    include_data: scopeVal !== 'structure',
+    include_schema: true,
+    include_routines: true,
+    max_rows_per_table: parseMaxRows()
+  }
+  if (kind === 'uvb' || kind === 'both') {
+    body.output_path = dir + '/' + connSafe + '__' + schemaSafe + '__uvb__' + ts + '.uvbak'
+  }
+  if (kind === 'native' || kind === 'both') {
+    body.native_output = dir + '/' + connSafe + '__' + schemaSafe + '__native__' + ts + '.' + m.ext
+    body.format = m.fmt || ''
+    if (args) body.extra_opts = args
+    const dumpTool = String(pathInput.value || '').trim()
+    if (dumpTool) body.dump_tool = dumpTool
+  }
+  return body
+}
+
 async function startBackup() {
   if (backupBusy.value) return
   const c = curConn.value
@@ -454,30 +732,18 @@ async function startBackup() {
   result.value = {
     mode: 'backup',
     status: 'progress',
-    text: '正在执行备份 → 服务器 ' + backupDir.value + '（不自动下载）…'
+    text: '已提交备份任务到服务端，后台执行中…'
   }
   try {
     const cidv = await ensureOpen(c)
     if (!alive) return
-    const first = fmt.value === 'native' ? 'native' : 'uvb'
-    const selectedArg = selected.slice()
-    const results = []
-    if (fmt.value === 'both') {
-      results.push(await backupOne(first, c, cidv, schema, scope.value, selectedArg))
-      if (!alive) return
-      result.value = {
-        mode: 'backup',
-        status: 'progress',
-        text: 'UVB 完成，正在执行原生备份 → 服务器 ' + backupDir.value + '（不自动下载）…'
-      }
-      results.push(await backupOne('native', c, cidv, schema, scope.value, selectedArg))
-    } else {
-      results.push(await backupOne(first, c, cidv, schema, scope.value, selectedArg))
-    }
-    if (!alive) return
-    result.value = { mode: 'backup', status: 'ok', items: results }
-    toast('备份完成：' + results.map(r => r.file).join(' / '))
-    await loadList()
+    const kind = fmt.value === 'both' ? 'both' : (fmt.value === 'native' ? 'native' : 'uvb')
+    const body = buildBackupJobBody(kind, c, cidv, schema, scope.value, selected.slice())
+    const j = await startBackupJob(body)
+    if (!j || j.ok === false) throw new Error(apiErr(j, '启动备份任务失败'))
+    if (j.job) replaceJob(j.job)
+    refreshJobsNow()
+    toast('备份任务已创建：' + (j.job_id || ''))
   } catch (e) {
     if (!alive) return
     result.value = { mode: 'backup', status: 'err', text: errText(e) }
@@ -499,44 +765,27 @@ async function runSqlStream() {
     toast(msg, 'i-x')
     return
   }
-  if (backupDir.value === '' && listLoading.value) {
-    /* 不影响导出 */
-  }
   const mx = parseMaxRows()
   streamBusy.value = true
-  result.value = { mode: 'stream', status: 'progress', text: '正在流式导出 SQL → 浏览器下载（服务端不落盘）…' }
-  const t0 = Date.now()
+  result.value = { mode: 'stream', status: 'progress', text: '已提交 SQL 导出任务，服务端后台生成 .sql 文件…' }
   try {
     const cidv = await ensureOpen(c)
     if (!alive) return
-    const res = await sqlStreamFetch({
+    const j = await startBackupJob({
       connection_id: cidv,
+      connection_name: c.name,
       schema,
+      kind: 'sql',
+      scope: scope.value,
       include_schema: true,
       include_data: scope.value !== 'structure',
+      include_routines: true,
       max_rows_per_table: mx > 0 ? mx : 0
     })
-    const ct = (res.headers.get('content-type') || '').toLowerCase()
-    if (!res.ok || ct.includes('application/json')) {
-      const t = await res.text()
-      let j = null
-      try { j = JSON.parse(t) } catch (e) {}
-      throw new Error((j && (j.error || j.stderr)) || t || ('HTTP ' + res.status))
-    }
-    const tables = parseInt(res.headers.get('X-Uvcat-Tables') || '0', 10) || 0
-    const rows = parseInt(res.headers.get('X-Uvcat-Rows') || '0', 10) || 0
-    const rawBytes = parseInt(res.headers.get('X-Uvcat-Bytes') || '0', 10) || 0
-    const blob = await res.blob()
-    if (!alive) return
-    const bytes = rawBytes || blob.size || 0
-    const name = 'backup_' + safe(c.name) + '_' + safe(schema) + '_' + stamp() + '.sql'
-    triggerBlobDownload(name, blob)
-    result.value = {
-      mode: 'stream',
-      status: 'ok',
-      stream: { name, tables, rows, bytes, elapsed: Date.now() - t0, maxRows: mx }
-    }
-    toast('流式导出完成：' + name)
+    if (!j || j.ok === false) throw new Error(apiErr(j, 'SQL 导出任务启动失败'))
+    if (j.job) replaceJob(j.job)
+    refreshJobsNow()
+    toast('SQL 导出任务已创建：' + (j.job_id || ''))
   } catch (e) {
     if (!alive) return
     result.value = { mode: 'stream', status: 'err', text: errText(e) }
@@ -586,7 +835,8 @@ function downloadListEntry(it) {
 }
 
 function downloadResultItem(r) {
-  return downloadEntry({ rel: r.file, name: r.file }, 'res:' + r.file)
+  const rel = r.rel || r.file || r.name
+  return downloadEntry({ rel, name: r.file || r.name || rel }, 'res:' + rel)
 }
 
 /* ---------- 列表操作：还原 / 删除 ---------- */
@@ -967,6 +1217,8 @@ watch(() => conns.value.map(c => c.id).join('|'), () => {
 })
 
 onMounted(() => {
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibilityChange)
+  loadJobs()
   if (!conns.value.length) return
   if (!selectedConnId.value) selectedConnId.value = conns.value[0].id
   applyToolConfig()
@@ -978,6 +1230,9 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   alive = false
+  clearTimeout(jobsTimer)
+  jobsTimer = null
+  if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibilityChange)
   clearTimeout(toolCheckTimer)
   toolCheckTimer = null
 })
@@ -1160,6 +1415,13 @@ onBeforeUnmount(() => {
                               >
                                 <svg class="ic"><use href="#i-down"/></svg>下载
                               </button>
+                              <button
+                                v-if="isCompressible(r)"
+                                class="btn ghost"
+                                @click="compressResultItem(r)"
+                              >
+                                压缩 ZIP
+                              </button>
                             </div>
                             <div v-if="r.command" class="mono dim" style="font-size:11.5px;margin:-2px 0 4px">{{ r.command }}</div>
                           </template>
@@ -1173,8 +1435,23 @@ onBeforeUnmount(() => {
                         <b>SQL 流式导出完成</b>
                         <span class="mono" style="color:var(--fg);font-size:12px;margin-left:6px">
                           {{ result.stream.name }} · {{ result.stream.tables }} 张表 · {{ result.stream.rows }} 行 ·
-                          {{ fmtSize(result.stream.bytes) }} · 耗时 {{ result.stream.elapsed }} ms<template v-if="result.stream.maxRows > 0"> · 请求 max_rows_per_table={{ result.stream.maxRows }}（实际行数以服务端返回为准）</template>（已开始下载）
+                          {{ fmtSize(result.stream.bytes) }} · 耗时 {{ result.stream.elapsed }} ms<template v-if="result.stream.maxRows > 0"> · 请求 max_rows_per_table={{ result.stream.maxRows }}（实际行数以服务端返回为准）</template>
                         </span>
+                        <button
+                          v-if="result.stream.rel"
+                          class="btn ghost"
+                          :disabled="isDownloading('res:' + result.stream.rel)"
+                          @click="downloadResultItem(result.stream)"
+                        >
+                          <svg class="ic"><use href="#i-down"/></svg>下载
+                        </button>
+                        <button
+                          v-if="isCompressible({ name: result.stream.name })"
+                          class="btn ghost"
+                          @click="compressResultItem(result.stream)"
+                        >
+                          压缩 ZIP
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1242,6 +1519,51 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div class="card bk-jobs" id="bkJobs">
+            <div class="card-h bk-recent-head">
+              <svg class="ic"><use href="#i-hist"/></svg>
+              <span class="bk-ttl">备份任务</span>
+              <span class="muted">{{ activeJobs.length ? (activeJobs.length + ' 个进行中') : '无进行中任务' }}</span>
+              <span class="spacer"></span>
+              <button class="btn ghost" :disabled="jobsPolling" title="刷新任务列表" @click="refreshJobsNow()">
+                <svg class="ic"><use href="#i-refresh"/></svg>{{ jobsPolling ? '刷新中…' : '刷新' }}
+              </button>
+            </div>
+            <div class="card-b" id="bkJobList">
+              <div v-if="jobsError" style="color:var(--danger)">{{ jobsError }}</div>
+              <div v-if="!displayJobs.length" class="muted">当前没有备份/压缩任务；点击「开始备份」后任务会显示在这里，刷新页面也不会丢失。</div>
+              <div v-for="j in displayJobs" :key="j.id" class="bk-job">
+                <div class="bk-job-head">
+                  <span class="badge" :class="j.kind === 'compress' ? 'n' : 'y'">{{ jobKindLabel(j.kind) }}</span>
+                  <b>{{ j.connection || j.schema || j.job_id || j.id }}</b>
+                  <span v-if="j.schema" class="muted">{{ j.schema }}</span>
+                  <span class="badge" :class="jobStateClass(j.state)">{{ jobStateLabel(j.state) }}</span>
+                  <span class="spacer"></span>
+                  <span class="muted mono" style="font-size:11px">开始 {{ fmtJobTime(j.started_at_ms) }}<template v-if="j.elapsed_ms"> · {{ (j.elapsed_ms / 1000).toFixed(1) }}s</template></span>
+                  <template v-if="j.state === 'running' || j.state === 'paused'">
+                    <button class="btn ghost" :disabled="!!jobActionBusy[j.id + ':pause'] || j.state !== 'running'" @click="actOnJob(j, 'pause')">暂停</button>
+                    <button class="btn ghost" :disabled="!!jobActionBusy[j.id + ':resume'] || j.state !== 'paused'" @click="actOnJob(j, 'resume')">继续</button>
+                    <button class="btn ghost" :disabled="!!jobActionBusy[j.id + ':stop']" @click="actOnJob(j, 'stop')">停止</button>
+                  </template>
+                </div>
+                <div class="bk-progress" :class="{ indet: jobPercent(j) < 0 && j.state === 'running' }">
+                  <div class="bk-progress-bar" :style="jobPercent(j) >= 0 ? { width: jobPercent(j) + '%' } : {}"></div>
+                </div>
+                <div class="bk-job-meta muted">
+                  <span>{{ jobProgressText(j) }}</span>
+                  <span v-if="j.error" style="color:var(--danger)"> · {{ j.error }}</span>
+                </div>
+                <div v-if="j.state === 'done' && j.result && (j.result.items || []).length" class="bk-job-files">
+                  <template v-for="(it, idx) in j.result.items" :key="idx">
+                    <span class="mono" style="font-size:11.5px">{{ it.file }} · {{ fmtSize(it.bytes || 0) }}</span>
+                    <button v-if="it.rel" class="btn ghost" @click="downloadResultItem(it)">下载</button>
+                    <button v-if="isCompressible(it)" class="btn ghost" @click="compressItem(it)">压缩 ZIP</button>
+                  </template>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="card bk-recent">
             <div class="card-h bk-recent-head">
               <svg class="ic"><use href="#i-hist"/></svg>
@@ -1269,6 +1591,10 @@ onBeforeUnmount(() => {
                     <td class="mono" :title="it.abs || it.rel">
                       <div>{{ it.name }}</div>
                       <div class="muted bk-file-meta">{{ recentEngine(it) }} · {{ recentSchema(it) }}</div>
+                      <div v-if="compressJobForItem(it)" class="muted bk-file-meta">
+                        正在压缩中{{ jobPercent(compressJobForItem(it)) >= 0 ? ' ' + jobPercent(compressJobForItem(it)) + '%' : '' }}
+                        · {{ fmtSize(jobProgress(compressJobForItem(it)).processed_bytes || 0) }}
+                      </div>
                     </td>
                     <td><span class="badge" :class="it.format === 'uvb' ? 'y' : 'n'">{{ fmtLabel(it.format) }}</span></td>
                     <td>全量</td>
@@ -1283,6 +1609,12 @@ onBeforeUnmount(() => {
                         :disabled="isDownloading('list:' + (it.rel || it.name))"
                         @click="downloadListEntry(it)"
                       >下载</button>
+                      <button
+                        v-if="isCompressible(it)"
+                        class="btn ghost"
+                        :disabled="!!compressJobForItem(it)"
+                        @click="compressItem(it)"
+                      >{{ compressJobForItem(it) ? '正在压缩中…' : '压缩 ZIP' }}</button>
                       <button class="btn ghost" @click="openDelete(it)">删除</button>
                     </td>
                   </tr>
@@ -1506,6 +1838,54 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
   font-weight: 400;
   margin-top: 2px;
+}
+.bk-job {
+  border-top: 1px solid var(--border);
+  padding: 10px 0;
+}
+.bk-job:first-child {
+  border-top: none;
+}
+.bk-job-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bk-job-meta {
+  font-size: 12px;
+  margin-top: 4px;
+  word-break: break-word;
+}
+.bk-job-files {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 6px;
+}
+.bk-progress {
+  height: 8px;
+  background: var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 6px;
+  position: relative;
+}
+.bk-progress-bar {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width .25s ease;
+}
+.bk-progress.indet .bk-progress-bar {
+  position: absolute;
+  width: 35%;
+  animation: bkIndet 1.2s linear infinite;
+}
+@keyframes bkIndet {
+  0% { left: -35%; }
+  100% { left: 100%; }
 }
 .bk-result-detail {
   color: var(--danger);

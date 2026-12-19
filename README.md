@@ -52,6 +52,7 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 | 用户 / 事件 / 服务器权限 / 改密删用户 / 传输 / 取消（`verify_admin.py`） | ✅ |
 | 数据编辑：改单元格 / 删行 / 插入行（主键定位、无主键拒绝） | ；批量 `/api/edit/batch` 事务/preview | ✅ |
 | 备份：自有格式、SQL 导出、`mysqldump`/`pg_dump`/`mongodump`、SQL Server `.bak` | ✅ |
+| 备份后台任务（`/api/backup/job/start` 立即返回 `job_id`，`/api/backup/jobs` / `GET /api/backup/job?id=` 查看持久化状态与实时进度；`/api/backup/job/{pause,resume,stop}` 支持真实暂停/继续/停止，原生工具按进程组 SIGSTOP/SIGCONT/SIGTERM→SIGKILL；`/api/backup/compress` 流式压缩 ZIP 带进度、可暂停/停止；任务落盘 `data-dir/backup_jobs/` 最多保留 50 条） | ✅ |
 | 表级 SQL 导出（`/api/table/export_sql`：结构 / 结构+数据 / 仅数据，按 MySQL/PostgreSQL/Oracle/SQL Server/SQLite 方言生成，可选 DROP；预览每表 12 行、跳过二进制/LOB 列并截断大文本、总预算 512 KiB，下载为完整列与完整值） | ✅ |
 | 还原：自有格式（dry-run、冲突检测）、官方工具还原 | ✅ |
 | 备份格式 `.uvbak`：写、读、SHA1 校验（与 `.nb3` 同构，可被同类工具直接读取） | ✅ |
@@ -217,6 +218,7 @@ OCI 后端在运行时 `dlopen` 本机的 `libclntsh`，没装时该后端返回
 - 事务：`/api/tx/{begin,commit,rollback,autocommit,status}`
 - 导入导出：`/api/export`（CSV / JSON / SQL）、`/api/export/xlsx`、`/api/import/{csv,sql,json}`、`/api/import/{status,cancel}`
 - 备份还原：`/api/backup/{schema,dump_sql,native}`、`/api/backup/restore`、`/api/backup/uvb/*`（`/nb3/*` 为兼容别名）
+- 备份任务：`POST /api/backup/job/start`（`kind`: `uvb` / `native` / `both` / `sql` / `compress`，入参含 `connection_id`、`schema`、`scope`、`tables`、`max_rows_per_table`、`output_path`/`native_output`、`format`、`extra_opts`、`dump_tool`、`masked`/`mask_template`；立即返回 `{ok:true,job_id,job}`）、`GET /api/backup/jobs`、`GET /api/backup/job?id=<id>`、`POST /api/backup/job/{pause,resume,stop}`（body `{id}` 或 `{job_id}`，已结束任务返回 `already_finished`）、`POST /api/backup/compress`（body `{rel}` 或 `{path}`，仅允许备份/导出目录内文件；返回 `{ok:true,job_id,job}`）。进度统一放在任务的 `progress` 对象：`percent`(0–100 或 -1)、`phase`、`processed_bytes`、`total_bytes`、`tables_done`、`tables_total`、`rows_done`、`rows_total`、`message`
 - 同步/传输：`/api/sync/{structure,data,smart}`、`/api/transfer`、`/api/transfer/{template,apply,templates,status,cancel,resume,jobs}`
 - 对象与用户：`/api/create/:kind`、`/api/object/op`、`/api/user/alter`
 - 运维：`/api/schedule/*`、`/api/tasks/runs*`、`/api/search`、`/api/health`、`/api/history*`、`/api/admin/slow_queries`、`/api/profile/table`、`/api/dictionary`、`/api/mask/table`、`/api/mask/transfer`、`/api/mask/database`、`/api/mask/templates*`、`/api/privacy`、`/api/security/*`、`/api/auth/*`、`/api/api-keys*`、`/api/approvals*`、`/api/audit*`、`/api/logs*`、`/api/skills*`、`/mcp`、`/api/snippets*`、`/api/generate/table`、`/api/mongo/aggregate`、`/api/redis/{publish,subscribe,channels}`
