@@ -220,7 +220,7 @@ async function parseResponse(r) {
   const text = await r.text()
   let j = null
   try { j = text ? JSON.parse(text) : {} } catch (e) { j = null }
-  if (!j) {
+  if (!j || typeof j !== 'object' || Array.isArray(j)) {
     const msg = text || ('HTTP ' + r.status)
     return { ok: false, raw: true, __status: r.status, error: msg, text }
   }
@@ -271,7 +271,14 @@ export function reportSummary(j) {
 
 export function reportErrorText(j) {
   if (!j) return '导入失败'
-  return String(j.error || j.first_error || '导入失败')
+  if (j.error) return String(j.error)
+  if (j.first_error) return String(j.first_error)
+  const errs = Array.isArray(j.errors) ? j.errors : []
+  for (const x of errs) {
+    const s = errorItemText(x)
+    if (s) return s
+  }
+  return '导入失败'
 }
 
 function errorItemText(x) {

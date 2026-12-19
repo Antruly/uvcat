@@ -159,10 +159,29 @@ function parseFilename(cd, fallback) {
   try { return decodeURIComponent(m[1]) } catch (e) { return m[1] }
 }
 
+/** 按 Content-Type 解析后端错误响应：JSON 优先取 error/message，否则返回原文 */
+function errorFromResponseText(text, status, ct) {
+  const raw = String(text || '')
+  if (ct.indexOf('json') >= 0) {
+    try {
+      const j = raw ? JSON.parse(raw) : null
+      if (j && typeof j === 'object') {
+        const msg = j.error || j.message || j.stderr
+        if (msg != null && String(msg) !== '') return String(msg)
+      }
+    } catch (e) {}
+  }
+  return raw || ('HTTP ' + status)
+}
+
 /**
  * 发送导出请求：
- * - binary=false 或返回 application/json（如 output_path 落盘）时解析 JSON；
- * - 否则读取 Blob 与 Content-Disposition / X-Uvcat-Truncated。
+ * - binary=false 或返回 application/json 时解析 JSON（output_path 落盘 / export_sql）；
+ * - 流式下载按 Content-Type 判断：
+ *     * 非 2xx：application/json 解析 error/message 原文，否则展示响应原文；
+ *     * 2xx 且 Content-Type 为 JSON：可能是错误 JSON（如 {ok:false,error}）或
+ *       format=json 的正常下载（数组）。前者抛错并展示后端原文，后者按 Blob 返回。
+ * - 其余二进制响应读取 Blob 与 Content-Disposition / X-Uvcat-Truncated。
  * 失败一律抛出后端 error 原文（无 error 时回退响应原文 / HTTP 状态）。
  */
 export async function postExport(url, body, opts = {}) {
@@ -175,27 +194,54 @@ export async function postExport(url, body, opts = {}) {
     throw new Error(errText(e))
   }
   const ct = (r.headers.get('content-type') || '').toLowerCase()
-  // 只有显式预期 JSON（output_path 落盘 / export_sql）才把 200 响应解析成 JSON 控制体；
-  // format=json 的下载文件本身就是 application/json，必须按 Blob 读取。
+  const isJsonCt = ct.indexOf('json') >= 0
+  const fallback = opts.fallbackName || 'export'
+  const cd = r.headers.get('content-disposition') || ''
+
+  if (!r.ok) {
+    const text = await r.text()
+    throw new Error(errorFromResponseText(text, r.status, ct))
+  }
+
+  // 控制面响应（output_path 落盘 / export_sql）：总是按 JSON 解析
   if (!binary || expectJson) {
     const text = await r.text()
     let j = null
     try { j = text ? JSON.parse(text) : {} } catch (e) { j = null }
-    if (!j) throw new Error(text || ('HTTP ' + r.status))
-    if (!r.ok || j.ok === false) {
+    if (!j || typeof j !== 'object' || Array.isArray(j)) {
+      throw new Error(text || ('HTTP ' + r.status))
+    }
+    if (j.ok === false) {
       throw new Error(j.error || j.message || text || ('HTTP ' + r.status))
     }
-    return { json: j, status: r.status, filename: j.output_path ? String(j.output_path).split('/').pop() : '' }
+    return {
+      json: j,
+      status: r.status,
+      filename: j.output_path ? String(j.output_path).split('/').pop() : ''
+    }
   }
-  if (!r.ok) {
+
+  // 下载路径：Content-Type 为 JSON 时先甄别是否错误 JSON（format=json 的正常导出是数组）
+  if (isJsonCt) {
     const text = await r.text()
     let j = null
-    try { j = text ? JSON.parse(text) : null } catch (e) {}
-    throw new Error((j && (j.error || j.message)) || text || ('HTTP ' + r.status))
+    try { j = text ? JSON.parse(text) : null } catch (e) { j = null }
+    if (j && typeof j === 'object' && !Array.isArray(j) &&
+        (j.ok === false || (j.ok === undefined && (j.error || j.message)))) {
+      throw new Error(String(j.error || j.message || text || ('HTTP ' + r.status)))
+    }
+    const blob = new Blob([text], { type: r.headers.get('content-type') || 'application/json; charset=utf-8' })
+    return {
+      blob,
+      filename: parseFilename(cd, fallback),
+      bytes: blob.size,
+      truncated: String(r.headers.get('x-uvcat-truncated') || '').toLowerCase() === 'true',
+      truncatedCells: r.headers.get('x-uvcat-truncated-cells') || '',
+      contentType: ct
+    }
   }
+
   const blob = await r.blob()
-  const cd = r.headers.get('content-disposition') || ''
-  const fallback = opts.fallbackName || 'export'
   return {
     blob,
     filename: parseFilename(cd, fallback),

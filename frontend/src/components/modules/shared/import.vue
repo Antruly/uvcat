@@ -39,6 +39,7 @@ const schema = ref('')
 const schemasLoading = ref(false)
 const schemaError = ref('')
 const tableNames = ref([])
+const tableNamesError = ref('')
 const table = ref('')
 const targetColumns = ref([])
 const columnsLoading = ref(false)
@@ -87,16 +88,19 @@ async function loadTableNames() {
   const c = curConn.value
   const sch = schema.value
   tableNames.value = []
+  tableNamesError.value = ''
   if (!c || !sch) return
   try {
     const cid = await ensureOpen(c)
     if (seq !== tablesSeq) return
     const arr = await fetchTables(cid, sch)
     if (seq !== tablesSeq) return
+    tableNamesError.value = ''
     tableNames.value = arr
   } catch (e) {
     if (seq !== tablesSeq) return
     tableNames.value = []
+    tableNamesError.value = errText(e)
   }
 }
 
@@ -137,6 +141,8 @@ function onConnChange(e) {
   table.value = ''
   schema.value = ''
   targetColumns.value = []
+  tableNames.value = []
+  tableNamesError.value = ''
   schemaError.value = ''
   loadSchemas({ initial: false })
 }
@@ -501,12 +507,22 @@ function applyStatus(sn) {
 function startPolling(id, run) {
   stopPolling()
   const my = pollSeq
+  let failCount = 0
+  const pollFailed = (msg) => {
+    failCount++
+    if (importAsync.value && failCount >= 5) {
+      finishWithError('查询导入进度失败：' + msg)
+      return true
+    }
+    return false
+  }
   const tick = async () => {
     if (my !== pollSeq || run !== importingRun) return
     try {
       const j = await getImportStatus(id)
       if (my !== pollSeq || run !== importingRun) return
       if (j && j.ok) {
+        failCount = 0
         applyStatus(j)
         if (j.state === 'done' || j.state === 'failed' || j.state === 'cancelled') {
           if (importAsync.value) {
@@ -516,8 +532,13 @@ function startPolling(id, run) {
           stopPolling()
           return
         }
+      } else {
+        const msg = (j && (j.error || j.message)) || '读取导入状态失败'
+        if (pollFailed(String(msg))) return
       }
-    } catch (e) {}
+    } catch (e) {
+      if (pollFailed(errText(e))) return
+    }
     if (my === pollSeq) pollTimer = setTimeout(tick, 260)
   }
   pollTimer = setTimeout(tick, 120)
@@ -573,6 +594,12 @@ function finishWithError(msg) {
   cancelBusy.value = false
   showError(msg)
   progress.state = 'failed'
+  try {
+    window.__uvLastImport = {
+      at: Date.now(), ok: false, format: runFormat.value, source: runSourceName.value,
+      dry_run: !!dryRun.value, error: String(msg || ''), cancelled: false
+    }
+  } catch (e) {}
   toast('导入失败：' + msg, 'i-x')
 }
 
@@ -583,8 +610,12 @@ function finishFromReport(j, fmt, srcName) {
   importing.value = false
   cancelBusy.value = false
   clearResult()
+  if (j && j.import_id) importId.value = String(j.import_id)
+  if (j && j.ok === false && !j.import_id) importId.value = ''
   updateProgressFromReport(j)
   if (j && j.cancelled) {
+    progress.state = 'cancelled'
+    progress.pct = Math.min(100, Math.max(progress.pct || 0, 0))
     result.kind = 'cancelled'
     result.title = '已取消导入'
     result.summary = reportSummary(j).join(' ')
@@ -595,22 +626,33 @@ function finishFromReport(j, fmt, srcName) {
     if (!cancelLine.value) {
       cancelLine.value = 'POST /api/import/cancel → 已在块/批边界取消（已处理 ' + progress.pct + '%）'
     }
-    progress.pct = Math.min(100, Math.max(progress.pct, 0))
+    try {
+      window.__uvLastImport = {
+        at: Date.now(), ok: false, cancelled: true, format: fmt, source: srcName,
+        dry_run: !!dryRun.value, rows: j.rows, rows_read: j.rows_read, skipped: j.skipped,
+        import_id: j.import_id || ''
+      }
+    } catch (e) {}
     toast('已取消导入', 'i-x')
     return
   }
   if (!j || j.ok === false) {
     const msg = reportErrorText(j)
+    progress.state = 'failed'
     result.kind = 'err'
     result.error = msg
     result.summary = reportSummary(j || {}).join(' ')
     const er = reportErrors(j)
     result.errors = er.items
     result.errorsTotal = er.total
-    if (result.errors.length && !result.errors.some(s => s.includes(msg))) {
-      // 保留 first_error/errors 详情
-    }
-    if (!progress.state) progress.state = 'failed'
+    try {
+      window.__uvLastImport = {
+        at: Date.now(), ok: false, cancelled: false, format: fmt, source: srcName,
+        dry_run: !!dryRun.value, error: msg, summary: result.summary,
+        errors: er.items.slice(0, 8), errorsTotal: er.total,
+        import_id: (j && j.import_id) || ''
+      }
+    } catch (e) {}
     toast('导入失败：' + msg, 'i-x')
     return
   }
@@ -623,6 +665,14 @@ function finishFromReport(j, fmt, srcName) {
   const er = reportErrors(j)
   result.errors = er.items
   result.errorsTotal = er.total
+  try {
+    window.__uvLastImport = {
+      at: Date.now(), ok: true, cancelled: false, format: fmt, source: srcName,
+      dry_run: !!dryRun.value, rows: j.rows, rows_read: j.rows_read, skipped: j.skipped,
+      elapsed_ms: j.elapsed_ms, import_id: j.import_id || '', summary: result.summary,
+      meta: result.meta, errors: er.items.slice(0, 8), errorsTotal: er.total
+    }
+  } catch (e) {}
   toast((dryRun.value ? '校验完成：' : '导入完成：') + srcName)
   if (!dryRun.value) refreshTree(curConn.value)
 }
@@ -661,7 +711,7 @@ async function startImport() {
   const sch = schema.value
   const tbl = table.value.trim()
   const fmt = format.value
-  if (!c || !sch) {
+  if (!c || (!sch && fmt !== 'SQL')) {
     toast('请选择连接与目标库', 'i-x')
     return
   }
@@ -836,7 +886,7 @@ onBeforeUnmount(() => {
       <template v-else-if="conns.length">
         <div class="card">
           <div class="card-h">
-            <svg class="ic"><use href="#i-plus-tab"/></svg>数据导入
+            <svg class="ic"><use href="#i-plus-tab"/></svg>导入
             <span class="muted">/api/import/{csv,sql,json,xml,txt,dbf} · /api/import/status · cancel</span>
             <span class="spacer"></span>
             <span class="muted">真实 POST /api/import/*</span>
@@ -877,21 +927,19 @@ onBeforeUnmount(() => {
                   <option v-for="f in IMPORT_FORMATS" :key="f" :value="f">{{ f }}</option>
                 </select>
               </label>
-              <button class="btn ghost" id="imPick" type="button" :disabled="importing" @click="pickFile">
-                <svg class="ic"><use href="#i-plus-tab"/></svg>选择文件
-              </button>
-              <button class="btn run" id="imGo" type="button" :disabled="importing" :class="{ disabled: importing }" @click="startImport">
-                <svg class="ic"><use href="#i-play"/></svg>开始导入
-              </button>
             </div>
             <div v-if="schemaError" class="im-hint" style="color:var(--bad, var(--danger))">读取库列表失败：{{ schemaError }}</div>
+            <div v-if="tableNamesError" class="im-hint" style="color:var(--warn)">读取表列表失败：{{ tableNamesError }}</div>
 
             <div
               class="drop im-drop" id="imDrop" :class="{ over: dragging }"
               @click="onDropClick" @dragover.prevent="onDragOver" @dragenter.prevent="onDragOver"
               @dragleave.prevent="onDragLeave" @drop.prevent="onDrop"
             >
-              <b>拖拽文件到这里</b> <span class="im-drop-hint">或点击选择</span>
+              <b>拖拽文件到这里</b> 或
+              <button class="btn ghost im-pick-btn" id="imPick" type="button" :disabled="importing" @click.stop="pickFile">
+                <svg class="ic"><use href="#i-plus-tab"/></svg>选择文件
+              </button>
               <div id="imFile" class="muted im-file-info">{{ fileInfo }}</div>
             </div>
             <input
@@ -970,16 +1018,35 @@ onBeforeUnmount(() => {
                 <div v-else class="muted im-hint">{{ columnsLoading ? '读取目标表列…' : '未读取到目标表列（表可能不存在）' }}</div>
               </template>
               <template v-else>
+                <template v-if="format === 'JSON'">
+                  <div v-if="columnsError" class="im-hint" style="color:var(--bad, var(--danger))">读取目标表列失败：{{ columnsError }}</div>
+                  <template v-else-if="targetColumns.length">
+                    <div v-if="mapItems.length" class="im-chips">
+                      <span v-for="item in mapItems" :key="item.from" class="im-chip" :class="item.matched ? 'ok' : 'bad'">
+                        <span class="mono">{{ item.from }}</span> → <span class="mono">{{ item.to || '未匹配' }}</span>
+                      </span>
+                    </div>
+                    <div v-else class="muted im-hint">目标表列：{{ targetColumns.map(c => c.name).join(', ') }}；粘贴/选择 JSON 后按首条记录键名自动匹配。</div>
+                    <div v-if="unmatchedMapHeaders.length" class="im-hint" style="color:var(--bad, var(--danger))">
+                      JSON 字段在目标表中不存在：{{ unmatchedMapHeaders.join(', ') }}（后端会报错；可调整数据或目标表）
+                    </div>
+                  </template>
+                  <div v-else-if="!table.trim()" class="muted im-hint">填写目标表后读取目标列并显示自动字段映射。</div>
+                </template>
+                <div v-if="format === 'XML' && columnsError" class="im-hint" style="color:var(--bad, var(--danger))">读取目标表列失败：{{ columnsError }}</div>
                 <label class="field im-cols-field">columns（可选，逗号分隔列顺序/子集）
                   <input class="inp" v-model="columnsText" :disabled="importing" placeholder="例如 id,name,email">
                 </label>
-                <div class="muted im-hint">JSON/XML 可传 columns 限定列顺序/子集；不填时按首条记录键名自动匹配目标表列。</div>
+                <div class="muted im-hint">columns 指定目标表列顺序/子集（须存在于目标表）；JSON 按同名键取值（缺键→NULL），XML 按 column/元素名取值；不填时按首条记录键名自动匹配目标表列。</div>
               </template>
             </div>
 
             <div class="preview-actions im-actions">
               <button class="btn ghost" id="imCancel" type="button" :disabled="cancelDisabled" :title="cancelTitle" @click="cancelRunning">
                 <svg class="ic"><use href="#i-x"/></svg>取消导入
+              </button>
+              <button class="btn run" id="imGo" type="button" :disabled="importing" :class="{ disabled: importing }" @click="startImport">
+                <svg class="ic"><use href="#i-play"/></svg>开始导入
               </button>
             </div>
 
@@ -1063,6 +1130,7 @@ onBeforeUnmount(() => {
 .im-drop{margin-top:10px;cursor:pointer;user-select:none}
 .im-drop.over{border-color:var(--accent);background:var(--accent-soft)}
 .im-drop-hint{color:var(--accent)}
+.im-pick-btn{height:28px;margin-left:4px;vertical-align:middle}
 .im-file-info{margin-top:6px;font-size:12px;word-break:break-all}
 .im-file-input{display:none}
 .im-note{font-size:12px;margin-top:8px;line-height:1.5}
@@ -1077,7 +1145,7 @@ onBeforeUnmount(() => {
 .im-chip{display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:2px 7px;border-radius:99px;border:1px solid var(--border);background:var(--bg);color:var(--fg-muted);max-width:100%;word-break:break-all}
 .im-chip.ok{border-color:color-mix(in srgb,var(--accent) 45%,var(--border));color:var(--fg)}
 .im-chip.bad{border-color:color-mix(in srgb,var(--danger) 55%,var(--border));color:var(--bad, var(--danger))}
-.im-actions{padding:10px 0 0;border-top:0;border-bottom:0;justify-content:flex-start}
+.im-actions{padding:10px 0 0;border-top:0;border-bottom:0;justify-content:flex-start;flex-wrap:wrap}
 .im-bar{height:6px}
 .im-pct{font-size:12px;margin-top:4px;line-height:1.5;word-break:break-word}
 .im-msg{font-size:12px;margin-top:10px;line-height:1.55;word-break:break-word;white-space:pre-wrap}
@@ -1090,7 +1158,9 @@ onBeforeUnmount(() => {
   .im-row .field{flex:1 1 100%;min-width:0;width:100%}
   .im-row .field .inp{width:100%!important}
   .im-row .btn{min-height:38px}
-  .im-row .btn.run,.im-row #imPick{width:100%;justify-content:center}
+  .im-row .btn.run{width:100%;justify-content:center}
+  .im-pick-btn{min-height:34px}
+  .im-actions .btn{flex:1 1 auto;justify-content:center;min-height:38px}
   .im-tabs .btn{flex:1 1 auto;min-height:34px;justify-content:center}
   .im-checks{gap:8px 12px}
   .im-cols-field{max-width:none}

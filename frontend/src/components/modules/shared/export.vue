@@ -92,6 +92,11 @@ function setError(msg) {
   result.file = ''
   result.meta = ''
 }
+function markExport(ok, info) {
+  try {
+    window.__uvLastExport = Object.assign({ at: Date.now(), ok: !!ok }, info || {})
+  } catch (e) {}
+}
 
 /* ---------- 预览 ---------- */
 const previewText = ref('')
@@ -345,6 +350,7 @@ async function runPreview() {
     if (seq !== previewSeq) return
     previewText.value = ''
     previewError.value = errText(e)
+    try { window.__uvLastExportPreviewError = { at: Date.now(), format: format.value, error: previewError.value } } catch (err) {}
   } finally {
     if (seq === previewSeq) previewLoading.value = false
   }
@@ -412,6 +418,10 @@ async function doExport() {
         result.meta = (j.tables != null ? j.tables + ' 张表' : '0 张表') +
           ' · ' + (j.rows != null ? j.rows + ' 行' : '0 行') +
           ' · ' + fmtSize(bytes) + '（' + Number(bytes).toLocaleString() + ' 字节）'
+        markExport(true, {
+          kind: 'sql_preview', format: fmt, schema: sch, table: name,
+          filename: '', bytes, rows: j.rows, tables: j.tables, mode: sqlMode.value
+        })
         toast('SQL 预览已生成')
       } else {
         const fname = sqlDumpName()
@@ -423,6 +433,10 @@ async function doExport() {
           (j.rows != null ? j.rows + ' 行 · ' : '') +
           fmtSize(bytes) + '（已开始下载）' +
           (bytes >= 1024 ? ' · ' + Number(bytes).toLocaleString() + ' 字节' : '')
+        markExport(true, {
+          kind: 'download', format: fmt, schema: sch, table: name,
+          filename: fname, bytes, rows: j.rows, tables: j.tables, mode: sqlMode.value
+        })
         toast('导出完成：' + fname)
       }
     } else {
@@ -444,6 +458,11 @@ async function doExport() {
         result.meta = 'rows=' + (j.rows != null ? j.rows : '?') +
           ' · bytes=' + bytes + '（' + fmtSize(bytes) + '）' +
           ' · truncated=' + (j.truncated ? 'true' : 'false')
+        markExport(true, {
+          kind: 'output_path', format: fmt, schema: sch, table: name,
+          filename: j.output_path || '', bytes, rows: j.rows,
+          truncated: !!j.truncated, contentType: 'application/json'
+        })
         toast('导出完成：' + (j.output_path || name))
       } else {
         downloadBlob(r.filename, r.blob)
@@ -455,12 +474,18 @@ async function doExport() {
         result.title = '导出完成'
         result.file = r.filename
         result.meta = meta
+        markExport(true, {
+          kind: 'download', format: fmt, schema: sch, table: name,
+          filename: r.filename, bytes: r.bytes, contentType: r.contentType || '',
+          truncated: r.truncated, truncatedCells: r.truncatedCells || ''
+        })
         toast('导出完成：' + r.filename)
       }
     }
   } catch (e) {
     const msg = errText(e)
     setError(msg)
+    markExport(false, { format: fmt, schema: sch, table: name, error: msg, kind: 'error' })
     toast('导出失败：' + msg, 'i-x')
   } finally {
     stopElapsedTimer()
@@ -539,8 +564,8 @@ onBeforeUnmount(() => {
       <template v-else-if="conns.length">
         <div class="card">
           <div class="card-h">
-            <svg class="ic"><use href="#i-down"/></svg>数据导出
-            <span class="muted">真实 POST /api/export · /api/export/xlsx</span>
+            <svg class="ic"><use href="#i-down"/></svg>导出
+            <span class="muted">POST /api/export · /api/export/xlsx</span>
             <span class="spacer"></span>
             <span class="muted">{{ schema || '—' }} · {{ objectName || '—' }}</span>
           </div>
@@ -575,9 +600,6 @@ onBeforeUnmount(() => {
                   <option v-for="f in EXPORT_FORMATS" :key="f" :value="f">{{ f }}</option>
                 </select>
               </label>
-              <button class="btn run" id="exGo" type="button" :disabled="busy" :class="{ disabled: busy }" @click="doExport">
-                <svg class="ic"><use href="#i-down"/></svg>导出并下载
-              </button>
             </div>
 
             <div class="ex-row" style="margin-top:10px">
@@ -637,7 +659,7 @@ onBeforeUnmount(() => {
                 </template>
               </div>
               <div class="muted ex-hint">
-                不勾选：POST /api/export format=sql 逐行输出 INSERT；勾选：POST /api/table/export_sql 输出结构/数据 SQL 文件（仅基表）。
+                不勾选：POST /api/export format=sql 逐行输出 INSERT（应用列选择 / WHERE / LIMIT）；勾选：POST /api/table/export_sql 输出整表结构/数据 SQL 文件（仅基表，忽略列选择 / WHERE / LIMIT，不支持 output_path）。
               </div>
             </div>
 
@@ -660,18 +682,21 @@ onBeforeUnmount(() => {
             <svg class="ic"><use href="#i-tb"/></svg>预览（前 5 行）
             <span v-if="previewLoading" class="muted">加载中…</span>
             <span class="spacer"></span>
-            <span class="muted">{{ format === 'SQL' && sqlUseTableExport ? '整表 SQL 结构导出预览' : '实时 /api/export 前 5 行' }}</span>
+            <span class="muted">{{ format === 'SQL' && sqlUseTableExport ? '整表 SQL 结构导出预览（/api/table/export_sql）' : (format === 'XLSX' ? '实时 /api/export/xlsx 前 5 行' : '实时 /api/export 前 5 行') }}</span>
           </div>
           <div class="card-b">
             <div v-if="previewError" class="ex-prev-err mono" style="color:var(--bad, var(--danger))">预览失败：{{ previewError }}</div>
             <pre class="mono ex-pre" id="exPre">{{ previewText || (previewLoading ? '正在加载预览…' : '（选择连接、数据库与表后自动预览前 5 行）') }}</pre>
           </div>
-          <div class="preview-actions">
-            <button class="btn ghost" id="exCopy" type="button" :disabled="!previewText" @click="copyPreview">
+          <div class="preview-actions ex-actions">
+            <button class="btn ghost" id="exCopy" type="button" :disabled="!previewText || busy" @click="copyPreview">
               <svg class="ic"><use href="#i-copy"/></svg>复制预览
             </button>
-            <button class="btn ghost" type="button" :disabled="previewLoading" @click="runPreview">
+            <button class="btn ghost" type="button" :disabled="previewLoading || busy" @click="runPreview">
               <svg class="ic"><use href="#i-refresh"/></svg>刷新预览
+            </button>
+            <button class="btn run" id="exGo" type="button" :disabled="busy" :class="{ disabled: busy }" @click="doExport">
+              <svg class="ic"><use href="#i-down"/></svg>导出
             </button>
           </div>
         </div>
@@ -698,7 +723,7 @@ onBeforeUnmount(() => {
 .ex-col input{accent-color:var(--accent);flex:none;margin:0}
 .ex-col-type{font:10px var(--font-mono);color:var(--fg-dim)}
 .ex-sqlopts{margin-top:12px;padding-top:10px;border-top:1px solid var(--border-soft)}
-.ex-msg{font-family:var(--font-mono);font-size:12px;margin-top:10px;line-height:1.55;word-break:break-word}
+.ex-msg{font-family:var(--font-mono);font-size:12px;margin-top:10px;line-height:1.55;word-break:break-word;white-space:pre-wrap}
 .ex-msg:empty{display:none}
 .ex-busy{display:flex;flex-direction:column;gap:5px}
 .ex-bar{min-width:0;width:100%;max-width:320px}
@@ -711,6 +736,9 @@ onBeforeUnmount(() => {
   .ex-row .field,.ex-row .ex-where{flex:1 1 100%;min-width:0;width:100%}
   .ex-row .field .inp,.ex-row .ex-where .inp{width:100%!important}
   .ex-row .btn.run{width:100%;justify-content:center;min-height:40px}
+  .ex-actions{flex-wrap:wrap;gap:6px}
+  .ex-actions .btn{flex:1 1 auto;justify-content:center;min-height:38px}
+  .ex-actions .btn.run{flex:1 1 100%;min-height:40px}
   .ex-sec{gap:6px}
   .ex-sec .spacer{display:none}
   .ex-col{font-size:12px;padding:2px 0}
