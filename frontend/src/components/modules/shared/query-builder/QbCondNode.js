@@ -16,11 +16,12 @@ const QbCondNode = defineComponent({
   },
   setup(props) {
     function connSelect(node, showConn) {
+      const conn = String(node.conn || 'AND').toUpperCase() === 'OR' ? 'OR' : 'AND'
       return h('select', {
-        class: 'c-conn',
+        class: ['c-conn', { 'c-or': conn === 'OR' }],
         'data-k': 'conn',
         style: showConn ? '' : 'visibility:hidden',
-        value: String(node.conn || 'AND').toUpperCase(),
+        value: conn,
         'aria-label': 'AND / OR',
         onChange: e => { node.conn = e.target.value }
       }, [
