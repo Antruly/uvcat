@@ -1,18 +1,28 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { S, ensureOpen, toast, askConfirm } from '../../../store'
 import {
   TYPE_NAME, KIND_LABEL, KIND_DESC, FILTER_GROUPS,
   txt, engineOf, isSqlConn, sameEngine, connLabel, schemaNames,
   defaultSrcDb, defaultTgtDb, kindGroup, kindCls, kindRowCls,
   cellVal, pad2, fmtTime, fmtHms, fmtErr, rawErr,
-  fetchSchemas, syncStructure, safeName, copyText, downloadText
+  fetchSchemas, syncStructure, safeName, copyText, downloadText,
+  buildMarkdownReport, buildHtmlReport
 } from './sync-struct/syncApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
 
 let alive = true
-let inited = false
+
+/* 参考页把状态挂在 tab._ssReal 上；这里在卸载时快照到 tab._ssState，切走再切回保留选择与结果 */
+const savedTab = (() => {
+  try {
+    const st = props.tab && props.tab._ssState
+    return (st && typeof st === 'object' && typeof st.src === 'string') ? st : null
+  } catch (e) { return null }
+})()
+
+let inited = !!(savedTab && savedTab.inited && savedTab.src)
 let srcSeq = 0
 let tgtSeq = 0
 let cmpSeq = 0
@@ -39,31 +49,41 @@ function findConn(id, list) {
 }
 
 /* ---------- 选择器状态 ---------- */
-const src = ref('')
-const srcDb = ref('')
-const tgt = ref('')
-const tgtDb = ref('')
-const drops = ref(false)
+const src = ref(savedTab ? txt(savedTab.src) : '')
+const srcDb = ref(savedTab ? txt(savedTab.srcDb) : '')
+const tgt = ref(savedTab ? txt(savedTab.tgt) : '')
+const tgtDb = ref(savedTab ? txt(savedTab.tgtDb) : '')
+const drops = ref(savedTab ? !!savedTab.drops : false)
 
 /* ---------- 元数据缓存（按会话 id / 连接 id） ---------- */
-const connCid = reactive({})
-const schemas = reactive({})
-const loadErr = reactive({})
+const connCid = reactive(savedTab && savedTab.connCid ? Object.assign({}, savedTab.connCid) : {})
+const schemas = reactive(savedTab && savedTab.schemas ? Object.assign({}, savedTab.schemas) : {})
+const loadErr = reactive(savedTab && savedTab.loadErr ? Object.assign({}, savedTab.loadErr) : {})
 const loading = reactive({})
 
 /* ---------- 结果与执行状态 ---------- */
 const busy = ref(false)
 const applying = ref(false)
-const result = ref(null)
-const resultErr = ref('')
-const stale = ref(false)
-const lastApply = ref(null)
-const meta = reactive({ elapsedMs: null, at: null, drops: false })
-const topN = ref(200)
-const errorText = ref('')
-const filterGroup = ref('all')
-const filterText = ref('')
-const expanded = reactive({})
+const result = ref(savedTab && savedTab.result ? savedTab.result : null)
+const resultErr = ref(savedTab ? txt(savedTab.resultErr) : '')
+const stale = ref(savedTab ? !!savedTab.stale : false)
+const lastApply = ref(savedTab && savedTab.lastApply
+  ? Object.assign({}, savedTab.lastApply, {
+      at: savedTab.lastApply.at ? new Date(savedTab.lastApply.at) : null
+    })
+  : null)
+const meta = reactive({
+  elapsedMs: savedTab && savedTab.meta ? savedTab.meta.elapsedMs : null,
+  at: savedTab && savedTab.meta && savedTab.meta.at ? new Date(savedTab.meta.at) : null,
+  drops: savedTab && savedTab.meta ? !!savedTab.meta.drops : false
+})
+const topN = ref(savedTab && savedTab.topN ? (Number(savedTab.topN) || 200) : 200)
+const errorText = ref(savedTab ? txt(savedTab.errorText) : '')
+const filterGroup = ref(savedTab && savedTab.filterGroup ? txt(savedTab.filterGroup) : 'all')
+const filterText = ref(savedTab ? txt(savedTab.filterText) : '')
+const expanded = reactive(savedTab && savedTab.expanded ? Object.assign({}, savedTab.expanded) : {})
+const scriptCardEl = ref(null)
+const scriptFlash = ref(false)
 
 function setErr(msg) {
   errorText.value = msg ? String(msg) : ''
@@ -120,23 +140,30 @@ const hint = computed(() => {
   const warn = 'var(--warn)'
   const muted = 'var(--fg-muted)'
   if (!conns.value.length) return { text: '尚无已保存的 SQL 连接 · Redis / MongoDB 不支持结构对比', color: warn }
-  if (!srcConn.value) return { text: '请选择源连接', color: warn }
+  if (!srcConn.value) return { text: '请选择源连接：只列出已连接的 SQL 连接；Redis / MongoDB 不支持结构对比。', color: warn }
   if (srcInfo.value.status === 'error') return { text: '源连接库列表加载失败', color: warn }
-  if (srcInfo.value.status === 'loading' || tgtInfo.value.status === 'loading') {
-    return { text: '正在加载库列表…', color: muted }
+  if (srcInfo.value.status === 'loading') return { text: '正在加载库列表…', color: muted }
+  if (!tgtConn.value) {
+    const sn = TYPE_NAME[engineOf(srcConn.value)] || engineOf(srcConn.value)
+    return { text: '没有可用的同类型（' + sn + '）已连接连接作为目标，请先连接一个同类型数据库。', color: warn }
   }
-  if (!tgtConn.value) return { text: '请选择目标连接', color: warn }
+  if (tgtInfo.value.status === 'loading') return { text: '正在加载库列表…', color: muted }
   if (tgtInfo.value.status === 'error') return { text: '目标连接库列表加载失败', color: warn }
   if (!srcDb.value || !tgtDb.value) return { text: '请选择源库与目标库', color: warn }
-  if (sameDb.value) return { text: '源库与目标库相同，请更换目标库', color: warn }
+  if (sameDb.value) return { text: '源库与目标库相同，请更换目标连接或目标库。', color: warn }
   if (!sameEngine(srcConn.value, tgtConn.value)) return { text: '源与目标引擎不同，无法对比', color: warn }
   const eng = engineOf(srcConn.value)
   return {
     text: '源 ' + txt(srcConn.value.name) + '.' + txt(srcDb.value) + ' → 目标 ' +
-      txt(tgtConn.value.name) + '.' + txt(tgtDb.value) + ' · 同为 ' + (TYPE_NAME[eng] || eng) + ' 引擎',
+      txt(tgtConn.value.name) + '.' + txt(tgtDb.value) + ' · 同为 ' + (TYPE_NAME[eng] || eng) + ' 引擎，可进行结构对比。',
     color: muted
   }
 })
+
+const srcLabel = computed(() => (srcConn.value ? txt(srcConn.value.name) : '—') + '.' + (srcDb.value || '—'))
+const tgtLabel = computed(() => (tgtConn.value ? txt(tgtConn.value.name) : '—') + '.' + (tgtDb.value || '—'))
+
+const SCOPE_NOTE = '比对范围：表 / 列 / 索引 / 外键 / 视图 / 例程 / 约束'
 
 function pickDefaultTarget(sourceConn) {
   const cands = conns.value.filter(c => sameEngine(c, sourceConn))
@@ -360,49 +387,52 @@ function onClear() {
   if (busy.value || applying.value) return
   clearResult()
   setErr('')
+  scriptFlash.value = false
 }
 
 async function onRefresh() {
   if (busy.value || applying.value) return
   setErr('')
-  if (ready.value) {
-    runCompare()
-    return
-  }
   const sc = srcConn.value
   if (!sc) {
     if (conns.value.length) {
       inited = false
       initDefaults()
+    } else {
+      clearResult()
     }
     return
   }
   const tc = tgtConn.value
   invalidateSchemas(sc)
-  if (tc) invalidateSchemas(tc)
+  if (tc && tc.id !== sc.id) invalidateSchemas(tc)
+  clearResult()
   const mySrc = ++srcSeq
   const myTgt = ++tgtSeq
   try {
-    const res = await loadSchemas(sc)
-    if (!alive || mySrc !== srcSeq) return
-    const names = res.schemas || []
-    if (names.length && (!srcDb.value || names.indexOf(srcDb.value) < 0)) {
-      srcDb.value = defaultSrcDb(sc, res.schemas, S.treeCurDb)
+    const tasks = [loadSchemas(sc)]
+    if (tc && tc.id !== sc.id) tasks.push(loadSchemas(tc))
+    const results = await Promise.all(tasks)
+    if (!alive || mySrc !== srcSeq || myTgt !== tgtSeq) return
+    const sRes = results[0]
+    const sNames = schemaNames(sRes.schemas)
+    if (sNames.length && (!srcDb.value || sNames.indexOf(srcDb.value) < 0)) {
+      srcDb.value = defaultSrcDb(sc, sRes.schemas, S.treeCurDb)
     }
-    if (tc) {
-      const tres = await loadSchemas(tc)
-      if (!alive || myTgt !== tgtSeq) return
-      const tnames = tres.schemas || []
-      if (tnames.length && (!tgtDb.value || tnames.indexOf(tgtDb.value) < 0)) {
-        tgtDb.value = defaultTgtDb(tc, tres.schemas, srcDb.value)
-      }
-      if (ready.value) runCompare()
-    } else {
+    if (!tc) {
       const nextTgt = pickDefaultTarget(sc)
       tgt.value = nextTgt.id
       tgtDb.value = ''
       await loadTarget(nextTgt, false)
+      if (ready.value) runCompare()
+      return
     }
+    const tRes = (tc.id === sc.id) ? sRes : results[1]
+    const tNames = schemaNames(tRes.schemas)
+    if (tNames.length && (!tgtDb.value || tNames.indexOf(tgtDb.value) < 0)) {
+      tgtDb.value = defaultTgtDb(tc, tRes.schemas, srcDb.value)
+    }
+    if (ready.value) runCompare()
   } catch (e) {
     if (alive) setErr(fmtErr(e))
   }
@@ -452,6 +482,14 @@ async function runCompare() {
       meta.at = new Date()
       meta.drops = incDrops
       busy.value = false
+      try {
+        window.__uvLastStructCompare = {
+          ok: true, changes: Number(j.changes) || 0,
+          diffs: (Array.isArray(j.diffs) ? j.diffs.length : 0),
+          scriptBytes: String(j.script || '').length,
+          includeDrops: incDrops, srcDb: sDb, tgtDb: tDb, at: Date.now()
+        }
+      } catch (e) {}
       toast('比对完成：' + (Number(j.changes) || 0) + ' 处差异', 'i-check')
     } else {
       const msg = rawErr(j, '比对失败')
@@ -459,6 +497,7 @@ async function runCompare() {
       resultErr.value = msg
       busy.value = false
       setErr(msg)
+      try { window.__uvLastStructCompare = { ok: false, error: msg, includeDrops: incDrops, at: Date.now() } } catch (e) {}
       toast('比对失败：' + msg, 'i-x')
     }
   } catch (err) {
@@ -468,6 +507,7 @@ async function runCompare() {
     resultErr.value = msg
     busy.value = false
     setErr(msg)
+    try { window.__uvLastStructCompare = { ok: false, error: msg, includeDrops: incDrops, at: Date.now() } } catch (e) {}
     toast('比对失败：' + msg, 'i-x')
   }
 }
@@ -531,6 +571,7 @@ async function doApply(sc, tc, changeCount) {
       const msg = rawErr(j, '执行同步失败')
       applying.value = false
       setErr(msg)
+      try { window.__uvLastStructApply = { ok: false, changes: changeCount, error: msg, failures: failures.slice(), target: targetLabel, at: Date.now() } } catch (e) {}
       toast('执行同步失败：' + msg, 'i-x')
       return
     }
@@ -539,12 +580,14 @@ async function doApply(sc, tc, changeCount) {
         ok: true, changes: changeCount, failures: [],
         at: new Date(), target: targetLabel
       }
+      try { window.__uvLastStructApply = { ok: true, applied: true, changes: changeCount, failures: [], target: targetLabel, at: Date.now() } } catch (e) {}
       toast('已同步 ' + changeCount + ' 项结构变更到 ' + tDb, 'i-check')
     } else {
       lastApply.value = {
         ok: false, changes: changeCount, failures: failures.slice(),
         at: new Date(), target: targetLabel
       }
+      try { window.__uvLastStructApply = { ok: false, applied: !!(j && j.applied), changes: changeCount, failures: failures.slice(), target: targetLabel, at: Date.now() } } catch (e) {}
       toast('部分语句执行失败', 'i-x')
     }
     applying.value = false
@@ -554,6 +597,7 @@ async function doApply(sc, tc, changeCount) {
     const msg = fmtErr(err)
     applying.value = false
     setErr(msg)
+    try { window.__uvLastStructApply = { ok: false, changes: changeCount, error: msg, failures: [], target: targetLabel, at: Date.now() } } catch (e) {}
     toast('执行同步失败：' + msg, 'i-x')
   }
 }
@@ -652,7 +696,13 @@ function toggleExpand(idx) {
   else expanded[idx] = true
 }
 
-/* ---------- 脚本复制 / 下载 ---------- */
+/* ---------- 脚本复制 / 下载 / 报告导出 ---------- */
+function timeStamp() {
+  const d = new Date()
+  return '' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '_' +
+    pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds())
+}
+
 async function copyCurrentScript() {
   const text = scriptRaw.value
   if (!text) {
@@ -666,13 +716,65 @@ async function copyCurrentScript() {
 
 function downloadCurrentScript() {
   const text = scriptRaw.value
-  const d = new Date()
-  const stamp = '' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + '_' +
-    pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds())
+  const stamp = timeStamp()
   const filename = safeName(srcDb.value) + '_to_' + safeName(tgtDb.value) + '_structure_' + stamp + '.sql'
   const out = downloadText(filename, text, 'text/sql;charset=utf-8')
   window.__uvLastStructExport = { filename: filename, bytes: out.bytes, text: text }
   toast('已下载 ' + filename, 'i-down')
+}
+
+function reportContext() {
+  const sc = srcConn.value
+  const tc = tgtConn.value
+  return {
+    srcName: txt(sc && sc.name),
+    srcDb: srcDb.value,
+    tgtName: txt(tc && tc.name),
+    tgtDb: tgtDb.value,
+    engine: TYPE_NAME[engineOf(sc)] || engineOf(sc),
+    drops: !!meta.drops,
+    elapsedMs: meta.elapsedMs,
+    at: meta.at,
+    changes: totalDiffs.value
+  }
+}
+
+function exportReport(format) {
+  const j = result.value
+  if (!j) {
+    toast('暂无结构对比结果可导出', 'i-x')
+    return
+  }
+  const stamp = timeStamp()
+  const base = safeName(srcDb.value) + '_to_' + safeName(tgtDb.value) + '_structure_report_' + stamp
+  const isHtml = format === 'html'
+  const text = isHtml ? buildHtmlReport(j, reportContext()) : buildMarkdownReport(j, reportContext())
+  const filename = base + (isHtml ? '.html' : '.md')
+  const out = downloadText(filename, text, isHtml ? 'text/html;charset=utf-8' : 'text/markdown;charset=utf-8')
+  try {
+    window.__uvLastStructReport = { format: isHtml ? 'html' : 'md', filename: filename, bytes: out.bytes, rows: diffs.value.length, text: text }
+  } catch (e) {}
+  toast('已导出 ' + filename, 'i-down')
+}
+
+function previewSyncSql() {
+  const text = scriptRaw.value
+  if (!text) {
+    toast('没有可预览的同步脚本', 'i-x')
+    return
+  }
+  scriptFlash.value = true
+  try {
+    window.__uvLastStructPreview = { ok: true, bytes: text.length, changes: rawChanges.value, at: Date.now() }
+  } catch (e) {}
+  nextTick(() => {
+    try {
+      if (scriptCardEl.value && scriptCardEl.value.scrollIntoView) {
+        scriptCardEl.value.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      }
+    } catch (e) {}
+  })
+  setTimeout(() => { scriptFlash.value = false }, 1200)
 }
 
 /* ---------- 生命周期与联动 ---------- */
@@ -712,13 +814,57 @@ watch([filterGroup, filterText], () => {
   clearExpanded()
 })
 
+function snapshotTabState() {
+  return {
+    inited,
+    src: src.value,
+    srcDb: srcDb.value,
+    tgt: tgt.value,
+    tgtDb: tgtDb.value,
+    drops: drops.value,
+    connCid: Object.assign({}, connCid),
+    schemas: Object.assign({}, schemas),
+    loadErr: Object.assign({}, loadErr),
+    result: result.value,
+    resultErr: resultErr.value,
+    stale: stale.value,
+    lastApply: lastApply.value,
+    meta: { elapsedMs: meta.elapsedMs, at: meta.at, drops: meta.drops },
+    topN: topN.value,
+    errorText: errorText.value,
+    filterGroup: filterGroup.value,
+    filterText: filterText.value,
+    expanded: Object.assign({}, expanded)
+  }
+}
+
 onMounted(() => {
   alive = true
-  if (conns.value.length) initDefaults()
+  const restored = !!(savedTab && savedTab.inited && srcConn.value)
+  if (restored) {
+    inited = true
+    if (srcInfo.value.status === 'loading') loadSource(srcConn.value, false)
+    if (!tgtConn.value && conns.value.length) {
+      const tc = pickDefaultTarget(srcConn.value)
+      tgt.value = tc.id
+      tgtDb.value = ''
+      loadTarget(tc, false)
+    } else if (tgtConn.value && tgtInfo.value.status === 'loading') {
+      loadTarget(tgtConn.value, true)
+    }
+  } else {
+    inited = false
+    if (conns.value.length) initDefaults()
+  }
 })
 
 onBeforeUnmount(() => {
+  try {
+    if (props.tab) props.tab._ssState = snapshotTabState()
+  } catch (e) {}
   alive = false
+  busy.value = false
+  applying.value = false
   ++cmpSeq
   ++srcSeq
   ++tgtSeq
@@ -729,20 +875,20 @@ onBeforeUnmount(() => {
   <div class="pane active" role="tabpanel" :data-tab="tab && tab.id">
     <div class="pane-body">
       <div class="card">
-        <div class="card-h">
+        <div class="card-h" style="flex-wrap:wrap">
           <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg>结构对比
-          <span class="muted">POST /api/sync/structure</span>
+          <span class="muted">选择要比对的库 · POST /api/sync/structure</span>
           <span class="spacer"></span>
-          <span class="muted">仅 SQL 引擎 · 源 → 目标（目标将被修改）</span>
+          <span class="muted">仅已连接 · 仅同类型引擎 · 源 → 目标（目标将被修改）</span>
         </div>
         <div class="card-b">
           <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
             <label class="field">源连接
-              <select id="ssSrc" style="min-width:190px;max-width:100%" :value="src"
+              <select id="ssSrc" style="min-width:220px;max-width:100%" :value="src"
                       :disabled="busy || applying || !conns.length" @change="onSrcChange($event.target.value)">
                 <template v-if="!conns.length"><option value="">尚无已保存的 SQL 连接</option></template>
                 <template v-else>
-                  <option v-if="!srcConn" value="">选择源连接…</option>
+                  <option value="">选择已连接的连接…</option>
                   <option v-for="c in conns" :key="c.id" :value="c.id">{{ connLabel(c) }}</option>
                 </template>
               </select>
@@ -761,10 +907,10 @@ onBeforeUnmount(() => {
             <button type="button" class="btn ghost" id="ssSwap"
                     :disabled="busy || applying || !srcConn || !tgtConn" @click="onSwap">⇄ 交换</button>
             <label class="field">目标连接
-              <select id="ssTgt" style="min-width:190px;max-width:100%" :value="tgt"
+              <select id="ssTgt" style="min-width:220px;max-width:100%" :value="tgt"
                       :disabled="busy || applying || !srcConn || !tgtCands.length" @change="onTgtChange($event.target.value)">
                 <template v-if="!srcConn"><option value="">先选源连接</option></template>
-                <template v-else-if="!tgtCands.length"><option value="">无同类型连接</option></template>
+                <template v-else-if="!tgtCands.length"><option value="">无同类型已连接连接</option></template>
                 <template v-else>
                   <option v-for="c in tgtCands" :key="c.id" :value="c.id">{{ connLabel(c) }}</option>
                 </template>
@@ -786,21 +932,24 @@ onBeforeUnmount(() => {
               <template v-else><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg><span>开始比对</span></template>
             </button>
           </div>
-          <div class="ss-ctrl-row">
-            <label class="sw"><input type="checkbox" id="ssDrops" :checked="drops"
-                                     :disabled="busy || applying" @change="onDropsChange"> 包含 DROP（删除目标库多出的表 / 列 / 索引 / 视图）</label>
-            <span id="ssHint" :style="{ fontSize: '12px', color: hint.color }">{{ hint.text }}</span>
-            <span class="spacer"></span>
-            <button type="button" class="btn ghost" id="ssRefresh" :disabled="busy || applying"
-                    title="重新读取库列表并重新比对" @click="onRefresh">
-              <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span>刷新</span>
-            </button>
-            <button type="button" class="btn ghost" id="ssClear" :disabled="busy || applying"
-                    title="清空比对结果与错误信息" @click="onClear">
-              <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg><span>清空</span>
-            </button>
-            <span class="muted" style="font-size:11px">Redis / MongoDB 不支持结构对比</span>
-          </div>
+        </div>
+        <div class="card-b ss-ctrl-row" style="border-top:1px solid var(--border-soft)">
+          <label class="sw"><input type="checkbox" id="ssDrops" :checked="drops"
+                                   :disabled="busy || applying" @change="onDropsChange"> 包含 DROP（删除目标库多出的表 / 列 / 索引 / 视图）</label>
+          <span class="muted ss-scope-note" :title="SCOPE_NOTE">{{ SCOPE_NOTE }}</span>
+          <span class="spacer"></span>
+          <button type="button" class="btn ghost" id="ssRefresh" :disabled="busy || applying"
+                  title="重新读取库列表并重新比对" @click="onRefresh">
+            <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span>刷新</span>
+          </button>
+          <button type="button" class="btn ghost" id="ssClear" :disabled="busy || applying"
+                  title="清空比对结果与错误信息" @click="onClear">
+            <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg><span>清空</span>
+          </button>
+        </div>
+        <div class="card-b" style="border-top:1px solid var(--border-soft);padding-top:9px;padding-bottom:9px">
+          <span id="ssHint" class="ss-hint" :style="{ color: hint.color }">{{ hint.text }}</span>
+          <span class="muted ss-unsupported" style="margin-left:8px">Redis / MongoDB 不支持结构对比</span>
         </div>
       </div>
 
@@ -812,7 +961,7 @@ onBeforeUnmount(() => {
         <template v-else-if="!result">
           <div v-if="resultErr" class="card">
             <div class="card-b">
-              <div class="mono" style="color:var(--danger);white-space:pre-wrap;font-size:12px">{{ resultErr }}</div>
+              <div id="ssResultErr" class="mono" style="color:var(--danger);white-space:pre-wrap;font-size:12px;overflow-wrap:anywhere">{{ resultErr }}</div>
             </div>
           </div>
           <div v-else class="muted" style="font-size:12px;padding:2px 0">选择源与目标库后点击「开始比对」</div>
@@ -837,7 +986,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="ss-kpis">
-            <div class="kpi"><div class="v">{{ totalDiffs }}</div><div class="l">差异总数</div></div>
+            <div class="kpi" :class="{ warn: totalDiffs > 0 }"><div class="v">{{ totalDiffs }}</div><div class="l">差异总数</div></div>
             <div class="kpi"><div class="v">{{ tableCount }}</div><div class="l">涉及表数</div></div>
             <div class="kpi"><div class="v">{{ meta.elapsedMs != null ? meta.elapsedMs + 'ms' : '—' }}</div><div class="l">比对耗时</div></div>
             <div class="kpi"><div class="v">{{ scriptRaw.length }}</div><div class="l">脚本字节{{ meta.drops ? ' · 含 DROP' : '' }}</div></div>
@@ -857,12 +1006,13 @@ onBeforeUnmount(() => {
           <div v-else class="card">
             <div class="card-h" style="flex-wrap:wrap">
               <svg class="ic" aria-hidden="true"><use href="#i-tb"/></svg>差异明细
-              <span class="muted">共 {{ totalDiffs }} 处 · 显示 {{ shownDiffs.length }} 处</span>
+              <span class="muted">源 <span class="mono">{{ srcLabel }}</span> → 目标 <span class="mono">{{ tgtLabel }}</span> · 共 {{ totalDiffs }} 处 · 涉及 {{ tableCount }} 张表</span>
               <span class="spacer"></span>
-              <span v-if="filterActive" class="muted">筛选命中 {{ filteredDiffs.length }} / {{ diffs.length }} 处</span>
+              <span class="muted">显示 {{ shownDiffs.length }} 处<template v-if="filterActive"> · 筛选命中 {{ filteredDiffs.length }} / {{ diffs.length }} 处</template></span>
             </div>
             <div class="card-b" style="padding:0">
               <div class="ss-filters">
+                <span class="ss-scope-lbl" title="仅筛选下方显示的差异类别（不改变后端比对结果与同步脚本）">对象范围</span>
                 <button v-for="g in FILTER_GROUPS" :key="g.key" type="button"
                         class="btn ghost ss-filter-btn" :class="{ on: filterGroup === g.key }"
                         :title="'仅筛选下方显示的差异类别（不改变后端比对结果与同步脚本）'"
@@ -879,7 +1029,8 @@ onBeforeUnmount(() => {
                   <thead><tr><th>类别</th><th>表</th><th>对象</th><th>源侧</th><th>目标侧</th></tr></thead>
                   <tbody>
                     <template v-for="item in shownDiffs" :key="item.idx">
-                      <tr class="ss-diff-row" :class="kindRowCls(item.d.kind)" style="cursor:pointer"
+                      <tr class="ss-diff-row" :class="kindRowCls(item.d.kind)" :data-kind="txt(item.d.kind)"
+                          :aria-expanded="!!expanded[item.idx]" style="cursor:pointer"
                           title="点击展开字段对比详情" @click="toggleExpand(item.idx)">
                         <td>
                           <span class="ss-chev" :class="{ open: !!expanded[item.idx] }">▸</span>
@@ -925,6 +1076,17 @@ onBeforeUnmount(() => {
                 <template v-else> · 差异过多，仅展示前 2000 处</template>
               </div>
             </div>
+            <div class="preview-actions">
+              <button type="button" class="btn ghost" id="ssExportMd" @click="exportReport('md')">
+                <svg class="ic" aria-hidden="true"><use href="#i-down"/></svg><span>导出 Markdown 报告</span>
+              </button>
+              <button type="button" class="btn ghost" id="ssExportHtml" @click="exportReport('html')">
+                <svg class="ic" aria-hidden="true"><use href="#i-down"/></svg><span>导出 HTML 报告</span>
+              </button>
+              <button type="button" class="btn run" id="ssPreviewSql" @click="previewSyncSql">
+                <svg class="ic" aria-hidden="true"><use href="#i-flask"/></svg><span>生成同步 SQL 预览</span>
+              </button>
+            </div>
           </div>
 
           <div v-if="warnings.length" class="card"
@@ -934,7 +1096,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="card">
+          <div class="card" id="ssScriptCard" ref="scriptCardEl" :class="{ 'ss-flash': scriptFlash }">
             <div class="card-h" style="flex-wrap:wrap">
               <svg class="ic" aria-hidden="true"><use href="#i-tb"/></svg>DDL 脚本
               <span class="muted">后端原始返回</span>
@@ -972,15 +1134,21 @@ onBeforeUnmount(() => {
 .ss-result{display:flex;flex-direction:column;gap:12px}
 .ss-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
 .ss-script{max-height:280px;overflow:auto;font:12px/1.55 var(--font-mono);white-space:pre;background:var(--bg);border:1px solid var(--border);border-radius:var(--r-sm);padding:10px;margin:0}
-.ss-tblwrap{overflow:auto;max-width:100%}
+.ss-tblwrap{overflow:auto;max-width:100%;-webkit-overflow-scrolling:touch}
 .ss-tblwrap table.mini td{vertical-align:top}
 .ss-val{white-space:pre-wrap;word-break:break-word;max-width:320px}
-.ss-err{color:var(--danger);white-space:pre-wrap;font-size:12px;margin:8px 0}
-.ss-ctrl-row{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:10px}
+.ss-err{color:var(--danger);white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;margin:8px 0}
+.ss-ctrl-row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.ss-hint{font-size:12px;min-width:0;overflow-wrap:anywhere}
+.ss-scope-note,.ss-unsupported{font-size:11.5px}
+.ss-scope-lbl{font-size:11.5px;color:var(--fg-muted);white-space:nowrap;margin-right:2px}
 .ss-filters{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 10px;border-bottom:1px solid var(--border-soft)}
 .ss-filter-btn{height:24px;padding:0 8px;font-size:11.5px;border:1px solid transparent}
 .ss-filter-btn.on{background:var(--accent-soft);color:var(--fg);border-color:color-mix(in srgb,var(--accent) 55%,transparent)}
 .ss-filter-btn .cnt{font:500 10px var(--font-mono);color:var(--fg-dim);margin-left:1px}
+.ss-diff-row.ss-row-missing td{background:color-mix(in srgb,var(--warn) 5%,transparent)}
+.ss-diff-row.ss-row-extra td{background:color-mix(in srgb,var(--danger) 5%,transparent)}
+.ss-diff-row.ss-row-changed td{background:color-mix(in srgb,var(--accent) 5%,transparent)}
 .ss-diff-row.ss-row-missing td:first-child{box-shadow:inset 3px 0 0 var(--warn)}
 .ss-diff-row.ss-row-extra td:first-child{box-shadow:inset 3px 0 0 var(--danger)}
 .ss-diff-row.ss-row-changed td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
@@ -990,9 +1158,13 @@ onBeforeUnmount(() => {
 .ss-detail-row td{background:var(--muted-2);border-bottom:1px solid var(--border)}
 .ss-detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 14px;font-size:12px}
 .ss-detail-k{font-size:10.5px;color:var(--fg-dim);text-transform:uppercase;letter-spacing:.03em;margin-bottom:2px}
-.ss-detail-v{margin:0;white-space:pre-wrap;word-break:break-word;font:11.5px/1.55 var(--font-mono);max-height:160px;overflow:auto}
+.ss-detail-v{margin:0;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;font:11.5px/1.55 var(--font-mono);max-height:160px;overflow:auto}
+.ss-flash{border-color:var(--accent) !important;box-shadow:0 0 0 2px var(--accent-soft)}
 @media(max-width:640px){
   .ss-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
   .ss-detail-grid{grid-template-columns:1fr}
+  .ss-filters{padding:7px 8px}
+  .ss-filter-btn{padding:0 6px}
+  .ss-scope-note{display:none}
 }
 </style>

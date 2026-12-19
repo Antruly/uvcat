@@ -95,7 +95,10 @@ export function sameEngine(a, b) {
 
 export function connLabel(c) {
   const eng = engineOf(c)
-  return txt(c && (c.name || c._apiName || c.id)) + ' · ' + (TYPE_NAME[eng] || eng || '—')
+  let s = txt(c && (c.name || c._apiName || c.id)) + ' · ' + (TYPE_NAME[eng] || eng || '—')
+  if (c && c.status && c.status !== 'ok') s += '（未连接）'
+  if (c && !isSqlConn(c)) s += '（不支持结构对比）'
+  return s
 }
 
 export function schemaNames(list) {
@@ -139,6 +142,7 @@ export function kindGroup(kind) {
 export function kindCls(kind, label) {
   const k = txt(kind)
   if (/_extra$/.test(k) || txt(label).indexOf('多') >= 0) return 'n'
+  if (k === 'table_missing' || k === 'view_missing') return 'r'
   return 'y'
 }
 
@@ -199,7 +203,8 @@ export async function apiCall(path, opts = {}) {
   try {
     j = text ? JSON.parse(text) : {}
   } catch (e) {
-    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' }
+    const brief = String(text || '').trim().slice(0, 300)
+    j = { ok: false, error: '服务端返回非 JSON（HTTP ' + r.status + '）' + (brief ? '：' + brief : '') }
   }
   if (!r.ok && j && j.ok === undefined) j.ok = false
   if (j && typeof j === 'object') j.__status = r.status
@@ -269,4 +274,118 @@ export function downloadText(filename, text, mime) {
     if (a.parentNode) a.parentNode.removeChild(a)
   }, 400)
   return { filename, bytes: blob.size }
+}
+
+function escHtml(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]))
+}
+
+function mdCell(v) {
+  return cellVal(v).replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>')
+}
+
+function reportHeader(ctx) {
+  const c = ctx || {}
+  const lines = [
+    ['源', (c.srcName || '—') + '.' + (c.srcDb || '—')],
+    ['目标', (c.tgtName || '—') + '.' + (c.tgtDb || '—')],
+    ['引擎', c.engine || '—'],
+    ['比对时间', fmtTime(c.at)],
+    ['差异总数', String(c.changes == null ? '—' : c.changes)],
+    ['比对耗时', c.elapsedMs != null ? c.elapsedMs + 'ms' : '—'],
+    ['选项', c.drops ? '包含 DROP（删除目标库多出的对象）' : '不包含 DROP']
+  ]
+  return lines
+}
+
+/** 依据后端真实比对结果生成 Markdown 报告（纯客户端拼装，无 mock 数据） */
+export function buildMarkdownReport(j, ctx) {
+  const c = ctx || {}
+  const diffs = (j && Array.isArray(j.diffs)) ? j.diffs : []
+  const warnings = (j && Array.isArray(j.warnings)) ? j.warnings : []
+  const script = (j && j.script != null) ? String(j.script) : ''
+  const out = []
+  out.push('# 结构对比报告')
+  out.push('')
+  reportHeader(c).forEach(r => out.push('- **' + r[0] + '**：' + r[1]))
+  out.push('')
+  out.push('## 差异明细（共 ' + diffs.length + ' 处）')
+  out.push('')
+  out.push('| 类别 | 表 | 对象 | 源侧 | 目标侧 |')
+  out.push('| --- | --- | --- | --- | --- |')
+  diffs.forEach(d0 => {
+    const d = d0 || {}
+    const label = KIND_LABEL[txt(d.kind)] || txt(d.kind) || '差异'
+    const obj = txt(d.column) || txt(d.object) || txt(d.name) || '—'
+    out.push('| ' + [
+      mdCell(label),
+      mdCell(d.table || '—'),
+      mdCell(obj),
+      mdCell(d.source),
+      mdCell(d.target)
+    ].join(' | ') + ' |')
+  })
+  if (warnings.length) {
+    out.push('')
+    out.push('## 警告')
+    out.push('')
+    warnings.forEach(w => out.push('- ' + txt(w)))
+  }
+  out.push('')
+  out.push('## 同步 SQL 预览')
+  out.push('')
+  out.push('```sql')
+  out.push(script || '-- 无变更')
+  out.push('```')
+  out.push('')
+  return out.join('\n')
+}
+
+/** 依据后端真实比对结果生成独立 HTML 报告（纯客户端拼装，无 mock 数据） */
+export function buildHtmlReport(j, ctx) {
+  const c = ctx || {}
+  const diffs = (j && Array.isArray(j.diffs)) ? j.diffs : []
+  const warnings = (j && Array.isArray(j.warnings)) ? j.warnings : []
+  const script = (j && j.script != null) ? String(j.script) : ''
+  const metaRows = reportHeader(c).map(r =>
+    '<tr><th>' + escHtml(r[0]) + '</th><td>' + escHtml(r[1]) + '</td></tr>').join('')
+  const diffRows = diffs.map(d0 => {
+    const d = d0 || {}
+    const label = KIND_LABEL[txt(d.kind)] || txt(d.kind) || '差异'
+    const obj = txt(d.column) || txt(d.object) || txt(d.name) || '—'
+    const rowCls = kindRowCls(d.kind)
+    return '<tr class="' + rowCls + '">' +
+      '<td><span class="badge">' + escHtml(label) + '</span> <small>' + escHtml(txt(d.kind)) + '</small></td>' +
+      '<td class="mono">' + escHtml(txt(d.table) || '—') + '</td>' +
+      '<td class="mono">' + escHtml(obj) + '</td>' +
+      '<td class="mono">' + escHtml(cellVal(d.source)) + '</td>' +
+      '<td class="mono">' + escHtml(cellVal(d.target)) + '</td></tr>'
+  }).join('')
+  const warnHtml = warnings.length
+    ? '<h2>警告</h2><ul>' + warnings.map(w => '<li>' + escHtml(txt(w)) + '</li>').join('') + '</ul>'
+    : ''
+  return '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>结构对比报告 - ' + escHtml((c.srcName || '') + '.' + (c.srcDb || '')) + '</title>' +
+    '<style>' +
+      'body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:24px;color:#1f2433;background:#fff;line-height:1.55}' +
+      'h1{font-size:20px;margin:0 0 12px}h2{font-size:15px;margin:20px 0 8px}' +
+      'table{border-collapse:collapse;width:100%;font-size:12px;margin-top:8px}' +
+      'th,td{border:1px solid #d5dae8;padding:6px 8px;text-align:left;vertical-align:top}' +
+      'th{background:#f3f5fb}tr.ss-row-missing td{background:#fff7e8}tr.ss-row-extra td{background:#fff0f2}tr.ss-row-changed td{background:#eef3ff}' +
+      '.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}' +
+      '.badge{display:inline-block;border:1px solid #c8cee0;border-radius:99px;padding:1px 8px;font-weight:600}' +
+      '.meta{max-width:720px}.meta th{width:110px}' +
+      'pre{background:#0f172a;color:#e6ecff;padding:12px;border-radius:8px;overflow:auto;font:12px/1.55 ui-monospace,monospace;white-space:pre}' +
+    '</style></head><body>' +
+    '<h1>结构对比报告</h1>' +
+    '<table class="meta">' + metaRows + '</table>' +
+    '<h2>差异明细（共 ' + diffs.length + ' 处）</h2>' +
+    '<table><thead><tr><th>类别</th><th>表</th><th>对象</th><th>源侧</th><th>目标侧</th></tr></thead><tbody>' +
+    (diffRows || '<tr><td colspan="5">无差异</td></tr>') +
+    '</tbody></table>' + warnHtml +
+    '<h2>同步 SQL 预览</h2><pre>' + escHtml(script || '-- 无变更') + '</pre>' +
+    '</body></html>'
 }
