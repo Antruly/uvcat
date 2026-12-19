@@ -5,6 +5,9 @@ import { api, enc } from '../api'
 import { highlightSQL } from '../query'
 import * as D from '../design'
 import { normalizePgDefault, pgCanonicalIndexMethod, pgIndexMethodSQL, pgIsAutoIncColumn, pgIsIntegerType, pgIsSerialType, pgNeedsMethodRebuild } from './design/pg'
+import { oracleCanonicalIndexMethod, oracleNeedsIndexMethodRebuild, oraclePrimaryName } from './design/oracle'
+import { sqlserverCanonicalIndexMethod, sqlserverCommentSQL, sqlserverNeedsIndexMethodRebuild } from './design/sqlserver'
+import { sqliteCanonicalIndexMethod, sqliteNeedsRebuild, sqliteStripSchema } from './design/sqlite'
 
 const props = defineProps({ tab: Object })
 const emit = defineEmits(['close'])
@@ -39,7 +42,7 @@ const refTables = ref([])
 const refColumns = ref([])
 const refBusy = ref(false)
 
-const previewState = reactive({ loading: false, error: '', sql: '', warnings: [] })
+const previewState = reactive({ loading: false, error: '', sql: '', warnings: [], rebuilt: false })
 const applying = ref(false)
 const applyError = ref('')
 const appliedMsg = ref('')
@@ -56,7 +59,7 @@ const methods = computed(() => {
   return (t.length ? t : (D.DESIGN_INDEX_METHODS[engine.value] || ['BTREE'])).slice()
 })
 const pkCols = computed(() => cols.value.filter(c => c.pk).map(c => c.name))
-const primaryName = computed(() => initialPkName.value || (engine.value === 'mongo' ? '_id_' : (engine.value === 'postgres' ? tab.name + '_pkey' : 'PRIMARY')))
+const primaryName = computed(() => initialPkName.value || (engine.value === 'mongo' ? '_id_' : (engine.value === 'postgres' ? tab.name + '_pkey' : (engine.value === 'oracle' ? oraclePrimaryName(tab.name) : 'PRIMARY'))))
 const draftTypeFull = computed(() => {
   const base = String(editDraft.typeBase || '').trim()
   const len = String(editDraft.typeLen || '').trim()
@@ -78,7 +81,7 @@ const collationOptions = computed(() => {
   return out
 })
 const fkHint = computed(() => {
-  if (!fkForm.open || !(isMy.value || isPg.value)) return ''
+  if (!fkForm.open || !(isMy.value || isPg.value || isOracle.value || isSqlServer.value)) return ''
   return D.foreignKeyAddSQL(engine.value, schema.value, tab.name, {
     name: fkForm.name || 'fk_name',
     columns: fkForm.columns.length ? fkForm.columns : ['col'],
@@ -97,10 +100,8 @@ const primaryRow = computed(() => {
 const fkCount = computed(() => fks.value.length)
 const idxCount = computed(() => idxs.value.length + (primaryRow.value ? 1 : 0))
 const typeBases = computed(() => {
-  const list = catalog.value.column_types || []
   const set = new Set()
-  list.forEach(t => set.add(isPg.value ? t : D.splitColType(t).base))
-  if (!isPg.value) ['INT', 'BIGINT', 'VARCHAR', 'TEXT', 'DECIMAL', 'DATE', 'DATETIME', 'TIMESTAMP', 'JSON', 'BOOLEAN'].forEach(x => set.add(x))
+  ;(catalog.value.column_types || []).forEach(t => set.add(isPg.value ? t : D.splitColType(t).base))
   cols.value.forEach(c => { const b = isPg.value ? c.type : D.splitColType(c.type).base; if (b) set.add(b) })
   return Array.from(set)
 })
@@ -110,6 +111,10 @@ const idxSummary = computed(() => {
 })
 const isMy = computed(() => engine.value === 'mysql' || engine.value === 'mariadb')
 const isPg = computed(() => engine.value === 'postgres')
+const isOracle = computed(() => engine.value === 'oracle')
+const isSqlServer = computed(() => engine.value === 'sqlserver')
+const isSqlite = computed(() => engine.value === 'sqlite')
+const supportsNewAutoInc = computed(() => isMy.value || isPg.value || isOracle.value)
 
 function truthyNullable(v) {
   const s = String(v == null ? '' : v).trim().toUpperCase()
@@ -214,14 +219,17 @@ function initFromMeta(rawCols, rawIdx, rawFks, extrasMap, force) {
     const ex = (extrasMap && extrasMap[c.name]) || {}
     const rawType = c.column_type || c.data_type || ''
     const myType = isMy.value ? D.parseMyType(rawType) : null
+    const displayType = myType ? myType.type : ((isOracle.value || isSqlServer.value) ? D.colTypeFor(engine.value, rawType) : rawType)
     const rawDef = cleanDefault(c, isAutoIncCol(c))
+    let normDef = isMy.value ? D.normalizeMyDefault(rawDef) : (isPg.value ? normalizePgDefault(rawDef) : String(rawDef == null ? '' : rawDef).trim())
+    if (isOracle.value && /^NULL$/i.test(normDef)) normDef = ''
     const obj = {
       name: c.name,
-      type: myType ? myType.type : rawType,
+      type: displayType,
       pk: c.key === 'PRI' || c.key === 'PK' || c.key === 'pkey' || c.key === 'PRIMARY',
       notNull: (c.key === 'PRI' || c.key === 'PK' || c.key === 'pkey' || c.key === 'PRIMARY') || truthyNullable(c.nullable),
-      def: isMy.value ? D.normalizeMyDefault(rawDef) : (isPg.value ? normalizePgDefault(rawDef) : rawDef),
-      comment: c.comment || '',
+      def: normDef,
+      comment: (ex.comment !== undefined && ex.comment !== null && String(ex.comment) !== '') ? String(ex.comment) : String(c.comment || ''),
       autoInc: isAutoIncCol(c),
       charset: ex.charset || '',
       collation: ex.collation || ''
@@ -244,11 +252,14 @@ function initFromMeta(rawCols, rawIdx, rawFks, extrasMap, force) {
     const isPkCols = x.unique && pkNames.length && x.cols.join('\u0001') === pkNames.join('\u0001')
     if (x.primary || isPkCols) { x.primary = true; initialPkName.value = x.name; x.method = '' }
     else if (isPg.value && x.method) x.method = pgCanonicalIndexMethod(x.method, methods.value)
+    else if (isOracle.value) x.method = oracleCanonicalIndexMethod(x.method, methods.value)
+    else if (isSqlServer.value) x.method = sqlserverCanonicalIndexMethod(x.method, methods.value)
+    else if (isSqlite.value) x.method = sqliteCanonicalIndexMethod(x.method, methods.value)
     return x
   })
   const prim = idxList.find(x => x.primary)
   if (prim) initialPkName.value = prim.name
-  else if (pkNames.length) initialPkName.value = engine.value === 'postgres' ? tab.name + '_pkey' : 'PRIMARY'
+  else if (pkNames.length) initialPkName.value = engine.value === 'postgres' ? tab.name + '_pkey' : (engine.value === 'oracle' ? oraclePrimaryName(tab.name) : 'PRIMARY')
   const nonPrimary = idxList.filter(x => !x.primary).map(x => ({ name: x.name, cols: x.cols, unique: !!x.unique, primary: false, method: x.method || '' }))
   const fkRows = rawFks || []
   const fkMap = {}
@@ -284,6 +295,9 @@ async function loadMeta(force) {
     if (eng0 === 'postgres') {
       // PostgreSQL 的 schema 是命名空间（如 public），不能落回连接默认库名
       if (!sch0 || sch0 === c0.dbname) sch0 = treeDb || 'public'
+    } else if (eng0 === 'sqlite') {
+      // SQLite 无 schema 前缀，连接元数据默认走 main
+      if (!sch0 || sch0 === c0.dbname) sch0 = treeDb || 'main'
     } else if (!sch0) {
       sch0 = treeDb || c0.dbname || ''
     }
@@ -359,6 +373,28 @@ async function loadMeta(force) {
         }
       } catch (e) { /* 忽略可选扩展元数据 */ }
     }
+    // SQL Server 列注释存于扩展属性 MS_Description，/api/meta/columns 未返回；通过真实查询补齐
+    if (isSqlServer.value) {
+      try {
+        const qs = s => "'" + String(s).replace(/'/g, "''") + "'"
+        const sql = 'SELECT c.name AS column_name, CAST(ep.value AS NVARCHAR(MAX)) AS comment ' +
+          'FROM sys.columns c JOIN sys.objects o ON o.object_id = c.object_id ' +
+          'JOIN sys.schemas s ON s.schema_id = o.schema_id ' +
+          'LEFT JOIN sys.extended_properties ep ON ep.major_id = c.object_id AND ep.minor_id = c.column_id ' +
+          "AND ep.class = 1 AND ep.name = N'MS_Description' " +
+          'WHERE s.name = ' + qs(schema.value) + ' AND o.name = ' + qs(tab.name) + ' ORDER BY c.column_id'
+        const qj = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+        if (qj && qj.ok !== false) {
+          extras = extras || {}
+          mapRowsByName(qj).forEach(o => {
+            const nm = o['column_name']
+            if (nm == null) return
+            const key = String(nm)
+            extras[key] = Object.assign(extras[key] || {}, { comment: cellStr(o['comment']) })
+          })
+        }
+      } catch (e) { /* 可选扩展元数据 */ }
+    }
     initFromMeta(rawCols, (ij && ij.indexes) || [], (fj && fj.ok !== false && (fj.foreign_keys || fj.list)) || [], extras, force)
     await loadCharsets(cid)
   } catch (e) {
@@ -376,8 +412,10 @@ function typeOptions(cur) {
     if (isPg.value) {
       // 当前列旧类型（如 character varying(64) / jsonb）不在目录里时插到最前并保持选中
       if (!list.includes(c)) list.unshift(c)
-    } else if (!list.some(t => String(t).toLowerCase() === c.toLowerCase())) {
-      list.unshift(c)
+    } else {
+      const idx = list.findIndex(t => String(t).toLowerCase() === c.toLowerCase())
+      if (idx < 0) list.unshift(c)
+      else if (list[idx] !== c) list[idx] = c
     }
   }
   return list
@@ -401,7 +439,12 @@ function onCharsetChange() {
 }
 function defaultNewCol() {
   const list = catalog.value.column_types || []
-  const pick = list.find(t => /^VARCHAR\(64\)$/i.test(t)) || list.find(t => /VARCHAR/i.test(t)) || list[0] || 'VARCHAR(64)'
+  const prefs = isOracle.value ? [/^VARCHAR2\(64\)$/i, /VARCHAR2/i]
+    : isSqlServer.value ? [/^NVARCHAR\(64\)$/i, /NVARCHAR/i, /VARCHAR/i]
+      : [/^VARCHAR\(64\)$/i, /VARCHAR/i]
+  let pick = null
+  for (const re of prefs) { pick = list.find(t => re.test(t)); if (pick) break }
+  if (!pick) pick = list[0] || 'VARCHAR(64)'
   const sp = D.splitColType(isMy.value ? D.parseMyType(pick).type : pick)
   return { base: sp.base, len: sp.len }
 }
@@ -660,7 +703,7 @@ function deleteFk(fk) {
 
 /* ---------- 计划 / 预览 / 应用 ---------- */
 const planInfo = computed(() => {
-  if (!colState.value || !idxState.value || !fkState.value) return { plan: {}, renameSql: [], newComments: [], errors: [], count: 0 }
+  if (!colState.value || !idxState.value || !fkState.value) return { plan: {}, renameSql: [], newComments: [], postSql: [], errors: [], count: 0 }
   return D.buildAlterPlan(engine.value, schema.value || '', tab.name, colState.value.initial, colState.value.current, idxState.value.initial, idxState.value.current, fkState.value.initial, fkState.value.current, { renames: Object.assign({}, renames), primaryName: primaryName.value })
 })
 const totalOps = computed(() => planInfo.value.count)
@@ -756,11 +799,18 @@ const previewText = computed(() => {
       lines.push('-- 读取当前表定义失败：' + ddlError.value)
     }
     lines.push('')
+  } else if (isOracle.value || isSqlServer.value || isSqlite.value) {
+    lines.push('-- ' + engName.value + ' · 表 ' + D.designQTable(engine.value, schema.value, tab.name))
+    if (isSqlite.value && previewState.rebuilt) {
+      lines.push('-- SQLite 重建表流程：PRAGMA foreign_keys=OFF → 新建表 → 拷贝数据 → DROP 旧表 → RENAME → 重建索引/触发器 → PRAGMA foreign_keys=ON')
+    }
+    lines.push('')
   }
   if (previewState.error) lines.push('-- 后端预览失败：' + previewState.error)
   if (planInfo.value.errors.length) planInfo.value.errors.forEach(e => lines.push('-- 校验错误：' + e))
   if (!isMy.value && planInfo.value.renameSql.length) {
-    if (isPg.value) lines.push('-- 注意：后端 /api/alter/table 不支持 rename 字段；若按删列+加列处理会导致删列丢数据，应用时先通过 POST /api/query 执行 ALTER TABLE ... RENAME COLUMN')
+    if (isSqlServer.value) lines.push('-- 注意：后端 /api/alter/table 不支持 rename 字段；应用时先通过 POST /api/query 执行 EXEC sp_rename 重命名列，再执行 ALTER 变更')
+    else if (isOracle.value || isSqlite.value || isPg.value) lines.push('-- 注意：后端 /api/alter/table 不支持 rename 字段；若按删列+加列处理会导致删列丢数据，应用时先通过 POST /api/query 执行 ALTER TABLE ... RENAME COLUMN')
     lines.push('-- 字段重命名（应用时先通过 POST /api/query 执行）')
     lines.push(...planInfo.value.renameSql)
     lines.push('')
@@ -777,7 +827,7 @@ const previewHtml = computed(() => highlightSQL(previewText.value))
 function methodForAddedIndex(ix) {
   if (ix && ix.method) return ix.method
   const cur = (idxState.value ? idxState.value.current : []).find(x => x.name === (ix && ix.name))
-  return (cur && cur.method) || 'BTREE'
+  return (cur && cur.method) || (methods.value[0] || 'BTREE')
 }
 
 function pgLocalPlanSQL(info, plan) {
@@ -823,8 +873,83 @@ function pgLocalPlanSQL(info, plan) {
   return lines.join('\n')
 }
 
-/** 后端 preview 生成的 PG CREATE INDEX 不含 USING 方法：按当前索引选择重写为真实方法 */
-function pgRewriteIndexMethods(sqlList, plan) {
+function oracleLocalPlanSQL(info, plan) {
+  const eng = 'oracle'
+  const T = D.designQTable(eng, schema.value, tab.name)
+  const q = n => D.designQIdent(eng, n)
+  const lines = []
+  const mappedInitial = (colState.value ? colState.value.initial : []).map(c => Object.assign({}, c, { name: renames[c.name] || c.name }))
+  const colSql = D.columnDiffSQL(eng, schema.value, tab.name, mappedInitial, colState.value ? colState.value.current : [])
+  if (colSql) lines.push(colSql)
+  if (plan.drop_indexes && plan.drop_indexes.length) {
+    const map = {}
+    ;(idxState.value ? idxState.value.initial : []).forEach(ix => { map[ix.name] = ix })
+    plan.drop_indexes.forEach(nm => lines.push(D.indexDropSQL(eng, schema.value, tab.name, map[nm] || { name: nm })))
+  }
+  if (plan.add_indexes && plan.add_indexes.length) {
+    plan.add_indexes.forEach(ix => lines.push(D.indexCreateSQL(eng, schema.value, tab.name, {
+      name: ix.name, cols: ix.columns || [], unique: !!ix.unique, method: methodForAddedIndex(ix)
+    })))
+  }
+  if (plan.drop_constraints && plan.drop_constraints.length) {
+    plan.drop_constraints.forEach(nm => lines.push('ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';'))
+  }
+  if (plan.add_constraints && plan.add_constraints.length) {
+    plan.add_constraints.forEach(c => {
+      const cols = (c.columns || []).map(q).join(', ')
+      if (c.kind === 'primary_key') lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' PRIMARY KEY (' + cols + ');')
+      else if (c.kind === 'unique') lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' UNIQUE (' + cols + ');')
+      else lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' CHECK (' + (c.expression || '') + ');')
+    })
+  }
+  if (plan.drop_foreign_keys && plan.drop_foreign_keys.length) {
+    plan.drop_foreign_keys.forEach(nm => lines.push(D.foreignKeyDropSQL(eng, schema.value, tab.name, nm)))
+  }
+  if (plan.add_foreign_keys && plan.add_foreign_keys.length) {
+    plan.add_foreign_keys.forEach(fk => lines.push(D.foreignKeyAddSQL(eng, schema.value, tab.name, fk)))
+  }
+  return lines.join('\n')
+}
+
+function sqlserverLocalPlanSQL(info, plan) {
+  const eng = 'sqlserver'
+  const T = D.designQTable(eng, schema.value, tab.name)
+  const q = n => D.designQIdent(eng, n)
+  const lines = []
+  const mappedInitial = (colState.value ? colState.value.initial : []).map(c => Object.assign({}, c, { name: renames[c.name] || c.name }))
+  const colSql = D.columnDiffSQL(eng, schema.value, tab.name, mappedInitial, colState.value ? colState.value.current : [])
+  if (colSql) lines.push(colSql)
+  if (plan.drop_indexes && plan.drop_indexes.length) {
+    const map = {}
+    ;(idxState.value ? idxState.value.initial : []).forEach(ix => { map[ix.name] = ix })
+    plan.drop_indexes.forEach(nm => lines.push(D.indexDropSQL(eng, schema.value, tab.name, map[nm] || { name: nm })))
+  }
+  if (plan.add_indexes && plan.add_indexes.length) {
+    plan.add_indexes.forEach(ix => lines.push(D.indexCreateSQL(eng, schema.value, tab.name, {
+      name: ix.name, cols: ix.columns || [], unique: !!ix.unique, method: methodForAddedIndex(ix)
+    })))
+  }
+  if (plan.drop_constraints && plan.drop_constraints.length) {
+    plan.drop_constraints.forEach(nm => lines.push('ALTER TABLE ' + T + ' DROP CONSTRAINT ' + q(nm) + ';'))
+  }
+  if (plan.add_constraints && plan.add_constraints.length) {
+    plan.add_constraints.forEach(c => {
+      const cols = (c.columns || []).map(q).join(', ')
+      if (c.kind === 'primary_key') lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' PRIMARY KEY (' + cols + ');')
+      else if (c.kind === 'unique') lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' UNIQUE (' + cols + ');')
+      else lines.push('ALTER TABLE ' + T + ' ADD CONSTRAINT ' + q(c.name) + ' CHECK (' + (c.expression || '') + ');')
+    })
+  }
+  if (plan.drop_foreign_keys && plan.drop_foreign_keys.length) {
+    plan.drop_foreign_keys.forEach(nm => lines.push(D.foreignKeyDropSQL(eng, schema.value, tab.name, nm)))
+  }
+  if (plan.add_foreign_keys && plan.add_foreign_keys.length) {
+    plan.add_foreign_keys.forEach(fk => lines.push(D.foreignKeyAddSQL(eng, schema.value, tab.name, fk)))
+  }
+  return lines.join('\n')
+}
+
+function rewriteAddedIndexSql(sqlList, plan, eng) {
   const map = {}
   ;(plan.add_indexes || []).forEach(ix => {
     map[String(ix.name).toLowerCase()] = {
@@ -836,17 +961,72 @@ function pgRewriteIndexMethods(sqlList, plan) {
   })
   return (sqlList || []).map(sql => {
     const str = String(sql == null ? '' : sql)
-    const m = /^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+"((?:[^"]|"")+)"\s+ON\s+/i.exec(str)
-    if (!m) return str
-    const nm = m[1].replace(/""/g, '"')
+    if (!/^\s*CREATE\s+(?:UNIQUE\s+)?(?:BITMAP\s+)?(?:CLUSTERED\s+|NONCLUSTERED\s+|COLUMNSTORE\s+)*INDEX\s+/i.test(str)) return str
+    let nm = ''
+    if (eng === 'sqlserver') {
+      const m = /^\s*CREATE\s+(?:UNIQUE\s+)?(?:CLUSTERED\s+|NONCLUSTERED\s+|COLUMNSTORE\s+)*INDEX\s+\[((?:[^\]]|\]\])+)\]/i.exec(str)
+      if (m) nm = m[1].replace(/\]\]/g, ']')
+    } else {
+      const m = /^\s*CREATE\s+(?:UNIQUE\s+)?(?:BITMAP\s+)?INDEX\s+(?:"(?:[^"]|"")+"\s*\.\s*)?"((?:[^"]|"")+)"/i.exec(str)
+      if (m) nm = m[1].replace(/""/g, '"')
+    }
     const ix = map[nm.toLowerCase()]
     if (!ix) return str
-    return D.indexCreateSQL('postgres', schema.value, tab.name, ix)
+    return D.indexCreateSQL(eng, schema.value, tab.name, ix)
   })
+}
+
+/** SQL Server 后端 ADD 列不写可空性；预览统一补成显式 NULL / NOT NULL */
+function sqlserverRewriteAddColumns(sqlList, plan) {
+  const addMap = {}
+  ;(plan.add_columns || []).forEach(c => { addMap[String(c.name).toLowerCase()] = c })
+  if (!Object.keys(addMap).length) return sqlList
+  return (sqlList || []).map(sql => {
+    const str = String(sql == null ? '' : sql)
+    const m = /^\s*ALTER\s+TABLE\s+((?:\[(?:[^\]]|\]\])+\]\.)?\[(?:[^\]]|\]\])+\])\s+ADD\s+\[((?:[^\]]|\]\])+)\]\s+[\s\S]+$/i.exec(str)
+    if (!m) return str
+    const nm = m[2].replace(/\]\]/g, ']')
+    const c = addMap[nm.toLowerCase()]
+    if (!c) return str
+    const parts = [String(c.type || '').trim()]
+    parts.push(c.nullable === false ? 'NOT NULL' : 'NULL')
+    if (Object.prototype.hasOwnProperty.call(c, 'default')) parts.push('DEFAULT ' + c.default)
+    return 'ALTER TABLE ' + m[1] + ' ADD ' + D.designQIdent('sqlserver', c.name) + ' ' + parts.join(' ')
+  })
+}
+
+function withSemicolon(sql) {
+  const s = String(sql == null ? '' : sql)
+  const t = s.replace(/\s+$/, '')
+  if (!t) return s
+  return /;\s*$/.test(t) ? t : t + ';'
+}
+
+function indexMethodRebuildWarnings(plan) {
+  const warns = []
+  const list = plan.add_indexes || []
+  if (isPg.value) {
+    const nonBtree = list.filter(ix => pgNeedsMethodRebuild(methodForAddedIndex(ix)))
+    if (nonBtree.length) warns.push('索引方法 ' + Array.from(new Set(nonBtree.map(ix => pgIndexMethodSQL(methodForAddedIndex(ix))))).join('/') + '：/api/alter/table 先按默认方法创建，随后通过 POST /api/query 重建为所选方法')
+  } else if (isOracle.value) {
+    const bitmap = list.filter(ix => oracleNeedsIndexMethodRebuild(methodForAddedIndex(ix)))
+    if (bitmap.length) warns.push('索引方法 ' + Array.from(new Set(bitmap.map(ix => String(methodForAddedIndex(ix)).toUpperCase()))).join('/') + '：/api/alter/table 先按默认 BTREE 创建，随后通过 POST /api/query 重建为所选方法')
+  } else if (isSqlServer.value) {
+    const rebuild = list.filter(ix => sqlserverNeedsIndexMethodRebuild(methodForAddedIndex(ix)))
+    if (rebuild.length) warns.push('索引方法 ' + Array.from(new Set(rebuild.map(ix => String(methodForAddedIndex(ix)).toUpperCase()))).join('/') + '：/api/alter/table 先按默认 NONCLUSTERED 创建，随后通过 POST /api/query 重建为所选方法')
+  }
+  return warns
+}
+
+/** 后端 preview 生成的 PG CREATE INDEX 不含 USING 方法：按当前索引选择重写为真实方法 */
+function pgRewriteIndexMethods(sqlList, plan) {
+  return rewriteAddedIndexSql(sqlList, plan, 'postgres')
 }
 
 function localPlanSQL(info, plan) {
   if (engine.value === 'postgres') return pgLocalPlanSQL(info, plan)
+  if (engine.value === 'oracle') return oracleLocalPlanSQL(info, plan)
+  if (engine.value === 'sqlserver') return sqlserverLocalPlanSQL(info, plan)
   const eng = engine.value, T = D.designQTable(eng, schema.value, tab.name)
   const q = n => D.designQIdent(eng, n)
   const lines = []
@@ -948,11 +1128,44 @@ function schedulePreview() {
   if (previewTimer) clearTimeout(previewTimer)
   previewTimer = setTimeout(runPreview, 280)
 }
+/** SQLite 删除/修改列统一走后端 rebuild=true 流程：
+ *  仅删除列时后端 3.35+ 会走直接 DROP COLUMN，这里补一条无副作用的同类型 modify 记录，
+ *  让后端按真实元数据生成并执行完整重建表步骤（新建表 → 拷贝 → DROP → RENAME → 索引/触发器）。 */
+function sqlitePlanWithRebuild(plan) {
+  if (!isSqlite.value || !sqliteNeedsRebuild(plan)) return plan
+  const out = Object.assign({}, plan)
+  out.rebuild = true
+  if (!Array.isArray(out.modify_columns) || !out.modify_columns.length) {
+    const dropSet = new Set((out.drop_columns || []).map(x => String(x).toUpperCase()))
+    const keep = (colState.value ? colState.value.current : []).find(c => !dropSet.has(String(c.name).toUpperCase()))
+    if (keep && keep.type) out.modify_columns = [{ name: keep.name, type: keep.type }]
+  }
+  return out
+}
+
+function remapPlanColumns(plan, map) {
+  if (!map || !Object.keys(map).length) return plan
+  const m = n => (Object.prototype.hasOwnProperty.call(map, n) ? map[n] : n)
+  const out = Object.assign({}, plan)
+  if (Array.isArray(plan.drop_columns)) out.drop_columns = plan.drop_columns.map(m)
+  if (Array.isArray(plan.modify_columns)) out.modify_columns = plan.modify_columns.map(x => Object.assign({}, x, { name: m(x.name) }))
+  if (Array.isArray(plan.add_indexes)) out.add_indexes = plan.add_indexes.map(x => Object.assign({}, x, { columns: (x.columns || []).map(m) }))
+  if (Array.isArray(plan.column_comments)) out.column_comments = plan.column_comments.map(x => Object.assign({}, x, { name: m(x.name), column: x.column ? m(x.column) : x.column }))
+  if (Array.isArray(plan.add_foreign_keys)) out.add_foreign_keys = plan.add_foreign_keys.map(x => Object.assign({}, x, { columns: (x.columns || []).map(m) }))
+  if (Array.isArray(plan.add_constraints)) out.add_constraints = plan.add_constraints.map(x => Object.assign({}, x, { columns: (x.columns || []).map(m) }))
+  return out
+}
+function remapComments(comments, map) {
+  if (!comments || !comments.length) return []
+  const m = n => (Object.prototype.hasOwnProperty.call(map, n) ? map[n] : n)
+  return comments.map(x => Object.assign({}, x, { name: m(x.name) }))
+}
+
 async function runPreview() {
   const info = planInfo.value
   if (!colState.value) return
   const my = ++previewSeq
-  previewState.loading = true; previewState.error = ''; previewState.warnings = []
+  previewState.loading = true; previewState.error = ''; previewState.warnings = []; previewState.rebuilt = false
   try {
     if (isMy.value) {
       if (my !== previewSeq) return
@@ -972,24 +1185,60 @@ async function runPreview() {
     const c0 = conn.value
     if (!c0) throw new Error('连接不存在')
     const cid = await ensureOpen(c0)
-    const basePlan = Object.assign({}, info.plan)
-    if (engine.value === 'sqlite' && (basePlan.modify_columns || basePlan.drop_columns)) basePlan.rebuild = true
-    const batches = planBatches(basePlan, info.newComments)
-    if (!batches.length) {
-      if (my === previewSeq) { previewState.sql = ''; previewState.error = ''; previewState.loading = false }
-      return
-    }
-    if (info.renameSql.length || ((basePlan.drop_constraints || []).length && (basePlan.add_constraints || []).length)) {
+    const basePlan = isSqlite.value ? sqlitePlanWithRebuild(Object.assign({}, info.plan)) : Object.assign({}, info.plan)
+    const pkReplace = (basePlan.drop_constraints || []).length && (basePlan.add_constraints || []).length
+    if (!isSqlite.value && (info.renameSql.length || pkReplace)) {
       // 后端 preview 无状态：无法模拟 RENAME COLUMN 或先 DROP 再 ADD 主键的连续变更；这类多批变更按同一方言生成本地预览
       if (my !== previewSeq) return
       previewState.sql = localPlanSQL(info, basePlan)
       const localWarn = [(info.renameSql.length ? '含字段重命名：重命名在应用时先通过 /api/query 执行' : '含主键替换：应用时按 DROP → ADD 分两批执行') + '；其余 SQL 由本地方言生成，应用时以后端校验结果为准']
-      if (isPg.value) {
-        const nonBtree = (basePlan.add_indexes || []).filter(ix => pgNeedsMethodRebuild(methodForAddedIndex(ix)))
-        if (nonBtree.length) localWarn.push('索引方法 ' + Array.from(new Set(nonBtree.map(ix => pgIndexMethodSQL(methodForAddedIndex(ix))))).join('/') + '：/api/alter/table 先按默认方法创建，随后通过 POST /api/query 重建为所选方法')
-      }
+      localWarn.push(...indexMethodRebuildWarnings(basePlan))
       previewState.warnings = localWarn
       previewState.error = ''
+      return
+    }
+    let previewPlan = basePlan
+    const mapNewToOld = {}
+    const renamePairs = []
+    if (isSqlite.value && info.renameSql.length) {
+      Object.keys(renames).forEach(oldName => {
+        const nn = renames[oldName]
+        if (!nn || nn === oldName) return
+        mapNewToOld[nn] = oldName
+        renamePairs.push([oldName, nn])
+      })
+      previewPlan = remapPlanColumns(basePlan, mapNewToOld)
+    }
+    const comments = isSqlite.value ? remapComments(info.newComments, mapNewToOld) : (info.newComments || []).slice()
+    let batches = []
+    const localCommentSql = []
+    if (isSqlite.value) {
+      batches = planBatches(previewPlan, comments)
+    } else if (isOracle.value || isSqlServer.value) {
+      batches = planCoreBatches(previewPlan)
+      if (comments.length) {
+        const initNames = new Set((colState.value ? colState.value.initial : []).map(c => String(c.name).toLowerCase()))
+        const backendComments = [], addedComments = []
+        comments.forEach(cc => {
+          if (initNames.has(String(cc.name).toLowerCase())) backendComments.push({ name: cc.name, comment: cc.comment })
+          else addedComments.push({ name: cc.name, comment: cc.comment })
+        })
+        if (backendComments.length) batches.push({ column_comments: backendComments })
+        addedComments.forEach(cc => {
+          if (isOracle.value) {
+            localCommentSql.push('COMMENT ON COLUMN ' + D.designQTable('oracle', schema.value, tab.name) + '.' + D.designQIdent('oracle', cc.name) + ' IS ' + D.designSqlStr(cc.comment) + ';')
+          } else {
+            const cs = sqlserverCommentSQL(schema.value, tab.name, cc.name, cc.comment, false)
+            if (cs) localCommentSql.push(cs)
+          }
+        })
+      }
+    } else {
+      batches = planBatches(previewPlan, comments)
+    }
+    const postSqls = (info.postSql || []).filter(Boolean)
+    if (!batches.length && !postSqls.length) {
+      if (my === previewSeq) { previewState.sql = ''; previewState.error = ''; previewState.loading = false }
       return
     }
     const allSql = [], allWarn = []
@@ -998,19 +1247,39 @@ async function runPreview() {
       if (my !== previewSeq) return
       if (!j || j.ok === false) {
         previewState.error = ((j && j.code) ? '[' + j.code + '] ' : '') + ((j && (j.error || j.message)) || '预览失败')
-        previewState.sql = ''; previewState.warnings = []
+        previewState.sql = ''; previewState.warnings = []; previewState.rebuilt = false
         return
       }
+      if (j.rebuilt) previewState.rebuilt = true
       allSql.push(...(j.sql || (j.steps ? j.steps.map(s => s.sql) : [])))
       allWarn.push(...(j.warnings || []))
     }
+    allSql.push(...localCommentSql)
+    allSql.push(...postSqls)
     if (isPg.value) {
       const rewritten = pgRewriteIndexMethods(allSql, basePlan)
       allSql.length = 0; allSql.push(...rewritten)
-      const nonBtree = (basePlan.add_indexes || []).filter(ix => pgNeedsMethodRebuild(methodForAddedIndex(ix)))
-      if (nonBtree.length) allWarn.push('索引方法 ' + Array.from(new Set(nonBtree.map(ix => pgIndexMethodSQL(methodForAddedIndex(ix))))).join('/') + '：/api/alter/table 先按默认方法创建，随后通过 POST /api/query 重建为所选方法')
+      allWarn.push(...indexMethodRebuildWarnings(basePlan))
+    } else if (isOracle.value) {
+      const rewritten = rewriteAddedIndexSql(allSql, basePlan, 'oracle')
+      allSql.length = 0; allSql.push(...rewritten)
+      allWarn.push(...indexMethodRebuildWarnings(basePlan))
+    } else if (isSqlServer.value) {
+      let rewritten = sqlserverRewriteAddColumns(allSql, basePlan)
+      rewritten = rewriteAddedIndexSql(rewritten, basePlan, 'sqlserver')
+      allSql.length = 0; allSql.push(...rewritten)
+      allWarn.push(...indexMethodRebuildWarnings(basePlan))
+    } else if (isSqlite.value) {
+      const rewritten = allSql.map(s => {
+        let str = sqliteStripSchema(s, schema.value)
+        renamePairs.forEach(([oldName, newName]) => {
+          str = str.split(D.designQIdent('sqlite', oldName)).join(D.designQIdent('sqlite', newName))
+        })
+        return str
+      })
+      allSql.length = 0; allSql.push(...rewritten)
     }
-    previewState.sql = allSql.join('\n')
+    previewState.sql = allSql.map(withSemicolon).join('\n')
     previewState.warnings = allWarn
   } catch (e) {
     if (my === previewSeq) { previewState.error = e.message || String(e); previewState.sql = '' }
@@ -1019,17 +1288,15 @@ async function runPreview() {
   }
 }
 watch(() => {
-  const base = [planInfo.value.count, JSON.stringify(planInfo.value.plan), JSON.stringify(planInfo.value.renameSql), planInfo.value.errors.join('|')]
-  if (isMy.value || isPg.value) {
-    base.push(JSON.stringify(planInfo.value.newComments || []),
-      JSON.stringify(colState.value ? colState.value.current : []),
-      JSON.stringify(idxState.value ? idxState.value.current : []),
-      JSON.stringify(idxState.value ? idxState.value.initial : []))
-  }
+  const base = [planInfo.value.count, JSON.stringify(planInfo.value.plan), JSON.stringify(planInfo.value.renameSql), JSON.stringify(planInfo.value.postSql || []), planInfo.value.errors.join('|')]
+  base.push(JSON.stringify(planInfo.value.newComments || []),
+    JSON.stringify(colState.value ? colState.value.current : []),
+    JSON.stringify(idxState.value ? idxState.value.current : []),
+    JSON.stringify(idxState.value ? idxState.value.initial : []))
   return base
 }, () => {
   previewState.error = ''
-  if (planInfo.value.count === 0) { previewState.loading = false; previewState.sql = ''; previewState.warnings = [] }
+  if (planInfo.value.count === 0) { previewState.loading = false; previewState.sql = ''; previewState.warnings = []; previewState.rebuilt = false }
   else schedulePreview()
 })
 
@@ -1062,6 +1329,11 @@ async function applyChanges() {
   let execCount = 0
   try {
     const cid = await ensureOpen(c0)
+    // SQLite 不支持表/列注释：先经真实 preview 预检，避免核心变更已执行后才报错造成部分应用
+    if (isSqlite.value && info.newComments && info.newComments.length) {
+      const cj = await api('/api/alter/table/preview', { method: 'POST', body: { connection_id: cid, schema: schema.value, table: tab.name, plan: { column_comments: info.newComments } } })
+      if (!cj || cj.ok === false) throw new Error(((cj && cj.code) ? '[' + cj.code + '] ' : '') + ((cj && (cj.error || cj.message)) || '应用失败'))
+    }
     // 1) 列重命名（后端 /api/alter/table 无重命名动作；使用真实 /api/query 执行）
     for (const sql of info.renameSql) {
       const r = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
@@ -1072,8 +1344,7 @@ async function applyChanges() {
       renamedDone = true; anyDone = true; execCount++
     }
     // 2) 主计划（MySQL/MariaDB 按注释/字符集依赖顺序分批）
-    const basePlan = Object.assign({}, info.plan)
-    if (engine.value === 'sqlite' && (basePlan.modify_columns || basePlan.drop_columns)) basePlan.rebuild = true
+    const basePlan = isSqlite.value ? sqlitePlanWithRebuild(Object.assign({}, info.plan)) : Object.assign({}, info.plan)
     const batches = isMy.value ? mysqlPlanBatches(info, basePlan) : planBatches(basePlan, info.newComments)
     for (const plan of batches) {
       const j = await api('/api/alter/table', { method: 'POST', body: { connection_id: cid, schema: schema.value, table: tab.name, plan } })
@@ -1082,7 +1353,13 @@ async function applyChanges() {
       const nSql = (j.sql && j.sql.length) || (j.steps && j.steps.length) || 0
       execCount += nSql || Object.keys(plan).reduce((n, k) => n + (Array.isArray(plan[k]) ? plan[k].length : 0), 0)
     }
-    // 3) PostgreSQL 索引方法：后端 add_indexes 按默认 btree 创建；非 btree 方法通过真实 /api/query 重建
+    // 2b) 后端 plan 无法表达的补充动作（Oracle 清空默认值）
+    for (const sql of (info.postSql || [])) {
+      const r = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+      if (!r || r.ok === false) throw new Error('补充变更失败（' + sql + '）：' + ((r && r.error) || '未知错误'))
+      anyDone = true; execCount++
+    }
+    // 3) 索引方法：后端 add_indexes 按默认方法创建；非默认方法通过真实 /api/query 重建
     if (isPg.value) {
       for (const ix of (info.plan.add_indexes || [])) {
         const method = methodForAddedIndex(ix)
@@ -1090,6 +1367,22 @@ async function applyChanges() {
         const methodName = pgIndexMethodSQL(method)
         const dropSql = 'DROP INDEX ' + D.designQIdent('postgres', schema.value) + '.' + D.designQIdent('postgres', ix.name) + ';'
         const createSql = D.indexCreateSQL('postgres', schema.value, tab.name, { name: ix.name, cols: ix.columns || [], unique: !!ix.unique, method })
+        const rd = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: dropSql } })
+        if (!rd || rd.ok === false) throw new Error('索引 ' + ix.name + ' 重建为 ' + methodName + ' 失败（DROP INDEX）：' + ((rd && rd.error) || '未知错误'))
+        anyDone = true; execCount++
+        const rc = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: createSql } })
+        if (!rc || rc.ok === false) throw new Error('索引 ' + ix.name + ' 重建为 ' + methodName + ' 失败（CREATE INDEX）：' + ((rc && rc.error) || '未知错误'))
+        anyDone = true; execCount++
+      }
+    } else if (isOracle.value || isSqlServer.value) {
+      const eng = engine.value
+      for (const ix of (info.plan.add_indexes || [])) {
+        const method = methodForAddedIndex(ix)
+        const needs = isOracle.value ? oracleNeedsIndexMethodRebuild(method) : sqlserverNeedsIndexMethodRebuild(method)
+        if (!needs) continue
+        const methodName = String(method).toUpperCase()
+        const dropSql = D.indexDropSQL(eng, schema.value, tab.name, { name: ix.name })
+        const createSql = D.indexCreateSQL(eng, schema.value, tab.name, { name: ix.name, cols: ix.columns || [], unique: !!ix.unique, method })
         const rd = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: dropSql } })
         if (!rd || rd.ok === false) throw new Error('索引 ' + ix.name + ' 重建为 ' + methodName + ' 失败（DROP INDEX）：' + ((rd && rd.error) || '未知错误'))
         anyDone = true; execCount++
@@ -1107,7 +1400,7 @@ async function applyChanges() {
     const msg = e.message || String(e)
     applyError.value = msg
     toast('应用失败：' + msg, 'i-x')
-    if (renamedDone || ((isMy.value || isPg.value) && anyDone)) {
+    if (renamedDone || anyDone) {
       try { await loadMeta(true) } catch (_e) {}
       try { if (c0) await refreshConnTree(c0, schema.value) } catch (_e) {}
       applyError.value = msg
@@ -1170,10 +1463,9 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
                           <label class="sw col-sw" title="ZEROFILL（补零显示）"><input type="checkbox" data-cf="zerofill" v-model="editDraft.zerofill"><span style="font-size:10px">ZEROFILL</span></label>
                         </div>
                       </template>
-                      <select v-else-if="isPg" class="col-inp" data-cf="type" :value="draftTypeFull" :title="draftTypeFull" @change="onTypeSelectChange($event.target.value)">
-                        <option v-for="t in typeOptions(draftTypeFull)" :key="'pgopt' + idx + t" :value="t">{{ t }}</option>
+                      <select v-else class="col-inp" data-cf="type" :value="draftTypeFull" :title="draftTypeFull" @change="onTypeSelectChange($event.target.value)">
+                        <option v-for="t in typeOptions(draftTypeFull)" :key="'opt' + idx + t" :value="t">{{ t }}</option>
                       </select>
-                      <input v-else class="col-inp" data-cf="type" v-model="editDraft.typeBase" :list="'dsgTypeList_' + idx" placeholder="类型" autocomplete="off" spellcheck="false" @change="onTypeBaseChange">
                     </div>
                     <div class="col-editing"><input class="col-inp" data-cf="len" v-model="editDraft.typeLen" placeholder="长度/参数" autocomplete="off" spellcheck="false"></div>
                     <div class="col-editing">
@@ -1230,10 +1522,9 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
                         <label class="sw col-sw" title="ZEROFILL（补零显示）"><input type="checkbox" data-cf="zerofill" v-model="editDraft.zerofill"><span style="font-size:10px">ZEROFILL</span></label>
                       </div>
                     </template>
-                    <select v-else-if="isPg" class="col-inp" data-cf="type" :value="draftTypeFull" :title="draftTypeFull" @change="onTypeSelectChange($event.target.value)">
-                      <option v-for="t in typeOptions(draftTypeFull)" :key="'pgoptnew' + t" :value="t">{{ t }}</option>
+                    <select v-else class="col-inp" data-cf="type" :value="draftTypeFull" :title="draftTypeFull" @change="onTypeSelectChange($event.target.value)">
+                      <option v-for="t in typeOptions(draftTypeFull)" :key="'optnew' + t" :value="t">{{ t }}</option>
                     </select>
-                    <input v-else class="col-inp" data-cf="type" v-model="editDraft.typeBase" list="dsgTypeListNew" placeholder="类型" autocomplete="off" spellcheck="false" @change="onTypeBaseChange">
                   </div>
                   <div class="col-editing"><input class="col-inp" data-cf="len" v-model="editDraft.typeLen" placeholder="长度/参数" autocomplete="off" spellcheck="false"></div>
                   <div class="col-editing">
@@ -1243,7 +1534,7 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
                   </div>
                   <div class="col-editing"><input class="col-inp" data-cf="def" v-model="editDraft.def" :placeholder="isMy ? 'CURRENT_TIMESTAMP / \'x\' / 0' : '默认值'" autocomplete="off" spellcheck="false"></div>
                   <div class="col-editing"><label class="sw col-sw"><input type="checkbox" v-model="editDraft.pk"><span>PK</span></label></div>
-                  <div class="col-editing"><label class="sw col-sw"><input type="checkbox" v-model="editDraft.autoInc"><span>AI</span></label></div>
+                  <div class="col-editing"><label class="sw col-sw" :title="supportsNewAutoInc ? '新增字段可设置自增' : (engName + ' 后端不支持通过 ALTER 新增自增列')"><input type="checkbox" v-model="editDraft.autoInc" :disabled="!supportsNewAutoInc"><span>AI</span></label></div>
                   <div class="col-editing"><input class="col-inp" data-cf="comment" v-model="editDraft.comment" placeholder="字段注释" autocomplete="off"></div>
                   <div class="col-editing col-charset">
                     <template v-if="isMy">
@@ -1390,7 +1681,7 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
             </label>
             <label class="sw"><input type="checkbox" id="dsgIdxUnique" v-model="idxForm.unique"><span>{{ engine === 'mongo' ? '唯一索引 unique' : '唯一索引 UNIQUE' }}</span></label>
           </div>
-          <div class="idx-note" style="margin-top:8px">{{ isPg ? '索引方法来自后台目录；btree 之外的 GIN/HASH/GiST/BRIN/SP-GiST 会在应用阶段真实重建为所选方法。' : '后端 /api/alter/table 仅按列与唯一性创建索引；自定义方法仅用于参考预览，应用时由引擎默认方法创建。' }}</div>
+          <div class="idx-note" style="margin-top:8px">{{ isPg ? '索引方法来自后台目录；btree 之外的 GIN/HASH/GiST/BRIN/SP-GiST 会在应用阶段真实重建为所选方法。' : ((isOracle || isSqlServer) ? '索引方法来自后台目录；BTREE/NONCLUSTERED 之外的 BITMAP/CLUSTERED/COLUMNSTORE 会在应用阶段通过真实查询重建为所选方法。' : '后端 /api/alter/table 仅按列与唯一性创建索引；自定义方法仅用于参考预览，应用时由引擎默认方法创建。') }}</div>
           <div class="idx-col-pick">
             <span>索引列（表字段可多选，按表字段顺序生成）</span>
             <div class="idx-col-chks">
@@ -1462,7 +1753,7 @@ onBeforeUnmount(() => { if (previewTimer) clearTimeout(previewTimer); previewSeq
               <select class="inp" v-model="fkForm.onDelete"><option value="">默认（不指定）</option><option>NO ACTION</option><option>RESTRICT</option><option>CASCADE</option><option>SET NULL</option><option>SET DEFAULT</option></select>
             </label>
           </div>
-          <div v-if="isMy || isPg" class="idx-sql-hint" id="dsgFkHint">{{ fkHint }}</div>
+          <div v-if="isMy || isPg || isOracle || isSqlServer" class="idx-sql-hint" id="dsgFkHint">{{ fkHint }}</div>
           <div v-if="fkErr" class="idx-err" style="display:block">{{ fkErr }}</div>
         </div>
         <div class="idx-modal-ft">
