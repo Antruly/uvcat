@@ -126,11 +126,10 @@
 
 ## 4. 剩余缺口与冲突清单
 
-1. **部署产物与 `build/web/` 不一致**（未在本轮修改，遵循边界）：
-   - `web/index.html`：引用 `assets/index-C9r52Pi7.js`（18:12），sha256 `4b97f7f80d4103ec5c421583e9b1ea9cb7394722bec21929cd80c1b702d7ae35`；
-   - `build/web/index.html`：引用 `assets/index-CAI-z9it.js`（18:09），sha256 `256dca6a12e3bf26e7056ce65d28bb4fd2e77f265d2fe2a769e7b55686dc5af5`；
-   - 8730 实际服务 `web/`（`curl http://127.0.0.1:8730/` 的 sha256 与 `web/index.html` 一致）。
-   - 建议：下次统一构建部署时把 `web/` 同步到 `build/web/`。
+1. **部署产物一致性（主工作区已复核，无缺口）**：
+   - 主工作区 `/home/zwy/dev/uvcat`：`web/index.html` 与 `build/web/index.html` 逐字节一致，sha256 `4b97f7f80d4103ec5c421583e9b1ea9cb7394722bec21929cd80c1b702d7ae35`，均引用 `assets/index-C9r52Pi7.js` + `index-DT4PFwK_.css`；
+   - `curl http://127.0.0.1:8730/` 的 sha256 同值（8730 从 `build/` 起服务，读 `build/web/`），线上为最新构建。
+   - 注：终检 worktree 自带的 `build/web/` 是旧副本（`index-CAI-z9it.js`），不属于部署目录，勿用 worktree 内副本判断线上版本。
 2. **参考 vs Vue 全模块截图未全量留档**：
    - `.cc/fidelity/` 现有 55 个文件，覆盖 help-about、mongo、oracle、sqlite、sqlserver、terminal 等模块的部分桌面/移动/亮暗截图，未覆盖全部 29 个模块。
    - 建议：按模块补齐参考页 / Vue 页 1440×900 与 375px 截图。
@@ -148,4 +147,4 @@
 - **覆盖矩阵**：参考页与 Vue3 的 `MODS`（29）/`SYS_MODS`（10）/`DB_CAPS`（8 引擎 119 能力项）逐键 0 差异；所有能力项均有真实组件分发且文件存在；无缺失模块。
 - **真实只读冒烟**：真实 8730 后端、真实 Vue 构建下 **`PASS 175 FAIL 0`**；7 个连接能力卡片 101 次 + 系统功能 10 次模块打开全部有真实内容、无「加载中」残留、非错误页/占位页；JS 异常 0；375px 全部无横向溢出；6 个连接设计表入口通过，Redis/Mongo 对象树工作台入口通过。
 - **门禁**：`scripts/verify_perf.py` `PASS 9 FAIL 0`；`tests/tools/check_routes_docs.py` `OK 53 个路由族`。
-- **待办缺口**：仅为第 4 节列出的部署产物同步与全模块截图留档两项非功能性缺口（`docs/WEB-VUE3-PLAN.md` 全局终检项已标 `[!]` 并记入冲突记录）；模块本体覆盖与运行态冒烟无 FAIL。
+- **待办缺口**：仅为第 4 节列出的全模块截图留档与 `sqldump` 后台预览耗时两项非功能性缺口（`docs/WEB-VUE3-PLAN.md` 全局终检项已标 `[!]` 并记入冲突记录）；模块本体覆盖与运行态冒烟无 FAIL。
