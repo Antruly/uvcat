@@ -43,14 +43,15 @@ export function pgIsIntegerType(type) {
   return ['smallint', 'integer', 'int', 'int4', 'bigint', 'int8', 'serial', 'bigserial', 'smallserial'].includes(base)
 }
 
-/** PG 列自增语义：SERIAL/BIGSERIAL、identity/generated、或 nextval(...) 默认值 */
+/** PG 列自增语义：SERIAL/BIGSERIAL、identity、或 nextval(...) 默认值；
+ *  GENERATED ALWAYS AS (...) STORED（extra = 'generated'）是生成列，不是自增。 */
 export function pgIsAutoIncColumn(c) {
   if (!c) return false
   const type = String(c.column_type || c.data_type || c.type || '').toLowerCase()
   const extra = String(c.extra || '').toLowerCase()
   const dflt = String(c.default != null ? c.default : (c.def != null ? c.def : '')).toLowerCase()
   if (pgIsSerialType(type)) return true
-  if (extra.includes('identity') || extra.includes('generated')) return true
+  if (extra.includes('identity')) return true
   return /^nextval\s*\(/.test(dflt.trim())
 }
 

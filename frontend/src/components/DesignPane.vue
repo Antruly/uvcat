@@ -125,6 +125,8 @@ function isAutoIncCol(c) {
   if (isPg.value) return pgIsAutoIncColumn(c)
   const extra = String(c.extra || '').toLowerCase()
   const dflt = String(c.default == null ? '' : c.default).toLowerCase()
+  // MySQL 8 的 DEFAULT_GENERATED / STORED GENERATED 都不是自增；只有 AUTO_INCREMENT 才是
+  if (isMy.value) return extra.includes('auto_increment')
   return extra.includes('auto_increment') || extra.includes('identity') || extra.includes('generated') || dflt.includes('nextval')
 }
 function cleanDefault(c, autoInc) {
