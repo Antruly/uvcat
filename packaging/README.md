@@ -177,9 +177,35 @@ Win7 变体的 libuvcpp 实际启用能力（`uvcpp_config.h`：`UVCPP_DB_ENABLE
 - 默认监听 `127.0.0.1:8730`，默认数据目录 `%LOCALAPPDATA%\uvcat-data`；
 - 安装目录包含 `uvcat.exe`、`uvcat-verify.exe`、`uvcat-run.bat`、`web/`、`libuvcpp.dll`、`libwinpthread-1.dll`、`README.md`、`CHANGELOG.md`、`LICENSE`、`WINDOWS-NOTES.txt` 以及卸载器 `unins000.exe`。
 
+#### 安装为 Windows 服务（开机自动启动）
+
+安装向导的「服务选项」中有「安装为 Windows 服务（开机自动启动，需要管理员权限）」勾选项（默认不勾选；普通 Windows x64 与 Win7 SP1 变体均支持）：
+
+- 勾选后，安装程序在文件复制完成后通过 UAC 提权执行
+  `uvcat.exe --service-install --port 8730 --bind 127.0.0.1 --web-root "<安装目录>\web" --data-dir "<ProgramData>\uvcat"`，
+  注册名为 `uvcat` 的真正 Windows 服务：启动类型为自动启动，异常退出后 5 秒自动重启（失败计数每天重置），并立即启动服务；安装结束即可访问 <http://127.0.0.1:8730/>。服务运行日志写入 `%ProgramData%\uvcat\service.log`，安装/卸载诊断日志写入 `%ProgramData%\uvcat\service-setup.log`。
+- 勾选服务时会跳过「开机时自动启动 uvcat（当前用户）」的自启项与完成页的 `uvcat-run.bat` 启动项，避免与系统服务重复启动造成端口冲突；桌面 / 开始菜单快捷方式在检测到 `uvcat` 服务正在运行时直接打开 <http://127.0.0.1:8730/>，在服务已安装但未运行时提示通过 `services.msc` 或管理员执行 `sc start uvcat` 启动。
+- 服务模式下服务数据（连接、设置、历史等）位于 `%ProgramData%\uvcat`，与普通用户模式的 `%LOCALAPPDATA%\uvcat-data` 相互独立；服务默认以 LocalSystem 身份运行。
+- 需要手动管理服务时（管理员命令提示符）：
+
+  ```bat
+  :: 安装/更新服务并启动（自动启动 + 异常退出 5 秒后恢复）
+  "C:\Users\<用户>\AppData\Local\uvcat\uvcat.exe" --service-install --port 8730 --bind 127.0.0.1 --web-root "C:\Users\<用户>\AppData\Local\uvcat\web" --data-dir "C:\ProgramData\uvcat"
+
+  :: 停止并删除服务（服务不存在时也返回成功）
+  "C:\Users\<用户>\AppData\Local\uvcat\uvcat.exe" --service-uninstall
+
+  :: 查看/控制服务
+  sc query uvcat
+  sc stop uvcat
+  sc start uvcat
+  ```
+
+  服务进程本身由 SCM 以 `uvcat.exe --service-run --port ... --bind ... --web-root ... --data-dir ...` 方式拉起，不会打开控制台窗口。`--service-install` / `--service-uninstall` 需要管理员权限（非管理员执行时会给出明确提示并返回非 0 退出码）；`--service-run` 仅由 Windows 服务管理器调用，手动从命令行启动会报 `StartServiceCtrlDispatcherW` 失败并退出。服务模式下设置页的「重启服务」接口返回 `501 unsupported`（请用 `sc stop uvcat` / `sc start uvcat` 或 `services.msc` 重启服务）。
+
 ### 卸载
 
-在「Windows 设置 → 应用」中找到 `uvcat` 卸载，或运行安装目录中的 `unins000.exe`。用户数据目录 `%LOCALAPPDATA%\uvcat-data` 不会自动删除，如需清理请手动删除。
+在「Windows 设置 → 应用」中找到 `uvcat` 卸载，或运行安装目录中的 `unins000.exe`。若曾勾选安装为 Windows 服务，卸载程序会在删除文件前通过 UAC 提权执行 `uvcat.exe --service-uninstall`，停止并删除 `uvcat` 服务（未安装服务时不会触发提权）。用户数据目录 `%LOCALAPPDATA%\uvcat-data` 与服务数据目录 `%ProgramData%\uvcat` 不会自动删除，如需清理请手动删除。
 
 ### Windows 构建限制
 

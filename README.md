@@ -158,8 +158,8 @@ sudo dnf install ./uvcat-0.2.0-1.x86_64.rpm
 sudo systemctl daemon-reload && sudo systemctl enable --now uvcat
 ```
 
-Windows 运行安装包后按向导完成安装，默认监听 `127.0.0.1:8730`，打开 <http://127.0.0.1:8730/> 即可使用本机 local 登录。Windows 7 SP1 及以上老机器请下载 `windows-x64-win7` 变体（基于 MinGW-w64 GCC 8.1 与 libuvcpp 1.16.0 Win7 构建，不依赖 UCRT）；该变体内置 SQLite 与 Redis，MySQL/MariaDB、PostgreSQL、ODBC、MongoDB、Oracle 后端编译在内但客户端库运行时加载（需目标机安装对应 DLL/ODBC 驱动），不含 Brotli、HTTP/2、HTTP/3/QUIC、C API、ORM、WSDL/SOAP、yyjson、内存池。普通 Windows x64 包基于 libuvcpp 1.16.0 mingw-x64（Windows 10 及以上自带 UCRT，包含上述全部模块）。两个变体均已随包附带完整非系统运行时 DLL。
-Windows 版暂不支持终端命令、SSH/代理隧道、外部工具官方格式备份与设置页重启自切换，详见 [`packaging/README.md`](packaging/README.md) 与包内 `WINDOWS-NOTES.txt`。
+Windows 运行安装包后按向导完成安装，默认监听 `127.0.0.1:8730`，打开 <http://127.0.0.1:8730/> 即可使用本机 local 登录。安装向导「服务选项」中提供「安装为 Windows 服务（开机自动启动，需要管理员权限）」勾选项：勾选后安装程序会通过 UAC 提权把 `uvcat.exe` 注册为自动启动的 Windows 服务（异常退出 5 秒后自动恢复，数据目录 `%ProgramData%\uvcat`，服务日志 `%ProgramData%\uvcat\service.log`），安装完成即可访问上述地址；不勾选则保持现有的控制台 / 绿色启动方式。Windows 7 SP1 及以上老机器请下载 `windows-x64-win7` 变体（基于 MinGW-w64 GCC 8.1 与 libuvcpp 1.16.0 Win7 构建，不依赖 UCRT）；该变体内置 SQLite 与 Redis，MySQL/MariaDB、PostgreSQL、ODBC、MongoDB、Oracle 后端编译在内但客户端库运行时加载（需目标机安装对应 DLL/ODBC 驱动），不含 Brotli、HTTP/2、HTTP/3/QUIC、C API、ORM、WSDL/SOAP、yyjson、内存池。普通 Windows x64 包基于 libuvcpp 1.16.0 mingw-x64（Windows 10 及以上自带 UCRT，包含上述全部模块）。两个变体均已随包附带完整非系统运行时 DLL。
+Windows 版暂不支持终端命令、SSH/代理隧道、外部工具官方格式备份与设置页重启自切换（服务模式下该接口返回明确的 unsupported），详见 [`packaging/README.md`](packaging/README.md) 与包内 `WINDOWS-NOTES.txt`。
 Linux / Windows 的可复现打包脚本、服务配置、卸载方式与已知限制见 [`packaging/README.md`](packaging/README.md)。
 
 ## 快速开始

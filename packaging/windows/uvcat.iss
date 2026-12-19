@@ -53,6 +53,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "autostart"; Description: "开机时自动启动 uvcat（当前用户）"; GroupDescription: "其他选项："; Flags: unchecked
+Name: "installservice"; Description: "安装为 Windows 服务（开机自动启动，需要管理员权限）"; GroupDescription: "服务选项："; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -63,11 +64,118 @@ Name: "{autoprograms}\uvcat\uvcat 说明"; Filename: "{app}\WINDOWS-NOTES.txt"
 Name: "{autodesktop}\uvcat"; Filename: "{app}\uvcat-run.bat"; WorkingDir: "{app}"; IconFilename: "{app}\uvcat.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "uvcat"; ValueData: """{app}\uvcat-run.bat"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "uvcat"; ValueData: """{app}\uvcat-run.bat"""; Flags: uninsdeletevalue; Tasks: autostart and not installservice
 
 [Run]
-Filename: "{app}\uvcat-run.bat"; Description: "{cm:LaunchProgram,uvcat}"; Flags: nowait postinstall skipifsilent shellexec
-Filename: "http://127.0.0.1:8730/"; Description: "在浏览器中打开 uvcat（http://127.0.0.1:8730/）"; Flags: postinstall shellexec nowait skipifsilent
+Filename: "{app}\uvcat-run.bat"; Description: "{cm:LaunchProgram,uvcat}"; Flags: nowait postinstall skipifsilent shellexec; Tasks: not installservice
+Filename: "http://127.0.0.1:8730/"; Description: "在浏览器中打开 uvcat（http://127.0.0.1:8730/）"; Flags: postinstall shellexec nowait skipifsilent; Check: NotServiceSetupFailed
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\data"
+
+[Code]
+var
+  ServiceSetupFailed: Boolean;
+
+function NotServiceSetupFailed: Boolean;
+begin
+  Result := not ServiceSetupFailed;
+end;
+
+function ReadSetupLogTail(const FileName: String): String;
+var
+  Raw: AnsiString;
+  S: String;
+begin
+  Result := '';
+  if LoadStringFromFile(FileName, Raw) then
+  begin
+    S := Raw;
+    if Length(S) > 1200 then
+      S := Copy(S, Length(S) - 1199, 1200);
+    Result := S;
+  end;
+end;
+
+procedure InstallUvcatService;
+var
+  ExePath, Params, LogPath, Details: String;
+  ResultCode: Integer;
+begin
+  ExePath := ExpandConstant('{app}\uvcat.exe');
+  LogPath := ExpandConstant('{commonappdata}\uvcat\service-setup.log');
+  Params := '--service-install --port 8730 --bind 127.0.0.1 --web-root "' +
+            ExpandConstant('{app}\web') + '" --data-dir "' +
+            ExpandConstant('{commonappdata}\uvcat') + '"';
+  Log('Installing Windows service: ' + ExePath + ' ' + Params);
+  if not ShellExec('runas', ExePath, Params, ExpandConstant('{app}'),
+                   SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    ServiceSetupFailed := True;
+    MsgBox('无法启动服务安装程序（需要管理员权限 / UAC 提权）。' + #13#10 +
+           '请以管理员身份运行安装程序，或在安装完成后以管理员身份执行：' + #13#10 +
+           ExePath + ' ' + Params, mbError, MB_OK);
+    Exit;
+  end;
+  if ResultCode <> 0 then
+  begin
+    ServiceSetupFailed := True;
+    Details := ReadSetupLogTail(LogPath);
+    MsgBox('安装 Windows 服务失败（退出码 ' + IntToStr(ResultCode) + '）。' + #13#10 +
+           '请确认已允许管理员提权、8730 端口未被占用，且安装目录与数据目录可访问。' + #13#10 +
+           Details, mbError, MB_OK);
+    Exit;
+  end;
+  Log('Windows service uvcat installed and started.');
+  Sleep(500);
+end;
+
+procedure UninstallUvcatService;
+var
+  ExePath, Params, LogPath, Details: String;
+  ResultCode: Integer;
+begin
+  if not RegKeyExists(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Services\uvcat') then
+  begin
+    Log('Windows service uvcat is not installed; skipping service removal.');
+    Exit;
+  end;
+  ExePath := ExpandConstant('{app}\uvcat.exe');
+  if not FileExists(ExePath) then
+    Exit;
+  LogPath := ExpandConstant('{commonappdata}\uvcat\service-setup.log');
+  Params := '--service-uninstall --data-dir "' +
+            ExpandConstant('{commonappdata}\uvcat') + '"';
+  Log('Removing Windows service: ' + ExePath + ' ' + Params);
+  if not ShellExec('runas', ExePath, Params, ExpandConstant('{app}'),
+                   SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    MsgBox('无法以管理员权限停止并删除 uvcat 服务。' + #13#10 +
+           '如需彻底卸载，请以管理员身份执行：' + #13#10 +
+           ExePath + ' ' + Params, mbError, MB_OK);
+    Exit;
+  end;
+  if ResultCode <> 0 then
+  begin
+    Details := ReadSetupLogTail(LogPath);
+    MsgBox('停止或删除 uvcat 服务失败（退出码 ' + IntToStr(ResultCode) + '）。' + #13#10 +
+           Details, mbError, MB_OK);
+    Exit;
+  end;
+  Log('Windows service uvcat stopped and removed.');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    if WizardIsTaskSelected('installservice') then
+      InstallUvcatService;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    UninstallUvcatService;
+end;

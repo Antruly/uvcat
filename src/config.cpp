@@ -27,6 +27,11 @@ void usage() {
     "  --task-history-size <n>  scheduled-task run history kept (default 500, 0 = off)\n"
     "  --connect-timeout <s>  connection timeout in seconds (default 10, 0 = no limit)\n"
     "  --query-timeout <s>    query timeout in seconds (default 0 = no limit)\n"
+#ifdef _WIN32
+    "  --service-install   install uvcat as an auto-start Windows service (admin)\n"
+    "  --service-uninstall stop and remove the uvcat Windows service (admin)\n"
+    "  --service-run       run under the Windows Service Control Manager\n"
+#endif
     "  --help              show this help\n");
 }
 
@@ -122,6 +127,10 @@ AppConfig parse_config(int argc, char** argv) {
       const std::string v = next("--query-timeout");
       cfg.query_timeout_sec = static_cast<int>(std::strtol(v.c_str(), nullptr, 10));
       if (cfg.query_timeout_sec < 0) cfg.query_timeout_sec = 0;
+#ifdef _WIN32
+    } else if (a == "--service-run") {
+      cfg.service_mode = true;
+#endif
     } else if (a == "--help" || a == "-h") {
       usage();
       std::exit(0);
