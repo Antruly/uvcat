@@ -2,8 +2,10 @@
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { S, ensureOpen, toast } from '../../../store'
 import {
-  apiErr, errText, isSqlServerConn,
-  fetchSchemas, fetchTables, fetchTriggers, alterTrigger
+  apiErr, errText, isSqlServerConn, runSql,
+  fetchSchemas, fetchTables, fetchTriggers, fetchTriggerStates, alterTrigger,
+  fetchDatabases, fetchCurrentDatabase, switchDatabase,
+  sqlserverTriggerToggleSql
 } from './sqlserverApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
@@ -16,6 +18,7 @@ let schemasSeq = 0
 let tablesSeq = 0
 let listSeq = 0
 let formSeq = 0
+let actionSeq = 0
 
 /* ---------- 连接 ---------- */
 const conns = computed(() => {
@@ -40,7 +43,11 @@ const selectedConnId = ref(initialConnId())
 const curConn = computed(() => findConn(selectedConnId.value) || (isSqlServerConn(props.conn) ? props.conn : null) || conns.value[0] || null)
 const unsupported = computed(() => !!props.conn && !!props.conn.id && !isSqlServerConn(props.conn))
 
-/* ---------- schema / 表 ---------- */
+/* ---------- 数据库 / schema / 表 ---------- */
+const dbs = ref([])
+const curDb = ref('')
+const dbLoading = ref(false)
+const dbErr = ref('')
 const schemas = ref([])
 const schemasLoaded = ref(false)
 const schemasLoading = ref(false)
@@ -53,6 +60,8 @@ const currentCid = ref('')
 
 /* ---------- 列表 ---------- */
 const rows = ref([])
+const stateMap = ref({})
+const statusWarning = ref('')
 const listLoading = ref(false)
 const listLoaded = ref(false)
 const listErr = ref('')
@@ -61,6 +70,8 @@ const bytes = ref(0)
 const limit = ref(200)
 const ddlName = ref('')
 const actionErr = ref('')
+const actionMsg = ref('')
+const busyAction = ref('')
 
 /* ---------- 新建表单 ---------- */
 const form = reactive({
@@ -69,6 +80,10 @@ const form = reactive({
 const formBusy = ref('')
 const formErr = ref('')
 const previewSql = ref('')
+
+/* ---------- 编辑定义 ---------- */
+const editModal = reactive({ open: false, target: null, definition: '', preview: '', error: '', busy: false })
+const editPreviewBusy = ref(false)
 
 /* ---------- 删除弹窗 ---------- */
 const modal = reactive({ open: false, target: '', error: '', busy: false })
@@ -102,18 +117,24 @@ function parseEvent(r) {
   const m = String((r && r.ddl) || (r && r.statement) || '').match(/\b(INSERT|UPDATE|DELETE)\b/i)
   return m ? m[1].toUpperCase() : ''
 }
-function normalizeRow(r) {
+function normalizeRow(r, stateByName) {
   r = r || {}
   const name = String(r.name || '')
-  const ddl = String(r.ddl || r.statement || '')
+  const st = (stateByName && stateByName[name.toLowerCase()]) || null
+  const ddl = String(r.ddl || r.statement || (st && st.definition) || '')
+  const disabled = st ? !!st.disabled : false
+  const statusKnown = !!st
   return {
     name,
-    table: String(r.table || ''),
-    timing: parseTiming(r),
+    table: String(r.table || (st && st.table) || ''),
+    timing: parseTiming(r) || (st && st.insteadOf ? 'INSTEAD OF' : ''),
     event: parseEvent(r),
     statement: String(r.statement || ''),
     ddl,
-    defText: ddl || String(r.statement || '')
+    defText: ddl || String(r.statement || ''),
+    disabled,
+    statusKnown,
+    statusText: statusKnown ? (disabled ? '禁用' : '启用') : '—'
   }
 }
 function truncateDef(text) {
@@ -128,7 +149,7 @@ const ddlRow = computed(() => {
 })
 const visibleRows = computed(() => rows.value.slice(0, limit.value))
 const hasMoreRows = computed(() => rows.value.length > visibleRows.value.length)
-const refreshDisabled = computed(() => schemasLoading.value || listLoading.value)
+const refreshDisabled = computed(() => schemasLoading.value || listLoading.value || dbLoading.value)
 
 function blankForm() {
   form.name = ''
@@ -139,6 +160,81 @@ function blankForm() {
   form.definition = ''
 }
 
+/* ---------- 数据库上下文 ---------- */
+async function loadDatabases(cid, preferred) {
+  dbLoading.value = true
+  dbErr.value = ''
+  try {
+    const cur = await fetchCurrentDatabase(cid)
+    if (!alive) return
+    let names = []
+    try {
+      names = await fetchDatabases(cid)
+    } catch (e) {
+      dbErr.value = errText(e)
+    }
+    if (!alive) return
+    if (!names.length && cur) names = [cur]
+    dbs.value = names
+    if (preferred && names.includes(preferred)) {
+      if (preferred !== cur) {
+        await switchDatabase(cid, preferred)
+        if (!alive) return
+        curDb.value = preferred
+      } else curDb.value = cur
+    } else {
+      curDb.value = cur || (curConn.value && curConn.value.dbname) || names[0] || 'master'
+    }
+  } catch (e) {
+    if (!alive) return
+    dbErr.value = errText(e)
+    curDb.value = (curConn.value && (curConn.value.dbname || curConn.value.database)) || 'master'
+    if (!dbs.value.length) dbs.value = [curDb.value]
+  } finally {
+    if (alive) dbLoading.value = false
+  }
+}
+
+async function onDbChange(db) {
+  const name = String(db || '').trim()
+  if (!name || name === curDb.value) return
+  const conn = curConn.value
+  if (!conn) return
+  dbLoading.value = true
+  dbErr.value = ''
+  try {
+    const cid = await ensureOpen(conn)
+    await switchDatabase(cid, name)
+    if (!alive) return
+    curDb.value = name
+    schemasSeq++
+    tablesSeq++
+    listSeq++
+    formSeq++
+    actionSeq++
+    schemas.value = []
+    schemasLoaded.value = false
+    schemasErr.value = ''
+    schema.value = ''
+    tables.value = []
+    tablesErr.value = ''
+    rows.value = []
+    listLoaded.value = false
+    listErr.value = ''
+    actionErr.value = ''
+    actionMsg.value = ''
+    ddlName.value = ''
+    await loadSchemas()
+  } catch (e) {
+    if (!alive) return
+    dbErr.value = errText(e)
+    toast('切换数据库失败：' + dbErr.value, 'i-x')
+  } finally {
+    if (alive) dbLoading.value = false
+  }
+}
+
+/* ---------- 加载 ---------- */
 async function loadTables(schemaName) {
   if (!schemaName) { tables.value = []; tablesErr.value = ''; form.table = ''; return }
   const conn = curConn.value
@@ -172,6 +268,7 @@ async function loadList(schemaName) {
     listLoaded.value = true
     listLoading.value = false
     listErr.value = ''
+    statusWarning.value = ''
     rows.value = []
     return
   }
@@ -181,6 +278,7 @@ async function loadList(schemaName) {
   listLoading.value = true
   listLoaded.value = false
   listErr.value = ''
+  statusWarning.value = ''
   rows.value = []
   limit.value = 200
   ddlName.value = ''
@@ -190,7 +288,10 @@ async function loadList(schemaName) {
     const cid = currentCid.value || await ensureOpen(conn)
     if (!alive || seq !== listSeq) return
     currentCid.value = cid
-    const j = await fetchTriggers(cid, schemaUsed)
+    const [j, st] = await Promise.all([
+      fetchTriggers(cid, schemaUsed),
+      fetchTriggerStates(cid, schemaUsed)
+    ])
     if (!alive || seq !== listSeq) return
     const elapsed = Math.max(0, Math.round(nowMs() - t0))
     const b = byteLen(JSON.stringify(j || {}))
@@ -200,12 +301,16 @@ async function loadList(schemaName) {
     bytes.value = b
     if (j && j.ok === true) {
       const arr = Array.isArray(j.triggers) ? j.triggers : []
-      rows.value = arr.map(normalizeRow)
+      stateMap.value = st.map || {}
+      statusWarning.value = st.error ? ('触发器状态 / 定义读取失败（sys.triggers）：' + st.error) : ''
+      rows.value = arr.map(r => normalizeRow(r, st.map || {}))
       listErr.value = ''
       limit.value = 200
       ddlName.value = ''
     } else {
       listErr.value = unsupportedErrorText(j, '读取触发器列表失败')
+      stateMap.value = {}
+      statusWarning.value = ''
       rows.value = []
     }
   } catch (e) {
@@ -216,6 +321,8 @@ async function loadList(schemaName) {
     bytes.value = 0
     listErr.value = errText(e)
     rows.value = []
+    stateMap.value = {}
+    statusWarning.value = ''
   }
 }
 
@@ -238,11 +345,18 @@ async function loadSchemas(opts) {
   listErr.value = ''
   rows.value = []
   ddlName.value = ''
-  actionErr.value = ''
+  if (!opts.keepMsg) {
+    actionErr.value = ''
+    actionMsg.value = ''
+  }
   try {
     const cid = await ensureOpen(conn)
     if (!alive || seq !== schemasSeq) return
     currentCid.value = cid
+    if (!dbs.value.length || opts.reloadDb) {
+      await loadDatabases(cid)
+      if (!alive || seq !== schemasSeq) return
+    }
     const names = await fetchSchemas(cid)
     if (!alive || seq !== schemasSeq) return
     schemasLoading.value = false
@@ -294,7 +408,8 @@ async function loadSchemas(opts) {
 function refresh() {
   if (refreshDisabled.value) return
   actionErr.value = ''
-  loadSchemas({ keepSchema: true })
+  actionMsg.value = ''
+  loadSchemas({ keepSchema: true, reloadDb: true })
 }
 
 function onSchemaChange(val) {
@@ -303,6 +418,7 @@ function onSchemaChange(val) {
   ddlName.value = ''
   limit.value = 200
   actionErr.value = ''
+  actionMsg.value = ''
   formErr.value = ''
   previewSql.value = ''
   loadTables(val)
@@ -317,6 +433,10 @@ function onConnChange(id) {
   tablesSeq++
   listSeq++
   formSeq++
+  actionSeq++
+  dbs.value = []
+  curDb.value = ''
+  dbErr.value = ''
   schemas.value = []
   schemasLoaded.value = false
   schemasLoading.value = false
@@ -334,13 +454,20 @@ function onConnChange(id) {
   limit.value = 200
   ddlName.value = ''
   actionErr.value = ''
+  actionMsg.value = ''
+  statusWarning.value = ''
   formBusy.value = ''
   formErr.value = ''
   previewSql.value = ''
+  editModal.open = false
+  editModal.busy = false
+  modal.open = false
+  modal.busy = false
   blankForm()
   loadSchemas()
 }
 
+/* ---------- 新建 ---------- */
 async function submitForm(isPreview) {
   if (formBusy.value) return
   formErr.value = ''
@@ -389,6 +516,8 @@ async function submitForm(isPreview) {
       } else {
         formErr.value = ''
         previewSql.value = ''
+        actionErr.value = ''
+        actionMsg.value = '已创建触发器：' + name + (sqlArr.length ? '（' + sqlArr.join('; ') + '）' : '')
         toast('已创建触发器：' + name)
         blankForm()
         await loadList(schema.value)
@@ -411,11 +540,131 @@ async function submitForm(isPreview) {
   }
 }
 
+/* ---------- 启停 / 查看定义 ---------- */
 function toggleDdl(row) {
   if (!row) return
   ddlName.value = ddlName.value === row.name ? '' : row.name
 }
 
+async function toggleTrigger(row) {
+  if (!row || busyAction.value) return
+  const conn = curConn.value
+  if (!conn || !schema.value) return
+  const schemaUsed = schema.value
+  const enable = !!row.disabled
+  if (!row.table) {
+    actionErr.value = '缺少触发器所在表，无法生成 DISABLE / ENABLE TRIGGER 语句'
+    return
+  }
+  const sqlText = sqlserverTriggerToggleSql(schemaUsed, row.table, row.name, enable)
+  actionErr.value = ''
+  actionMsg.value = ''
+  busyAction.value = 'toggle:' + row.name
+  const seq = ++actionSeq
+  try {
+    const cid = currentCid.value || await ensureOpen(conn)
+    if (!alive || seq !== actionSeq) return
+    currentCid.value = cid
+    await runSql(cid, sqlText)
+    if (!alive || seq !== actionSeq) return
+    actionMsg.value = '已执行：' + sqlText
+    toast((enable ? '已启用触发器：' : '已禁用触发器：') + row.name)
+    await reloadCurrentKeepMsg()
+    actionMsg.value = '已执行：' + sqlText
+  } catch (e) {
+    if (!alive || seq !== actionSeq) return
+    actionErr.value = errText(e)
+    toast('修改触发器状态失败：' + actionErr.value, 'i-x')
+  } finally {
+    if (alive && seq === actionSeq) busyAction.value = ''
+  }
+}
+
+async function reloadCurrentKeepMsg() {
+  if (!schema.value) { await loadSchemas({ keepSchema: true, keepMsg: true }); return }
+  await loadList(schema.value)
+}
+
+/* ---------- 编辑定义 ---------- */
+function openEdit(row) {
+  if (!row) return
+  editModal.open = true
+  editModal.target = row.name
+  editModal.definition = row.ddl || row.statement || ''
+  editModal.preview = ''
+  editModal.error = ''
+  editModal.busy = false
+}
+function closeEdit() {
+  if (editModal.busy) return
+  editModal.open = false
+  editModal.error = ''
+  editModal.preview = ''
+  editModal.target = null
+}
+async function previewEdit() {
+  if (editPreviewBusy.value || editModal.busy || !editModal.target) return
+  const def = String(editModal.definition || '').trim()
+  if (!def) { editModal.error = '请输入触发器定义'; return }
+  if (!/^(CREATE|ALTER)\s+/i.test(def)) { editModal.error = '触发器定义必须以 CREATE 或 ALTER 开头'; return }
+  const conn = curConn.value
+  if (!conn || !schema.value) { editModal.error = '连接或数据库未就绪'; return }
+  editPreviewBusy.value = true
+  editModal.error = ''
+  editModal.preview = ''
+  try {
+    const cid = currentCid.value || await ensureOpen(conn)
+    const j = await alterTrigger(cid, {
+      schema: schema.value, name: editModal.target, definition: def, preview: true
+    })
+    if (!alive) return
+    if (!j || j.ok !== true) throw new Error(apiErr(j, '预览 ALTER TRIGGER 失败'))
+    const sqlArr = Array.isArray(j.sql) ? j.sql : (j.sql != null ? [j.sql] : [])
+    editModal.preview = String(sqlArr[0] || '')
+  } catch (e) {
+    if (!alive) return
+    editModal.error = errText(e)
+  } finally {
+    if (alive) editPreviewBusy.value = false
+  }
+}
+async function applyEdit() {
+  if (editModal.busy || !editModal.target) return
+  const def = String(editModal.definition || '').trim()
+  if (!def) { editModal.error = '请输入触发器定义'; return }
+  if (!/^(CREATE|ALTER)\s+/i.test(def)) { editModal.error = '触发器定义必须以 CREATE 或 ALTER 开头'; return }
+  const conn = curConn.value
+  if (!conn || !schema.value) { editModal.error = '连接或数据库未就绪'; return }
+  editModal.busy = true
+  editModal.error = ''
+  const target = editModal.target
+  const schemaUsed = schema.value
+  const seq = ++actionSeq
+  try {
+    const cid = currentCid.value || await ensureOpen(conn)
+    if (!alive || seq !== actionSeq) return
+    currentCid.value = cid
+    const j = await alterTrigger(cid, { schema: schemaUsed, name: target, definition: def })
+    if (!alive || seq !== actionSeq) return
+    if (!j || j.ok !== true) throw new Error(apiErr(j, '修改触发器失败'))
+    const sqlArr = Array.isArray(j.sql) ? j.sql : (j.sql != null ? [j.sql] : [])
+    editModal.open = false
+    editModal.busy = false
+    editModal.preview = ''
+    actionErr.value = ''
+    actionMsg.value = '已修改触发器：' + target + (sqlArr.length ? '（' + sqlArr.join('; ') + '）' : '')
+    toast('已修改触发器：' + target)
+    await reloadCurrentKeepMsg()
+    actionMsg.value = '已修改触发器：' + target + (sqlArr.length ? '（' + sqlArr.join('; ') + '）' : '')
+  } catch (e) {
+    if (!alive) return
+    editModal.error = errText(e)
+    editModal.busy = false
+    toast('修改触发器失败：' + editModal.error, 'i-x')
+  }
+}
+
+/* ---------- 删除 ---------- */
 function openDelete(row) {
   if (!row || !schema.value) return
   modal.open = true
@@ -436,19 +685,22 @@ async function confirmDelete() {
   modal.busy = true
   modal.error = ''
   actionErr.value = ''
+  const seq = ++actionSeq
   try {
     const cid = currentCid.value || await ensureOpen(conn)
-    if (!alive) return
+    if (!alive || seq !== actionSeq) return
     currentCid.value = cid
     const j = await alterTrigger(cid, { schema: schemaUsed, name: target, action: 'drop' })
-    if (!alive) return
+    if (!alive || seq !== actionSeq) return
     if (!j || j.ok !== true) throw new Error(apiErr(j, '删除触发器失败'))
     modal.open = false
     modal.busy = false
     actionErr.value = ''
+    actionMsg.value = '已删除触发器：' + target + (Array.isArray(j.sql) && j.sql.length ? '（' + j.sql.join('; ') + '）' : '')
     if (ddlName.value === target) ddlName.value = ''
     toast('已删除触发器：' + target, 'i-tr')
     await loadList(schemaUsed)
+    actionMsg.value = '已删除触发器：' + target + (Array.isArray(j.sql) && j.sql.length ? '（' + j.sql.join('; ') + '）' : '')
   } catch (e) {
     if (!alive) return
     modal.error = errText(e)
@@ -459,7 +711,11 @@ async function confirmDelete() {
 }
 
 function onKeydown(e) {
-  if (e.key === 'Escape' && modal.open) {
+  if (e.key !== 'Escape') return
+  if (editModal.open && !editModal.busy) {
+    e.stopPropagation()
+    closeEdit()
+  } else if (modal.open) {
     e.stopPropagation()
     closeDelete()
   }
@@ -481,6 +737,7 @@ onBeforeUnmount(() => {
   tablesSeq++
   listSeq++
   formSeq++
+  actionSeq++
 })
 </script>
 
@@ -507,17 +764,25 @@ onBeforeUnmount(() => {
           <div class="card-h trg-head">
             <svg class="ic"><use href="#i-tr"/></svg>
             <span class="bk-ttl">触发器</span>
-            <span class="muted mono trg-api">/api/meta/triggers · /api/alter/trigger</span>
+            <span class="muted mono trg-api">/api/meta/triggers · /api/alter/trigger · DISABLE/ENABLE/DROP TRIGGER</span>
             <span class="spacer"></span>
             <label class="field trg-sel-field">
               <span class="muted trg-sel-lbl">连接</span>
-              <select class="inp trg-conn-sel" :value="selectedConnId" :disabled="schemasLoading || listLoading"
+              <select class="inp trg-conn-sel" :value="selectedConnId" :disabled="schemasLoading || listLoading || dbLoading"
                       @change="onConnChange($event.target.value)">
                 <option v-for="c in conns" :key="c.id" :value="c.id">{{ c.name }} · SQL Server</option>
               </select>
             </label>
             <label class="field trg-sel-field">
-              <span class="muted trg-sel-lbl">库</span>
+              <span class="muted trg-sel-lbl">数据库</span>
+              <select class="inp trg-db-sel" :value="curDb" :disabled="dbLoading || schemasLoading || listLoading"
+                      @change="onDbChange($event.target.value)">
+                <option v-if="!dbs.length" value="">{{ dbLoading ? '加载中…' : (curDb || '—') }}</option>
+                <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
+              </select>
+            </label>
+            <label class="field trg-sel-field">
+              <span class="muted trg-sel-lbl">Schema</span>
               <select class="inp trg-schema-sel" :value="schema" :disabled="schemasLoading || !schemas.length"
                       @change="onSchemaChange($event.target.value)">
                 <option v-if="!schemas.length" value="">{{ schemasLoading ? '加载中…' : '—' }}</option>
@@ -530,6 +795,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="card-b trg-body">
+            <div v-if="dbErr" class="trg-err">{{ dbErr }}</div>
             <!-- 触发器列表 -->
             <div class="trg-list-area">
               <div v-if="listLoading || schemasLoading || (!schemasLoaded && !schemasErr)" class="card">
@@ -548,7 +814,7 @@ onBeforeUnmount(() => {
               </div>
               <div v-else-if="!schema" class="card">
                 <div class="card-b">
-                  <div class="muted trg-loading">该连接没有可用的数据库</div>
+                  <div class="muted trg-loading">该连接没有可用的数据库 / Schema</div>
                 </div>
               </div>
               <div v-else-if="!listLoaded" class="card">
@@ -564,12 +830,14 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="card-b">
                   <div class="muted trg-sum">
-                    共 {{ rows.length }} 个触发器 · 前端 {{ elapsedMs }} ms · schema {{ schema || '' }} · 响应 {{ bytes }} 字节
+                    共 {{ rows.length }} 个触发器 · 前端 {{ elapsedMs }} ms · 数据库 {{ curDb || '—' }} · schema {{ schema || '' }} · 响应 {{ bytes }} 字节
                   </div>
+                  <div v-if="statusWarning" class="trg-warn">{{ statusWarning }}</div>
                   <div class="trg-err" id="trgListActionErr">{{ actionErr }}</div>
+                  <div v-if="actionMsg" class="trg-ok" id="trgListActionMsg">{{ actionMsg }}</div>
                   <pre v-if="ddlRow" id="trgDdlPanel" class="mono trg-ddl">{{ ddlRow.defText }}</pre>
                   <div class="trg-table-wrap">
-                    <table class="mini">
+                    <table class="mini trg-table">
                       <thead>
                         <tr>
                           <th>触发器名</th>
@@ -585,7 +853,10 @@ onBeforeUnmount(() => {
                           <td colspan="6" class="dim trg-none">暂无触发器</td>
                         </tr>
                         <tr v-for="r in visibleRows" :key="r.name">
-                          <td class="mono"><strong>{{ r.name }}</strong></td>
+                          <td class="mono">
+                            <strong>{{ r.name }}</strong>
+                            <span v-if="r.statusKnown" class="badge trg-state" :class="r.disabled ? 'n' : 'g'">{{ r.statusText }}</span>
+                          </td>
                           <td class="mono">{{ r.table || '—' }}</td>
                           <td class="mono">{{ r.timing || '—' }}</td>
                           <td class="mono">{{ r.event || '—' }}</td>
@@ -593,7 +864,12 @@ onBeforeUnmount(() => {
                           <td class="right">
                             <div class="trg-acts">
                               <button type="button" class="btn ghost" @click="toggleDdl(r)">查看定义</button>
-                              <button type="button" class="btn ghost" :disabled="modal.busy" @click="openDelete(r)">删除</button>
+                              <button type="button" class="btn ghost"
+                                      :disabled="!!busyAction || !r.table || !r.statusKnown"
+                                      :title="!r.statusKnown ? '触发器状态读取失败，无法启停' : ''"
+                                      @click="toggleTrigger(r)">{{ r.disabled ? '启用' : '禁用' }}</button>
+                              <button type="button" class="btn ghost" :disabled="!!busyAction" @click="openEdit(r)">编辑定义</button>
+                              <button type="button" class="btn ghost" :disabled="modal.busy || !!busyAction" @click="openDelete(r)">删除</button>
                             </div>
                           </td>
                         </tr>
@@ -675,6 +951,40 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- 编辑定义 -->
+    <div v-if="editModal.open" class="modal-backdrop" @click.self="closeEdit">
+      <div class="modal" style="width:min(700px,96vw)" role="dialog" aria-modal="true" aria-label="编辑触发器定义">
+        <div class="modal-h">
+          <svg class="ic"><use href="#i-edit"/></svg>编辑触发器定义
+          <span class="muted mono">{{ schema }} · {{ editModal.target }}</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" type="button" title="关闭" :disabled="editModal.busy" @click="closeEdit">
+            <svg class="ic"><use href="#i-x"/></svg>
+          </button>
+        </div>
+        <div class="modal-b">
+          <label class="field">完整定义（CREATE / ALTER TRIGGER）
+            <textarea class="inp mono trg-textarea trg-edit-area" rows="8" v-model="editModal.definition"
+                      spellcheck="false" :disabled="editModal.busy"></textarea>
+          </label>
+          <div class="trg-note">提交到 POST /api/alter/trigger；SQL Server 会把 CREATE TRIGGER 转为 CREATE OR ALTER TRIGGER，直接填写 ALTER TRIGGER 时原样执行。</div>
+          <pre v-if="editModal.preview" class="mono trg-sql">{{ editModal.preview }}</pre>
+          <div v-if="editModal.error" class="trg-err">{{ editModal.error }}</div>
+        </div>
+        <div class="modal-f">
+          <span class="spacer"></span>
+          <button class="btn ghost" type="button" :disabled="editModal.busy || editPreviewBusy" @click="previewEdit">
+            <svg class="ic"><use href="#i-plan"/></svg>{{ editPreviewBusy ? '预览中…' : '预览 SQL' }}
+          </button>
+          <button class="btn ghost" type="button" :disabled="editModal.busy" @click="closeEdit">取消</button>
+          <button class="btn run" type="button" :disabled="editModal.busy" @click="applyEdit">
+            <svg class="ic"><use href="#i-check"/></svg>{{ editModal.busy ? '保存中…' : '保存更改' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 删除确认 -->
     <div v-if="modal.open" class="modal-backdrop" @click.self="closeDelete">
       <div class="modal" style="width:min(460px,96vw)" role="alertdialog" aria-modal="true" aria-label="确认删除触发器">
         <div class="modal-h">
@@ -709,8 +1019,9 @@ onBeforeUnmount(() => {
 .trg-api { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .trg-sel-field { flex-direction: row; align-items: center; gap: 6px; margin: 0; min-width: 0; max-width: 100%; }
 .trg-sel-lbl { font-size: 11.5px; white-space: nowrap; }
-.trg-conn-sel { min-width: 180px; max-width: 100%; }
-.trg-schema-sel { min-width: 120px; max-width: 100%; }
+.trg-conn-sel { min-width: 170px; max-width: 100%; }
+.trg-db-sel { min-width: 130px; max-width: 100%; }
+.trg-schema-sel { min-width: 110px; max-width: 100%; }
 .trg-topbtn { white-space: nowrap; }
 .trg-rot { animation: trg-spin .8s linear infinite; }
 @keyframes trg-spin { to { transform: rotate(360deg); } }
@@ -722,13 +1033,17 @@ onBeforeUnmount(() => {
 .trg-badge { white-space: nowrap; }
 .trg-err { color: var(--danger); font-size: 12px; white-space: pre-wrap; word-break: break-word; margin: 6px 0; font-family: inherit; }
 .trg-err:empty { display: none; }
+.trg-ok { margin: 6px 0; padding: 7px 9px; border-radius: var(--r-sm); background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); color: var(--accent); font-size: 12px; white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
+.trg-warn { margin: 6px 0; padding: 7px 9px; border-radius: var(--r-sm); background: color-mix(in srgb, var(--warn) 12%, transparent); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); color: var(--warn); font-size: 12px; white-space: pre-wrap; word-break: break-word; }
 .trg-note { font-size: 11.5px; color: var(--fg-dim); line-height: 1.45; margin: 8px 0; }
 .trg-none { text-align: center; padding: 14px; }
 .trg-table-wrap { overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }
-.trg-table-wrap table.mini { min-width: 820px; width: 100%; }
+.trg-table-wrap table.mini { min-width: 940px; width: 100%; }
+.trg-state { margin-left: 5px; }
 .trg-acts { display: flex; gap: 4px; flex-wrap: nowrap; justify-content: flex-end; }
 .trg-acts .btn { padding: 2px 7px; font-size: 11.5px; white-space: nowrap; height: 24px; }
-.trg-def-cell { font-size: 11px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trg-acts .btn:disabled { opacity: .45; cursor: not-allowed; }
+.trg-def-cell { font-size: 11px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .trg-more-row { margin-top: 8px; }
 .trg-ddl { margin: 0 0 10px; white-space: pre-wrap; word-break: break-word; font-size: 11.5px; background: var(--bg); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px; font-family: var(--font-mono); max-height: 360px; overflow: auto; max-width: 100%; }
 .trg-grid { display: flex; flex-wrap: wrap; gap: 10px; }
@@ -736,6 +1051,7 @@ onBeforeUnmount(() => {
 .trg-field.full { flex: 1 1 100%; }
 .trg-field .inp { width: 100%; min-width: 0; max-width: 100%; }
 .trg-textarea { height: auto; min-height: 70px; padding: 6px 8px; resize: vertical; line-height: 1.45; }
+.trg-edit-area { min-height: 160px; }
 .trg-hint { font-size: 11.5px; margin-top: 8px; color: var(--fg-dim); line-height: 1.45; }
 .trg-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
 .trg-sql { margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 11.5px; background: var(--bg); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px; font-family: var(--font-mono); max-height: 360px; overflow: auto; max-width: 100%; }
@@ -745,13 +1061,15 @@ onBeforeUnmount(() => {
 .btn.danger { background: var(--danger); color: #fff; border-color: transparent; font-weight: 600; }
 .btn.danger:hover { filter: brightness(1.06); }
 .btn.danger:disabled { opacity: .45; cursor: not-allowed; }
+.modal .field { margin-bottom: 8px; }
 
 @media (max-width: 640px) {
   .trg-head { align-items: flex-start; }
   .trg-sel-field { width: 100%; }
-  .trg-conn-sel, .trg-schema-sel { flex: 1; min-width: 0; width: auto; }
+  .trg-conn-sel, .trg-db-sel, .trg-schema-sel { flex: 1; min-width: 0; width: auto; }
   .trg-grid { flex-direction: column; }
   .trg-field { flex: 1 1 auto; width: 100%; }
   .trg-acts .btn { height: 28px; }
+  .trg-actions .btn { flex: 1 1 auto; justify-content: center; }
 }
 </style>

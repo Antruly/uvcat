@@ -2,12 +2,19 @@
 import { ref, reactive, computed, nextTick, watch, onMounted, onBeforeUnmount } from 'vue'
 import { S, ensureOpen, toast } from '../../../store'
 import {
-  apiErr, errText, qident, isSqlServerConn, maskSqlServerPassword,
-  fetchSqlServerUsers, fetchSqlServerUserDetail,
-  createSqlServerUser, alterSqlServerUser
+  apiErr, errText, qident, isSqlServerConn, maskSqlServerPassword, authLabel, copyText,
+  fetchSqlServerUsers, fetchSqlServerUserDetail, fetchDatabases, fetchCurrentDatabase, switchDatabase,
+  createSqlServerUser, createSqlServerWindowsLogin, alterSqlServerUser,
+  createDatabaseUserMapping, alterServerRoleMember, alterDatabaseRoleMember,
+  grantSqlServerPrivilege
 } from './sqlserverApi'
 
 const props = defineProps({ tab: Object, conn: { type: Object, default: null } })
+
+const SERVER_ROLES = ['sysadmin', 'securityadmin', 'serveradmin', 'setupadmin', 'processadmin', 'diskadmin', 'dbcreator', 'bulkadmin']
+const DB_ROLES = ['db_owner', 'db_securityadmin', 'db_datareader', 'db_datawriter', 'db_ddladmin', 'db_backupoperator', 'db_denydatareader', 'db_denydatawriter']
+const SCHEMA_PRIVS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'ALTER', 'EXECUTE', 'REFERENCES', 'CONTROL']
+const AUTH_OPTIONS = ['SQL Server 认证', 'Windows 认证']
 
 let alive = true
 let reqSeq = 0
@@ -36,7 +43,13 @@ const initialConnId = () => {
 const selectedConnId = ref(initialConnId())
 const curConn = computed(() => findConn(selectedConnId.value) || (isSqlServerConn(props.conn) ? props.conn : null) || conns.value[0] || null)
 const unsupported = computed(() => !!props.conn && !!props.conn.id && !isSqlServerConn(props.conn))
-const connName = computed(() => (curConn.value && curConn.value.name) || '未选择连接')
+
+/* ---------- 数据库上下文 ---------- */
+const dbs = ref([])
+const curDb = ref('')
+const dbLoading = ref(false)
+const dbError = ref('')
+const dbName = computed(() => curDb.value || (curConn.value && (curConn.value.dbname || curConn.value.database)) || 'master')
 
 /* ---------- 列表状态 ---------- */
 const roles = ref([])
@@ -46,6 +59,7 @@ const loading = ref(false)
 const loadError = ref('')
 const warning = ref('')
 const usedFallback = ref(false)
+const usersApiEmpty = ref(false)
 
 const searchInput = ref('')
 const search = ref('')
@@ -57,18 +71,29 @@ const detailPrivs = ref([])
 const detailLoading = ref(false)
 const detailError = ref('')
 const detailPrivError = ref('')
-const detailView = ref('all')
+const contextError = ref('')
+const ctx = ref(null)
 const actionMsg = ref('')
+const actionBusy = ref('')
 
-/* ---------- 属性编辑 ---------- */
-const attrsDraft = reactive({ disabled: false })
-const attrsSaved = reactive({ disabled: false })
-const attrsBusy = ref(false)
-const attrsErr = ref('')
-const attrsMsg = ref('')
+/* ---------- 权限草稿 ---------- */
+const serverRoleDraft = ref([])
+const dbRoleDraft = ref([])
+const schemaPrivDraft = ref([])
+const serverRoleSaved = ref([])
+const dbRoleSaved = ref([])
+const schemaPrivSaved = ref([])
+const mappedUser = ref('')
+const mapMsg = ref('')
+const mapErr = ref('')
+const mapBusy = ref(false)
+
+const applyBusy = ref(false)
+const applyErr = ref('')
+const applyMsg = ref('')
 
 /* ---------- 创建 ---------- */
-const createForm = reactive({ name: '', password: '' })
+const createForm = reactive({ name: '', password: '', database: '', auth: 'SQL Server 认证' })
 const createBusy = ref(false)
 const createErr = ref('')
 const createMsg = ref('')
@@ -91,11 +116,35 @@ const selectedDetail = computed(() => {
 const selectedAttributes = computed(() => String((selectedDetail.value && selectedDetail.value.attributes) || ''))
 const selectedCreated = computed(() => String((selectedDetail.value && selectedDetail.value.created) || ''))
 const selectedHost = computed(() => String((selectedDetail.value && selectedDetail.value.host) || ''))
-const dbName = computed(() => {
-  const c = curConn.value || {}
-  return c.dbname || c.database || 'master'
+const selectedAuth = computed(() => authLabel(selectedAttributes.value))
+const selectedDisabled = computed(() => {
+  if (ctx.value && typeof ctx.value.disabled === 'boolean') return ctx.value.disabled
+  const r = selectedRole.value
+  if (r && typeof r.disabled === 'boolean') return r.disabled
+  return /\bDISABLED\b/i.test(selectedAttributes.value)
+})
+const selectedDefaultDb = computed(() => {
+  if (ctx.value && ctx.value.defaultDb) return ctx.value.defaultDb
+  const r = selectedRole.value
+  return (r && r.defaultDb) || 'master'
 })
 
+const serverRoleOptions = computed(() => {
+  const list = SERVER_ROLES.slice()
+  ;(ctx.value && ctx.value.serverRoles || []).forEach(r => { if (r && !list.includes(r)) list.push(r) })
+  serverRoleDraft.value.forEach(r => { if (r && !list.includes(r)) list.push(r) })
+  return list
+})
+const dbRoleOptions = computed(() => {
+  const list = DB_ROLES.slice()
+  ;(ctx.value && ctx.value.dbRoles || []).forEach(r => { if (r && !list.includes(r)) list.push(r) })
+  dbRoleDraft.value.forEach(r => { if (r && !list.includes(r)) list.push(r) })
+  return list
+})
+
+function csvList(arr) {
+  return (Array.isArray(arr) ? arr : []).join(', ')
+}
 function isSystemLogin(name) {
   const n = String(name || '')
   if (/^(sa|dbo|guest|public|sys)$/i.test(n)) return true
@@ -112,12 +161,11 @@ function isProtectedRole(r) {
 }
 const selectedProtected = computed(() => isProtectedRole(selectedRole.value))
 
-const attrsDirty = computed(() => attrsDraft.disabled !== attrsSaved.disabled)
-
 function roleSummary(r) {
   const attr = String((r && r.attributes) || '').trim()
   const bits = []
-  if (attr) bits.push(attr)
+  if (r && r.serverRoles && r.serverRoles.length) bits.push(csvList(r.serverRoles))
+  else if (attr) bits.push(attr)
   else bits.push('登录名')
   if (r && r.created) bits.push('创建于 ' + r.created)
   return bits.join(' · ')
@@ -127,22 +175,44 @@ const filteredRoles = computed(() => {
   const kw = search.value
   if (!kw) return roles.value
   return roles.value.filter(r => {
-    const hay = [r.name, r.host, r.attributes, r.created, roleSummary(r)].join(' ').toLowerCase()
+    const hay = [r.name, r.attributes, authLabel(r.attributes), csvList(r.serverRoles), r.defaultDb, r.created, roleSummary(r)].join(' ').toLowerCase()
     return hay.includes(kw)
   })
 })
 const visibleRoles = computed(() => filteredRoles.value.slice(0, visibleLimit.value))
 const hasMoreRoles = computed(() => filteredRoles.value.length > visibleRoles.value.length)
 
+/* ---------- SQL 预览 ---------- */
 const previewSql = computed(() => {
   const lines = []
   const formName = String(createForm.name || '').trim()
   if (formName) {
-    lines.push('CREATE LOGIN ' + qident(formName) + " WITH PASSWORD = N'***';")
+    const auth = String(createForm.auth || 'SQL Server 认证')
+    if (auth === 'Windows 认证') {
+      lines.push('CREATE LOGIN ' + qident(formName) + ' FROM WINDOWS;')
+    } else {
+      lines.push('CREATE LOGIN ' + qident(formName) + " WITH PASSWORD = N'***';")
+    }
+    const db = String(createForm.database || '').trim()
+    if (db && db !== 'master') {
+      lines.push('ALTER LOGIN ' + qident(formName) + ' WITH DEFAULT_DATABASE = ' + qident(db) + ';')
+    }
   }
   if (selected.value) {
-    if (attrsDirty.value) {
-      lines.push('ALTER LOGIN ' + qident(selected.value) + ' ' + (attrsDraft.disabled ? 'DISABLE' : 'ENABLE') + ';')
+    const addedSrv = serverRoleDraft.value.filter(r => !serverRoleSaved.value.includes(r))
+    const removedSrv = serverRoleSaved.value.filter(r => !serverRoleDraft.value.includes(r))
+    addedSrv.forEach(r => lines.push('ALTER SERVER ROLE ' + qident(r) + ' ADD MEMBER ' + qident(selected.value) + ';'))
+    removedSrv.forEach(r => lines.push('ALTER SERVER ROLE ' + qident(r) + ' DROP MEMBER ' + qident(selected.value) + ';'))
+    const dbUser = String(mappedUser.value || '').trim()
+    if (dbUser) {
+      const addedDb = dbRoleDraft.value.filter(r => !dbRoleSaved.value.includes(r))
+      const removedDb = dbRoleSaved.value.filter(r => !dbRoleDraft.value.includes(r))
+      addedDb.forEach(r => lines.push('ALTER ROLE ' + qident(r) + ' ADD MEMBER ' + qident(dbUser) + ';'))
+      removedDb.forEach(r => lines.push('ALTER ROLE ' + qident(r) + ' DROP MEMBER ' + qident(dbUser) + ';'))
+      const addedPriv = schemaPrivDraft.value.filter(p => !schemaPrivSaved.value.includes(p))
+      const removedPriv = schemaPrivSaved.value.filter(p => !schemaPrivDraft.value.includes(p))
+      if (addedPriv.length) lines.push('GRANT ' + addedPriv.join(', ') + ' ON SCHEMA::' + qident('dbo') + ' TO ' + qident(dbUser) + ';')
+      if (removedPriv.length) lines.push('REVOKE ' + removedPriv.join(', ') + ' ON SCHEMA::' + qident('dbo') + ' FROM ' + qident(dbUser) + ';')
     }
     lines.push('-- 改口令：ALTER LOGIN ' + qident(selected.value) + " WITH PASSWORD = N'***';")
     if (!selectedProtected.value) lines.push('-- 删除：DROP LOGIN ' + qident(selected.value) + ';')
@@ -173,24 +243,110 @@ function clearSearch() {
 }
 function showMoreRoles() { visibleLimit.value += 50 }
 
+/* ---------- 数据库列表 / 切换 ---------- */
+async function loadDatabases(cid, preferred) {
+  dbLoading.value = true
+  dbError.value = ''
+  try {
+    const cur = await fetchCurrentDatabase(cid)
+    if (!alive) return
+    let names = []
+    try {
+      names = await fetchDatabases(cid)
+    } catch (e) {
+      dbError.value = errText(e)
+    }
+    if (!alive) return
+    if (!names.length && cur) names = [cur]
+    dbs.value = names
+    if (preferred && names.includes(preferred)) {
+      if (preferred !== cur) {
+        try {
+          await switchDatabase(cid, preferred)
+          if (!alive) return
+          curDb.value = preferred
+        } catch (e) {
+          curDb.value = cur || preferred
+          dbError.value = errText(e)
+        }
+      } else {
+        curDb.value = cur
+      }
+    } else {
+      curDb.value = cur || (curConn.value && curConn.value.dbname) || names[0] || 'master'
+    }
+    if (!createForm.database) createForm.database = curDb.value
+  } catch (e) {
+    if (!alive) return
+    dbError.value = errText(e)
+    curDb.value = (curConn.value && (curConn.value.dbname || curConn.value.database)) || 'master'
+    if (!dbs.value.length) dbs.value = [curDb.value]
+  } finally {
+    if (alive) dbLoading.value = false
+  }
+}
+
+async function onDbChange(db) {
+  const name = String(db || '').trim()
+  if (!name || name === curDb.value) return
+  const cid = currentCid.value
+  if (!cid) { dbError.value = '连接尚未打开'; return }
+  dbLoading.value = true
+  dbError.value = ''
+  try {
+    await switchDatabase(cid, name)
+    if (!alive) return
+    curDb.value = name
+    mapMsg.value = ''
+    mapErr.value = ''
+    applyMsg.value = ''
+    applyErr.value = ''
+    if (selected.value) await loadDetail(cid, selected.value)
+  } catch (e) {
+    if (!alive) return
+    dbError.value = errText(e)
+    toast('切换数据库失败：' + dbError.value, 'i-x')
+  } finally {
+    if (alive) dbLoading.value = false
+  }
+}
+
 /* ---------- 详情 ---------- */
+function resetDrafts() {
+  serverRoleDraft.value = []
+  dbRoleDraft.value = []
+  schemaPrivDraft.value = []
+  serverRoleSaved.value = []
+  dbRoleSaved.value = []
+  schemaPrivSaved.value = []
+  mappedUser.value = ''
+  mapMsg.value = ''
+  mapErr.value = ''
+}
+
+function applyContext(c) {
+  ctx.value = c || null
+  const sr = (c && Array.isArray(c.serverRoles)) ? c.serverRoles.slice() : []
+  const dr = (c && Array.isArray(c.dbRoles)) ? c.dbRoles.slice() : []
+  const sp = (c && Array.isArray(c.schemaPrivs)) ? c.schemaPrivs.map(p => String(p.privilege || '').toUpperCase()).filter(Boolean) : []
+  serverRoleSaved.value = sr.slice()
+  serverRoleDraft.value = sr.slice()
+  dbRoleSaved.value = dr.slice()
+  dbRoleDraft.value = dr.slice()
+  schemaPrivSaved.value = sp.slice()
+  schemaPrivDraft.value = sp.slice()
+  mappedUser.value = (c && c.dbUser) ? String(c.dbUser) : ''
+}
+
 function resetDetail() {
   detail.value = null
   detailPrivs.value = []
   detailError.value = ''
   detailPrivError.value = ''
-  attrsErr.value = ''
-  attrsMsg.value = ''
+  contextError.value = ''
+  ctx.value = null
   detailLoading.value = false
-  attrsDraft.disabled = false
-  attrsSaved.disabled = false
-}
-function initAttrs() {
-  const attr = selectedAttributes.value || String((selectedRole.value && selectedRole.value.attributes) || '')
-  attrsDraft.disabled = /\bDISABLED\b/i.test(attr)
-  attrsSaved.disabled = attrsDraft.disabled
-  attrsErr.value = ''
-  attrsMsg.value = ''
+  resetDrafts()
 }
 
 async function loadDetail(cidArg, nameArg) {
@@ -201,22 +357,27 @@ async function loadDetail(cidArg, nameArg) {
   detailLoading.value = true
   detailError.value = ''
   detailPrivError.value = ''
-  attrsErr.value = ''
-  attrsMsg.value = ''
+  contextError.value = ''
+  applyErr.value = ''
+  applyMsg.value = ''
+  mapMsg.value = ''
+  mapErr.value = ''
   try {
-    const res = await fetchSqlServerUserDetail(cid, name)
+    const res = await fetchSqlServerUserDetail(cid, name, { schema: 'dbo' })
     if (!alive || seq !== detailSeq) return
     detail.value = res.detail
     detailPrivs.value = res.privileges || []
     detailError.value = res.detailError || ''
     detailPrivError.value = res.privError || ''
-    initAttrs()
+    contextError.value = res.contextError || ''
+    applyContext(res.context)
   } catch (e) {
     if (!alive || seq !== detailSeq) return
     detail.value = null
     detailPrivs.value = []
     detailError.value = errText(e)
-    initAttrs()
+    contextError.value = ''
+    applyContext(null)
   } finally {
     if (alive && seq === detailSeq) detailLoading.value = false
   }
@@ -225,31 +386,31 @@ async function loadDetail(cidArg, nameArg) {
 function selectRole(name) {
   if (!name) return
   selected.value = name
-  detailView.value = 'all'
   actionMsg.value = ''
   detail.value = null
   detailPrivs.value = []
   detailError.value = ''
   detailPrivError.value = ''
-  initAttrs()
+  contextError.value = ''
+  resetDrafts()
   loadDetail(currentCid.value, name)
 }
 
-function showSection(kind) {
-  const v = detailView.value
-  if (v === 'all') return true
-  return v === kind
-}
-
 /* ---------- 加载列表 ---------- */
-async function loadAll() {
+async function loadAll(opts) {
+  opts = opts || {}
   const seq = ++reqSeq
   loadError.value = ''
   warning.value = ''
   usedFallback.value = false
-  attrsErr.value = ''
-  attrsMsg.value = ''
-  actionMsg.value = ''
+  usersApiEmpty.value = false
+  if (!opts.keepMsg) {
+    actionMsg.value = ''
+    applyMsg.value = ''
+    applyErr.value = ''
+    mapMsg.value = ''
+    mapErr.value = ''
+  }
   const c = curConn.value
   if (!c) {
     roles.value = []
@@ -266,11 +427,18 @@ async function loadAll() {
     const cid = await ensureOpen(c)
     if (!alive || seq !== reqSeq) return
     currentCid.value = cid
+    if (!dbs.value.length || opts.reloadDb) {
+      await loadDatabases(cid, opts.preferredDb)
+      if (!alive || seq !== reqSeq) return
+    }
     const data = await fetchSqlServerUsers(cid)
     if (!alive || seq !== reqSeq) return
     roles.value = data.roles || []
-    warning.value = (data.warnings || []).join('；')
+    const warns = (data.warnings || []).slice()
+    if (dbError.value) warns.push('数据库列表：' + dbError.value)
+    warning.value = warns.join('；')
     usedFallback.value = !!data.usedFallback
+    usersApiEmpty.value = !!data.usersApiEmpty
     if (selected.value && !roles.value.some(r => r.name === selected.value)) selected.value = ''
     if (!selected.value && roles.value.length) {
       const curUser = String(c.user || '').toLowerCase()
@@ -300,7 +468,12 @@ async function loadAll() {
 function refreshAll() {
   createErr.value = ''
   createMsg.value = ''
-  loadAll()
+  actionMsg.value = ''
+  applyErr.value = ''
+  applyMsg.value = ''
+  mapMsg.value = ''
+  mapErr.value = ''
+  loadAll({ reloadDb: true })
 }
 
 function onConnChange(id) {
@@ -314,6 +487,10 @@ function onConnChange(id) {
   warning.value = ''
   createErr.value = ''
   createMsg.value = ''
+  dbs.value = []
+  curDb.value = ''
+  dbError.value = ''
+  createForm.database = ''
   resetDetail()
   detailSeq++
   reqSeq++
@@ -330,69 +507,214 @@ async function doCreate() {
   createErr.value = ''
   createMsg.value = ''
   const name = String(createForm.name || '').trim()
+  const auth = String(createForm.auth || 'SQL Server 认证')
   const pwd = String(createForm.password || '')
-  if (!name) { createErr.value = '请输入用户名'; toast('请输入用户名', 'i-x'); return }
-  if (!/^[A-Za-z][A-Za-z0-9_$#.-]{0,63}$/.test(name)) {
-    createErr.value = '用户名仅支持字母开头，包含字母/数字/_$#.- 等'
+  const wantDb = String(createForm.database || '').trim()
+  if (!name) { createErr.value = '请输入登录名'; toast('请输入登录名', 'i-x'); return }
+  if (auth === 'Windows 认证') {
+    if (!/^[^\s]{1,128}$/.test(name)) { createErr.value = '请输入有效的 Windows 登录名'; return }
+  } else if (!/^[A-Za-z][A-Za-z0-9_$#.-]{0,63}$/.test(name)) {
+    createErr.value = '登录名仅支持字母开头，包含字母/数字/_$#.- 等'
     toast(createErr.value, 'i-x')
     return
   }
-  if (!pwd || pwd.length < 4) { createErr.value = '口令至少 4 位'; toast(createErr.value, 'i-x'); return }
+  if (auth !== 'Windows 认证' && (!pwd || pwd.length < 4)) {
+    createErr.value = '口令至少 4 位'
+    toast(createErr.value, 'i-x')
+    return
+  }
   const c = curConn.value
   if (!c) { createErr.value = '未选择 SQL Server 连接'; return }
   createBusy.value = true
+  const applied = []
+  let extraErr = ''
   try {
     const cid = currentCid.value || await ensureOpen(c)
     if (!alive) return
     currentCid.value = cid
-    const j = await createSqlServerUser(cid, name, pwd)
-    if (!alive) return
-    if (!j || j.ok !== true) throw new Error(apiErr(j, '创建用户失败'))
-    const sql = j.sql ? maskSql(j.sql) : ''
-    createMsg.value = '创建成功' + (sql ? '：' + sql : '')
+    let j
+    if (auth === 'Windows 认证') {
+      const jr = await createSqlServerWindowsLogin(cid, name)
+      j = { ok: true, sql: 'CREATE LOGIN ' + qident(name) + ' FROM WINDOWS' }
+      if (jr && jr.sql) j.sql = jr.sql
+    } else {
+      j = await createSqlServerUser(cid, name, pwd)
+      if (!j || j.ok !== true) throw new Error(apiErr(j, '创建登录失败'))
+      if (j.sql) applied.push(maskSql(j.sql))
+    }
+    if (wantDb && wantDb !== 'master') {
+      try {
+        const j2 = await alterSqlServerUser(cid, name, { attributes: 'WITH DEFAULT_DATABASE = ' + qident(wantDb) })
+        if (!j2 || j2.ok !== true) throw new Error(apiErr(j2, '设置默认库失败'))
+        if (j2.sql) applied.push(maskSql(j2.sql))
+      } catch (e2) {
+        extraErr = errText(e2)
+      }
+    }
+    createMsg.value = '创建成功' + (applied.length ? '：' + applied.join('；') : '')
+    if (extraErr) createErr.value = extraErr
     createForm.name = ''
     createForm.password = ''
+    createForm.auth = 'SQL Server 认证'
     selected.value = name
-    toast('已创建数据库用户：' + name)
-    await loadAll()
+    toast(extraErr ? '已创建登录名：' + name + '（默认库设置失败）' : '已创建登录名：' + name, extraErr ? 'i-x' : 'i-check')
+    await loadAll({ keepMsg: true })
   } catch (e) {
     if (!alive) return
     createErr.value = errText(e)
-    toast('创建用户失败：' + createErr.value, 'i-x')
+    toast('创建登录名失败：' + createErr.value, 'i-x')
   } finally {
     if (alive) createBusy.value = false
   }
 }
 
-/* ---------- 应用登录名属性 ---------- */
-async function applyAttrs() {
-  if (attrsBusy.value || !attrsDirty.value) return
-  if (selectedProtected.value) {
-    attrsErr.value = '当前连接账号 / 系统登录名不可在此禁用或启用'
+/* ---------- 应用权限 ---------- */
+function sameSet(a, b) {
+  const sa = new Set(a || [])
+  const sb = new Set(b || [])
+  if (sa.size !== sb.size) return false
+  for (const x of sa) if (!sb.has(x)) return false
+  return true
+}
+function diffSet(after, before) {
+  const beforeSet = new Set(before || [])
+  const afterSet = new Set(after || [])
+  return {
+    added: (after || []).filter(x => !beforeSet.has(x)),
+    removed: (before || []).filter(x => !afterSet.has(x))
+  }
+}
+
+async function applyPermissions() {
+  if (applyBusy.value) return
+  applyErr.value = ''
+  applyMsg.value = ''
+  const cid = currentCid.value
+  const login = selected.value
+  if (!cid || !login) { applyErr.value = '连接尚未打开'; return }
+  if (selectedProtected.value) { applyErr.value = '当前连接账号 / 系统登录名受保护，不可在此应用权限变更'; return }
+  const srvDiff = diffSet(serverRoleDraft.value, serverRoleSaved.value)
+  const dbDiff = diffSet(dbRoleDraft.value, dbRoleSaved.value)
+  const privDiff = diffSet(schemaPrivDraft.value, schemaPrivSaved.value)
+  const dbUser = String(mappedUser.value || '').trim()
+  const needDbUser = dbDiff.added.length || dbDiff.removed.length || privDiff.added.length || privDiff.removed.length
+  if (needDbUser && !dbUser) {
+    applyErr.value = '当前数据库尚未设置数据库用户映射；请先填写数据库用户名并点击「建立映射」'
     return
   }
-  const cid = currentCid.value
-  const name = selected.value
-  if (!cid || !name) { attrsErr.value = '连接尚未打开'; return }
-  attrsBusy.value = true
-  attrsErr.value = ''
-  attrsMsg.value = ''
-  actionMsg.value = ''
-  const attrText = attrsDraft.disabled ? 'DISABLE' : 'ENABLE'
+  if (needDbUser && (!ctx.value || !ctx.value.dbUser) && dbUser) {
+    applyErr.value = '当前数据库尚未建立该登录名的数据库用户映射；请先点击「建立映射」'
+    return
+  }
+  const srvChanges = srvDiff.added.length + srvDiff.removed.length
+  const dbChanges = dbDiff.added.length + dbDiff.removed.length
+  const privChanges = privDiff.added.length + privDiff.removed.length
+  if (!srvChanges && !dbChanges && !privChanges) {
+    applyMsg.value = '没有待应用的权限变更'
+    return
+  }
+  applyBusy.value = true
+  const done = []
+  let failure = ''
   try {
-    const j = await alterSqlServerUser(cid, name, { attributes: attrText })
-    if (!alive) return
-    if (!j || j.ok !== true) throw new Error(apiErr(j, '修改登录名属性失败'))
-    attrsMsg.value = '已执行：' + (j.sql || ('ALTER LOGIN ' + qident(name) + ' ' + attrText))
-    attrsSaved.disabled = attrsDraft.disabled
-    toast('登录名属性已更新：' + name)
-    await loadAll()
+    for (const r of srvDiff.added) {
+      const j = await alterServerRoleMember(cid, login, r, true)
+      done.push((j && j.sql) || ('ALTER SERVER ROLE ' + qident(r) + ' ADD MEMBER ' + qident(login)))
+    }
+    for (const r of srvDiff.removed) {
+      const j = await alterServerRoleMember(cid, login, r, false)
+      done.push('ALTER SERVER ROLE ' + qident(r) + ' DROP MEMBER ' + qident(login))
+    }
+    for (const r of dbDiff.added) {
+      await alterDatabaseRoleMember(cid, dbUser, r, true)
+      done.push('ALTER ROLE ' + qident(r) + ' ADD MEMBER ' + qident(dbUser))
+    }
+    for (const r of dbDiff.removed) {
+      await alterDatabaseRoleMember(cid, dbUser, r, false)
+      done.push('ALTER ROLE ' + qident(r) + ' DROP MEMBER ' + qident(dbUser))
+    }
+    const schemaObj = 'SCHEMA::' + qident('dbo')
+    if (privDiff.added.length) {
+      const j = await grantSqlServerPrivilege(cid, dbUser, privDiff.added.join(', '), schemaObj, false)
+      if (!j || j.ok !== true) throw new Error(apiErr(j, 'GRANT 失败'))
+      done.push(j.sql || ('GRANT ' + privDiff.added.join(', ') + ' ON ' + schemaObj + ' TO ' + qident(dbUser)))
+    }
+    if (privDiff.removed.length) {
+      const j = await grantSqlServerPrivilege(cid, dbUser, privDiff.removed.join(', '), schemaObj, true)
+      if (!j || j.ok !== true) throw new Error(apiErr(j, 'REVOKE 失败'))
+      done.push(j.sql || ('REVOKE ' + privDiff.removed.join(', ') + ' ON ' + schemaObj + ' FROM ' + qident(dbUser)))
+    }
+  } catch (e) {
+    failure = errText(e)
+  }
+  applyBusy.value = false
+  if (failure) {
+    const partialMsg = done.length ? ('部分已执行：\n' + done.map(s => s.replace(/;\s*$/, '') + ';').join('\n')) : ''
+    if (done.length) await loadAll({ keepMsg: true })
+    applyErr.value = failure
+    if (partialMsg) applyMsg.value = partialMsg
+    toast('应用权限失败：' + failure, 'i-x')
+  } else {
+    await loadAll({ keepMsg: true })
+    applyMsg.value = '已执行：\n' + done.map(s => s.replace(/;\s*$/, '') + ';').join('\n')
+    toast('权限变更已应用')
+  }
+}
+
+/* ---------- 建立数据库用户映射 ---------- */
+async function createMapping() {
+  if (mapBusy.value) return
+  mapErr.value = ''
+  mapMsg.value = ''
+  const cid = currentCid.value
+  const login = selected.value
+  if (!cid || !login) { mapErr.value = '连接尚未打开'; return }
+  const dbUser = String(mappedUser.value || '').trim() || login
+  if (!dbUser) { mapErr.value = '请输入数据库用户名'; return }
+  mapBusy.value = true
+  try {
+    await createDatabaseUserMapping(cid, dbUser, login)
+    mappedUser.value = dbUser
+    toast('已创建数据库用户映射：' + dbUser)
+    await loadDetail(cid, login)
+    mapMsg.value = '已创建数据库用户映射：' + dbUser + ' FOR LOGIN ' + login
   } catch (e) {
     if (!alive) return
-    attrsErr.value = errText(e)
-    toast('修改属性失败：' + attrsErr.value, 'i-x')
+    mapErr.value = errText(e)
+    toast('建立映射失败：' + mapErr.value, 'i-x')
   } finally {
-    if (alive) attrsBusy.value = false
+    if (alive) mapBusy.value = false
+  }
+}
+
+/* ---------- 禁用 / 启用登录 ---------- */
+async function toggleLoginDisabled() {
+  if (actionBusy.value) return
+  const cid = currentCid.value
+  const name = selected.value
+  if (!cid || !name) { actionMsg.value = '连接尚未打开'; return }
+  if (selectedProtected.value) {
+    actionMsg.value = '当前连接账号 / 系统登录名不可在此禁用或启用'
+    return
+  }
+  actionBusy.value = 'toggle'
+  actionMsg.value = ''
+  applyErr.value = ''
+  const makeDisabled = !selectedDisabled.value
+  const attrText = makeDisabled ? 'DISABLE' : 'ENABLE'
+  try {
+    const j = await alterSqlServerUser(cid, name, { attributes: attrText })
+    if (!j || j.ok !== true) throw new Error(apiErr(j, '修改登录名属性失败'))
+    const sql = j.sql || ('ALTER LOGIN ' + qident(name) + ' ' + attrText)
+    toast((makeDisabled ? '已禁用登录名：' : '已启用登录名：') + name)
+    await loadAll({ keepMsg: true })
+    actionMsg.value = '已执行：' + sql
+  } catch (e) {
+    if (!alive) return
+    actionMsg.value = errText(e)
+    toast('修改登录状态失败：' + actionMsg.value, 'i-x')
+  } finally {
+    if (alive) actionBusy.value = ''
   }
 }
 
@@ -465,7 +787,7 @@ async function confirmDelete() {
     toast('已删除登录名：' + target, 'i-tr')
     if (selected.value === target) selected.value = ''
     actionMsg.value = '已删除登录名：' + target + (j.sql ? '（' + j.sql + '）' : '')
-    await loadAll()
+    await loadAll({ keepMsg: true })
   } catch (e) {
     if (!alive) return
     delModal.error = errText(e)
@@ -476,26 +798,7 @@ async function confirmDelete() {
 }
 
 async function copyPreview() {
-  const text = previewSql.value
-  let ok = false
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text)
-      ok = true
-    }
-  } catch (e) { ok = false }
-  if (!ok) {
-    try {
-      const ta = document.createElement('textarea')
-      ta.value = text
-      ta.style.position = 'fixed'
-      ta.style.left = '-9999px'
-      document.body.appendChild(ta)
-      ta.select()
-      ok = document.execCommand('copy')
-      ta.remove()
-    } catch (e) { ok = false }
-  }
+  const ok = await copyText(previewSql.value)
   if (ok) toast('已复制 SQL 预览')
   else toast('复制失败', 'i-x')
 }
@@ -517,6 +820,10 @@ watch(() => props.conn && props.conn.id, id => {
     selectedConnId.value = id
     clearSearch()
     selected.value = ''
+    currentCid.value = ''
+    dbs.value = []
+    curDb.value = ''
+    createForm.database = ''
     resetDetail()
     detailSeq++
     reqSeq++
@@ -544,11 +851,17 @@ onBeforeUnmount(() => {
         <div class="card-h du-head">
           <svg class="ic"><use href="#i-key"/></svg>
           <span>数据库用户与权限</span>
-          <span class="muted mono du-api">/api/meta/users · user_details · /api/create/user · /api/user/alter</span>
+          <span class="muted mono du-api">/api/meta/users · user_details · privileges · grant · /api/create/user · /api/user/alter</span>
           <span class="spacer"></span>
           <label class="field du-conn-field">连接
             <select class="inp" :value="selectedConnId" :disabled="loading || !conns.length" @change="onConnChange($event.target.value)">
               <option v-for="c in conns" :key="c.id" :value="c.id">{{ c.name }} · SQL Server</option>
+            </select>
+          </label>
+          <label class="field du-conn-field">数据库
+            <select class="inp du-db-sel" :value="curDb" :disabled="loading || dbLoading || !dbs.length" @change="onDbChange($event.target.value)">
+              <option v-if="!dbs.length" value="">{{ dbLoading ? '加载中…' : (curDb || '—') }}</option>
+              <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
             </select>
           </label>
         </div>
@@ -574,7 +887,7 @@ onBeforeUnmount(() => {
           <div class="card">
             <div class="card-h">
               <svg class="ic"><use href="#i-key"/></svg>
-              <span>SQL Server 登录名 / 用户</span>
+              <span>SQL Server 登录名</span>
               <span class="muted mono">/api/meta/users · user_details</span>
               <span class="spacer"></span>
               <button class="btn ghost" type="button" :disabled="loading" title="刷新登录名列表" @click="refreshAll">
@@ -592,7 +905,7 @@ onBeforeUnmount(() => {
                 <div class="du-tools">
                   <div class="du-search">
                     <svg class="ic"><use href="#i-search"/></svg>
-                    <input :value="searchInput" type="text" placeholder="搜索登录名 / 属性…" aria-label="搜索登录名"
+                    <input :value="searchInput" type="text" placeholder="搜索登录名 / 认证 / 服务器角色…" aria-label="搜索登录名"
                            @input="onSearchInput">
                   </div>
                   <button v-if="searchInput" class="btn ghost du-mini-btn" type="button" title="清除搜索" @click="clearSearch">
@@ -604,7 +917,7 @@ onBeforeUnmount(() => {
                 <div v-if="!roles.length" class="du-empty">
                   <svg class="ic"><use href="#i-key"/></svg>
                   <b>当前没有可列出的登录名</b>
-                  <span>后端 /api/meta/users 与 /api/meta/user_details 均返回空列表。</span>
+                  <span>{{ usersApiEmpty ? '后端 /api/meta/users 返回空数组，且 /api/meta/user_details 也没有返回登录名。' : '后端 /api/meta/users 与 /api/meta/user_details 均返回空列表。' }}</span>
                 </div>
                 <div v-else-if="!filteredRoles.length" class="du-empty">
                   <svg class="ic"><use href="#i-search"/></svg>
@@ -613,16 +926,18 @@ onBeforeUnmount(() => {
                 </div>
                 <template v-else>
                   <div class="du-list-wrap">
-                    <table class="mini">
-                      <thead><tr><th>登录名 / 属性</th><th></th></tr></thead>
+                    <table class="mini du-list-table">
+                      <thead><tr><th>登录名 / 认证</th><th>服务器角色</th><th>状态</th><th></th></tr></thead>
                       <tbody>
                         <tr v-for="r in visibleRoles" :key="r.name" :class="{ 'du-row-on': r.name === selected }">
                           <td>
                             <div class="mono">{{ r.name }}
                               <span v-if="isProtectedRole(r)" class="badge n" title="当前连接账号或系统登录名">系统账号</span>
                             </div>
-                            <div class="du-cell-sub du-wrap">{{ roleSummary(r) }}</div>
+                            <div class="du-cell-sub du-wrap">{{ authLabel(r.attributes) }}<template v-if="r.created"> · 创建于 {{ r.created }}</template></div>
                           </td>
+                          <td class="mono dim du-wrap du-roles-cell" :title="roleSummary(r)">{{ csvList(r.serverRoles) || '—' }}</td>
+                          <td><span class="badge" :class="r.disabled ? 'n' : 'g'">{{ r.disabled ? '禁用' : '启用' }}</span></td>
                           <td class="right">
                             <button class="btn ghost du-sel" type="button" @click="selectRole(r.name)">详情</button>
                           </td>
@@ -640,22 +955,33 @@ onBeforeUnmount(() => {
                 <div v-if="loading" class="du-refreshing"><span class="spin"></span><span>刷新中…</span></div>
 
                 <div class="du-sec">
-                  <div class="du-sec-t">新建用户 / 账号</div>
-                  <div class="du-form">
-                    <label class="field">用户名
-                      <input class="inp" type="text" placeholder="例如 app_reader" v-model="createForm.name"
+                  <div class="du-sec-t">新建登录名</div>
+                  <div class="du-form plan-form">
+                    <label class="field">登录名
+                      <input class="inp mono" type="text" placeholder="app_ro" v-model="createForm.name"
                              :disabled="createBusy" autocomplete="off" @keyup.enter="doCreate">
                     </label>
                     <label class="field">口令
-                      <input class="inp" type="password" placeholder="至少 4 位" v-model="createForm.password"
-                             :disabled="createBusy" @keyup.enter="doCreate">
+                      <input class="inp" type="password" placeholder="••••••" v-model="createForm.password"
+                             :disabled="createBusy || createForm.auth === 'Windows 认证'" @keyup.enter="doCreate">
+                    </label>
+                    <label class="field">默认库
+                      <select class="inp" v-model="createForm.database" :disabled="createBusy">
+                        <option v-if="!dbs.length" value="">{{ dbName }}</option>
+                        <option v-for="d in dbs" :key="d" :value="d">{{ d }}</option>
+                      </select>
+                    </label>
+                    <label class="field">认证
+                      <select class="inp" v-model="createForm.auth" :disabled="createBusy">
+                        <option v-for="a in AUTH_OPTIONS" :key="a" :value="a">{{ a }}</option>
+                      </select>
                     </label>
                     <button class="btn run" type="button" :disabled="createBusy" @click="doCreate">
-                      <svg class="ic"><use href="#i-plus-tab"/></svg>{{ createBusy ? '创建中…' : '创建用户' }}
+                      <svg class="ic"><use href="#i-plus-tab"/></svg>{{ createBusy ? '创建中…' : '创建登录名' }}
                     </button>
                   </div>
                   <div class="du-note du-form-note">
-                    SQL Server → <span class="mono">CREATE LOGIN</span>；登录名没有 <span class="mono">@host</span> 概念（host 留空）。
+                    SQL Server → <span class="mono">CREATE LOGIN</span>（Windows 认证为 <span class="mono">FROM WINDOWS</span>）；登录名没有 <span class="mono">@host</span> 概念（host 留空）。
                   </div>
                   <div v-if="createMsg" class="du-ok">{{ createMsg }}</div>
                   <div v-if="createErr" class="du-error">{{ createErr }}</div>
@@ -667,7 +993,7 @@ onBeforeUnmount(() => {
           <div class="card">
             <div class="card-h">
               <svg class="ic"><use href="#i-edit"/></svg>
-              <span>登录名详情 · <span class="mono">{{ selected || '—' }}</span></span>
+              <span>登录详情 · <span class="mono">{{ selected || '—' }}</span></span>
               <span class="muted mono">/api/meta/user_details · privileges</span>
               <span class="spacer"></span>
               <span v-if="detailLoading" class="muted du-refreshing"><span class="spin"></span>读取中…</span>
@@ -679,50 +1005,109 @@ onBeforeUnmount(() => {
               <div v-else-if="!selected" class="du-empty">
                 <svg class="ic"><use href="#i-key"/></svg>
                 <b>未选择登录名</b>
-                <span>在左侧列表点击「详情」查看登录名属性、创建时间与数据库权限。</span>
+                <span>在左侧列表点击「详情」查看登录名属性、服务器角色与数据库权限。</span>
               </div>
               <div v-else-if="detailLoading" class="du-empty">
                 <span class="spin"></span><span>读取登录名详情中…</span>
               </div>
               <template v-else>
-                <div class="du-tabs" role="tablist" aria-label="登录名详情分段">
-                  <button class="du-tab" type="button" :class="{ on: detailView === 'all' }" @click="detailView = 'all'">全部</button>
-                  <button class="du-tab" type="button" :class="{ on: detailView === 'attr' }" @click="detailView = 'attr'">登录名属性</button>
-                  <button class="du-tab" type="button" :class="{ on: detailView === 'priv' }" @click="detailView = 'priv'">数据库权限</button>
-                </div>
+                <div v-if="detailError" class="du-error">{{ detailError }}</div>
+                <div v-if="contextError" class="du-warn">登录名上下文读取失败：{{ contextError }}</div>
 
-                <div v-if="showSection('attr')" class="du-sec">
-                  <div class="du-sec-head">
-                    <div class="du-sec-t">登录名属性（ALTER LOGIN）</div>
-                    <button class="btn ghost du-mini-btn" type="button"
-                            :disabled="!attrsDirty || attrsBusy || selectedProtected"
-                            :title="selectedProtected ? '当前连接账号 / 系统登录名不可在此禁用或启用' : ''"
-                            @click="applyAttrs">
-                      <svg class="ic"><use href="#i-check"/></svg>{{ attrsBusy ? '应用中…' : '应用属性' }}
-                    </button>
-                  </div>
-                  <div v-if="detailError" class="du-error">{{ detailError }}</div>
+                <div class="du-sec">
+                  <div class="du-sec-t">登录名属性（ALTER LOGIN）</div>
                   <dl class="du-info">
                     <dt>名称</dt><dd class="mono">{{ selectedDetail && selectedDetail.name || selected }}</dd>
                     <dt>类型 / 属性</dt><dd class="mono">{{ selectedAttributes || '—' }}</dd>
+                    <dt>认证方式</dt><dd class="mono">{{ selectedAuth }}</dd>
+                    <dt>默认库</dt><dd class="mono">{{ selectedDefaultDb }}</dd>
                     <dt>创建时间</dt><dd class="mono">{{ selectedCreated || '—' }}</dd>
                     <dt>主机 / 域</dt><dd class="mono">{{ selectedHost || '—（SQL Server 无 @host）' }}</dd>
+                    <dt>状态</dt><dd><span class="badge" :class="selectedDisabled ? 'n' : 'g'">{{ selectedDisabled ? '禁用' : '启用' }}</span></dd>
                   </dl>
-                  <label class="ur-check">
-                    <input type="checkbox" v-model="attrsDraft.disabled"
-                           :disabled="attrsBusy || detailLoading || selectedProtected">
-                    <span>禁用登录名（<span class="mono">ALTER LOGIN [name] DISABLE / ENABLE</span>）</span>
-                  </label>
                   <div v-if="selectedProtected" class="du-note du-attr-note">
-                    当前连接账号 / 系统登录名受保护，不允许在此禁用或启用。
+                    当前连接账号 / 系统登录名受保护，不允许在此禁用、启用、改口令或删除。
                   </div>
-                  <div v-if="attrsMsg" class="du-ok">{{ attrsMsg }}</div>
-                  <div v-if="attrsErr" class="du-error">{{ attrsErr }}</div>
                 </div>
 
-                <div v-if="showSection('priv')" class="du-sec">
+                <div class="du-sec">
                   <div class="du-sec-head">
-                    <div class="du-sec-t">数据库权限（{{ dbName }}）</div>
+                    <div class="du-sec-t">服务器角色</div>
+                    <span class="muted du-count">{{ serverRoleDraft.length }} 项</span>
+                  </div>
+                  <div class="du-checks">
+                    <label v-for="role in serverRoleOptions" :key="role">
+                      <input type="checkbox" :value="role" v-model="serverRoleDraft"
+                             :disabled="applyBusy || detailLoading || selectedProtected">
+                      <span class="mono">{{ role }}</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="du-sec">
+                  <div class="du-sec-head">
+                    <div class="du-sec-t">数据库映射</div>
+                    <span class="muted du-count">当前库 {{ dbName }}</span>
+                  </div>
+                  <div class="du-form du-map-form">
+                    <label class="field">数据库
+                      <select class="inp" :value="curDb" :disabled="dbLoading || applyBusy || mapBusy" @change="onDbChange($event.target.value)">
+                        <option v-for="d in (dbs.length ? dbs : [dbName])" :key="d" :value="d">{{ d }}</option>
+                      </select>
+                    </label>
+                    <label class="field">数据库用户
+                      <input class="inp mono" type="text" v-model="mappedUser"
+                             :placeholder="ctx && ctx.dbUser ? '' : '未映射（输入数据库用户名）'"
+                             :disabled="applyBusy || mapBusy || selectedProtected">
+                    </label>
+                    <button class="btn ghost du-mini-btn du-map-btn" type="button"
+                            :disabled="mapBusy || applyBusy || selectedProtected || (ctx && !!ctx.dbUser)"
+                            :title="ctx && ctx.dbUser ? '该登录名在当前数据库已有映射' : ''"
+                            @click="createMapping">
+                      <svg class="ic"><use href="#i-plus-tab"/></svg>{{ mapBusy ? '创建中…' : '建立映射' }}
+                    </button>
+                  </div>
+                  <div class="du-note du-form-note">
+                    数据库权限授予数据库用户；当前映射：<span class="mono">{{ (ctx && ctx.dbUser) || '未映射' }}</span>
+                    <span v-if="ctx && ctx.dbUsers && ctx.dbUsers.length > 1">（候选：{{ csvList(ctx.dbUsers) }}）</span>。
+                  </div>
+                  <div v-if="mapMsg" class="du-ok">{{ mapMsg }}</div>
+                  <div v-if="mapErr" class="du-error">{{ mapErr }}</div>
+                </div>
+
+                <div class="du-sec">
+                  <div class="du-sec-head">
+                    <div class="du-sec-t">数据库角色（{{ dbName }}）</div>
+                    <span class="muted du-count">{{ dbRoleDraft.length }} 项</span>
+                  </div>
+                  <div class="du-checks">
+                    <label v-for="role in dbRoleOptions" :key="role">
+                      <input type="checkbox" :value="role" v-model="dbRoleDraft"
+                             :disabled="applyBusy || detailLoading || selectedProtected || !mappedUser">
+                      <span class="mono">{{ role }}</span>
+                    </label>
+                  </div>
+                  <div v-if="!mappedUser" class="du-note du-attr-note">当前数据库尚未建立登录名映射，数据库角色不可编辑；请先建立映射。</div>
+                </div>
+
+                <div class="du-sec">
+                  <div class="du-sec-head">
+                    <div class="du-sec-t">架构权限（dbo）</div>
+                    <span class="muted du-count">{{ schemaPrivDraft.length }} 项</span>
+                  </div>
+                  <div class="du-checks">
+                    <label v-for="p in SCHEMA_PRIVS" :key="p">
+                      <input type="checkbox" :value="p" v-model="schemaPrivDraft"
+                             :disabled="applyBusy || detailLoading || selectedProtected || !mappedUser">
+                      <span class="mono">{{ p }}</span>
+                    </label>
+                  </div>
+                  <div v-if="!mappedUser" class="du-note du-attr-note">当前数据库尚未建立登录名映射，架构权限不可编辑；请先建立映射。</div>
+                </div>
+
+                <div class="du-sec">
+                  <div class="du-sec-head">
+                    <div class="du-sec-t">权限明细（{{ dbName }}）</div>
                     <span class="muted du-count">/api/meta/privileges · {{ detailPrivs.length }} 条授权</span>
                   </div>
                   <div v-if="detailPrivError" class="du-error">{{ detailPrivError }}</div>
@@ -731,8 +1116,8 @@ onBeforeUnmount(() => {
                     <span class="mono">/api/meta/user_details</span>（登录名类型与创建时间）。
                   </div>
                   <div v-if="!detailPrivs.length && !detailPrivError" class="du-note">
-                    该登录名在 {{ dbName }} 中没有显式数据库权限。SQL Server 的数据库权限授予数据库用户（dbo / public 等），
-                    此处按 <span class="mono">sys.database_permissions</span> 的 grantee 名匹配。
+                    当前数据库用户 <span class="mono">{{ (ctx && ctx.dbUser) || selected }}</span> 在 {{ dbName }} 中没有显式数据库权限。
+                    SQL Server 的数据库权限授予数据库用户（dbo / public 等），此处按登录名映射的数据库用户读取。
                   </div>
                   <div v-else-if="detailPrivs.length" class="du-list-wrap">
                     <table class="mini">
@@ -749,16 +1134,27 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div class="du-actions">
+                  <button class="btn run" type="button" :disabled="applyBusy || detailLoading || selectedProtected"
+                          :title="selectedProtected ? '当前连接账号 / 系统登录名不可在此应用权限' : ''"
+                          @click="applyPermissions">
+                    <svg class="ic"><use href="#i-check"/></svg>{{ applyBusy ? '应用中…' : '应用权限' }}
+                  </button>
                   <button class="btn ghost" type="button"
                           :disabled="!selected || detailLoading || selectedProtected"
                           :title="selectedProtected ? '当前连接账号 / 系统登录名不可在此修改口令' : ''"
                           @click="openPwdModal">改口令</button>
+                  <button class="btn ghost" type="button"
+                          :disabled="!selected || detailLoading || selectedProtected || !!actionBusy"
+                          :title="selectedProtected ? '当前连接账号 / 系统登录名不可在此禁用或启用' : (selectedDisabled ? '当前为禁用，点击启用' : '当前为启用，点击禁用')"
+                          @click="toggleLoginDisabled">{{ actionBusy === 'toggle' ? '应用中…' : '禁用 / 启用登录' }}</button>
                   <button class="btn ghost" type="button"
                           :disabled="!selected || detailLoading || selectedProtected"
                           :title="selectedProtected ? '当前连接账号 / 系统登录名不可在此删除' : ''"
                           @click="openDeleteConfirm">删除登录名</button>
                   <span class="spacer"></span>
                 </div>
+                <div v-if="applyMsg" class="du-ok">{{ applyMsg }}</div>
+                <div v-if="applyErr" class="du-error">{{ applyErr }}</div>
                 <div v-if="actionMsg" class="du-ok">{{ actionMsg }}</div>
               </template>
             </div>
@@ -843,7 +1239,8 @@ onBeforeUnmount(() => {
 .du-head { flex-wrap: wrap; row-gap: 6px; }
 .du-api { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .du-conn-field { flex-direction: row; align-items: center; gap: 6px; margin: 0; white-space: nowrap; }
-.du-conn-field select { width: 210px; height: 28px; }
+.du-conn-field select { width: 190px; height: 28px; }
+.du-db-sel { width: 150px !important; }
 .du-tools { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
 .du-search { flex: 1; min-width: 140px; display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--bg); color: var(--fg-muted); }
 .du-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--fg); height: 26px; padding: 0; font-size: 12px; }
@@ -852,6 +1249,8 @@ onBeforeUnmount(() => {
 .du-mini-btn { height: 24px; padding: 0 7px; font-size: 11.5px; }
 .du-refreshing { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--fg-dim); }
 .du-list-wrap { overflow-x: auto; }
+.du-list-table { min-width: 420px; }
+.du-roles-cell { font-size: 11px; max-width: 190px; white-space: normal; word-break: break-word; }
 .du-row-on td { background: var(--accent-soft); }
 .du-more-row { display: flex; justify-content: center; padding-top: 6px; }
 .du-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 26px 12px; color: var(--fg-muted); text-align: center; font-size: 12px; }
@@ -866,14 +1265,15 @@ onBeforeUnmount(() => {
 .du-attr-note { margin-top: 8px; margin-bottom: 0; }
 .du-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; flex-wrap: wrap; }
 .du-sec-head .du-sec-t { margin-bottom: 0; }
-.du-tabs { display: inline-flex; padding: 2px; gap: 2px; background: var(--muted); border: 1px solid var(--border-soft); border-radius: 99px; margin-bottom: 12px; flex-wrap: wrap; max-width: 100%; }
-.du-tab { height: 24px; padding: 0 10px; border: 0; background: transparent; border-radius: 99px; color: var(--fg-muted); font-size: 11.5px; }
-.du-tab:hover { color: var(--fg); }
-.du-tab.on { background: var(--accent-soft); color: var(--fg); font-weight: 600; }
+.du-sec { margin-bottom: 12px; }
 .du-info { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 4px 10px; margin: 0 0 8px; font-size: 12px; }
 .du-info dt { color: var(--fg-dim); }
 .du-info dd { margin: 0; word-break: break-word; }
 .du-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding-top: 12px; border-top: 1px solid var(--border-soft); margin-top: 14px; }
+.plan-form { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
+.du-map-form { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.du-map-btn { height: 28px !important; }
+.du-sql { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 11.5px; background: var(--bg); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px; font-family: var(--font-mono); max-height: 420px; overflow: auto; max-width: 100%; }
 .btn.danger { background: var(--danger); color: #fff; border-color: transparent; font-weight: 600; }
 .btn.danger:hover { filter: brightness(1.06); }
 .du-rot { animation: du-spin .8s linear infinite; }
@@ -883,10 +1283,9 @@ onBeforeUnmount(() => {
   .du-head { align-items: flex-start; }
   .du-conn-field { width: 100%; }
   .du-conn-field select { flex: 1; width: auto; min-width: 0; }
-  .du-tabs { width: 100%; border-radius: 8px; }
-  .du-tab { flex: 1; min-width: 80px; }
   .du-actions .btn { flex: 1 1 auto; justify-content: center; }
-  .du-form { grid-template-columns: 1fr; }
+  .plan-form { grid-template-columns: 1fr; }
+  .du-map-form { grid-template-columns: 1fr; }
   .du-info { grid-template-columns: 76px minmax(0, 1fr); }
 }
 </style>
