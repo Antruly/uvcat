@@ -1074,9 +1074,11 @@ export async function loadTableTab(tab, opts = {}) {
       } else {
         const page = Math.max(1, Number(opts.page || (opts.keepPage ? tab.page : 1)) || 1)
         const base = TB.baseSQL(tab, conn)
+        const pageSize = TB.pageSizeOf(tab)
+        const offset = (page - 1) * pageSize
         const wantCount = opts.count !== false && (page === 1 || opts.count === true)
         const j = await api('/api/query/page', { method: 'POST', body: {
-          connection_id: cid, sql: base, limit: TB.PAGE_SIZE, offset: (page - 1) * TB.PAGE_SIZE, count: wantCount } })
+          connection_id: cid, sql: base, limit: pageSize, offset, count: wantCount } })
         if (!j || j.ok === false) throw new Error((j && j.error) || '查询失败')
         if (tab._loadToken !== myToken) return
         tab.rows = j.rows || []
@@ -1086,7 +1088,7 @@ export async function loadTableTab(tab, opts = {}) {
         tab._hasMore = !!j.has_more
         tab._paged = true
         tab.dataSource = 'table'
-        tab.querySql = base
+        tab.querySql = TB.pagedSQL(tab, conn, page)
         // SQL 模式可能改过列集合；回到表模式时按结果列重建，元数据类型/注释/PK 从首次元数据合并回来
         if (Array.isArray(j.columns) && j.columns.length) {
           const meta = tab._metaCols || []

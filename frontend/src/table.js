@@ -36,7 +36,7 @@ export function filterOpLabel(op) {
   const k = normalizeFilterOp(op)
   return FILTER_OP_LABELS[k] || k
 }
-export const PAGE_SIZE = 50
+export const PAGE_SIZE = 1000
 
 export const DISPLAY_DEFAULTS = { comments: true, types: true, pk: true, sort: true, rowno: true, compact: false }
 export const DISPLAY_ITEMS = [
@@ -324,17 +324,48 @@ export function mongoCommand(tab, conn) {
   if (!isNaN(lim) && lim > 0) q += '.limit(' + lim + ')'
   return q + ';'
 }
+export function pageSizeOf(tab) {
+  const lim = Number(tab && tab.limit)
+  if (isNaN(lim) || lim <= 0) return PAGE_SIZE
+  return Math.max(1, Math.floor(lim))
+}
+function pageOffsetOf(tab, ps) {
+  const pg = Math.max(1, Number(tab && tab.page) || 1)
+  return (pg - 1) * ps
+}
+export function pagedSQL(tab, conn, page) {
+  const eng = tableEngine(tab, conn)
+  if (eng === 'mongo') return mongoCommand(tab, conn)
+  const base = baseSQL(tab, conn)
+  const ps = pageSizeOf(tab)
+  const pg = Math.max(1, Number(page || (tab && tab.page) || 1) || 1)
+  const off = (pg - 1) * ps
+  if (eng === 'mysql' || eng === 'mariadb') return base + '\nLIMIT ' + off + ', ' + ps + ';'
+  if (eng === 'postgres' || eng === 'sqlite') return base + '\nLIMIT ' + ps + ' OFFSET ' + off + ';'
+  if (eng === 'sqlserver') return base + '\nOFFSET ' + off + ' ROWS FETCH NEXT ' + ps + ' ROWS ONLY;'
+  if (eng === 'oracle') return base + '\nOFFSET ' + off + ' ROWS FETCH NEXT ' + ps + ' ROWS ONLY;'
+  return base + ';'
+}
 export function fullSQL(tab, conn) {
   const eng = tableEngine(tab, conn)
   if (eng === 'mongo') return mongoCommand(tab, conn)
-  const lim = Number(tab.limit)
-  const hasLim = !isNaN(lim) && lim > 0
+  const ps = pageSizeOf(tab)
+  const off = pageOffsetOf(tab, ps)
   const where = whereSQL(tab.filter, tab.columns, eng)
-  let sql = 'SELECT ' + (eng === 'sqlserver' && hasLim ? 'TOP (' + lim + ') ' : '') + selectList(tab, conn) + ' FROM ' + tableRef(tab, conn)
+  const isSsrTop = eng === 'sqlserver' && off === 0
+  let sql = 'SELECT ' + (isSsrTop ? 'TOP (' + ps + ') ' : '') + selectList(tab, conn) + ' FROM ' + tableRef(tab, conn)
   let w = where
-  if (eng === 'oracle' && hasLim) w = w ? '(' + w + ') AND ROWNUM <= ' + lim : 'ROWNUM <= ' + lim
+  if (eng === 'oracle' && off === 0) w = w ? '(' + w + ') AND ROWNUM <= ' + ps : 'ROWNUM <= ' + ps
   if (w) sql += '\nWHERE ' + w
-  if (hasLim && eng !== 'sqlserver' && eng !== 'oracle') sql += '\nLIMIT ' + (eng === 'postgres' ? lim : '0, ' + lim)
+  if (eng === 'mysql' || eng === 'mariadb') sql += '\nLIMIT ' + off + ', ' + ps
+  else if (eng === 'postgres' || eng === 'sqlite') sql += '\nLIMIT ' + ps + ' OFFSET ' + off
+  else if (eng === 'sqlserver' && off > 0) {
+    const pk = (tab.columns || []).find(c => c.pk) || (tab.columns || [])[0]
+    if (pk) sql += '\nORDER BY ' + qi(eng, pk.name) + ' ASC'
+    sql += '\nOFFSET ' + off + ' ROWS FETCH NEXT ' + ps + ' ROWS ONLY'
+  } else if (eng === 'oracle' && off > 0) {
+    sql += '\nOFFSET ' + off + ' ROWS FETCH NEXT ' + ps + ' ROWS ONLY'
+  }
   return sql + ';'
 }
 export function displaySQL(tab, conn) {
@@ -342,15 +373,19 @@ export function displaySQL(tab, conn) {
   if (eng === 'mongo') return mongoCommand(tab, conn)
   const ob = sortClause(tab, conn)
   if (!ob) return fullSQL(tab, conn)
-  const lim = Number(tab.limit)
-  const hasLim = !isNaN(lim) && lim > 0
+  const ps = pageSizeOf(tab)
+  const off = pageOffsetOf(tab, ps)
   const where = whereSQL(tab.filter, tab.columns, eng)
-  let sql = 'SELECT ' + (eng === 'sqlserver' && hasLim ? 'TOP (' + lim + ') ' : '') + selectList(tab, conn) + ' FROM ' + tableRef(tab, conn)
+  const isSsrTop = eng === 'sqlserver' && off === 0
+  let sql = 'SELECT ' + (isSsrTop ? 'TOP (' + ps + ') ' : '') + selectList(tab, conn) + ' FROM ' + tableRef(tab, conn)
   let w = where
-  if (eng === 'oracle' && hasLim) w = w ? '(' + w + ') AND ROWNUM <= ' + lim : 'ROWNUM <= ' + lim
+  if (eng === 'oracle' && off === 0) w = w ? '(' + w + ') AND ROWNUM <= ' + ps : 'ROWNUM <= ' + ps
   if (w) sql += '\nWHERE ' + w
   sql += '\nORDER BY ' + ob
-  if (hasLim && eng !== 'sqlserver' && eng !== 'oracle') sql += '\nLIMIT ' + (eng === 'postgres' ? lim : '0, ' + lim)
+  if (eng === 'mysql' || eng === 'mariadb') sql += '\nLIMIT ' + off + ', ' + ps
+  else if (eng === 'postgres' || eng === 'sqlite') sql += '\nLIMIT ' + ps + ' OFFSET ' + off
+  else if (eng === 'sqlserver' && off > 0) sql += '\nOFFSET ' + off + ' ROWS FETCH NEXT ' + ps + ' ROWS ONLY'
+  else if (eng === 'oracle' && off > 0) sql += '\nOFFSET ' + off + ' ROWS FETCH NEXT ' + ps + ' ROWS ONLY'
   return sql + ';'
 }
 export function generatedSQL(tab, conn) { return displaySQL(tab, conn) }

@@ -211,6 +211,7 @@ table.grid td.key{color:var(--warn)}
 .toolbar .pager{flex-wrap:wrap;row-gap:2px}
 .pager{display:flex;align-items:center;gap:6px;margin-left:auto;color:var(--fg-muted);font-size:12px}
 .pager .pg{width:24px;height:24px;display:grid;place-items:center;border:1px solid var(--border);background:transparent;border-radius:var(--r-sm);color:var(--fg-muted)}
+.pager .pg.pg-txt{width:auto;min-width:44px;padding:0 8px;font-size:11.5px;white-space:nowrap;cursor:pointer}
 .pager .pg:hover:not(:disabled){background:var(--muted);color:var(--fg)}
 .pager .pg:disabled{opacity:.35;cursor:not-allowed}
 .formula-bar{height:30px;flex:none;display:flex;align-items:center;gap:8px;padding:0 10px;background:var(--muted-2);border-bottom:1px solid var(--border-soft);font:12px var(--font-mono);color:var(--fg-muted)}

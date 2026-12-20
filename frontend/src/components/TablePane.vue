@@ -104,9 +104,8 @@ const totalRows = computed(() => {
 })
 const pages = computed(() => {
   if (!tab._paged) return 1
-  const lim = Number(tab.limit)
-  const cap = (!isNaN(lim) && lim > 0) ? Math.min(totalRows.value, lim) : totalRows.value
-  return Math.max(1, Math.ceil(cap / TB.PAGE_SIZE))
+  const ps = TB.pageSizeOf(tab)
+  return Math.max(1, Math.ceil(totalRows.value / ps))
 })
 const pendingSummary = computed(() => {
   const np = (tab.pending || []).length
@@ -1263,7 +1262,7 @@ async function loadBlobMeta(ri, j, forcedSeq) {
     const cid = await ensureOpen(c0)
     const sql = tab.dataSource === 'sql' ? (tab.querySql || '') : TB.blobSQL(tab, c0, col.name)
     if (!sql) throw new Error('无法生成读取二进制的 SQL')
-    const rowIdx = tab.dataSource === 'sql' ? ri : ((Math.max(1, tab.page) - 1) * TB.PAGE_SIZE + ri)
+    const rowIdx = tab.dataSource === 'sql' ? ri : ((Math.max(1, tab.page) - 1) * TB.pageSizeOf(tab) + ri)
     const j2 = await api('/api/cell/blob', { method: 'POST', body: { connection_id: cid, sql, params: [], row: rowIdx, column: col.name, format: 'json', max_bytes: 8 * 1024 * 1024 } })
     if (seq !== ui.blobSeq) return null
     if (!j2 || j2.ok === false) {
@@ -1653,7 +1652,7 @@ async function openBlob(ri, j) {
     const c0 = conn.value
     const cid = await ensureOpen(c0)
     const sql = tab.dataSource === 'sql' ? (tab.querySql || '') : TB.blobSQL(tab, c0, c.name)
-    const rowIdx = tab.dataSource === 'sql' ? ri : ((Math.max(1, tab.page) - 1) * TB.PAGE_SIZE + ri)
+    const rowIdx = tab.dataSource === 'sql' ? ri : ((Math.max(1, tab.page) - 1) * TB.pageSizeOf(tab) + ri)
     const j2 = await api('/api/cell/blob', { method: 'POST', body: { connection_id: cid, sql, params: [], row: rowIdx, column: c.name, format: 'json', max_bytes: 8 * 1024 * 1024 } })
     if (!j2 || j2.ok === false) throw new Error((j2 && j2.error) || '读取 Blob 失败')
     blob.data = j2
@@ -1680,7 +1679,7 @@ async function downloadBlob() {
     const c0 = conn.value
     const cid = await ensureOpen(c0)
     const sql = tab.dataSource === 'sql' ? (tab.querySql || '') : TB.blobSQL(tab, c0, blob.col.name)
-    const rowIdx = tab.dataSource === 'sql' ? blob.ri : ((Math.max(1, tab.page) - 1) * TB.PAGE_SIZE + blob.ri)
+    const rowIdx = tab.dataSource === 'sql' ? blob.ri : ((Math.max(1, tab.page) - 1) * TB.pageSizeOf(tab) + blob.ri)
     const resp = await rawFetch('/api/cell/blob', { method: 'POST', body: { connection_id: cid, sql, params: [], row: rowIdx, column: blob.col.name, format: 'raw', filename: tab.name + '_' + blob.col.name + '_' + (rowIdx + 1) + '.bin', max_bytes: 16 * 1024 * 1024 } })
     if (!resp.ok) { blob.error = '下载失败（HTTP ' + resp.status + '）'; return }
     const bl = await resp.blob()
@@ -1839,9 +1838,11 @@ onBeforeUnmount(() => {
       </span>
       <span class="spacer"></span>
       <div class="pager">
-        <button class="pg" :disabled="!(tab._paged && tab.page > 1)" @click="goPage(tab.page - 1)"><svg class="ic"><use href="#i-chev"/></svg></button>
+        <button class="pg pg-txt" id="tbPageFirst" title="第一页" aria-label="第一页" :disabled="!(tab._paged && tab.page > 1)" @click="goPage(1)">首页</button>
+        <button class="pg pg-txt" id="tbPagePrev" title="上一页" aria-label="上一页" :disabled="!(tab._paged && tab.page > 1)" @click="goPage(tab.page - 1)">上一页</button>
         <span><span id="tbPage">第 {{ tab.page }} / {{ pages }} 页</span> · <span id="tbCount">{{ countLabel }}</span></span>
-        <button class="pg" :disabled="!(tab._paged && tab.page < pages)" style="transform:rotate(180deg)" @click="goPage(tab.page + 1)"><svg class="ic"><use href="#i-chev"/></svg></button>
+        <button class="pg pg-txt" id="tbPageNext" title="下一页" aria-label="下一页" :disabled="!(tab._paged && tab.page < pages)" @click="goPage(tab.page + 1)">下一页</button>
+        <button class="pg pg-txt" id="tbPageLast" title="最后一页" aria-label="最后一页" :disabled="!(tab._paged && tab.page < pages)" @click="goPage(pages)">末页</button>
       </div>
     </div>
 
@@ -1851,8 +1852,8 @@ onBeforeUnmount(() => {
         <span class="fp-title"><svg class="ic"><use href="#i-filt"/></svg>筛选条件</span>
         <span class="muted">勾选 = 生效；取消勾选 = 忽略（灰色，不进 SQL）</span>
         <span class="spacer"></span>
-        <span class="fp-limit" title="默认返回 1000 行，0 表示不限">
-          <span class="dim">行数</span>
+        <span class="fp-limit" title="每页返回行数，默认 1000 行；修改后从第一页重新查询">
+          <span class="dim">每页</span>
           <input id="fpLimit" type="number" min="0" step="100" :value="tab.limit" aria-label="返回行数上限" @input="onLimitInput" />
           <button class="btn ghost" id="fpLimitApply" @click="applyLimit">应用</button>
         </span>
