@@ -183,9 +183,29 @@ async function restartService() {
   if (restarting.value || saving.value) return
   actionErr.value = ''
   actionMsg.value = ''
+  const portNum = Number(String(form.port || '').trim())
+  if (!isFinite(portNum) || portNum < 1 || portNum > 65535 || Math.floor(portNum) !== portNum) {
+    actionErr.value = t('端口必须是 1–65535 的整数', 'Port must be an integer between 1 and 65535')
+    return
+  }
   restarting.value = true
-  actionMsg.value = t('正在重启…', 'Restarting…')
+  actionMsg.value = t('正在保存设置…', 'Saving settings…')
   try {
+    let sj = await api('/api/server/settings', { method: 'POST', body: payload() })
+    if (sj && sj.ok !== true && sj.code === 'would_lock_out' && typeof window !== 'undefined') {
+      const ok = window.confirm(String(sj.error || '') + '\n\n' +
+        t('确认继续保存？保存后你当前的连接可能立即被拒绝。', 'Continue saving? Your current connection may be blocked immediately.'))
+      if (!ok) { restarting.value = false; actionMsg.value = ''; return }
+      sj = await api('/api/server/settings', { method: 'POST', body: payload({ confirm_lockout: true }) })
+    }
+    if (!sj || sj.ok !== true) {
+      actionErr.value = (sj && sj.error) || t('保存失败', 'Save failed')
+      actionMsg.value = ''
+      restarting.value = false
+      return
+    }
+    applySettings(sj)
+    actionMsg.value = t('正在重启…', 'Restarting…')
     const j = await api('/api/server/restart', { method: 'POST', body: {} })
     if (!j || j.ok !== true) {
       actionErr.value = (j && j.error) || t('重启服务失败', 'Failed to restart service')
@@ -286,7 +306,7 @@ onMounted(() => { loadSettings(false) })
                      :disabled="!canManage || restarting" placeholder="8730">
             </label>
           </div>
-          <p class="ss-hint">{{ t('修改监听地址或端口后需要点击「重启服务」才会生效；访问控制规则保存后立即生效。重启成功后页面会自动跳转到新地址。', 'Changes to bind address or port require clicking Restart service. Access rules take effect immediately after saving. The page redirects to the new address after a successful restart.') }}</p>
+          <p class="ss-hint">{{ t('修改监听地址或端口后点击「重启服务」会自动保存并重启（Windows 服务模式会重启 uvcat 服务）；访问控制规则保存后立即生效。重启成功后页面会自动跳转到新地址。', 'Clicking Restart service saves changes and restarts (in Windows service mode it restarts the uvcat service). Access rules take effect immediately after saving. The page redirects to the new address after a successful restart.') }}</p>
           <div class="ss-actions">
             <button id="serverSaveSettings" class="btn run" type="button"
                     :disabled="!canManage || saving || restarting" :title="denyTitle || 'POST /api/server/settings'"

@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -851,6 +852,50 @@ int run_service_run(int argc, char** argv) {
 }
 
 }  // namespace
+
+bool request_windows_service_restart(const std::string& data_dir,
+                                     std::string* err) {
+  ensure_dir_utf8(data_dir);
+  const std::string script = join_path(data_dir, "restart-service.cmd");
+  std::ofstream f(script, std::ios::binary | std::ios::trunc);
+  if (!f) {
+    if (err) *err = "无法写入重启脚本: " + script;
+    return false;
+  }
+  f << "@echo off\r\n"
+       "timeout /t 3 /nobreak >nul\r\n"
+       "for /L %%i in (1,1,40) do (\r\n"
+       "  sc start uvcat >nul 2>&1\r\n"
+       "  if not errorlevel 1 exit /b 0\r\n"
+       "  timeout /t 1 /nobreak >nul\r\n"
+       ")\r\n"
+       "exit /b 1\r\n";
+  f.close();
+  wchar_t sys[MAX_PATH];
+  const UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) {
+    if (err) *err = "GetSystemDirectoryW 失败";
+    return false;
+  }
+  std::wstring cmd = std::wstring(L"\"") + sys + L"\\cmd.exe\" /c \"\"" +
+                     to_wide(script) + L"\"\"";
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+  buf.push_back(0);
+  if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE,
+                      CREATE_NO_WINDOW, nullptr, nullptr,
+                      &si, &pi)) {
+    if (err) *err = win_error_text(GetLastError());
+    return false;
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
+}
 
 bool win_service_cli_requested(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {

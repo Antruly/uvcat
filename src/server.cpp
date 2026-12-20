@@ -4,6 +4,7 @@
 #include "uvcat/server.h"
 #ifdef _WIN32
 #include "uvcat/win_client_libs.h"
+#include "uvcat/winservice.h"
 #endif
 #include "uvcat/db/session.h"
 #include "uvcat/db/sql_split.h"
@@ -13829,23 +13830,42 @@ class UvcatServer::Impl {
         resp.status(status).json_str(e.dump());
         resp.end();
       };
-#ifdef _WIN32
-      if (cfg_.service_mode) {
-        fail(501, "unsupported",
-             "Windows 服务模式下不支持从设置页重启服务，请通过服务管理器"
-             "（services.msc）或 sc 命令重启 uvcat 服务");
-        return;
-      }
-      fail(501, "unsupported",
-           "Windows 版不支持从设置页自动重启，请关闭并重新启动 uvcat");
-      return;
-#endif
       const ServerSettings saved = server_settings_.get();
       const std::string bind = normalize_bind_text(saved.bind);
       if (!valid_bind_address(bind) || saved.port < 1 || saved.port > 65535) {
         fail(400, "invalid_settings", "保存的监听配置非法，无法重启");
         return;
       }
+#ifdef _WIN32
+      if (cfg_.service_mode) {
+        std::string rerr;
+        if (!request_windows_service_restart(cfg_.data_dir, &rerr)) {
+          fail(500, "restart_failed", "无法启动服务重启辅助进程: " + rerr);
+          return;
+        }
+        AuthInfo a = auth_for(req);
+        audit_event(a, "server_restart", "", "", "", true, "", "", 0,
+                    "bind=" + bind + ";port=" + std::to_string(saved.port) +
+                        ";service=windows");
+        nlohmann::json r;
+        r["ok"] = true;
+        r["restarting"] = true;
+        r["bind"] = bind;
+        r["port"] = saved.port;
+        r["url"] = server_url_for(bind, saved.port);
+        resp.json_str(r.dump());
+        resp.end();
+        const std::shared_ptr<std::atomic<bool>> exit_flag = exit_flag_;
+        std::thread([exit_flag]() {
+          std::this_thread::sleep_for(std::chrono::milliseconds(350));
+          exit_flag->store(true);
+        }).detach();
+        return;
+      }
+      fail(501, "unsupported",
+           "Windows 版不支持从设置页自动重启，请关闭并重新启动 uvcat");
+      return;
+#endif
       // 仅当目标端口与当前进程端口不同时才检测占用（同端口会在旧进程退出后释放）
       if (saved.port != static_cast<int>(cfg_.port)) {
         std::string berr;
