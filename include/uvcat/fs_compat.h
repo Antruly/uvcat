@@ -99,9 +99,26 @@ inline bool create_directories(const std::string& p) {
 
 inline bool rename(const std::string& from, const std::string& to) {
 #ifdef _WIN32
-  return MoveFileExA(from.c_str(), to.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED |
-                          MOVEFILE_WRITE_THROUGH) != 0;
+  // Windows 的 CRT rename() 在目标已存在时失败；原子替换必须用 MoveFileEx 的
+  // MOVEFILE_REPLACE_EXISTING。统一反斜杠，兼容数据目录里混用 '/' 的路径。
+  std::string a = from, b = to;
+  for (size_t i = 0; i < a.size(); ++i) if (a[i] == '/') a[i] = '\\';
+  for (size_t i = 0; i < b.size(); ++i) if (b[i] == '/') b[i] = '\\';
+  if (MoveFileExA(a.c_str(), b.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
+    return true;
+  DWORD e = GetLastError();
+  if (MoveFileExA(a.c_str(), b.c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0)
+    return true;
+  // 某些非 NTFS 文件系统/兼容层不支持原子替换：退化为删除后改名（在目标已存在时）
+  if (DeleteFileA(b.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) {
+    if (MoveFileExA(a.c_str(), b.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
+      return true;
+    e = GetLastError();
+  }
+  if (::rename(a.c_str(), b.c_str()) == 0) return true;
+  errno = (e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION) ? EACCES : EIO;
+  return false;
 #else
   return ::rename(from.c_str(), to.c_str()) == 0;
 #endif
