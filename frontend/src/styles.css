@@ -85,6 +85,10 @@ svg.ic{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-wid
 .tb-btn.on{background:var(--muted);color:var(--fg);border-color:var(--border)}
 .tb-btn.primary{background:#3f66f0;color:#fff;font-weight:600}
 .tb-btn.primary:hover{background:#4a6cf7}
+.tb-group-toggle{width:24px;min-width:24px;padding:0;justify-content:center;flex:0 0 auto;color:var(--fg-muted)}
+.tb-group-toggle .tb-fold-ic{width:13px;height:13px;transition:transform .15s ease}
+.tb-panel-btns{display:flex;align-items:center;gap:6px;flex:0 1 auto;min-width:0}
+.tb-panel-btns .tb-btn{flex:0 0 auto}
 .avatar{width:28px;height:28px;border-radius:50%;background:var(--muted);border:1px solid var(--border);display:grid;place-items:center;font:600 11px var(--font-mono);color:var(--fg-muted)}
 
 /* ======== Shell ======== */
@@ -1219,7 +1223,7 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
   html,body{height:100%;overflow:hidden;-webkit-text-size-adjust:100%}
   body{overflow:hidden}
   .topbar{height:auto;min-height:52px;padding:calc(5px + env(safe-area-inset-top)) 8px 5px;gap:6px;flex-wrap:nowrap;position:relative;z-index:60}
-  .topbar .search,.topbar #wsPill,.topbar .srv-host-pill,.topbar #btnConnBar,.topbar #btnObjects,.topbar #btnModules,.topbar #btnHistory,.topbar #btnDetails,.topbar #btnTheme,.topbar #btnUserMgr,.topbar #btnHelpAbout{display:none!important}
+  .topbar .search,.topbar #wsPill,.topbar .srv-host-pill,.topbar #btnFoldPanels,.topbar .tb-panel-btns,.topbar #btnTheme,.topbar #btnUserMgr,.topbar #btnHelpAbout{display:none!important}
   .brand{gap:5px;padding-right:0;flex:none}
   .brand-svg{height:21px}
   .brand-name{font-size:14px}
