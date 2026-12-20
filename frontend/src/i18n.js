@@ -563,6 +563,7 @@ const EN = {
   '总行数': 'Total rows',
   '分页': 'Pagination',
   '上一页': 'Previous',
+  '点击展开 ·': 'Click to expand ·',
   '下一页': 'Next',
   '第': 'Page',
   '页': '',

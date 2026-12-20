@@ -1488,7 +1488,7 @@ export function toggleConnBar() {
     buildHidden()
     S.connBarHidden = true
     try { localStorage.setItem('uvcat.connbar', '0') } catch (e) {}
-    toast('已隐藏连接标签栏：当前工作台合并显示全部查询标签')
+    toast('已收起连接标签栏：当前工作台合并显示全部查询标签')
   } else {
     syncHidden()
     S.connBarHidden = false
@@ -1497,7 +1497,7 @@ export function toggleConnBar() {
     const w = curWs()
     const c = w && w.activeConn ? connById(w.activeConn) : null
     if (c) switchConnection(c)
-    toast('已显示连接标签栏：标签按数据库连接分组')
+    toast('已展开连接标签栏：标签按数据库连接分组')
   }
   wsSave()
   S.tabRev = (S.tabRev || 0) + 1

@@ -3,7 +3,7 @@ import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick, reactive } 
 import {
   S, boot, activeConn, connById, activeTabs, activeTabId, activeTab, setActiveTab, closeTab, closeOtherTabs,
   closeTabsSide, closeAllTabs, openQueryTab, openConnTab, runQueryTab, loadTableTab, openTableTab, curWs, ctxOf, SYS_ID,
-  activateCtx, closeConnCtx, openModuleTab, setPanelZone, resetLayout, togglePanel, toggleRightDock, toggleLeftDock, applyLayout, saveSizes,
+  activateCtx, closeConnCtx, openModuleTab, setPanelZone, resetLayout, togglePanel, toggleRightDock, toggleLeftDock, toggleConnBar, applyLayout, saveSizes,
   zoneLabel, panelLabel, openDockMenuFor, wsSwitch, wsSave, loadHistory, loadConnections, toast, closeConnSessions,
   toggleConnTree, toggleDbNode, MOD_TITLE, DB_TYPES, TYPE_NAME,
   refreshTx, toggleTxReal, txBegin, txCommit, txRollback, resolveConfirm
@@ -373,6 +373,12 @@ onBeforeUnmount(() => {
       </div>
 
       <main class="main">
+        <button v-if="S.connBarHidden" class="conn-rail" id="btnExpandConnBar" type="button"
+                title="展开连接标签栏" aria-label="展开连接标签栏" aria-expanded="false" @click="toggleConnBar()">
+          <svg class="ic"><use href="#i-chev"/></svg>
+          <span>连接标签已收起</span>
+          <span class="conn-rail-sub">点击展开 · {{ ws ? ws.connTabs.length : 0 }} 个连接 · 标签已合并到下方标签栏</span>
+        </button>
         <div class="conn-tabs" id="connTabs" ref="connTabsRef" role="tablist" aria-label="数据库连接实例"
              :class="{ hidden: S.connBarHidden, compact: compactConn }">
           <template v-if="ws">

@@ -555,7 +555,7 @@ onBeforeUnmount(() => {
     </button>
     <span class="tb-btn srv-host-pill" id="srvHostPill" title="工作台与命令窗口全部在服务端运行并绑定登录用户；关闭浏览器不影响执行，重新登录自动恢复。新建工作台 = 单独的工作进程">服务端托管</span>
     <button class="tb-btn primary" id="btnNewQuery" @click="newQuery"><svg class="ic" style="width:14px;height:14px"><use href="#i-plus"/></svg>新建查询</button>
-    <button class="tb-btn" :class="{ on: !S.connBarHidden }" id="btnConnBar" :aria-pressed="!S.connBarHidden" title="显示 / 隐藏 连接标签栏" @click="toggleConnBar"><svg class="ic"><use href="#i-tb"/></svg>连接标签</button>
+    <button class="tb-btn" :class="{ on: !S.connBarHidden }" id="btnConnBar" :aria-pressed="!S.connBarHidden ? 'true' : 'false'" title="展开 / 收起 连接标签栏" @click="toggleConnBar"><svg class="ic"><use href="#i-tb"/></svg>连接标签</button>
     <button class="tb-btn" :class="{ on: panelVisible('objects') }" id="btnObjects" :aria-pressed="panelVisible('objects') ? 'true' : 'false'" title="展开 / 收起 对象面板" @click="togglePanel('objects')"><svg class="ic"><use href="#i-db"/></svg>对象</button>
     <button class="tb-btn" :class="{ on: panelVisible('modules') }" id="btnModules" :aria-pressed="panelVisible('modules') ? 'true' : 'false'" title="展开 / 收起 功能面板" @click="togglePanel('modules')"><svg class="ic"><use href="#i-proc"/></svg>功能</button>
     <button class="tb-btn" :class="{ on: panelVisible('history') }" id="btnHistory" :aria-pressed="panelVisible('history') ? 'true' : 'false'" title="展开 / 收起 查询历史面板" @click="togglePanel('history')"><svg class="ic"><use href="#i-hist"/></svg>历史</button>

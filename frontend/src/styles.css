@@ -313,6 +313,10 @@ pre.sql-preview{margin:0;padding:12px;background:var(--muted-2);border-radius:va
 .tree-row.conn.is-open .label{color:var(--fg);font-weight:600}
 /* ======== 连接标签页（最上层） ======== */
 .conn-tabs.hidden{display:none}
+.conn-rail{display:flex;align-items:center;gap:6px;width:100%;height:24px;padding:0 10px;border:0;border-bottom:1px solid var(--border);background:var(--bg-soft);color:var(--fg-muted);font-size:11.5px;cursor:pointer;flex:none;text-align:left;transition:background .12s,color .12s}
+.conn-rail:hover,.conn-rail:focus-visible{background:var(--accent-soft);color:var(--fg);outline:none}
+.conn-rail .ic{width:12px;height:12px;flex:none;transform:rotate(-90deg)}
+.conn-rail-sub{color:var(--fg-dim);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .conn-tabs{display:flex;align-items:flex-end;gap:2px;height:34px;padding:4px 8px 0;background:var(--bg-soft);border-bottom:1px solid var(--border);overflow:hidden;flex:none}
 .ctab{display:flex;align-items:center;gap:6px;min-width:36px;max-width:230px;flex:0 1 auto;padding:0 10px;height:30px;border:1px solid transparent;border-bottom:0;border-radius:8px 8px 0 0;background:transparent;color:var(--fg-muted);font-size:12px;cursor:pointer;overflow:hidden;flex-shrink:1}
 .ctab:hover{background:var(--muted);color:var(--fg)}
