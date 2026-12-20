@@ -76,6 +76,8 @@ svg.ic{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-wid
 }
 .search input{border:0;outline:0;background:transparent;flex:1;min-width:0;color:var(--fg)}
 .search kbd{font:500 10px var(--font-mono);border:1px solid var(--border);border-radius:4px;padding:1px 4px;color:var(--fg-dim)}
+.search-cat{flex:none;height:22px;max-width:58px;padding:0 3px;border:1px solid var(--border);border-radius:6px;background:var(--muted);color:var(--fg-muted);font-size:11px;line-height:20px;cursor:pointer;outline:none}
+.search-cat:hover,.search-cat:focus{border-color:var(--accent);color:var(--fg)}
 
 .tb-btn{
   height:30px;display:inline-flex;align-items:center;gap:6px;padding:0 10px;border-radius:var(--r-md);
@@ -781,10 +783,10 @@ table.mini tr:hover td{background:var(--row-hover)}
 
 /* 顶栏自适应：窄窗口收缩搜索框、面板开关只留图标，避免溢出 */
 @media (max-width:1500px){
-  .topbar .search{max-width:150px;flex:1 1 100px;min-width:80px}
+  .topbar .search{max-width:260px;flex:1 1 140px;min-width:130px}
   .conn-sub{max-width:120px}
 }
-@media (max-width:1360px){
+@media (max-width:1500px){
   #btnConnBar,#btnObjects,#btnModules,#btnHistory,#btnDetails{width:32px;padding:0;justify-content:center;gap:0;font-size:0}
   #btnConnBar .ic,#btnObjects .ic,#btnModules .ic,#btnHistory .ic,#btnDetails .ic{width:15px;height:15px}
   .conn-sub{max-width:110px}
@@ -793,6 +795,7 @@ table.mini tr:hover td{background:var(--row-hover)}
   .conn-sub{display:none}
   .search kbd{display:none}
   .brand-ver{display:none}
+  .topbar .srv-host-pill{display:none}
 }
 #loginPage{position:fixed;inset:0;z-index:200;display:grid;grid-template-columns:minmax(380px,1.05fr) minmax(380px,.95fr);background:var(--bg);overflow:auto}
 #loginPage.hidden{display:none}

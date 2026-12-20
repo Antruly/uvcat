@@ -220,6 +220,8 @@ const EN = {
   '按文件名筛选备份': 'Filter backups by filename',
   '连接不可用': 'Connection unavailable',
   '请先打开一个数据库连接': 'Open a database connection first',
+  '搜索分类': 'Search category',
+  '全部': 'All',
   '搜索': 'Search',
   '工作台': 'Workspace',
   '主工作台': 'Main workspace',

@@ -94,6 +94,19 @@ const activeIdx = ref(0)
 let searchSeq = 0
 let searchTimer = null
 const MAX_SEARCH = 10
+const SEARCH_CATS = [
+  { key: 'all', zh: '全部', en: 'All' },
+  { key: 'object', zh: '对象', en: 'Objects' },
+  { key: 'history', zh: '历史', en: 'History' },
+  { key: 'snippet', zh: '片段', en: 'Snippets' },
+  { key: 'backup', zh: '备份', en: 'Backups' }
+]
+const savedCat = localStorage.getItem('uvcat.searchCategory') || 'all'
+const searchCategory = ref(SEARCH_CATS.some(c => c.key === savedCat) ? savedCat : 'all')
+function onSearchCatChange() {
+  try { localStorage.setItem('uvcat.searchCategory', searchCategory.value) } catch (e) {}
+  if ((S.globalQuery || '').trim()) onSearchInput()
+}
 
 function lc(v) { return String(v == null ? '' : v).toLowerCase() }
 function qScore(primary, q) {
@@ -281,7 +294,9 @@ const searchResults = computed(() => {
     if (a._recency !== b._recency) return b._recency - a._recency
     return a.key < b.key ? -1 : (a.key > b.key ? 1 : 0)
   })
-  return merged.slice(0, MAX_SEARCH)
+  const cat = searchCategory.value
+  const filtered = cat === 'all' ? merged : merged.filter(it => (it.category || 'object') === cat)
+  return filtered.slice(0, MAX_SEARCH)
 })
 
 const searchGroups = computed(() => {
@@ -354,7 +369,7 @@ function onSearchInput() {
   searchTimer = setTimeout(async () => {
     searchTimer = null
     try {
-      const j = await api('/api/quick_search?' + enc({ q, limit: MAX_SEARCH }))
+      const j = await api('/api/quick_search?' + enc({ q, limit: MAX_SEARCH, category: searchCategory.value }))
       if (my !== searchSeq) return
       remoteItems.value = (j && j.ok !== false && Array.isArray(j.items)) ? j.items : []
     } catch (e) {
@@ -547,7 +562,9 @@ onBeforeUnmount(() => {
       <svg class="ic" style="width:14px;height:14px"><use href="#i-search"/></svg>
       <input id="globalSearch" v-model="S.globalQuery" :placeholder="t('搜索表、注释、历史、片段、备份…', 'Search tables, comments, history, snippets, backups…')" :aria-label="t('搜索', 'Search')" autocomplete="off"
              @input="onSearchInput" @focus="onSearchInput" @keydown="onSearchKey">
-      <kbd>⌘K</kbd>
+      <select class="search-cat" id="searchCat" v-model="searchCategory" @change="onSearchCatChange" :title="t('搜索分类', 'Search category')" :aria-label="t('搜索分类', 'Search category')">
+        <option v-for="c in SEARCH_CATS" :key="c.key" :value="c.key">{{ t(c.zh, c.en) }}</option>
+      </select>
     </div>
     <button class="tb-btn ws-btn" id="wsPill" title="工作台：切换 / 新建（最多 5 个）" @click.stop="toggleWsMenu">
       <svg class="ic"><use href="#i-cat"/></svg><span id="wsName">{{ wsName }}</span><span class="ws-cnt" id="wsCnt">{{ wsCount }}/{{ WS_MAX }}</span>

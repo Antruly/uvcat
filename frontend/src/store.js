@@ -106,7 +106,12 @@ export const S = reactive({
   connBarHidden: localStorage.getItem('uvcat.connbar') === '0',
   rightDockCollapsed: localStorage.getItem('uvcat.rightDockCollapsed') === '1',
   leftDockCollapsed: localStorage.getItem('uvcat.leftDockCollapsed') === '1',
-  topBtnsCollapsed: localStorage.getItem('uvcat.topBtnsCollapsed') === '1',
+  topBtnsCollapsed: (() => {
+    const v = localStorage.getItem('uvcat.topBtnsCollapsed')
+    if (v === '1') return true
+    if (v === '0') return false
+    return typeof window !== 'undefined' && window.innerWidth < 1360
+  })(),
   hidden: null,
   treeFilter: '',
   treeSel: '',

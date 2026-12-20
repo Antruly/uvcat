@@ -26229,7 +26229,7 @@ class UvcatServer::Impl {
   /// 角色只看连接元数据），再统一排序并截断到最多 10 条。
   void register_quick_search_routes() {
     auto run = [this](uvcpp_web_request& req, std::string raw_q, long long req_limit,
-                      uvcpp_web_response& resp) {
+                      std::string raw_cat, uvcpp_web_response& resp) {
       auto lower = [](std::string x) {
         for (size_t i = 0; i < x.size(); ++i)
           if (x[i] >= 'A' && x[i] <= 'Z')
@@ -26283,6 +26283,10 @@ class UvcatServer::Impl {
 
       const std::string q_trim = trim(raw_q);
       const std::string qlow = lower(q_trim);
+      std::string cat_filter = lower(trim(raw_cat));
+      if (cat_filter != "object" && cat_filter != "history" &&
+          cat_filter != "snippet" && cat_filter != "backup")
+        cat_filter = "all";
       long long lim = req_limit;
       if (lim <= 0) lim = 10;
       if (lim > 10) lim = 10;
@@ -26621,6 +26625,12 @@ class UvcatServer::Impl {
         }
       }
 
+      if (cat_filter != "all") {
+        cands.erase(std::remove_if(cands.begin(), cands.end(),
+                                   [&cat_filter](const Cand& c) {
+          return c.item.value("category", "") != cat_filter;
+        }), cands.end());
+      }
       std::sort(cands.begin(), cands.end(),
                 [](const Cand& x, const Cand& y) {
         if (x.quality != y.quality) return x.quality < y.quality;
@@ -26629,7 +26639,26 @@ class UvcatServer::Impl {
         return x.stable < y.stable;
       });
       const size_t matched_total = cands.size();
-      if (cands.size() > kLimit) cands.resize(kLimit);
+      if (cat_filter == "all") {
+        // 全部模式：先按分类各取最多 4 条，避免历史记录 SQL 命中把 10 条占满；
+        // 其它分类不足时再用剩余候选补满，只有历史能匹配时仍返回 10 条历史。
+        const size_t per_cap = 4;
+        std::vector<bool> taken(cands.size(), false);
+        std::vector<Cand> picked;
+        picked.reserve(kLimit < cands.size() ? kLimit : cands.size());
+        for (size_t i = 0; i < cands.size() && picked.size() < kLimit; ++i) {
+          const std::string cat = cands[i].item.value("category", "");
+          size_t used = 0;
+          for (size_t j = 0; j < picked.size(); ++j)
+            if (picked[j].item.value("category", "") == cat) ++used;
+          if (used < per_cap) { picked.push_back(cands[i]); taken[i] = true; }
+        }
+        for (size_t i = 0; i < cands.size() && picked.size() < kLimit; ++i)
+          if (!taken[i]) picked.push_back(cands[i]);
+        cands.swap(picked);
+      } else if (cands.size() > kLimit) {
+        cands.resize(kLimit);
+      }
 
       nlohmann::json flat = nlohmann::json::array();
       for (size_t i = 0; i < cands.size(); ++i) flat.push_back(cands[i].item);
@@ -26672,13 +26701,17 @@ class UvcatServer::Impl {
       if (lp && !lp->empty()) {
         try { lim = std::stoll(*lp); } catch (...) { lim = 10; }
       }
-      run(req, q, lim, resp);
+      std::string cat;
+      const std::string* cp = req.query("category");
+      if (cp) cat = *cp;
+      run(req, q, lim, cat, resp);
     });
 
     app_.post("/api/quick_search", [this, run](uvcpp_web_request& req,
                                                uvcpp_web_response& resp,
                                                uvcpp_web_next) {
       std::string q;
+      std::string cat;
       long long lim = 10;
       const std::string body(req.body_data(), req.body_size());
       if (!body.empty()) {
@@ -26694,10 +26727,12 @@ class UvcatServer::Impl {
                 try { lim = std::stoll(doc["limit"].get<std::string>()); } catch (...) { lim = 10; }
               }
             }
+            if (doc.contains("category") && doc["category"].is_string())
+              cat = doc["category"].get<std::string>();
           }
         } catch (...) {}
       }
-      run(req, q, lim, resp);
+      run(req, q, lim, cat, resp);
     });
   }
 
