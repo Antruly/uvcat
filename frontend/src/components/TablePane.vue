@@ -2080,7 +2080,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="formula-bar" @dblclick="openRawRow">
-      <span class="tag">{{ schema }}.{{ tab.name }}</span>
+      <span class="tag" id="tbConnCtx" :title="'当前连接：' + (conn ? conn.name : '未选择') + '；数据库：' + (schema || tab.db || '未选择')">{{ conn ? conn.name + ' · ' : '' }}{{ schema || tab.db || '未选择库' }}.{{ tab.name }}</span>
       <span class="tag">列 {{ cols.length }}</span>
       <span class="val" id="formulaVal" :title="formulaVal || '点击单元格选择'">{{ formulaVal || '点击单元格选择' }}</span>
     </div>

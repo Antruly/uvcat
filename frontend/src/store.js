@@ -271,6 +271,7 @@ export async function ensureOpen(conn) {
 export function closeConnSessions() {
   S.connections.forEach(c => { c._cid = '' })
   S._schemaSync = {}
+  S._schemaCid = {}
 }
 
 export async function testConnection(spec) {
@@ -482,24 +483,71 @@ export function treeContextOf(conn, node, dbName) {
   return { connId: conn.id, name, database, dbName: outDbName }
 }
 
-export function syncSessionSchema(conn, ctx) {
-  if (!conn || !ctx) return
+const schemaPending = new Map()
+
+/** 查询窗口当前应使用的数据库：优先对象树当前库，其次标签页记住的库，最后连接默认库。 */
+export function resolveTabDatabase(conn, tab) {
+  if (!conn) return ''
+  const isMssql = conn.db === 'sqlserver' || conn.db === 'mssql'
+  const tc = (S.treeCurDb && S.treeCurDb.connId === conn.id) ? S.treeCurDb : null
+  const treeDb = tc ? (isMssql ? (tc.database || tc.name || tc.dbName || '') : (tc.name || tc.database || tc.dbName || '')) : ''
+  if (isMssql) return (tab && (tab.database || tab.db)) || treeDb || conn.dbname || ''
+  if (tab && tab.type === 'table' && tab.db) return treeDb || tab.db || conn.dbname || ''
+  return treeDb || (tab && (tab.database || tab.db)) || conn.dbname || ''
+}
+
+/** 真实执行 USE，并等待后端完成；MySQL/MariaDB 之外直接跳过。 */
+export async function applySessionSchema(conn, target) {
+  if (!conn) return { ok: false, error: '连接不存在' }
   const eng = String(conn.db || '').toLowerCase()
-  if (eng !== 'mysql' && eng !== 'mariadb') return
-  const target = ctx.name || ctx.dbName || conn.dbname || ''
-  if (!target) return
+  if (eng !== 'mysql' && eng !== 'mariadb') return { ok: true, supported: false }
+  const db = String(target || '').trim()
+  if (!db) return { ok: false, code: 'no_database', error: '未选择数据库' }
+  const cid = await ensureOpen(conn)
   S._schemaSync = S._schemaSync || {}
-  if (S._schemaSync[conn.id] === target) return
-  S._schemaSync[conn.id] = target
-  ensureOpen(conn).then(cid => api('/api/connections/use', { method: 'POST', body: { connection_id: cid, schema: target } }))
-    .then(j => {
-      if (j && j.ok === false && S._schemaSync && S._schemaSync[conn.id] === target) delete S._schemaSync[conn.id]
-    })
-    .catch(() => { if (S._schemaSync && S._schemaSync[conn.id] === target) delete S._schemaSync[conn.id] })
+  S._schemaCid = S._schemaCid || {}
+  if (S._schemaSync[conn.id] === db && S._schemaCid[conn.id] === cid) {
+    return { ok: true, schema: db, supported: true }
+  }
+  const key = cid + '|' + db
+  if (schemaPending.has(key)) return schemaPending.get(key)
+  const p = (async () => {
+    const j = await api('/api/connections/use', { method: 'POST', body: { connection_id: cid, schema: db } })
+    if (j && j.ok !== false) {
+      S._schemaSync[conn.id] = db
+      S._schemaCid[conn.id] = cid
+      return j || { ok: true, schema: db, supported: true }
+    }
+    if (S._schemaSync[conn.id] === db) delete S._schemaSync[conn.id]
+    return j || { ok: false, error: '切换数据库失败' }
+  })().finally(() => { schemaPending.delete(key) })
+  schemaPending.set(key, p)
+  return p
+}
+
+export function syncSessionSchema(conn, ctx, force) {
+  if (!conn || !ctx) return Promise.resolve({ ok: false, error: '未选择数据库' })
+  const target = ctx.database && conn.db === 'sqlserver'
+    ? ctx.database
+    : (ctx.name || ctx.dbName || ctx.database || conn.dbname || '')
+  if (!target) return Promise.resolve({ ok: false, code: 'no_database', error: '未选择数据库' })
+  if (force) {
+    S._schemaSync = S._schemaSync || {}
+    delete S._schemaSync[conn.id]
+  }
+  return applySessionSchema(conn, target).catch(e => ({ ok: false, error: String((e && e.message) || e) }))
 }
 export function setTreeCurContext(conn, node, dbName) {
   const ctx = treeContextOf(conn, node, dbName)
   S.treeCurDb = ctx
+  const w = curWs()
+  if (w && conn) {
+    const cctx = ctxOf(w, conn.id)
+    if (cctx) {
+      const active = (cctx.tabs || []).find(t => t.id === cctx.activeTab)
+      if (active && active.type === 'query') active.database = ctx.name || ctx.dbName || ''
+    }
+  }
   syncSessionSchema(conn, ctx)
   return ctx
 }
@@ -545,10 +593,15 @@ export function ensureSysCtx(w) { return ensureCtx(w, SYS_ID) }
 
 function freshQuery(conn) {
   const id = 'q' + Date.now() + Math.floor(Math.random() * 1000)
+  let db = ''
+  if (conn) {
+    const tc = (S.treeCurDb && S.treeCurDb.connId === conn.id) ? S.treeCurDb : null
+    db = tc ? (tc.database || tc.name || tc.dbName || '') : (conn.dbname || '')
+  }
   return {
     id, type: 'query', title: '查询', sql: '-- ' + (conn ? conn.name : '') + '\n',
     sqlInit: '-- ' + (conn ? conn.name : '') + '\n', ran: false, result: null, error: '',
-    running: false, elapsed: 0, connId: conn ? conn.id : ''
+    running: false, elapsed: 0, connId: conn ? conn.id : '', database: db
   }
 }
 function nextQueryTitle(list) {
@@ -1088,6 +1141,9 @@ export async function loadTableTab(tab, opts = {}) {
   try {
     const cid = await ensureOpen(conn)
     const eng = TB.tableEngine(tab, conn)
+    if ((conn.db === 'mysql' || conn.db === 'mariadb') && (tab.db || tab.database)) {
+      try { await applySessionSchema(conn, tab.db || tab.database) } catch (e) {}
+    }
     if (eng === 'mongo') {
       const mf = TB.mongoFilter(tab.filter, tab.columns || [])
       const mbody = { connection_id: cid, collection: tab.name, limit: 200 }
@@ -1208,6 +1264,14 @@ export async function runQueryTab(tab, opts = {}) {
   try {
     const conn = connById(tab.connId) || activeConn()
     if (!conn) throw new Error('请选择连接')
+    const dbForRun = resolveTabDatabase(conn, tab)
+    if (dbForRun) {
+      tab.database = dbForRun
+      const engNow = String(conn.db || '').toLowerCase()
+      if (engNow === 'mysql' || engNow === 'mariadb') {
+        try { await applySessionSchema(conn, dbForRun) } catch (e) {}
+      }
+    }
     const cid = await ensureOpen(conn)
     const t0 = performance.now()
     const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
@@ -1847,7 +1911,29 @@ async function restoreTreeSnapshot(snap) {
     if (c) {
       S.treeCurDb = Object.assign({}, snap.treeCurDb)
       if (snap.treeSel) S.treeSel = snap.treeSel
-      syncSessionSchema(c, S.treeCurDb)
+      await syncSessionSchema(c, S.treeCurDb, true)
+    }
+  }
+  // 恢复每个连接当前窗口所用数据库（树快照缺失时用活动标签页 / 表标签的库兜底）
+  const wNow = curWs()
+  if (wNow) {
+    for (const ctx of (wNow.connTabs || [])) {
+      if (!ctx || !ctx.connId || ctx.connId === SYS_ID) continue
+      const c = connById(ctx.connId)
+      if (!c) continue
+      const active = (ctx.tabs || []).find(t => t.id === ctx.activeTab) || (ctx.tabs || [])[0]
+      const tabDb = active ? String(active.db || active.database || active.schema || '') : ''
+      const treeIsThis = S.treeCurDb && S.treeCurDb.connId === c.id
+      const targetDb = (treeIsThis ? (c.db === 'sqlserver' ? (S.treeCurDb.database || S.treeCurDb.name || '') : (S.treeCurDb.name || S.treeCurDb.database || '')) : '') || tabDb || c.dbname || ''
+      if (!targetDb) continue
+      if (!treeIsThis) {
+        S.treeCurDb = { connId: c.id, name: c.db === 'sqlserver' ? 'dbo' : targetDb, database: c.db === 'sqlserver' ? targetDb : '', dbName: targetDb }
+      }
+      for (const t of (ctx.tabs || [])) {
+        if (t && t.type === 'query' && !t.database) t.database = targetDb
+      }
+      if (active && active.type === 'query') active.database = targetDb
+      await applySessionSchema(c, targetDb).catch(() => ({}))
     }
   }
   S.tabRev = (S.tabRev || 0) + 1

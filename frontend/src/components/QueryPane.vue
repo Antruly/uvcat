@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
-  S, connById, activeConn, ensureOpen, runQueryTab, stopQueryTab, openQueryTab, toast
+  S, connById, activeConn, ensureOpen, runQueryTab, stopQueryTab, openQueryTab, toast, resolveTabDatabase
 } from '../store'
 import { highlightSQL, formatSQL, fetchExplain, exportResultCsv, connOfTab, escHtml } from '../query'
 import { api } from '../api'
@@ -30,6 +30,13 @@ if (ui.extHeight === undefined) ui.extHeight = null
 if (ui.extOpen === undefined) ui.extOpen = false
 
 const MAX_DOM_ROWS = 500
+
+const ctxConn = computed(() => connById(tab.connId) || activeConn())
+const ctxDb = computed(() => {
+  const c = ctxConn.value
+  return c ? (resolveTabDatabase(c, tab) || '') : ''
+})
+watch(ctxDb, (db) => { if (db) tab.database = db }, { immediate: true })
 
 const taRef = ref(null)
 const hlRef = ref(null)
@@ -883,6 +890,9 @@ onBeforeUnmount(() => {
           <template v-else><svg class="ic"><use href="#i-play"/></svg>运行 <span class="kbd">Ctrl+Enter</span></template>
         </button>
         <button class="btn ghost stop-btn" id="btnStop" title="停止当前查询（Esc）" :disabled="!tab.running" @click="stop">■ 停止</button>
+        <span class="ctx-pill" id="qConnDb" :title="'当前连接：' + (ctxConn ? ctxConn.name : '未选择') + '；默认数据库：' + (ctxDb || '未选择数据库')">
+          <span class="ctx-conn">{{ ctxConn ? ctxConn.name : '未选择连接' }}</span><span class="ctx-sep">·</span><span class="ctx-db" :class="{ none: !ctxDb }">{{ ctxDb || '未选择数据库' }}</span>
+        </span>
         <span class="exec-stat" id="execStat" :class="{ running: tab.running, stopped: !tab.running && tab.lastRun && tab.lastRun.canceled }" :title="execStatTitle">
           <template v-if="tab.running"><span class="live-dot"></span>执行中 <b id="execT">{{ liveElapsedText }}</b></template>
           <template v-else-if="tab.lastRun">最后执行 {{ fmtClock(tab.lastRun.at) }} · 用时 {{ fmtElapsed(tab.lastRun.ms) }}<span v-if="tab.lastRun.canceled" class="cancel-tag">已停止</span></template>
