@@ -696,6 +696,43 @@ bool json_get_bool(const std::string& body, const std::string& key,
   return fallback;
 }
 
+
+// 查询作用域内的默认库切换：MySQL 视图定义里的 DATABASE()/SCHEMA()
+// 取会话默认库；打开 `schema`.`view` 时临时切到视图所在库，
+// 行为与命令窗口先 USE schema 再查询保持一致，查询结束后恢复。
+struct ScopedSchema {
+  DbSession* sess = nullptr;
+  std::string prev;
+  bool active = false;
+  static std::string q(const std::string& s) {
+    std::string o = "`";
+    for (char c : s) { if (c == '`') o += "``"; else o += c; }
+    o += "`";
+    return o;
+  }
+  bool enter(DbSession* s, const std::string& schema, std::string* err) {
+    if (!s || schema.empty()) return true;
+    const std::string b = s->backend();
+    if (b != "mysql" && b != "mariadb") return true;
+    prev = s->database_name();
+    if (prev == schema) return true;
+    ResultSet r = s->query("USE " + q(schema));
+    if (!r.ok) {
+      if (err) *err = r.error.empty() ? "切换默认数据库失败" : r.error;
+      return false;
+    }
+    sess = s;
+    active = true;
+    return true;
+  }
+  ~ScopedSchema() {
+    if (active && sess && !prev.empty()) {
+      ResultSet r = sess->query("USE " + q(prev));
+      (void)r;
+    }
+  }
+};
+
 /// 提取 JSON 数字字段（如 "port":5432）
 long long json_get_num(const std::string& body, const std::string& key,
                        long long fallback) {
@@ -3875,12 +3912,47 @@ class UvcatServer::Impl {
     });
 
     // 执行查询
+    app_.post("/api/connections/use", [this](uvcpp_web_request& req,
+                                            uvcpp_web_response& resp,
+                                            uvcpp_web_next next) {
+      std::string body(req.body_data(), req.body_size());
+      const std::string id = json_get(body, "connection_id");
+      std::string schema = json_get(body, "schema");
+      const std::string database = json_get(body, "database");
+      if (schema.empty()) schema = database;
+      auto fail = [&resp](const std::string& msg) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"" +
+                                  json_escape(msg) + "\"}");
+        resp.end();
+      };
+      if (schema.empty()) { fail("schema 不能为空"); return; }
+      auto* sess = sessions_.get(id);
+      if (!sess) { fail("unknown connection"); return; }
+      run_async(resp, next, [sess, schema](std::string* out) {
+        std::string err;
+        const std::string b = sess->backend();
+        if (b == "mysql" || b == "mariadb") {
+          if (!sess->use_database(schema, &err)) {
+            *out = "{\"ok\":false,\"error\":\"" +
+                   json_escape(sanitize_error(err)) + "\"}";
+            return true;
+          }
+          *out = "{\"ok\":true,\"schema\":\"" + json_escape(schema) +
+                 "\",\"supported\":true}";
+          return true;
+        }
+        *out = "{\"ok\":true,\"supported\":false}";
+        return true;
+      });
+    });
+
     app_.post("/api/query", [this](uvcpp_web_request& req,
                                    uvcpp_web_response& resp,
                                    uvcpp_web_next next) {
       std::string body(req.body_data(), req.body_size());
       auto id = json_get(body, "connection_id");
       auto sql = json_get(body, "sql");
+      const std::string schema_ctx = json_get(body, "schema");
       auto params = json_get_array(body, "params");
       const AuthInfo auth = auth_for(req);
       MaskRuntime mask_rt;
@@ -3933,7 +4005,7 @@ class UvcatServer::Impl {
       w->queue_work(
           app_.loop(),
           [this, auth, sess, sql, params, rp, max_rows, hist, id, conn_name, qt,
-           atomic, reg, mask_rt, do_mask](uvcpp_work*) mutable {
+           atomic, reg, mask_rt, do_mask, schema_ctx](uvcpp_work*) mutable {
             // auto_reconnect：查询前探活，失败则重建会话并换用新会话指针
             if (reg->spec_of(id).auto_reconnect) {
               if (!sess->ping()) {
@@ -3956,6 +4028,14 @@ class UvcatServer::Impl {
                 }
                 sess = ns;
               }
+            }
+            ScopedSchema schema_scope;
+            std::string schema_err;
+            if (!schema_scope.enter(sess, schema_ctx, &schema_err)) {
+              rp->json_str("{\"ok\":false,\"error\":\"" +
+                           json_escape(sanitize_error(schema_err)) + "\"}");
+              rp->end();
+              return;
             }
             // 先按方言切分：单条语句走原路径（行为逐字节不变），多条走
             // `query_multi`。切分在请求线程已经做过一次只为判断，这里拿到
@@ -4116,6 +4196,7 @@ class UvcatServer::Impl {
       std::string body(req.body_data(), req.body_size());
       std::string id = json_get(body, "connection_id");
       std::string sql = json_get(body, "sql");
+      const std::string schema_ctx = json_get(body, "schema");
       auto params = json_get_array(body, "params");
       const long long req_limit = json_get_num(body, "limit",
                                                static_cast<long long>(cfg_.max_rows));
@@ -4173,7 +4254,8 @@ class UvcatServer::Impl {
 
       run_async(resp, next, [sess, kind, sql, params, offset, fetch, limit,
                              want_count, truncated, this, id,
-                             conn_name, qt, mask_rt, do_mask, auth](std::string* out) {
+                             conn_name, qt, mask_rt, do_mask, auth,
+                             schema_ctx](std::string* out) {
         PagingSql page;
         std::string err;
         auto emit_error = [&](const std::string& msg,
@@ -4196,6 +4278,10 @@ class UvcatServer::Impl {
           *out += ",\"error\":\"" + json_escape(sanitize_error(msg)) + "\"}";
           return true;
         };
+        ScopedSchema schema_scope;
+        std::string schema_err;
+        if (!schema_scope.enter(sess, schema_ctx, &schema_err))
+          return emit_error(schema_err);
         if (!build_page_sql(kind, sql, params, offset, fetch, &page, &err))
           return emit_error(err);
 

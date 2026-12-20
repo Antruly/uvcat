@@ -262,6 +262,7 @@ export async function ensureOpen(conn) {
 
 export function closeConnSessions() {
   S.connections.forEach(c => { c._cid = '' })
+  S._schemaSync = {}
 }
 
 export async function testConnection(spec) {
@@ -473,9 +474,25 @@ export function treeContextOf(conn, node, dbName) {
   return { connId: conn.id, name, database, dbName: outDbName }
 }
 
+export function syncSessionSchema(conn, ctx) {
+  if (!conn || !ctx) return
+  const eng = String(conn.db || '').toLowerCase()
+  if (eng !== 'mysql' && eng !== 'mariadb') return
+  const target = ctx.name || ctx.dbName || conn.dbname || ''
+  if (!target) return
+  S._schemaSync = S._schemaSync || {}
+  if (S._schemaSync[conn.id] === target) return
+  S._schemaSync[conn.id] = target
+  ensureOpen(conn).then(cid => api('/api/connections/use', { method: 'POST', body: { connection_id: cid, schema: target } }))
+    .then(j => {
+      if (j && j.ok === false && S._schemaSync && S._schemaSync[conn.id] === target) delete S._schemaSync[conn.id]
+    })
+    .catch(() => { if (S._schemaSync && S._schemaSync[conn.id] === target) delete S._schemaSync[conn.id] })
+}
 export function setTreeCurContext(conn, node, dbName) {
   const ctx = treeContextOf(conn, node, dbName)
   S.treeCurDb = ctx
+  syncSessionSchema(conn, ctx)
   return ctx
 }
 
@@ -1074,7 +1091,7 @@ export async function loadTableTab(tab, opts = {}) {
         }
       }
       if (opts.fromSql) {
-        const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: opts.sql } })
+        const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql: opts.sql, schema: tab.db || '' } })
         if (tab._loadToken !== myToken) return
         if (!j || j.ok === false) throw new Error((j && j.error) || '查询失败')
         if (Array.isArray(j.columns) && j.columns.length) {
@@ -1097,7 +1114,7 @@ export async function loadTableTab(tab, opts = {}) {
         const offset = (page - 1) * pageSize
         const wantCount = opts.count !== false && (page === 1 || opts.count === true)
         const j = await api('/api/query/page', { method: 'POST', body: {
-          connection_id: cid, sql: base, limit: pageSize, offset, count: wantCount } })
+          connection_id: cid, sql: base, schema: tab.db || '', limit: pageSize, offset, count: wantCount } })
         if (!j || j.ok === false) throw new Error((j && j.error) || '查询失败')
         if (tab._loadToken !== myToken) return
         tab.rows = j.rows || []

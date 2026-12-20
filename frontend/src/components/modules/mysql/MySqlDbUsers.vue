@@ -100,7 +100,13 @@ const selectedDetailAttr = computed(() => {
   if (selectedLocked.value) parts.push('LOCKED')
   return parts.join(' ')
 })
-const schemaObjects = computed(() => collectSchemaObjects(selectedPrivMap.value, curConn.value && curConn.value.dbname))
+const curSchema = computed(() => {
+  const c = curConn.value
+  if (!c) return ''
+  const tc = (S.treeCurDb && S.treeCurDb.connId === c.id) ? (S.treeCurDb.name || '') : ''
+  return tc || c.dbname || ''
+})
+const schemaObjects = computed(() => collectSchemaObjects(selectedPrivMap.value, curSchema.value))
 
 const userSummaries = computed(() => {
   const map = privMapAll.value
@@ -196,7 +202,7 @@ async function loadData(opts = {}) {
   try {
     const cid = await ensureOpen(c)
     if (!alive || seq !== loadSeq) return
-    const schema = c.dbname || ''
+    const schema = curSchema.value
     const [uR, pR, dR] = await Promise.all([
       reqJson('/api/meta/users?' + enc({ connection_id: cid })),
       reqJson('/api/meta/privileges?' + enc({ connection_id: cid, schema })),
@@ -274,6 +280,10 @@ watch(selectedConnId, (id, old) => {
 })
 watch(() => props.conn && props.conn.id, id => {
   if (id && id !== selectedConnId.value) selectedConnId.value = id
+})
+watch(curSchema, (nm, old) => {
+  if (!nm || nm === old) return
+  if (alive && !loading.value) loadData({ keepSelection: true })
 })
 watch(searchInput, v => {
   if (searchTimer) clearTimeout(searchTimer)

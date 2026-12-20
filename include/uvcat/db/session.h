@@ -370,6 +370,14 @@ class DbSession {
   /// 当前连接的数据库名（`.uvb`/`.nb3` 的 Catalog 字段用它）
   virtual std::string database_name() const { return std::string(); }
 
+  /// 切换当前会话的默认数据库/模式（MySQL: USE db；前端在对象树选中库时调用，
+  /// 让视图里的 DATABASE() 与数据库功能页默认库都跟随当前选中的库）。
+  virtual bool use_database(const std::string& db, std::string* err) {
+    (void)db;
+    if (err) *err = "该后端不支持切换默认数据库";
+    return false;
+  }
+
   /// 会话在服务器侧的标识（MySQL: CONNECTION_ID()，PG: pg_backend_pid()）
   /// 用于取消正在执行的查询。不支持时返回 0。
   virtual uint64_t server_session_id() { return 0; }

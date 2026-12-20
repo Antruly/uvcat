@@ -168,6 +168,7 @@ class MysqlSession final : public DbSession {
     }
     rs.elapsed_ms = elapsed_ms(t0);
     tx_.after_statement(sql, rs.ok);
+    if (rs.ok) note_use_statement(sql);
     return rs;
   }
 
@@ -213,6 +214,7 @@ class MysqlSession final : public DbSession {
     }
     rs.elapsed_ms = elapsed_ms(t0);
     tx_.after_statement(sql, rs.ok);
+    if (rs.ok) note_use_statement(sql);
     return rs;
   }
 
@@ -354,6 +356,21 @@ class MysqlSession final : public DbSession {
 
   const std::string& last_error() const override { return error_; }
   std::string database_name() const override { return db_name_; }
+  bool use_database(const std::string& db, std::string* err) override {
+    if (!open_) { if (err) *err = "not connected"; return false; }
+    if (db.empty()) { if (err) *err = "数据库名不能为空"; return false; }
+    if (db == db_name_) return true;
+    std::string q = "USE `";
+    for (char c : db) { if (c == '`') q += "``"; else q += c; }
+    q += "`";
+    ResultSet rs = query(q);
+    if (!rs.ok) {
+      if (err) *err = rs.error.empty() ? "切换默认数据库失败" : rs.error;
+      return false;
+    }
+    db_name_ = db;
+    return true;
+  }
   std::string backend() const override { return "mysql"; }
 
   DbCapability capabilities() const override {
@@ -367,6 +384,32 @@ class MysqlSession final : public DbSession {
   }
 
  private:
+  /// 用户手写 `USE db` 成功后同步 db_name_，避免后续模块页仍按旧默认库取元数据。
+  void note_use_statement(const std::string& sql) {
+    size_t i = 0;
+    while (i < sql.size() && std::isspace(static_cast<unsigned char>(sql[i]))) ++i;
+    if (i + 3 > sql.size()) return;
+    std::string kw = sql.substr(i, 3);
+    for (char& c : kw) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (kw != "use") return;
+    i += 3;
+    if (i >= sql.size() || !std::isspace(static_cast<unsigned char>(sql[i]))) return;
+    while (i < sql.size() && std::isspace(static_cast<unsigned char>(sql[i]))) ++i;
+    std::string name;
+    if (i < sql.size() && sql[i] == '`') {
+      ++i;
+      while (i < sql.size()) {
+        if (sql[i] == '`') {
+          if (i + 1 < sql.size() && sql[i + 1] == '`') { name += '`'; i += 2; continue; }
+          break;
+        }
+        name += sql[i++];
+      }
+    } else {
+      while (i < sql.size() && !std::isspace(static_cast<unsigned char>(sql[i])) && sql[i] != ';') name += sql[i++];
+    }
+    if (!name.empty()) db_name_ = name;
+  }
   /// 事务三件套。走 `execute` 而不是 `query`：BEGIN/COMMIT/ROLLBACK 不产生
   /// 结果集，`query` 会按结果语句处理并拿到空表。
   bool exec_tx(TxOp op, std::string* err) {

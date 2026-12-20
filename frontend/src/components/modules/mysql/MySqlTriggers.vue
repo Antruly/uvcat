@@ -109,8 +109,10 @@ async function loadSchemas(cid, seq, keep) {
     return
   }
   const c = curConn.value
+  const tc = (S.treeCurDb && c && S.treeCurDb.connId === c.id) ? (S.treeCurDb.name || '') : ''
   const dbn = c && c.dbname ? c.dbname : ''
-  if (dbn && names.includes(dbn)) schemaSel.value = dbn
+  if (tc && names.includes(tc)) schemaSel.value = tc
+  else if (dbn && names.includes(dbn)) schemaSel.value = dbn
   else if (names.includes('devdb')) schemaSel.value = 'devdb'
   else schemaSel.value = names[0] || ''
 }
@@ -211,6 +213,12 @@ watch(selectedConnId, (id, old) => {
 })
 watch(() => props.conn && props.conn.id, id => {
   if (id && isMySqlConn(props.conn) && id !== selectedConnId.value) selectedConnId.value = id
+})
+watch(() => (S.treeCurDb && curConn.value && S.treeCurDb.connId === curConn.value.id) ? S.treeCurDb.name : '', (nm) => {
+  if (!nm || nm === schemaSel.value || !schemas.value.includes(nm) || loading.value || busy.value) return
+  schemaSel.value = nm
+  actionError.value = ''
+  reloadTriggers()
 })
 
 function onSchemaChange(e) {
