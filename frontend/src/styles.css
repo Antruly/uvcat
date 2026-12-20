@@ -1876,3 +1876,7 @@ td.bin .bin-ph{color:#8fb7ff;border-color:rgba(126,145,255,.45);background:rgba(
 #tbGrid table.grid.editable-grid tbody tr.pending td{height:30px;padding-top:2px;padding-bottom:2px;vertical-align:middle}
 #tbGrid table.grid.editable-grid.compact-grid tbody tr.pending td{height:26px;padding-top:1px;padding-bottom:1px}
 #tbGrid table.grid tbody tr.vspace td{padding:0!important;border:0!important;background:transparent!important;line-height:0;font-size:0}
+
+/* 查询结果虚拟滚动行高与占位 */
+#results table.grid[data-grid="res"] tbody tr.q-drow td{height:30px;padding-top:0;padding-bottom:0;vertical-align:middle;line-height:20px}
+#results table.grid tbody tr.q-vspace td{padding:0!important;border:0!important;background:transparent!important;line-height:0;font-size:0}

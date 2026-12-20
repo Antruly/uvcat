@@ -397,6 +397,60 @@ const rows = computed(() => (tab.result && tab.result.rows) || [])
 const visibleRows = computed(() => rows.value.slice(0, MAX_DOM_ROWS))
 const cols = computed(() => (tab.result && tab.result.columns) || [])
 const hasGrid = computed(() => !!tab.result && cols.value.length > 0)
+/* 结果表格行虚拟滚动：大结果 / 宽表只渲染视口附近行，避免弱机器上万个单元格卡死 */
+const Q_ROW_H = 30
+const Q_VIRTUAL_THRESHOLD = 80
+const Q_OVERSCAN = 8
+const qScrollTop = ref(0)
+const qViewportH = ref(0)
+const qHeadH = ref(0)
+const qVirtual = computed(() => visibleRows.value.length > Q_VIRTUAL_THRESHOLD)
+const qStart = computed(() => {
+  if (!qVirtual.value) return 0
+  const y = Math.max(0, qScrollTop.value - qHeadH.value)
+  return Math.max(0, Math.floor(y / Q_ROW_H) - Q_OVERSCAN)
+})
+const qEnd = computed(() => {
+  const n = visibleRows.value.length
+  if (!qVirtual.value) return n
+  const vh = qViewportH.value || 600
+  const y = Math.max(0, qScrollTop.value + vh - qHeadH.value)
+  return Math.min(n, Math.ceil(y / Q_ROW_H) + Q_OVERSCAN + 1)
+})
+const qVrows = computed(() => {
+  if (!qVirtual.value) return visibleRows.value.map((r, i) => ({ r, ri: i }))
+  const rs = visibleRows.value
+  const out = []
+  for (let i = qStart.value; i < qEnd.value; i++) {
+    if (rs[i] !== undefined) out.push({ r: rs[i], ri: i })
+  }
+  return out
+})
+const qTopPad = computed(() => qVirtual.value ? qStart.value * Q_ROW_H : 0)
+const qBottomPad = computed(() => qVirtual.value ? Math.max(0, visibleRows.value.length - qEnd.value) * Q_ROW_H : 0)
+const qColspan = computed(() => cols.value.length + 1)
+function measureQGrid() {
+  const el = gridScrollRef.value
+  if (!el) return
+  qViewportH.value = el.clientHeight
+  qScrollTop.value = el.scrollTop
+  const th = el.querySelector('thead')
+  if (th) qHeadH.value = Math.round(th.getBoundingClientRect().height)
+}
+let qScrollRaf = 0
+let qBlobTimer = 0
+function onQGridScroll() {
+  if (qScrollRaf) return
+  qScrollRaf = requestAnimationFrame(() => {
+    qScrollRaf = 0
+    const el = gridScrollRef.value
+    if (!el) return
+    qScrollTop.value = el.scrollTop
+    qViewportH.value = el.clientHeight
+    clearTimeout(qBlobTimer)
+    qBlobTimer = setTimeout(() => { if (qPrefetchAlive) prefetchBlobs() }, 140)
+  })
+}
 let qPrefetchAlive = true
 const MAX_BLOB_PREFETCH = 200
 
@@ -482,12 +536,13 @@ function ensureBlobLoaded(ri, ci) {
 async function prefetchBlobs() {
   if (!qPrefetchAlive) return
   const seq = ui.blobSeq
-  const rs = visibleRows.value || []
+  const rs = qVrows.value || []
   const cs = cols.value || []
   const jobs = []
   outer:
-  for (let ri = 0; ri < rs.length; ri++) {
-    const row = rs[ri]
+  for (let k = 0; k < rs.length; k++) {
+    const ri = rs[k].ri
+    const row = rs[k].r
     for (let ci = 0; ci < cs.length; ci++) {
       if (!isBinaryCol(cs[ci])) continue
       if (isNullVal(row[ci])) continue
@@ -622,8 +677,14 @@ watch(() => tab.result, () => {
   selRow.value = -1
   ui.sel = { i: null, j: null }
   clearBlobMeta()
-  prefetchBlobs()
-  nextTick(scheduleFit)
+  nextTick(() => {
+    const el = gridScrollRef.value
+    if (el) el.scrollTop = 0
+    qScrollTop.value = 0
+    measureQGrid()
+    prefetchBlobs()
+    scheduleFit()
+  })
 })
 watch(() => [ui.extOpen, ui.sel && ui.sel.i, ui.sel && ui.sel.j], () => {
   if (!ui.extOpen) return
@@ -659,14 +720,15 @@ function scheduleFit() {
 function attachRo(el) {
   if (ro) { ro.disconnect(); ro = null }
   if (el && window.ResizeObserver) {
-    ro = new ResizeObserver(() => scheduleFit())
+    ro = new ResizeObserver(() => { scheduleFit(); measureQGrid() })
     ro.observe(el)
     scheduleFit()
+    measureQGrid()
   }
 }
 watch(gridScrollRef, el => attachRo(el))
-watch(gridRef, el => { if (el) scheduleFit() })
-watch(() => tab.running, v => { if (!v) scheduleFit() })
+watch(gridRef, el => { if (el) nextTick(() => { scheduleFit(); measureQGrid() }) })
+watch(() => tab.running, v => { if (!v) nextTick(() => { measureQGrid(); scheduleFit(); if (qPrefetchAlive) prefetchBlobs() }) })
 
 /* ---------- snippets ---------- */
 function openSnippetSave() {
@@ -733,6 +795,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   qPrefetchAlive = false
+  if (qScrollRaf) cancelAnimationFrame(qScrollRaf)
+  clearTimeout(qBlobTimer)
   ui.blobSeq++
   window.removeEventListener('resize', onResize)
   document.removeEventListener('selectionchange', onDocSelectionChange)
@@ -872,7 +936,7 @@ onBeforeUnmount(() => {
           <b>执行成功</b>
           <span>影响 {{ tab.result.affected_rows }} 行 · 用时 {{ fmtElapsed(tab.result.ms || 0) }}</span>
         </div>
-        <div v-else class="grid-scroll" ref="gridScrollRef">
+        <div v-else class="grid-scroll qres-scroll" id="qResultsGrid" ref="gridScrollRef" @scroll.passive="onQGridScroll">
           <table class="grid" data-grid="res" ref="gridRef">
             <thead>
               <tr>
@@ -881,20 +945,22 @@ onBeforeUnmount(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="(row, ri) in visibleRows" :key="ri" :data-i="ri"
-                  :class="{ sel: selRow === ri, 'uv-q-row-sel': ui.sel && ui.sel.i === ri }" @click="onResultRowClick($event, ri)">
-                <td class="rowno">{{ ri + 1 }}</td>
-                <td v-for="(v, ci) in row" :key="ci" :data-j="ci"
-                    :class="[cellClass(cols[ci], v), isBinaryCol(cols[ci]) ? 'bin' : '', (ui.sel && ui.sel.i === ri && ui.sel.j === ci) ? 'uv-q-cell-sel' : '']"
+              <tr v-if="qTopPad > 0" class="q-vspace" aria-hidden="true"><td :colspan="qColspan" :style="{ height: qTopPad + 'px' }"></td></tr>
+              <tr v-for="vr in qVrows" :key="'qr' + vr.ri" :data-i="vr.ri" class="q-drow"
+                  :class="{ sel: selRow === vr.ri, 'uv-q-row-sel': ui.sel && ui.sel.i === vr.ri }" @click="onResultRowClick($event, vr.ri)">
+                <td class="rowno">{{ vr.ri + 1 }}</td>
+                <td v-for="(v, ci) in vr.r" :key="ci" :data-j="ci"
+                    :class="[cellClass(cols[ci], v), isBinaryCol(cols[ci]) ? 'bin' : '', (ui.sel && ui.sel.i === vr.ri && ui.sel.j === ci) ? 'uv-q-cell-sel' : '']"
                     :title="isBinaryCol(cols[ci]) ? '二进制数据 · 点击在扩展框中查看 HEX' : cellTitle(v)">
                   <template v-if="isBinaryCol(cols[ci])">
-                    <span v-if="binIsNull(ri, ci, v)" class="nul">NULL</span>
-                    <span v-else class="bin-ph">{{ binPlaceholderText(ri, ci, v) }}</span>
+                    <span v-if="binIsNull(vr.ri, ci, v)" class="nul">NULL</span>
+                    <span v-else class="bin-ph">{{ binPlaceholderText(vr.ri, ci, v) }}</span>
                   </template>
                   <template v-else-if="isBadgeCell(cols[ci], v)"><span class="badge" :class="badgeClass(v)">{{ v }}</span></template>
                   <template v-else>{{ cellText(v) }}</template>
                 </td>
               </tr>
+              <tr v-if="qBottomPad > 0" class="q-vspace" aria-hidden="true"><td :colspan="qColspan" :style="{ height: qBottomPad + 'px' }"></td></tr>
             </tbody>
           </table>
         </div>
