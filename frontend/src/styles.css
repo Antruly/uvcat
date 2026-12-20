@@ -1869,3 +1869,10 @@ td.bin .bin-ph{color:#8fb7ff;border-color:rgba(126,145,255,.45);background:rgba(
 }
 @keyframes bootspin { to { transform: rotate(360deg); } }
 @media (max-width:820px){.dock-right.dock-collapsed,.dock-left.dock-collapsed{display:none!important}.dock-fold-btn{display:none!important}}
+
+/* 表格虚拟滚动：固定行高保证滚动偏移与真实行对齐，占位行不参与边框 */
+#tbGrid table.grid.editable-grid tbody tr.drow td{height:30px;padding-top:0;padding-bottom:0;vertical-align:middle;line-height:20px}
+#tbGrid table.grid.editable-grid.compact-grid tbody tr.drow td{height:26px}
+#tbGrid table.grid.editable-grid tbody tr.pending td{height:30px;padding-top:2px;padding-bottom:2px;vertical-align:middle}
+#tbGrid table.grid.editable-grid.compact-grid tbody tr.pending td{height:26px;padding-top:1px;padding-bottom:1px}
+#tbGrid table.grid tbody tr.vspace td{padding:0!important;border:0!important;background:transparent!important;line-height:0;font-size:0}

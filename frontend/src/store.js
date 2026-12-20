@@ -1043,6 +1043,35 @@ function guessMongoType(docs, key) {
   return 'String'
 }
 
+function startTableCount(tab, base, cid) {
+  const token = (tab._countToken = (tab._countToken || 0) + 1)
+  tab._countSql = base
+  tab._countKnown = false
+  tab._countPending = true
+  tab._countErr = ''
+  tab.total = null
+  S.tabRev = (S.tabRev || 0) + 1
+  ;(async () => {
+    try {
+      const j = await api('/api/query/count', { method: 'POST', body: { connection_id: cid, sql: base, schema: tab.db || '' } })
+      if (tab._countToken !== token) return
+      if (j && j.ok && j.total !== undefined && j.total !== null && j.total !== '') {
+        tab.total = Number(j.total)
+        tab._countKnown = true
+      } else {
+        tab._countErr = (j && j.error) || '统计行数失败'
+      }
+    } catch (e) {
+      if (tab._countToken === token) tab._countErr = e.message || String(e)
+    } finally {
+      if (tab._countToken === token) {
+        tab._countPending = false
+        S.tabRev = (S.tabRev || 0) + 1
+      }
+    }
+  })()
+}
+
 /**
  * 载入（或重载）表 / 集合数据。
  * opts: { page, count, fromSql, keepPage } —— 分页走 /api/query/page（按引擎包 SQL），
@@ -1119,16 +1148,16 @@ export async function loadTableTab(tab, opts = {}) {
         const base = TB.baseSQL(tab, conn)
         const pageSize = TB.pageSizeOf(tab)
         const offset = (page - 1) * pageSize
-        const wantCount = opts.count !== false && (page === 1 || opts.count === true)
         const j = await api('/api/query/page', { method: 'POST', body: {
-          connection_id: cid, sql: base, schema: tab.db || '', limit: pageSize, offset, count: wantCount } })
+          connection_id: cid, sql: base, schema: tab.db || '', limit: pageSize, offset, count: false } })
         if (!j || j.ok === false) throw new Error((j && j.error) || '查询失败')
         if (tab._loadToken !== myToken) return
         tab.rows = j.rows || []
         tab.page = page
-        if (j.total !== undefined && j.total !== null && j.total !== '') tab.total = Number(j.total)
-        else if (wantCount) tab.total = tab.rows.length
         tab._hasMore = !!j.has_more
+        // 首屏/筛选/刷新时异步统计总行数：不阻塞当前页数据渲染
+        const needCount = page === 1 && (opts.count === true || tab._countSql !== base || (!tab._countKnown && !tab._countPending))
+        if (needCount) startTableCount(tab, base, cid)
         tab._paged = true
         tab.dataSource = 'table'
         tab.querySql = TB.pagedSQL(tab, conn, page)

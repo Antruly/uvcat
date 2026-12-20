@@ -97,16 +97,82 @@ const pageRows = computed(() => {
   if (!tab._paged) return rs.slice(0, MAX_DOM)
   return rs
 })
+/* ---------- 行虚拟滚动：1000 行大宽表只渲染视口附近行，避免上十万 DOM 单元格卡顿 ---------- */
+const VIRTUAL_THRESHOLD = 80
+const VIRTUAL_OVERSCAN = 8
+const ROW_H = computed(() => disp.value.compact ? 26 : 30)
+const gridScrollTop = ref(0)
+const gridViewportH = ref(0)
+const gridHeadH = ref(0)
+const virtualEnabled = computed(() => pageRows.value.length > VIRTUAL_THRESHOLD)
+const vStart = computed(() => {
+  if (!virtualEnabled.value) return 0
+  const rh = ROW_H.value || 30
+  const pendH = (tab.pending || []).length * rh
+  const y = Math.max(0, gridScrollTop.value - gridHeadH.value - pendH)
+  return Math.max(0, Math.floor(y / rh) - VIRTUAL_OVERSCAN)
+})
+const vEnd = computed(() => {
+  const n = pageRows.value.length
+  if (!virtualEnabled.value) return n
+  const rh = ROW_H.value || 30
+  const pendH = (tab.pending || []).length * rh
+  const vh = gridViewportH.value || 600
+  const y = Math.max(0, gridScrollTop.value + vh - gridHeadH.value - pendH)
+  return Math.min(n, Math.ceil(y / rh) + VIRTUAL_OVERSCAN + 1)
+})
+const vrows = computed(() => {
+  if (!virtualEnabled.value) return pageRows.value.map((r, i) => ({ r, ri: i }))
+  const rs = pageRows.value
+  const out = []
+  for (let i = vStart.value; i < vEnd.value; i++) {
+    if (rs[i] !== undefined) out.push({ r: rs[i], ri: i })
+  }
+  return out
+})
+const vTopPad = computed(() => virtualEnabled.value ? vStart.value * (ROW_H.value || 30) : 0)
+const vBottomPad = computed(() => virtualEnabled.value ? Math.max(0, pageRows.value.length - vEnd.value) * (ROW_H.value || 30) : 0)
+const vColspan = computed(() => cols.value.length + (disp.value.rowno ? 1 : 0) + 1)
+function measureGrid() {
+  const el = gridScrollRef.value
+  if (!el) return
+  gridViewportH.value = el.clientHeight
+  gridScrollTop.value = el.scrollTop
+  const th = el.querySelector('thead')
+  if (th) gridHeadH.value = Math.round(th.getBoundingClientRect().height)
+}
+let gridScrollRaf = 0
+let blobScrollTimer = 0
+function onGridScroll() {
+  if (gridScrollRaf) return
+  gridScrollRaf = requestAnimationFrame(() => {
+    gridScrollRaf = 0
+    const el = gridScrollRef.value
+    if (!el) return
+    gridScrollTop.value = el.scrollTop
+    gridViewportH.value = el.clientHeight
+    clearTimeout(blobScrollTimer)
+    blobScrollTimer = setTimeout(() => { if (prefetchAlive) prefetchBlobs() }, 140)
+  })
+}
+const totalKnown = computed(() => {
+  if (!tab._paged) return true
+  if (tab._countPending) return false
+  const v = tab.total
+  return v !== null && v !== undefined && v !== '' && !isNaN(Number(v))
+})
 const totalRows = computed(() => {
   if (!tab._paged) return rows.value.length
-  const n = Number(tab.total || 0)
-  return isNaN(n) ? rows.value.length : n
+  return totalKnown.value ? Number(tab.total || 0) : rows.value.length
 })
 const pages = computed(() => {
-  if (!tab._paged) return 1
+  if (!tab._paged || !totalKnown.value) return 1
   const ps = TB.pageSizeOf(tab)
   return Math.max(1, Math.ceil(totalRows.value / ps))
 })
+const canPrev = computed(() => !!tab._paged && tab.page > 1)
+const canNext = computed(() => !!tab._paged && (totalKnown.value ? tab.page < pages.value : !!tab._hasMore))
+const canLast = computed(() => !!tab._paged && totalKnown.value && tab.page < pages.value)
 const pendingSummary = computed(() => {
   const np = (tab.pending || []).length
   const ne = tab._edits ? tab._edits.size : 0
@@ -119,6 +185,7 @@ const pendingSummary = computed(() => {
 })
 const countLabel = computed(() => {
   const s = pendingSummary.value
+  if (tab._paged && !totalKnown.value) return tab._countErr ? '行数统计失败' : '统计行数中…'
   return '共 ' + (totalRows.value + s.np) + ' 行' + (s.total ? '（含待提交）' : '')
 })
 const enabledCount = computed(() => TB.countEnabled(tab.filter))
@@ -232,7 +299,8 @@ async function refresh(ann = true) {
 }
 async function goPage(p) {
   if (!tab._paged || running.value) return
-  const target = Math.max(1, Math.min(pages.value, p))
+  const maxP = totalKnown.value ? pages.value : (tab._hasMore ? tab.page + 1 : tab.page)
+  const target = Math.max(1, Math.min(maxP, p))
   if (target === tab.page) return
   resetChanges(false)
   await loadTableTab(tab, { page: target, count: false })
@@ -1298,12 +1366,13 @@ function ensureBlobLoaded(ri, j) {
 async function prefetchBlobs() {
   if (!prefetchAlive) return
   const seq = ui.blobSeq
-  const rs = pageRows.value || []
+  const rs = vrows.value || []
   const cs = cols.value || []
   const jobs = []
   if (eng.value !== 'mongo') {
     outer:
-    for (let ri = 0; ri < rs.length; ri++) {
+    for (let k = 0; k < rs.length; k++) {
+      const ri = rs[k].ri
       for (let j = 0; j < cs.length; j++) {
         if (!isBinaryCol(cs[j])) continue
         jobs.push([ri, j])
@@ -1747,16 +1816,28 @@ function scheduleFit() {
 function attachRo(el) {
   if (ro) { ro.disconnect(); ro = null }
   if (el && window.ResizeObserver) {
-    ro = new ResizeObserver(() => scheduleFit())
+    ro = new ResizeObserver(() => { scheduleFit(); measureGrid() })
     ro.observe(el)
     scheduleFit()
+    measureGrid()
   }
 }
 
 watch(() => [tab.rows, tab.columns, tab.page, tab.dataSource, tab.querySql], () => {
   if (!prefetchAlive) return
   clearBlobMeta()
-  prefetchBlobs()
+  nextTick(() => {
+    const el = gridScrollRef.value
+    if (el) el.scrollTop = 0
+    gridScrollTop.value = 0
+    measureGrid()
+    prefetchBlobs()
+  })
+})
+watch(() => tab.page, () => {
+  const el = gridScrollRef.value
+  if (el) el.scrollTop = 0
+  gridScrollTop.value = 0
 })
 watch(() => [ui.extOpen, ui.sel && ui.sel.i, ui.sel && ui.sel.j, ui.mode], () => {
   ui.extError = ''
@@ -1771,7 +1852,7 @@ watch(() => [ui.extOpen, ui.sel && ui.sel.i, ui.sel && ui.sel.j, ui.mode], () =>
   }
 })
 watch(() => [tab.rows, (tab.columns || []).length, tab.page, tab._paged, tab._editUnlocked, disp.value, tab.pending.length], () => { nextTick(scheduleFit) })
-watch(gridScrollRef, el => attachRo(el))
+watch(gridScrollRef, el => { attachRo(el); nextTick(measureGrid) })
 
 onMounted(() => {
   sanitize()
@@ -1781,10 +1862,12 @@ onMounted(() => {
   document.addEventListener('keydown', onDocKey, true)
   document.addEventListener('paste', onDocPaste, true)
   document.addEventListener('click', onDocClick)
-  nextTick(scheduleFit)
+  nextTick(() => { scheduleFit(); measureGrid() })
 })
 onBeforeUnmount(() => {
   prefetchAlive = false
+  if (gridScrollRaf) cancelAnimationFrame(gridScrollRaf)
+  clearTimeout(blobScrollTimer)
   ui.blobSeq++
   document.removeEventListener('keydown', onDocKey, true)
   document.removeEventListener('paste', onDocPaste, true)
@@ -1838,11 +1921,11 @@ onBeforeUnmount(() => {
       </span>
       <span class="spacer"></span>
       <div class="pager">
-        <button class="pg pg-txt" id="tbPageFirst" title="第一页" aria-label="第一页" :disabled="!(tab._paged && tab.page > 1)" @click="goPage(1)">首页</button>
-        <button class="pg pg-txt" id="tbPagePrev" title="上一页" aria-label="上一页" :disabled="!(tab._paged && tab.page > 1)" @click="goPage(tab.page - 1)">上一页</button>
-        <span><span id="tbPage">第 {{ tab.page }} / {{ pages }} 页</span> · <span id="tbCount">{{ countLabel }}</span></span>
-        <button class="pg pg-txt" id="tbPageNext" title="下一页" aria-label="下一页" :disabled="!(tab._paged && tab.page < pages)" @click="goPage(tab.page + 1)">下一页</button>
-        <button class="pg pg-txt" id="tbPageLast" title="最后一页" aria-label="最后一页" :disabled="!(tab._paged && tab.page < pages)" @click="goPage(pages)">末页</button>
+        <button class="pg pg-txt" id="tbPageFirst" title="第一页" aria-label="第一页" :disabled="!canPrev" @click="goPage(1)">首页</button>
+        <button class="pg pg-txt" id="tbPagePrev" title="上一页" aria-label="上一页" :disabled="!canPrev" @click="goPage(tab.page - 1)">上一页</button>
+        <span><span id="tbPage">第 {{ tab.page }} / {{ totalKnown ? pages : '?' }} 页</span> · <span id="tbCount">{{ countLabel }}</span></span>
+        <button class="pg pg-txt" id="tbPageNext" title="下一页" aria-label="下一页" :disabled="!canNext" @click="goPage(tab.page + 1)">下一页</button>
+        <button class="pg pg-txt" id="tbPageLast" title="最后一页" aria-label="最后一页" :disabled="!canLast" @click="goPage(pages)">末页</button>
       </div>
     </div>
 
@@ -1907,7 +1990,7 @@ onBeforeUnmount(() => {
       <span class="val" id="formulaVal" :title="formulaVal || '点击单元格选择'">{{ formulaVal || '点击单元格选择' }}</span>
     </div>
 
-    <div class="grid-scroll" id="tbGrid" ref="gridScrollRef">
+    <div class="grid-scroll" id="tbGrid" ref="gridScrollRef" @scroll.passive="onGridScroll">
       <div v-if="running" class="tb-exec-loading">
         <b><span class="spin"></span>正在执行{{ runKind === 'sql' ? ' SQL' : '筛选' }}…</b>
         <span>已用时 <b id="tbResElapsed">{{ liveElapsed }}</b> · 点击工具栏「■ 停止」或按 Esc 取消</span>
@@ -1944,28 +2027,30 @@ onBeforeUnmount(() => {
               <button class="icon-btn act-del" title="移除未提交行" aria-label="移除未提交行" @click.stop="removePending(pi)"><svg class="ic"><use href="#i-x"/></svg></button>
             </td>
           </tr>
-          <tr v-for="(r, ri) in pageRows" :key="'r' + ri" :data-i="ri"
-              :class="{ 'row-sel': tab._selSet.has(r), 'row-edited': tab._edits.has(r), 'row-del': tab._delSet.has(r) }"
-              @click="onRowClick($event, r, ri)" @contextmenu.prevent.stop="openRowMenu($event, r, ri)">
-            <td v-if="disp.rowno" class="rowno">{{ ri + 1 }}</td>
+          <tr v-if="vTopPad > 0" class="vspace" aria-hidden="true"><td :colspan="vColspan" :style="{ height: vTopPad + 'px' }"></td></tr>
+          <tr v-for="vr in vrows" :key="'r' + vr.ri" :data-i="vr.ri" class="drow"
+              :class="{ 'row-sel': tab._selSet.has(vr.r), 'row-edited': tab._edits.has(vr.r), 'row-del': tab._delSet.has(vr.r) }"
+              @click="onRowClick($event, vr.r, vr.ri)" @contextmenu.prevent.stop="openRowMenu($event, vr.r, vr.ri)">
+            <td v-if="disp.rowno" class="rowno">{{ vr.ri + 1 }}</td>
             <td v-for="(c, j) in cols" :key="j" class="cell"
-                :class="[cellKind(c, r[j]), isBinaryCol(c) ? 'bin' : '', tab._editUnlocked ? 'editable' : '', isDirty(r, j) ? 'cell-dirty' : '',
-                         colSelHas(j) ? 'col-sel' : '', (cellAll && tab._selSet.has(r)) ? 'cell-sel cell-allsel' : (cellHas(r, j) ? 'cell-sel' : '')]"
-                :data-j="j" :title="editing && editing.ri === ri && editing.j === j ? '' : (isBinaryCol(c) ? '二进制数据 · 点击在扩展框中查看 / 编辑 HEX' : cellTitle(r[j]))"
-                @dblclick="onCellDblClick($event, r, ri, j)" @contextmenu.prevent.stop="openCellMenu($event, r, ri, j)">
-              <template v-if="editing && editing.ri === ri && editing.j === j">
+                :class="[cellKind(c, vr.r[j]), isBinaryCol(c) ? 'bin' : '', tab._editUnlocked ? 'editable' : '', isDirty(vr.r, j) ? 'cell-dirty' : '',
+                         colSelHas(j) ? 'col-sel' : '', (cellAll && tab._selSet.has(vr.r)) ? 'cell-sel cell-allsel' : (cellHas(vr.r, j) ? 'cell-sel' : '')]"
+                :data-j="j" :title="editing && editing.ri === vr.ri && editing.j === j ? '' : (isBinaryCol(c) ? '二进制数据 · 点击在扩展框中查看 / 编辑 HEX' : cellTitle(vr.r[j]))"
+                @dblclick="onCellDblClick($event, vr.r, vr.ri, j)" @contextmenu.prevent.stop="openCellMenu($event, vr.r, vr.ri, j)">
+              <template v-if="editing && editing.ri === vr.ri && editing.j === j">
                 <input class="cell-editor" :aria-label="'编辑 ' + c.name" v-model="editing.value" @keydown="onEditKey" @blur="finishEdit(true)" />
               </template>
               <template v-else-if="isBinaryCol(c)">
-                <span v-if="binIsNull(ri, j, r)" class="nul">NULL</span>
-                <span v-else class="bin-ph">{{ binPlaceholderText(ri, j, r) }}</span>
+                <span v-if="binIsNull(vr.ri, j, vr.r)" class="nul">NULL</span>
+                <span v-else class="bin-ph">{{ binPlaceholderText(vr.ri, j, vr.r) }}</span>
               </template>
-              <template v-else-if="isNullVal(r[j])">NULL</template>
-              <template v-else-if="c.name === 'status'"><span class="badge" :class="statusClass(r[j])">{{ r[j] }}</span></template>
-              <template v-else>{{ r[j] }}</template>
+              <template v-else-if="isNullVal(vr.r[j])">NULL</template>
+              <template v-else-if="c.name === 'status'"><span class="badge" :class="statusClass(vr.r[j])">{{ vr.r[j] }}</span></template>
+              <template v-else>{{ vr.r[j] }}</template>
             </td>
             <td class="rowact"></td>
           </tr>
+          <tr v-if="vBottomPad > 0" class="vspace" aria-hidden="true"><td :colspan="vColspan" :style="{ height: vBottomPad + 'px' }"></td></tr>
         </tbody>
       </table>
     </div>

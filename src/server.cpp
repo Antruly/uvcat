@@ -4388,6 +4388,53 @@ class UvcatServer::Impl {
       });
     });
 
+    // 行数统计：与翻页查询分离，打开表先渲染当前页行，再异步统计总行数，
+    // 避免大表 COUNT(*) 阻塞表数据首屏显示（等价 SQL 命令即时返回）。
+    app_.post("/api/query/count", [this](uvcpp_web_request& req,
+                                         uvcpp_web_response& resp,
+                                         uvcpp_web_next next) {
+      std::string body(req.body_data(), req.body_size());
+      const std::string id = json_get(body, "connection_id");
+      std::string sql = json_get(body, "sql");
+      const std::string schema_ctx = json_get(body, "schema");
+      auto fail = [&resp](const std::string& msg) {
+        resp.status(400).json_str("{\"ok\":false,\"error\":\"" +
+                                  json_escape(msg) + "\"}");
+        resp.end();
+      };
+      if (sql.empty()) { fail("sql 不能为空"); return; }
+      auto* sess = sessions_.get(id);
+      if (!sess) { fail("unknown connection"); return; }
+      const DbKind kind = sessions_.kind_of(id);
+      run_async(resp, next, [sess, kind, sql, schema_ctx](std::string* out) {
+        ScopedSchema schema_scope;
+        std::string serr;
+        if (!schema_scope.enter(sess, schema_ctx, &serr)) {
+          *out = "{\"ok\":false,\"error\":\"" + json_escape(sanitize_error(serr)) + "\"}";
+          return true;
+        }
+        PagingSql count;
+        std::string err;
+        if (!build_count_sql(kind, sql, {}, &count, &err)) {
+          *out = "{\"ok\":false,\"error\":\"" + json_escape(sanitize_error(err)) + "\"}";
+          return true;
+        }
+        ResultSet crs = sess->query(count.sql);
+        if (!crs.ok) {
+          *out = "{\"ok\":false,\"error\":\"" +
+                 json_escape(sanitize_error(crs.error.empty() ? "统计行数失败" : crs.error)) + "\"}";
+          return true;
+        }
+        unsigned long long total = 0;
+        if (!crs.rows.empty() && !crs.rows[0].empty()) {
+          try { total = std::stoull(crs.rows[0][0]); } catch (...) { total = 0; }
+        }
+        *out = "{\"ok\":true,\"total\":" + std::to_string(total) +
+               ",\"elapsed_ms\":" + std::to_string(crs.elapsed_ms) + "}";
+        return true;
+      });
+    });
+
     // XLSX 导出：入参与 `/api/export` 一致（sql 或 schema+table、limit、
     // columns），另外多一个可选的 `columns` 投影。响应是文件本身。
     //
