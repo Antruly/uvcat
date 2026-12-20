@@ -3,7 +3,7 @@ import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick, reactive } 
 import {
   S, boot, activeConn, connById, activeTabs, activeTabId, activeTab, setActiveTab, closeTab, closeOtherTabs,
   closeTabsSide, closeAllTabs, openQueryTab, openConnTab, runQueryTab, loadTableTab, openTableTab, curWs, ctxOf, SYS_ID,
-  activateCtx, closeConnCtx, openModuleTab, setPanelZone, resetLayout, togglePanel, toggleRightDock, applyLayout, saveSizes,
+  activateCtx, closeConnCtx, openModuleTab, setPanelZone, resetLayout, togglePanel, toggleRightDock, toggleLeftDock, applyLayout, saveSizes,
   zoneLabel, panelLabel, openDockMenuFor, wsSwitch, wsSave, loadHistory, loadConnections, toast, closeConnSessions,
   toggleConnTree, toggleDbNode, MOD_TITLE, DB_TYPES, TYPE_NAME,
   refreshTx, toggleTxReal, txBegin, txCommit, txRollback, resolveConfirm
@@ -202,7 +202,7 @@ function panelsInZone(z) {
 function dockHas(z) { return panelsInZone(z).length > 0 }
 function dockMobOpen(z) { return !!S.mobOpen && panelsInZone(z).includes(S.mobOpen) }
 function dockStyle(z) {
-  if (z === 'left') return { width: S.sizes.left + 'px' }
+  if (z === 'left') return { width: (S.leftDockCollapsed ? 32 : S.sizes.left) + 'px' }
   if (z === 'right') return { width: (S.rightDockCollapsed ? 32 : S.sizes.right) + 'px' }
   if (z === 'top') return { height: S.sizes.top ? S.sizes.top + 'px' : '' }
   if (z === 'bottom') return { height: S.sizes.bottom ? S.sizes.bottom + 'px' : '' }
@@ -342,13 +342,23 @@ onBeforeUnmount(() => {
 
   <div class="shell">
     <aside class="dock dock-left" id="dockLeft" data-zone="left" aria-label="左侧停靠区"
-           :class="{ 'no-panel': !dockHas('left'), 'mob-open': dockMobOpen('left') }"
+           :class="{ 'no-panel': !dockHas('left'), 'mob-open': dockMobOpen('left'), 'dock-collapsed': S.leftDockCollapsed }"
            :style="dockStyle('left')" @dragover="onDockDragOver('left', $event)" @dragleave="onDockDragLeave" @drop="onDockDrop('left', $event)">
-      <ObjectsPanel v-if="S.layout.objects === 'left'" />
-      <ModulesPanel v-if="S.layout.modules === 'left'" />
-      <HistoryPanel v-if="S.layout.history === 'left'" />
-      <DetailsPanel v-if="S.layout.details === 'left'" />
-      <div class="dock-rz rz-left" title="拖动调整大小（自动保存）" @mousedown="startResize('left', $event)"></div>
+      <button v-if="S.leftDockCollapsed" class="dock-rail-btn" id="btnExpandLeft" type="button"
+              title="展开左侧面板（向右展开）" aria-label="展开左侧面板" aria-expanded="false" @click="toggleLeftDock(false)">
+        <svg class="ic dock-rail-arrow"><use href="#i-chev"/></svg>
+        <span class="dock-rail-label">对象</span>
+      </button>
+      <template v-else>
+        <ObjectsPanel v-if="S.layout.objects === 'left'" />
+        <ModulesPanel v-if="S.layout.modules === 'left'" />
+        <HistoryPanel v-if="S.layout.history === 'left'" />
+        <DetailsPanel v-if="S.layout.details === 'left'" />
+        <button class="dock-fold-btn" id="btnCollapseLeft" type="button" title="收起左侧面板" aria-label="收起左侧面板" aria-expanded="true" @click="toggleLeftDock(true)">
+          <svg class="ic" style="transform:rotate(180deg)"><use href="#i-chev"/></svg>
+        </button>
+        <div class="dock-rz rz-left" title="拖动调整大小（自动保存）" @mousedown="startResize('left', $event)"></div>
+      </template>
     </aside>
 
     <div class="center">

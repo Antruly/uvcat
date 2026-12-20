@@ -105,6 +105,7 @@ export const S = reactive({
   ws: null,
   connBarHidden: localStorage.getItem('uvcat.connbar') === '0',
   rightDockCollapsed: localStorage.getItem('uvcat.rightDockCollapsed') === '1',
+  leftDockCollapsed: localStorage.getItem('uvcat.leftDockCollapsed') === '1',
   hidden: null,
   treeFilter: '',
   treeSel: '',
@@ -183,6 +184,10 @@ export function resetLayout() {
 export function toggleRightDock(collapsed) {
   S.rightDockCollapsed = typeof collapsed === 'boolean' ? collapsed : !S.rightDockCollapsed
   try { localStorage.setItem('uvcat.rightDockCollapsed', S.rightDockCollapsed ? '1' : '0') } catch (e) {}
+}
+export function toggleLeftDock(collapsed) {
+  S.leftDockCollapsed = typeof collapsed === 'boolean' ? collapsed : !S.leftDockCollapsed
+  try { localStorage.setItem('uvcat.leftDockCollapsed', S.leftDockCollapsed ? '1' : '0') } catch (e) {}
 }
 export function saveSizes() {
   try { localStorage.setItem('uvcat.sizes', JSON.stringify(S.sizes)) } catch (e) {}
