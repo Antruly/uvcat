@@ -3206,6 +3206,19 @@ class UvcatServer::Impl {
       next();
     });
 
+    // 静态资源缓存：Vite 带内容哈希的 /static/assets/* 长期缓存，index.html 不缓存
+    app_.use([](uvcpp_web_request& req, uvcpp_web_response& resp,
+                uvcpp_web_next next) {
+      const std::string path = req.path();
+      if (path.rfind("/static/assets/", 0) == 0) {
+        resp.set_header("Cache-Control", "public, max-age=31536000, immutable");
+      } else if (path == "/" || path == "/index.html" ||
+                 path.rfind("/static/", 0) == 0) {
+        resp.set_header("Cache-Control", "no-cache");
+      }
+      next();
+    });
+
     // 认证 / 角色权限 / 脱敏只读中间件（必须在路由注册之前挂上）
     app_.use([this](uvcpp_web_request& req, uvcpp_web_response& resp,
                     uvcpp_web_next next) {

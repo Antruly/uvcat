@@ -97,36 +97,113 @@ const pageRows = computed(() => {
   if (!tab._paged) return rs.slice(0, MAX_DOM)
   return rs
 })
-/* ---------- 行虚拟滚动：1000 行大宽表只渲染视口附近行，避免上十万 DOM 单元格卡顿 ---------- */
+/* ---------- 行虚拟滚动：1000 行大宽表只渲染视口附近行，避免上十万 DOM 单元格卡顿 ----------
+   窗口缓存：滚动到接近渲染窗口边缘才移动窗口；单元格展示描述按行缓存复用。 */
 const VIRTUAL_THRESHOLD = 80
 const VIRTUAL_OVERSCAN = 8
+const VIRTUAL_WIN_MIN = 4
 const ROW_H = computed(() => disp.value.compact ? 26 : 30)
 const gridScrollTop = ref(0)
 const gridViewportH = ref(0)
 const gridHeadH = ref(0)
 const virtualEnabled = computed(() => pageRows.value.length > VIRTUAL_THRESHOLD)
-const vStart = computed(() => {
-  if (!virtualEnabled.value) return 0
+const vWinStart = ref(0)
+const vWinEnd = ref(0)
+const tbColMeta = computed(() => cols.value.map(c => ({
+  col: c,
+  bin: isBinaryCol(c),
+  status: !!c && c.name === 'status'
+})))
+const tbCellCache = new WeakMap()
+function tbBuildCells(r) {
+  const cs = cols.value
+  const metas = tbColMeta.value
+  const n = cs.length
+  const arr = new Array(n)
+  for (let j = 0; j < n; j++) {
+    const v = r[j]
+    const m = metas[j] || { col: cs[j], bin: false, status: false }
+    const nul = isNullVal(v)
+    const s = nul ? 'NULL' : String(v)
+    arr[j] = {
+      v,
+      cls: TB.cellKind(m.col, v),
+      bin: m.bin,
+      isNull: nul,
+      text: s,
+      title: m.bin ? '二进制数据 · 点击在扩展框中查看 / 编辑 HEX' : s,
+      badge: m.status && !nul,
+      badgeCls: m.status ? TB.statusClass(v) : ''
+    }
+  }
+  return arr
+}
+function tbRowCells(r) {
+  const cs = cols.value
+  const n = cs.length
+  let ent = tbCellCache.get(r)
+  if (ent && ent.n === n && ent.cols === cs) {
+    let same = true
+    for (let j = 0; j < n; j++) {
+      const d = ent.arr[j]
+      if (!d || d.v !== r[j]) { same = false; break }
+    }
+    if (same) return ent.arr
+  }
+  const arr = tbBuildCells(r)
+  tbCellCache.set(r, { n, cols: cs, arr })
+  return arr
+}
+const colSelSig = computed(() => {
+  const a = []
+  if (tab._colSels && tab._colSels.size) tab._colSels.forEach(j => a.push(j))
+  if (tab._colSel !== undefined && tab._colSel !== null && a.indexOf(tab._colSel) < 0) a.push(tab._colSel)
+  a.sort((x, y) => x - y)
+  return a.join(',')
+})
+function tbRowView(r, i) {
+  const cellSet = (tab._cellMap instanceof Map) ? tab._cellMap.get(r) : null
+  let cellSetSig = ''
+  if (cellSet && cellSet.size) {
+    const a = []
+    cellSet.forEach(j => a.push(j))
+    a.sort((x, y) => x - y)
+    cellSetSig = a.join(',')
+  }
+  const bmap = (tab._blobEdits instanceof Map) ? tab._blobEdits.get(r) : null
+  return {
+    r,
+    ri: i,
+    cells: tbRowCells(r),
+    sel: tab._selSet.has(r),
+    edited: tab._edits.has(r),
+    del: tab._delSet.has(r),
+    cellSet,
+    cellSetSig,
+    blobEdited: bmap ? bmap.size : 0
+  }
+}
+function vSyncWindow() {
+  const n = pageRows.value.length
+  if (!virtualEnabled.value) { vWinStart.value = 0; vWinEnd.value = n; return }
+  if (vWinEnd.value <= vWinStart.value || vWinEnd.value > n) { vWinStart.value = 0; vWinEnd.value = 0 }
   const rh = ROW_H.value || 30
   const pendH = (tab.pending || []).length * rh
   const y = Math.max(0, gridScrollTop.value - gridHeadH.value - pendH)
-  return Math.max(0, Math.floor(y / rh) - VIRTUAL_OVERSCAN)
-})
-const vEnd = computed(() => {
-  const n = pageRows.value.length
-  if (!virtualEnabled.value) return n
-  const rh = ROW_H.value || 30
-  const pendH = (tab.pending || []).length * rh
-  const vh = gridViewportH.value || 600
-  const y = Math.max(0, gridScrollTop.value + vh - gridHeadH.value - pendH)
-  return Math.min(n, Math.ceil(y / rh) + VIRTUAL_OVERSCAN + 1)
-})
+  const first = Math.min(Math.max(0, n - 1), Math.floor(y / rh))
+  const last = Math.min(n - 1, Math.ceil((y + Math.max(gridViewportH.value || 600, rh)) / rh))
+  if (vWinEnd.value <= vWinStart.value || first < vWinStart.value + VIRTUAL_WIN_MIN || last > vWinEnd.value - 1 - VIRTUAL_WIN_MIN) {
+    vWinStart.value = Math.max(0, first - VIRTUAL_OVERSCAN)
+    vWinEnd.value = Math.min(n, last + VIRTUAL_OVERSCAN + 1)
+  }
+}
+const vStart = computed(() => virtualEnabled.value ? vWinStart.value : 0)
+const vEnd = computed(() => virtualEnabled.value ? vWinEnd.value : pageRows.value.length)
 const vrows = computed(() => {
-  if (!virtualEnabled.value) return pageRows.value.map((r, i) => ({ r, ri: i }))
   const rs = pageRows.value
   const out = []
   for (let i = vStart.value; i < vEnd.value; i++) {
-    if (rs[i] !== undefined) out.push({ r: rs[i], ri: i })
+    if (rs[i] !== undefined) out.push(tbRowView(rs[i], i))
   }
   return out
 })
@@ -140,6 +217,7 @@ function measureGrid() {
   gridScrollTop.value = el.scrollTop
   const th = el.querySelector('thead')
   if (th) gridHeadH.value = Math.round(th.getBoundingClientRect().height)
+  vSyncWindow()
 }
 let gridScrollRaf = 0
 let blobScrollTimer = 0
@@ -151,6 +229,7 @@ function onGridScroll() {
     if (!el) return
     gridScrollTop.value = el.scrollTop
     gridViewportH.value = el.clientHeight
+    vSyncWindow()
     clearTimeout(blobScrollTimer)
     blobScrollTimer = setTimeout(() => { if (prefetchAlive) prefetchBlobs() }, 140)
   })
@@ -1808,6 +1887,7 @@ function onDocClick(e) {
 
 /* ---------- 列宽自适应 ---------- */
 function scheduleFit() {
+  if (document.body.classList.contains('layout-resizing')) return
   nextTick(() => {
     let t = gridRef.value
     if (t && t.tagName !== 'TABLE') t = t.querySelector('table.grid')
@@ -1818,16 +1898,22 @@ function scheduleFit() {
 function attachRo(el) {
   if (ro) { ro.disconnect(); ro = null }
   if (el && window.ResizeObserver) {
-    ro = new ResizeObserver(() => { scheduleFit(); measureGrid() })
+    ro = new ResizeObserver(() => {
+      if (document.body.classList.contains('layout-resizing')) return
+      scheduleFit(); measureGrid()
+    })
     ro.observe(el)
     scheduleFit()
     measureGrid()
   }
 }
+function onLayoutResizeEnd() { measureGrid(); scheduleFit() }
 
 watch(() => [tab.rows, tab.columns, tab.page, tab.dataSource, tab.querySql], () => {
   if (!prefetchAlive) return
   clearBlobMeta()
+  vWinStart.value = 0
+  vWinEnd.value = 0
   nextTick(() => {
     const el = gridScrollRef.value
     if (el) el.scrollTop = 0
@@ -1840,6 +1926,8 @@ watch(() => tab.page, () => {
   const el = gridScrollRef.value
   if (el) el.scrollTop = 0
   gridScrollTop.value = 0
+  vWinStart.value = 0
+  vWinEnd.value = 0
 })
 watch(() => [ui.extOpen, ui.sel && ui.sel.i, ui.sel && ui.sel.j, ui.mode], () => {
   ui.extError = ''
@@ -1857,6 +1945,7 @@ watch(() => [tab.rows, (tab.columns || []).length, tab.page, tab._paged, tab._ed
 watch(gridScrollRef, el => { attachRo(el); nextTick(measureGrid) })
 watch(gridRef, el => { if (el) nextTick(() => { scheduleFit(); measureGrid() }) })
 watch(running, v => { if (!v) nextTick(() => { measureGrid(); scheduleFit(); if (prefetchAlive) prefetchBlobs() }) })
+watch(() => [virtualEnabled.value, pageRows.value.length, ROW_H.value, gridViewportH.value, gridHeadH.value, (tab.pending || []).length], () => vSyncWindow())
 
 onMounted(() => {
   sanitize()
@@ -1866,6 +1955,7 @@ onMounted(() => {
   document.addEventListener('keydown', onDocKey, true)
   document.addEventListener('paste', onDocPaste, true)
   document.addEventListener('click', onDocClick)
+  window.addEventListener('uvcat-layout-resize-end', onLayoutResizeEnd)
   nextTick(() => { scheduleFit(); measureGrid() })
 })
 onBeforeUnmount(() => {
@@ -1876,6 +1966,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('keydown', onDocKey, true)
   document.removeEventListener('paste', onDocPaste, true)
   document.removeEventListener('click', onDocClick)
+  window.removeEventListener('uvcat-layout-resize-end', onLayoutResizeEnd)
   stopTick()
   if (ro) { ro.disconnect(); ro = null }
 })
@@ -1995,12 +2086,12 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="grid-scroll" id="tbGrid" ref="gridScrollRef" @scroll.passive="onGridScroll">
-      <div v-if="running" class="tb-exec-loading">
+      <div v-show="running" class="tb-exec-loading tb-exec-banner">
         <b><span class="spin"></span>正在执行{{ runKind === 'sql' ? ' SQL' : '筛选' }}…</b>
         <span>已用时 <b id="tbResElapsed">{{ liveElapsed }}</b> · 点击工具栏「■ 停止」或按 Esc 取消</span>
       </div>
-      <div v-else-if="tab.error" class="err-box" style="padding:10px;color:var(--bad)">{{ tab.error }}</div>
-      <div v-else-if="tab.loading && !tab.ran" style="padding:14px;color:var(--fg-muted);font-size:12px">加载中…</div>
+      <div v-show="!!tab.error" class="err-box tb-exec-banner" style="color:var(--bad)">{{ tab.error }}</div>
+      <div v-if="tab.loading && !tab.ran && !tab.rows" style="padding:14px;color:var(--fg-muted);font-size:12px">加载中…</div>
       <table v-else-if="tab.rows" class="grid editable-grid" :class="{ 'compact-grid': disp.compact }" data-grid="tbl" data-enhanced="1" :data-colkey="colKey" ref="gridRef">
         <thead>
           <tr>
@@ -2033,24 +2124,25 @@ onBeforeUnmount(() => {
           </tr>
           <tr v-if="vTopPad > 0" class="vspace" aria-hidden="true"><td :colspan="vColspan" :style="{ height: vTopPad + 'px' }"></td></tr>
           <tr v-for="vr in vrows" :key="'r' + vr.ri" :data-i="vr.ri" class="drow"
-              :class="{ 'row-sel': tab._selSet.has(vr.r), 'row-edited': tab._edits.has(vr.r), 'row-del': tab._delSet.has(vr.r) }"
+              v-memo="[vr.cells, vr.sel, vr.edited, vr.del, vr.cellSetSig, vr.blobEdited, colSelSig, editing ? (editing.ri + ':' + editing.j) : '', tab._editUnlocked, cellAll, disp.rowno]"
+              :class="{ 'row-sel': vr.sel, 'row-edited': vr.edited, 'row-del': vr.del }"
               @click="onRowClick($event, vr.r, vr.ri)" @contextmenu.prevent.stop="openRowMenu($event, vr.r, vr.ri)">
             <td v-if="disp.rowno" class="rowno">{{ vr.ri + 1 }}</td>
-            <td v-for="(c, j) in cols" :key="j" class="cell"
-                :class="[cellKind(c, vr.r[j]), isBinaryCol(c) ? 'bin' : '', tab._editUnlocked ? 'editable' : '', isDirty(vr.r, j) ? 'cell-dirty' : '',
-                         colSelHas(j) ? 'col-sel' : '', (cellAll && tab._selSet.has(vr.r)) ? 'cell-sel cell-allsel' : (cellHas(vr.r, j) ? 'cell-sel' : '')]"
-                :data-j="j" :title="editing && editing.ri === vr.ri && editing.j === j ? '' : (isBinaryCol(c) ? '二进制数据 · 点击在扩展框中查看 / 编辑 HEX' : cellTitle(vr.r[j]))"
+            <td v-for="(cd, j) in vr.cells" :key="j" class="cell"
+                :class="[cd.cls, cd.bin ? 'bin' : '', tab._editUnlocked ? 'editable' : '', (vr.edited && isDirty(vr.r, j)) ? 'cell-dirty' : '',
+                         colSelHas(j) ? 'col-sel' : '', (cellAll && vr.sel) ? 'cell-sel cell-allsel' : ((vr.cellSet && vr.cellSet.has(j)) ? 'cell-sel' : '')]"
+                :data-j="j" :title="editing && editing.ri === vr.ri && editing.j === j ? '' : cd.title"
                 @dblclick="onCellDblClick($event, vr.r, vr.ri, j)" @contextmenu.prevent.stop="openCellMenu($event, vr.r, vr.ri, j)">
               <template v-if="editing && editing.ri === vr.ri && editing.j === j">
-                <input class="cell-editor" :aria-label="'编辑 ' + c.name" v-model="editing.value" @keydown="onEditKey" @blur="finishEdit(true)" />
+                <input class="cell-editor" :aria-label="'编辑 ' + (cols[j] ? cols[j].name : '')" v-model="editing.value" @keydown="onEditKey" @blur="finishEdit(true)" />
               </template>
-              <template v-else-if="isBinaryCol(c)">
-                <span v-if="binIsNull(vr.ri, j, vr.r)" class="nul">NULL</span>
-                <span v-else class="bin-ph">{{ binPlaceholderText(vr.ri, j, vr.r) }}</span>
+              <template v-else-if="cd.bin">
+                <span v-if="binIsNull(vr.ri, j, cd.v)" class="nul">NULL</span>
+                <span v-else class="bin-ph">{{ binPlaceholderText(vr.ri, j, cd.v) }}</span>
               </template>
-              <template v-else-if="isNullVal(vr.r[j])">NULL</template>
-              <template v-else-if="c.name === 'status'"><span class="badge" :class="statusClass(vr.r[j])">{{ vr.r[j] }}</span></template>
-              <template v-else>{{ vr.r[j] }}</template>
+              <template v-else-if="cd.isNull">NULL</template>
+              <template v-else-if="cd.badge"><span class="badge" :class="cd.badgeCls">{{ cd.text }}</span></template>
+              <template v-else>{{ cd.text }}</template>
             </td>
             <td class="rowact"></td>
           </tr>

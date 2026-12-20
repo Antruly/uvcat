@@ -188,7 +188,7 @@ svg.ic{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-wid
 .res-bar{height:30px;flex:none;display:flex;align-items:center;gap:10px;padding:0 10px;border-bottom:1px solid var(--border-soft);font-size:11.5px;color:var(--fg-muted)}
 .res-bar .ok{color:var(--accent);display:inline-flex;align-items:center;gap:4px}
 .res-bar .pill{border:1px solid var(--border);border-radius:99px;padding:1px 7px;font:500 10.5px var(--font-mono)}
-.grid-scroll{flex:1;overflow:auto}
+.grid-scroll{flex:1;overflow:auto;overflow-anchor:none}
 table.grid{border-collapse:separate;border-spacing:0;width:100%;font-size:12px}
 table.grid th{
   position:sticky;top:0;z-index:2;text-align:left;background:var(--muted);color:var(--fg);
@@ -1165,6 +1165,8 @@ table.grid.editable-grid thead th.sorted{color:var(--accent)}
 
 /* 表/筛选执行中：加载态与忙碌态 */
 .tb-exec-loading{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:46px 16px;color:var(--fg-muted);font-size:12.5px}
+.tb-exec-loading.tb-exec-banner{position:sticky;top:0;z-index:9;flex-direction:row;flex-wrap:wrap;padding:8px 12px;background:var(--card);border-bottom:1px solid var(--border);gap:6px}
+.err-box.tb-exec-banner{position:sticky;top:0;z-index:9;padding:8px 12px;background:var(--card);border-bottom:1px solid var(--border)}
 .tb-exec-loading b{color:var(--fg);font-size:13px;display:flex;align-items:center;gap:6px}
 .tb-exec-loading .spin{width:14px;height:14px;border-width:2px}
 .dimmed-busy{pointer-events:none;opacity:.5}

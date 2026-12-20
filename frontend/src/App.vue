@@ -151,22 +151,34 @@ function startResize(zone, ev) {
   if (el) el.classList.add('dragging')
   document.body.style.cursor = (zone === 'left' || zone === 'right') ? 'col-resize' : 'row-resize'
   document.body.style.userSelect = 'none'
+  document.body.classList.add('layout-resizing')
   const sx = ev.clientX, sy = ev.clientY
   const dk = el && el.parentElement
   const r = dk ? dk.getBoundingClientRect() : { width: S.sizes[zone], height: S.sizes[zone] }
-  function onMove(e2) {
+  let raf = 0
+  let lastE = null
+  function apply(e2) {
+    if (!e2) return
     if (zone === 'left') S.sizes.left = Math.max(170, Math.min(560, Math.round(r.width + (e2.clientX - sx))))
     else if (zone === 'right') S.sizes.right = Math.max(180, Math.min(560, Math.round(r.width - (e2.clientX - sx))))
     else if (zone === 'top') S.sizes.top = Math.max(42, Math.min(340, Math.round(r.height + (e2.clientY - sy))))
     else if (zone === 'bottom') S.sizes.bottom = Math.max(42, Math.min(340, Math.round(r.height - (e2.clientY - sy))))
   }
+  function onMove(e2) {
+    lastE = e2
+    if (raf) return
+    raf = requestAnimationFrame(() => { raf = 0; apply(lastE) })
+  }
   function onUp() {
+    if (raf) { cancelAnimationFrame(raf); raf = 0; apply(lastE) }
     document.removeEventListener('mousemove', onMove)
     document.removeEventListener('mouseup', onUp)
     if (el) el.classList.remove('dragging')
     document.body.style.cursor = ''
     document.body.style.userSelect = ''
+    document.body.classList.remove('layout-resizing')
     saveSizes()
+    window.dispatchEvent(new Event('uvcat-layout-resize-end'))
     toast('面板尺寸已保存')
   }
   document.addEventListener('mousemove', onMove)

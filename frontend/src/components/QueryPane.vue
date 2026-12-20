@@ -401,28 +401,82 @@ const hasGrid = computed(() => !!tab.result && cols.value.length > 0)
 const Q_ROW_H = 30
 const Q_VIRTUAL_THRESHOLD = 80
 const Q_OVERSCAN = 8
+const Q_WIN_MIN = 4
 const qScrollTop = ref(0)
 const qViewportH = ref(0)
 const qHeadH = ref(0)
 const qVirtual = computed(() => visibleRows.value.length > Q_VIRTUAL_THRESHOLD)
-const qStart = computed(() => {
-  if (!qVirtual.value) return 0
-  const y = Math.max(0, qScrollTop.value - qHeadH.value)
-  return Math.max(0, Math.floor(y / Q_ROW_H) - Q_OVERSCAN)
-})
-const qEnd = computed(() => {
+/* 行窗口缓存：只在滚动接近当前渲染窗口边缘时移动窗口，
+   窗口内滚动不触发 Vue 重渲染；单元格展示描述按行缓存后复用。 */
+const qWinStart = ref(0)
+const qWinEnd = ref(0)
+const qColMeta = computed(() => cols.value.map(c => ({
+  bin: isBinaryCol(c),
+  status: !!c && c.name === 'status',
+  num: isNumCol(c),
+  col: c
+})))
+const qCellCache = new WeakMap()
+function qBuildCells(r) {
+  const cs = cols.value
+  const metas = qColMeta.value
+  const n = cs.length
+  const arr = new Array(n)
+  for (let i = 0; i < n; i++) {
+    const v = r[i]
+    const m = metas[i] || { bin: false, status: false, num: false, col: cs[i] }
+    let d
+    if (m.bin) {
+      d = { v, cls: 'bin', bin: true, isNull: isNullVal(v), text: '', title: '二进制数据 · 点击在扩展框中查看 HEX', badge: false, badgeCls: '' }
+    } else if (isNullVal(v)) {
+      d = { v, cls: 'nul', bin: false, isNull: true, text: 'NULL', title: 'NULL', badge: false, badgeCls: '' }
+    } else {
+      const s = String(v)
+      const cls = m.num && /^-?\d+(\.\d+)?$/.test(s.trim()) ? 'num' : ''
+      const isBadge = m.status
+      d = { v, cls, bin: false, isNull: false, text: s, title: s, badge: isBadge, badgeCls: isBadge ? ((s === 'active' || s === 'paid') ? 'g' : (s === 'pending' ? 'y' : 'n')) : '' }
+    }
+    arr[i] = d
+  }
+  return arr
+}
+function qRowCells(r) {
+  const cs = cols.value
+  const n = cs.length
+  let ent = qCellCache.get(r)
+  if (ent && ent.n === n && ent.cols === cs) {
+    let same = true
+    for (let i = 0; i < n; i++) {
+      const d = ent.arr[i]
+      if (!d || d.v !== r[i]) { same = false; break }
+    }
+    if (same) return ent.arr
+  }
+  const arr = qBuildCells(r)
+  qCellCache.set(r, { n, cols: cs, arr })
+  return arr
+}
+function qSyncWindow() {
   const n = visibleRows.value.length
-  if (!qVirtual.value) return n
-  const vh = qViewportH.value || 600
-  const y = Math.max(0, qScrollTop.value + vh - qHeadH.value)
-  return Math.min(n, Math.ceil(y / Q_ROW_H) + Q_OVERSCAN + 1)
-})
+  if (!qVirtual.value) { qWinStart.value = 0; qWinEnd.value = n; return }
+  if (qWinEnd.value <= qWinStart.value || qWinEnd.value > n) { qWinStart.value = 0; qWinEnd.value = 0 }
+  const y = Math.max(0, qScrollTop.value - qHeadH.value)
+  const first = Math.min(Math.max(0, n - 1), Math.floor(y / Q_ROW_H))
+  const last = Math.min(n - 1, Math.ceil((y + Math.max(qViewportH.value || 600, Q_ROW_H)) / Q_ROW_H))
+  if (qWinEnd.value <= qWinStart.value || first < qWinStart.value + Q_WIN_MIN || last > qWinEnd.value - 1 - Q_WIN_MIN) {
+    qWinStart.value = Math.max(0, first - Q_OVERSCAN)
+    qWinEnd.value = Math.min(n, last + Q_OVERSCAN + 1)
+  }
+}
+const qStart = computed(() => qVirtual.value ? qWinStart.value : 0)
+const qEnd = computed(() => qVirtual.value ? qWinEnd.value : visibleRows.value.length)
 const qVrows = computed(() => {
-  if (!qVirtual.value) return visibleRows.value.map((r, i) => ({ r, ri: i }))
   const rs = visibleRows.value
+  const a = qStart.value, b = qEnd.value
   const out = []
-  for (let i = qStart.value; i < qEnd.value; i++) {
-    if (rs[i] !== undefined) out.push({ r: rs[i], ri: i })
+  for (let i = a; i < b; i++) {
+    const r = rs[i]
+    if (r !== undefined) out.push({ r, ri: i, cells: qRowCells(r) })
   }
   return out
 })
@@ -436,6 +490,7 @@ function measureQGrid() {
   qScrollTop.value = el.scrollTop
   const th = el.querySelector('thead')
   if (th) qHeadH.value = Math.round(th.getBoundingClientRect().height)
+  qSyncWindow()
 }
 let qScrollRaf = 0
 let qBlobTimer = 0
@@ -447,6 +502,7 @@ function onQGridScroll() {
     if (!el) return
     qScrollTop.value = el.scrollTop
     qViewportH.value = el.clientHeight
+    qSyncWindow()
     clearTimeout(qBlobTimer)
     qBlobTimer = setTimeout(() => { if (qPrefetchAlive) prefetchBlobs() }, 140)
   })
@@ -457,6 +513,8 @@ const MAX_BLOB_PREFETCH = 200
 function isBinaryCol(c) { return isBinaryColumn(c) }
 function blobMetaKey(ri, ci) { return ri + ':' + ci }
 function binMetaAt(ri, ci) { return ui.blobMeta[blobMetaKey(ri, ci)] || null }
+const blobTick = ref(0)
+watch(() => ui.blobMeta, () => { blobTick.value++ }, { deep: true })
 function clearBlobMeta() {
   ui.blobSeq++
   ui.blobMeta = {}
@@ -677,6 +735,8 @@ watch(() => tab.result, () => {
   selRow.value = -1
   ui.sel = { i: null, j: null }
   clearBlobMeta()
+  qWinStart.value = 0
+  qWinEnd.value = 0
   nextTick(() => {
     const el = gridScrollRef.value
     if (el) el.scrollTop = 0
@@ -686,6 +746,7 @@ watch(() => tab.result, () => {
     scheduleFit()
   })
 })
+watch(() => [qVirtual.value, visibleRows.value.length, qViewportH.value, qHeadH.value], () => qSyncWindow())
 watch(() => [ui.extOpen, ui.sel && ui.sel.i, ui.sel && ui.sel.j], () => {
   if (!ui.extOpen) return
   const i = ui.sel ? ui.sel.i : null
@@ -712,6 +773,7 @@ function badgeClass(v) {
 }
 
 function scheduleFit() {
+  if (document.body.classList.contains('layout-resizing')) return
   nextTick(() => {
     const t = gridRef.value
     if (t) { try { fitTable(t) } catch (e) {} }
@@ -720,12 +782,16 @@ function scheduleFit() {
 function attachRo(el) {
   if (ro) { ro.disconnect(); ro = null }
   if (el && window.ResizeObserver) {
-    ro = new ResizeObserver(() => { scheduleFit(); measureQGrid() })
+    ro = new ResizeObserver(() => {
+      if (document.body.classList.contains('layout-resizing')) return
+      scheduleFit(); measureQGrid()
+    })
     ro.observe(el)
     scheduleFit()
     measureQGrid()
   }
 }
+function onLayoutResizeEnd() { measureQGrid(); scheduleFit() }
 watch(gridScrollRef, el => attachRo(el))
 watch(gridRef, el => { if (el) nextTick(() => { scheduleFit(); measureQGrid() }) })
 watch(() => tab.running, v => { if (!v) nextTick(() => { measureQGrid(); scheduleFit(); if (qPrefetchAlive) prefetchBlobs() }) })
@@ -782,9 +848,10 @@ function onPaneKeydown(e) {
 }
 
 /* ---------- lifecycle ---------- */
-function onResize() { scheduleFit() }
+function onResize() { measureQGrid(); scheduleFit() }
 onMounted(() => {
   window.addEventListener('resize', onResize)
+  window.addEventListener('uvcat-layout-resize-end', onLayoutResizeEnd)
   document.addEventListener('selectionchange', onDocSelectionChange)
   renderHighlight()
   updateCursor(); updateSel()
@@ -799,6 +866,7 @@ onBeforeUnmount(() => {
   clearTimeout(qBlobTimer)
   ui.blobSeq++
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('uvcat-layout-resize-end', onLayoutResizeEnd)
   document.removeEventListener('selectionchange', onDocSelectionChange)
   stopTick()
   if (ro) ro.disconnect()
@@ -855,8 +923,8 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="results" id="results" :class="{ 'uv-form-mode': ui.view === 'form' && hasGrid, 'uv-ext-open': ui.extOpen }">
-      <!-- running -->
-      <template v-if="tab.running">
+      <!-- running（无旧结果时显示占位；有旧结果时保留表格并用执行中栏覆盖，避免重建单元格 DOM） -->
+      <template v-if="tab.running && !tab.result">
         <div class="res-bar">
           <span class="run-tag"><span class="spin"></span> 执行中</span>
           <span>已用时 <b id="resElapsed">{{ liveElapsedText }}</b></span>
@@ -915,21 +983,29 @@ onBeforeUnmount(() => {
       <!-- success -->
       <template v-else-if="tab.result">
         <div class="res-bar">
-          <span class="ok"><svg class="ic"><use href="#i-check"/></svg> 执行成功</span>
-          <span v-if="cols.length">{{ rows.length }} 行</span>
-          <span v-else>影响 {{ tab.result.affected_rows }} 行</span>
-          <span>{{ fmtElapsed(tab.result.ms || 0) }}</span>
-          <span class="last-run" :title="'最后执行：' + fmtFull(tab.result.at)">最后执行 {{ fmtClock(tab.result.at) }}</span>
-          <span class="pill">{{ tab.result.truncated ? '已截断' : '未截断' }}</span>
-          <span v-if="tab.result.selected" class="pill" style="color:var(--accent);border-color:var(--accent)">选中片段 {{ tab.result.len }} 字符</span>
-          <span v-if="tab.result.multi > 1" class="pill">{{ tab.result.multi }} 条语句</span>
-          <span v-if="rows.length > MAX_DOM_ROWS" class="pill">仅渲染前 {{ MAX_DOM_ROWS }} 行</span>
-          <div v-if="cols.length" class="uv-view-switch" role="group" aria-label="结果视图">
-            <button type="button" :class="{ on: ui.view === 'grid' }" @click="setQView('grid')">网格视图</button>
-            <button type="button" :class="{ on: ui.view === 'form' }" @click="setQView('form')">表单视图</button>
-          </div>
-          <span class="spacer"></span>
-          <button class="btn ghost" id="btnExportRes" style="height:22px" :disabled="exporting" @click="exportCsv"><svg class="ic"><use href="#i-down"/></svg>导出</button>
+          <template v-if="tab.running">
+            <span class="run-tag"><span class="spin"></span> 执行中</span>
+            <span>已用时 <b id="resElapsed">{{ liveElapsedText }}</b></span>
+            <span class="spacer"></span>
+            <button class="btn ghost" id="resStopBtn" style="height:22px" @click="stop">■ 停止查询</button>
+          </template>
+          <template v-else>
+            <span class="ok"><svg class="ic"><use href="#i-check"/></svg> 执行成功</span>
+            <span v-if="cols.length">{{ rows.length }} 行</span>
+            <span v-else>影响 {{ tab.result.affected_rows }} 行</span>
+            <span>{{ fmtElapsed(tab.result.ms || 0) }}</span>
+            <span class="last-run" :title="'最后执行：' + fmtFull(tab.result.at)">最后执行 {{ fmtClock(tab.result.at) }}</span>
+            <span class="pill">{{ tab.result.truncated ? '已截断' : '未截断' }}</span>
+            <span v-if="tab.result.selected" class="pill" style="color:var(--accent);border-color:var(--accent)">选中片段 {{ tab.result.len }} 字符</span>
+            <span v-if="tab.result.multi > 1" class="pill">{{ tab.result.multi }} 条语句</span>
+            <span v-if="rows.length > MAX_DOM_ROWS" class="pill">仅渲染前 {{ MAX_DOM_ROWS }} 行</span>
+            <div v-if="cols.length" class="uv-view-switch" role="group" aria-label="结果视图">
+              <button type="button" :class="{ on: ui.view === 'grid' }" @click="setQView('grid')">网格视图</button>
+              <button type="button" :class="{ on: ui.view === 'form' }" @click="setQView('form')">表单视图</button>
+            </div>
+            <span class="spacer"></span>
+            <button class="btn ghost" id="btnExportRes" style="height:22px" :disabled="exporting" @click="exportCsv"><svg class="ic"><use href="#i-down"/></svg>导出</button>
+          </template>
         </div>
         <div v-if="!cols.length" class="empty">
           <svg class="ic"><use href="#i-check"/></svg>
@@ -947,17 +1023,18 @@ onBeforeUnmount(() => {
             <tbody>
               <tr v-if="qTopPad > 0" class="q-vspace" aria-hidden="true"><td :colspan="qColspan" :style="{ height: qTopPad + 'px' }"></td></tr>
               <tr v-for="vr in qVrows" :key="'qr' + vr.ri" :data-i="vr.ri" class="q-drow"
+                  v-memo="[vr.cells, selRow === vr.ri, ui.sel ? (ui.sel.i + ':' + ui.sel.j) : '', blobTick]"
                   :class="{ sel: selRow === vr.ri, 'uv-q-row-sel': ui.sel && ui.sel.i === vr.ri }" @click="onResultRowClick($event, vr.ri)">
                 <td class="rowno">{{ vr.ri + 1 }}</td>
-                <td v-for="(v, ci) in vr.r" :key="ci" :data-j="ci"
-                    :class="[cellClass(cols[ci], v), isBinaryCol(cols[ci]) ? 'bin' : '', (ui.sel && ui.sel.i === vr.ri && ui.sel.j === ci) ? 'uv-q-cell-sel' : '']"
-                    :title="isBinaryCol(cols[ci]) ? '二进制数据 · 点击在扩展框中查看 HEX' : cellTitle(v)">
-                  <template v-if="isBinaryCol(cols[ci])">
-                    <span v-if="binIsNull(vr.ri, ci, v)" class="nul">NULL</span>
-                    <span v-else class="bin-ph">{{ binPlaceholderText(vr.ri, ci, v) }}</span>
+                <td v-for="(cd, ci) in vr.cells" :key="ci" :data-j="ci"
+                    :class="[cd.cls, cd.bin ? 'bin' : '', (ui.sel && ui.sel.i === vr.ri && ui.sel.j === ci) ? 'uv-q-cell-sel' : '']"
+                    :title="cd.title">
+                  <template v-if="cd.bin">
+                    <span v-if="binIsNull(vr.ri, ci, cd.v)" class="nul">NULL</span>
+                    <span v-else class="bin-ph">{{ binPlaceholderText(vr.ri, ci, cd.v) }}</span>
                   </template>
-                  <template v-else-if="isBadgeCell(cols[ci], v)"><span class="badge" :class="badgeClass(v)">{{ v }}</span></template>
-                  <template v-else>{{ cellText(v) }}</template>
+                  <template v-else-if="cd.badge"><span class="badge" :class="cd.badgeCls">{{ cd.text }}</span></template>
+                  <template v-else>{{ cd.text }}</template>
                 </td>
               </tr>
               <tr v-if="qBottomPad > 0" class="q-vspace" aria-hidden="true"><td :colspan="qColspan" :style="{ height: qBottomPad + 'px' }"></td></tr>

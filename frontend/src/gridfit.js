@@ -25,9 +25,17 @@ function saveColWidths() { try { localStorage.setItem('uvcat.colWidths', JSON.st
 function thColLabel(th) {
   if (th.classList.contains('rowno')) return '#'
   if (th.classList.contains('actcol')) return 'act'
-  const clone = th.cloneNode(true)
-  clone.querySelectorAll('.tname,.sort-badge,.ccmt,.pk-tag,.col-resizer').forEach(n => n.remove())
-  return (clone.textContent || '').trim() || 'col'
+  // 直接拼接 th 内可见文本，避免每次自适应都 clone 整个表头节点。
+  let out = ''
+  for (let i = 0; i < th.childNodes.length; i++) {
+    const n = th.childNodes[i]
+    if (n.nodeType === 3) { out += n.nodeValue || ''; continue }
+    if (n.nodeType !== 1) continue
+    const cl = n.classList
+    if (cl && (cl.contains('tname') || cl.contains('sort-badge') || cl.contains('ccmt') || cl.contains('pk-tag') || cl.contains('col-resizer'))) continue
+    out += n.textContent || ''
+  }
+  return out.trim() || 'col'
 }
 
 function colKeysOf(ths) {
@@ -82,29 +90,53 @@ function startColResize(e, table, th, idx) {
     return Math.max(20, Math.round(w))
   })
   let moved = false
-  function onMove(ev) {
-    if (ev.cancelable) ev.preventDefault()
-    const x = (ev.touches && ev.touches[0]) ? ev.touches[0].clientX : ev.clientX
-    const dx = x - startX
-    if (Math.abs(dx) > 0) moved = true
+  let raf = 0
+  let pendingX = 0
+  let pendingDX = 0
+  let lastX = e.clientX
+  // 拖动时仅更新当前列与表格总宽，按帧合并；其它列样式保持不动。
+  const otherSum = widths.reduce((a, w, i) => a + (i === idx ? 0 : w), 0)
+  const curCol = cols[idx]
+  function applyDrag() {
+    const dx = pendingDX
     const nw = Math.max(40, Math.min(900, Math.round(startW + dx)))
     widths[idx] = nw
-    let sum = 0
-    widths.forEach((w, i) => { if (cols[i]) cols[i].style.width = w + 'px'; sum += w })
+    if (curCol) curCol.style.width = nw + 'px'
+    const sum = otherSum + nw
     table.style.tableLayout = 'fixed'
     table.style.width = sum + 'px'
     table.style.minWidth = sum + 'px'
-    if (!COLWIDTHS[storeKey]) COLWIDTHS[storeKey] = {}
-    COLWIDTHS[storeKey][labels[idx]] = nw
     table.dataset.fitKey = ''
   }
+  function onMove(ev) {
+    if (ev.cancelable) ev.preventDefault()
+    const x = (ev.touches && ev.touches[0]) ? ev.touches[0].clientX : ev.clientX
+    lastX = x
+    pendingDX = x - startX
+    if (Math.abs(pendingDX) > 0) moved = true
+    if (raf) return
+    raf = requestAnimationFrame(() => {
+      raf = 0
+      applyDrag()
+      if (moved) {
+        if (!COLWIDTHS[storeKey]) COLWIDTHS[storeKey] = {}
+        COLWIDTHS[storeKey][labels[idx]] = widths[idx]
+      }
+    })
+  }
   function onUp() {
+    if (raf) { cancelAnimationFrame(raf); raf = 0; pendingDX = lastX - startX; applyDrag() }
     document.removeEventListener('pointermove', onMove)
     document.removeEventListener('pointerup', onUp)
     document.removeEventListener('pointercancel', onUp)
     document.body.classList.remove('col-resizing')
     th.classList.remove('resizing')
-    if (moved) { saveColWidths(); try { fitTable(table) } catch (err) {} }
+    if (moved) {
+      if (!COLWIDTHS[storeKey]) COLWIDTHS[storeKey] = {}
+      COLWIDTHS[storeKey][labels[idx]] = widths[idx]
+      saveColWidths()
+      try { fitTable(table) } catch (err) {}
+    }
   }
   document.body.classList.add('col-resizing')
   th.classList.add('resizing')
@@ -141,9 +173,7 @@ export function fitTable(table) {
   let widths = ths.map((th, i) => {
     if (i === 0 && th.classList.contains('rowno')) return isMob() ? 42 : 38
     if (th.classList.contains('actcol')) return 52
-    const clone = th.cloneNode(true)
-    clone.querySelectorAll('.tname,.sort-badge,.ccmt,.pk-tag,.col-resizer').forEach(n => n.remove())
-    const name = (clone.textContent || '').trim()
+    const name = thColLabel(th)
     let units = textUnits(name) + 3
     for (let r = 0; r < rows.length; r++) {
       const td = rows[r].cells[i]; if (!td) continue
