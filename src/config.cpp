@@ -158,9 +158,11 @@ AppConfig parse_config(int argc, char** argv) {
     legacy_data_hint(cfg.data_dir);
   }
 
-  // 启动优先级：显式 CLI / UVCAT_PORT > server_settings.json > 默认 127.0.0.1:8730。
-  // CLI 覆盖只影响本次运行，不写回设置文件。
-  if (!cfg.bind_explicit || !cfg.port_explicit) {
+  // 启动优先级：Windows 服务模式下 server_settings.json 优先于 SCM 命令行里
+  // 历史遗留的 --bind/--port（服务安装器不再把监听写到 ImagePath，用户在设置页
+  // 保存 0.0.0.0 / :: 后重启服务即可生效）；其它模式：
+  // 显式 CLI / UVCAT_PORT > server_settings.json > 默认 127.0.0.1:8730。
+  if (cfg.service_mode || !cfg.bind_explicit || !cfg.port_explicit) {
     ServerSettingsStore store(cfg.data_dir);
     std::string serr;
     if (!store.load(&serr)) {
@@ -169,8 +171,15 @@ AppConfig parse_config(int argc, char** argv) {
                      serr.c_str());
     } else {
       const ServerSettings saved = store.get();
-      if (!cfg.bind_explicit) cfg.bind = saved.bind;
-      if (!cfg.port_explicit) cfg.port = static_cast<uint16_t>(saved.port);
+      const bool has_saved = cfg.service_mode && uvcat::fs::exists(store.path());
+      if (cfg.service_mode) {
+        if (has_saved || !cfg.bind_explicit) cfg.bind = saved.bind;
+        if (has_saved || !cfg.port_explicit)
+          cfg.port = static_cast<uint16_t>(saved.port);
+      } else {
+        if (!cfg.bind_explicit) cfg.bind = saved.bind;
+        if (!cfg.port_explicit) cfg.port = static_cast<uint16_t>(saved.port);
+      }
     }
   }
   return cfg;

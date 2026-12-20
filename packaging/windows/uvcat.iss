@@ -104,7 +104,7 @@ var
 begin
   ExePath := ExpandConstant('{app}\uvcat.exe');
   LogPath := ExpandConstant('{commonappdata}\uvcat\service-setup.log');
-  Params := '--service-install --port 8730 --bind 127.0.0.1 --web-root "' +
+  Params := '--service-install --web-root "' +
             ExpandConstant('{app}\web') + '" --data-dir "' +
             ExpandConstant('{commonappdata}\uvcat') + '"';
   Log('Installing Windows service: ' + ExePath + ' ' + Params);

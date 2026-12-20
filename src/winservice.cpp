@@ -13,7 +13,9 @@
 #include "uvcat/winservice.h"
 
 #include "uvcat/config.h"
+#include "uvcat/fs_compat.h"
 #include "uvcat/server.h"
+#include "uvcat/server_settings.h"
 #include "uvcat/win_client_libs.h"
 
 #include <windows.h>
@@ -353,11 +355,32 @@ int run_service_install(int argc, char** argv) {
     return 1;
   }
 
+  if (!valid_bind_address(opt.bind)) {
+    emit("错误: --bind 参数非法: %s", opt.bind.c_str());
+    close_log();
+    return 1;
+  }
+  // 初始监听设置写入 server_settings.json（仅当文件不存在，避免覆盖用户已保存的配置）；
+  // 服务 ImagePath 不再固定 --port/--bind，之后修改监听地址重启服务即可生效。
+  {
+    ServerSettingsStore store(opt.data_dir);
+    if (!uvcat::fs::exists(store.path())) {
+      ServerSettings init;
+      init.bind = opt.bind;
+      init.port = static_cast<int>(opt.port);
+      std::string serr;
+      if (!store.set(init, &serr)) {
+        emit("错误: 写入初始监听设置失败: %s", serr.c_str());
+        close_log();
+        return 1;
+      }
+      emit("已写入初始监听设置: bind=%s port=%u (%s)", init.bind.c_str(),
+           static_cast<unsigned>(init.port), store.path().c_str());
+    }
+  }
   const std::string image =
-      "\"" + exe + "\" --service-run --port " +
-      std::to_string(static_cast<unsigned>(opt.port)) + " --bind " + opt.bind +
-      " --web-root \"" + opt.web_root + "\" --data-dir \"" + opt.data_dir +
-      "\"";
+      "\"" + exe + "\" --service-run --web-root \"" + opt.web_root +
+      "\" --data-dir \"" + opt.data_dir + "\"";
   const std::wstring image_w = to_wide(image);
   emit("%s", ("服务 ImagePath: " + image).c_str());
 
