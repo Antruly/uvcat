@@ -129,7 +129,7 @@ bool write_atomic_0600(const std::string& path, const std::string& content,
   }
   ::close(fd);
   ::chmod(tmp.c_str(), 0600);
-  if (::uvcat::fs::rename(tmp.c_str(), path.c_str()) != 0) {
+  if (!::uvcat::fs::rename(tmp.c_str(), path.c_str())) {
     if (err) *err = "rename 到 " + path + " 失败: " + std::strerror(errno);
     ::unlink(tmp.c_str());
     return false;

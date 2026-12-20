@@ -221,7 +221,7 @@ bool LogStore::rewrite_locked(std::string* err) {
     return false;
   }
   ::chmod(tmp.c_str(), 0600);
-  if (::uvcat::fs::rename(tmp.c_str(), path_.c_str()) != 0) {
+  if (!::uvcat::fs::rename(tmp.c_str(), path_.c_str())) {
     ::unlink(tmp.c_str());
     if (err) *err = "替换日志文件失败: " + std::string(std::strerror(errno));
     return false;
@@ -291,7 +291,7 @@ bool LogStore::save_settings_locked(std::string* err) {
     return false;
   }
   ::chmod(tmp.c_str(), 0600);
-  if (::uvcat::fs::rename(tmp.c_str(), settings_path_.c_str()) != 0) {
+  if (!::uvcat::fs::rename(tmp.c_str(), settings_path_.c_str())) {
     if (err) *err = "保存日志设置失败: " + std::string(std::strerror(errno));
     return false;
   }

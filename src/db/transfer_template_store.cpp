@@ -37,7 +37,7 @@ bool write_all_file(const std::string& path, const std::string& content) {
   ::fsync(fd);
   ::close(fd);
   ::chmod(tmp.c_str(), 0600);
-  if (::uvcat::fs::rename(tmp.c_str(), path.c_str()) != 0) {
+  if (!::uvcat::fs::rename(tmp.c_str(), path.c_str())) {
     ::unlink(tmp.c_str());
     return false;
   }
