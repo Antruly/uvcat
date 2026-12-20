@@ -863,11 +863,11 @@ bool request_windows_service_restart(const std::string& data_dir,
     return false;
   }
   f << "@echo off\r\n"
-       "timeout /t 3 /nobreak >nul\r\n"
+       "ping -n 4 127.0.0.1 >nul\r\n"
        "for /L %%i in (1,1,40) do (\r\n"
        "  sc start uvcat >nul 2>&1\r\n"
        "  if not errorlevel 1 exit /b 0\r\n"
-       "  timeout /t 1 /nobreak >nul\r\n"
+       "  ping -n 2 127.0.0.1 >nul\r\n"
        ")\r\n"
        "exit /b 1\r\n";
   f.close();
