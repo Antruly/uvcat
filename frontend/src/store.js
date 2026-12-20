@@ -104,6 +104,7 @@ export const S = reactive({
   theme: localStorage.getItem('uvcat.theme') || 'dark',
   ws: null,
   connBarHidden: localStorage.getItem('uvcat.connbar') === '0',
+  rightDockCollapsed: localStorage.getItem('uvcat.rightDockCollapsed') === '1',
   hidden: null,
   treeFilter: '',
   treeSel: '',
@@ -178,6 +179,10 @@ export function setPanelZone(name, zone) {
 export function resetLayout() {
   Object.keys(LAYOUT_DEFAULT).forEach(k => { S.layout[k] = LAYOUT_DEFAULT[k]; delete S.layout[k + 'Prev'] })
   applyLayout()
+}
+export function toggleRightDock(collapsed) {
+  S.rightDockCollapsed = typeof collapsed === 'boolean' ? collapsed : !S.rightDockCollapsed
+  try { localStorage.setItem('uvcat.rightDockCollapsed', S.rightDockCollapsed ? '1' : '0') } catch (e) {}
 }
 export function saveSizes() {
   try { localStorage.setItem('uvcat.sizes', JSON.stringify(S.sizes)) } catch (e) {}

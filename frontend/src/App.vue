@@ -3,7 +3,7 @@ import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick, reactive } 
 import {
   S, boot, activeConn, connById, activeTabs, activeTabId, activeTab, setActiveTab, closeTab, closeOtherTabs,
   closeTabsSide, closeAllTabs, openQueryTab, openConnTab, runQueryTab, loadTableTab, openTableTab, curWs, ctxOf, SYS_ID,
-  activateCtx, closeConnCtx, openModuleTab, setPanelZone, resetLayout, togglePanel, applyLayout, saveSizes,
+  activateCtx, closeConnCtx, openModuleTab, setPanelZone, resetLayout, togglePanel, toggleRightDock, applyLayout, saveSizes,
   zoneLabel, panelLabel, openDockMenuFor, wsSwitch, wsSave, loadHistory, loadConnections, toast, closeConnSessions,
   toggleConnTree, toggleDbNode, MOD_TITLE, DB_TYPES, TYPE_NAME,
   refreshTx, toggleTxReal, txBegin, txCommit, txRollback, resolveConfirm
@@ -203,7 +203,7 @@ function dockHas(z) { return panelsInZone(z).length > 0 }
 function dockMobOpen(z) { return !!S.mobOpen && panelsInZone(z).includes(S.mobOpen) }
 function dockStyle(z) {
   if (z === 'left') return { width: S.sizes.left + 'px' }
-  if (z === 'right') return { width: S.sizes.right + 'px' }
+  if (z === 'right') return { width: (S.rightDockCollapsed ? 32 : S.sizes.right) + 'px' }
   if (z === 'top') return { height: S.sizes.top ? S.sizes.top + 'px' : '' }
   if (z === 'bottom') return { height: S.sizes.bottom ? S.sizes.bottom + 'px' : '' }
   return {}
@@ -433,13 +433,23 @@ onBeforeUnmount(() => {
     </div>
 
     <aside class="dock dock-right" id="dockRight" data-zone="right" aria-label="右侧停靠区"
-           :class="{ 'no-panel': !dockHas('right'), 'mob-open': dockMobOpen('right') }"
+           :class="{ 'no-panel': !dockHas('right'), 'mob-open': dockMobOpen('right'), 'dock-collapsed': S.rightDockCollapsed }"
            :style="dockStyle('right')" @dragover="onDockDragOver('right', $event)" @dragleave="onDockDragLeave" @drop="onDockDrop('right', $event)">
-      <ObjectsPanel v-if="S.layout.objects === 'right'" />
-      <ModulesPanel v-if="S.layout.modules === 'right'" />
-      <HistoryPanel v-if="S.layout.history === 'right'" />
-      <DetailsPanel v-if="S.layout.details === 'right'" />
-      <div class="dock-rz rz-right" title="拖动调整大小（自动保存）" @mousedown="startResize('right', $event)"></div>
+      <button v-if="S.rightDockCollapsed" class="dock-rail-btn" id="btnExpandViews" type="button"
+              title="展开视图（向左展开）" aria-label="展开视图" aria-expanded="false" @click="toggleRightDock(false)">
+        <svg class="ic dock-rail-arrow"><use href="#i-chev"/></svg>
+        <span class="dock-rail-label">视图</span>
+      </button>
+      <template v-else>
+        <ObjectsPanel v-if="S.layout.objects === 'right'" />
+        <ModulesPanel v-if="S.layout.modules === 'right'" />
+        <HistoryPanel v-if="S.layout.history === 'right'" />
+        <DetailsPanel v-if="S.layout.details === 'right'" />
+        <button class="dock-fold-btn" id="btnCollapseViews" type="button" title="收起视图到右侧" aria-label="收起视图" aria-expanded="true" @click="toggleRightDock(true)">
+          <svg class="ic"><use href="#i-chev"/></svg>
+        </button>
+        <div class="dock-rz rz-right" title="拖动调整大小（自动保存）" @mousedown="startResize('right', $event)"></div>
+      </template>
     </aside>
   </div>
 

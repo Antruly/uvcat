@@ -7,7 +7,7 @@ import { TYPE_NAME } from '../dbicons'
 const obj = computed(() => {
   const t = activeTab()
   if (t && t.type === 'table') {
-    return { type: (t.kind === 'view' ? 'view' : (t.engine === 'mongo' ? 'collection' : 'table')), name: t.name, connId: t.connId, db: t.db || '' }
+    return { type: (t.kind === 'view' ? 'view' : (t.engine === 'mongo' ? 'collection' : 'table')), name: t.name, connId: t.connId, db: t.db || '', database: t.database || '' }
   }
   return S.previewObj
 })
@@ -15,7 +15,7 @@ const conn = computed(() => {
   if (!obj.value) return null
   return (obj.value.connId && connById(obj.value.connId)) || activeConn()
 })
-const colKey = computed(() => conn.value && obj.value ? conn.value.id + '|' + (obj.value.db || '') + '|' + obj.value.name : '')
+const colKey = computed(() => conn.value && obj.value ? conn.value.id + '|' + (obj.value.database || '') + '|' + (obj.value.db || '') + '|' + obj.value.name : '')
 const cols = computed(() => S.previewCols[colKey.value] || null)
 const labelMap = { connection: '连接', db: '数据库', table: '表', collection: '集合', view: '视图', fn: '存储过程', tr: '触发器', ev: '事件', key: '键' }
 const kind = computed(() => obj.value ? (labelMap[obj.value.type] || obj.value.type) : '')
@@ -38,7 +38,7 @@ function needCols() {
   const o = obj.value
   if (!o || !conn.value) return
   if (o.type === 'table' || o.type === 'view') {
-    if (!S.previewCols[colKey.value]) loadPreviewColumns(conn.value, o.db || '', o.name)
+    if (!S.previewCols[colKey.value]) loadPreviewColumns(conn.value, o.db || '', o.name, o.database || '')
   }
 }
 watch(obj, needCols, { immediate: true })
@@ -46,7 +46,7 @@ function refresh() {
   const o = obj.value
   if (o && conn.value && (o.type === 'table' || o.type === 'view')) {
     delete S.previewCols[colKey.value]
-    loadPreviewColumns(conn.value, o.db || '', o.name)
+    loadPreviewColumns(conn.value, o.db || '', o.name, o.database || '')
   }
 }
 </script>
