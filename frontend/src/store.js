@@ -103,6 +103,7 @@ export const S = reactive({
   sizes: Object.assign({}, SIZE_DEFAULT, readJson('uvcat.sizes', {})),
   theme: localStorage.getItem('uvcat.theme') || 'dark',
   ws: null,
+  restorePrompt: { open: false, busy: false, savedWs: '', savedTree: null, newInstance: '', oldInstance: '' },
   connBarHidden: localStorage.getItem('uvcat.connbar') === '0',
   rightDockCollapsed: localStorage.getItem('uvcat.rightDockCollapsed') === '1',
   leftDockCollapsed: localStorage.getItem('uvcat.leftDockCollapsed') === '1',
@@ -1445,7 +1446,7 @@ export function initWorkspaces() {
     w.connTabs = (w.connTabs || []).filter(c => c.connId === SYS_ID || known.has(c.connId))
     if (!w.connTabs.some(c => c.connId === SYS_ID)) w.connTabs.push({ connId: SYS_ID, tabs: [], activeTab: null })
     if (!w.connTabs.some(c => c.connId === w.activeConn)) w.activeConn = w.connTabs[0] ? w.connTabs[0].connId : SYS_ID
-    if (w.id === 'ws-main' && !w.connTabs.some(c => c.connId !== SYS_ID)) {
+    if (w.id === 'ws-main' && !w.empty && !w.connTabs.some(c => c.connId !== SYS_ID)) {
       const c = activeConn()
       if (c) {
         const q = freshQuery(c); q.title = '查询 1'
@@ -1465,15 +1466,50 @@ export function initWorkspaces() {
   wsApply(true)
 }
 
+function collectOpenTreeNodes() {
+  const conns = []
+  const dbs = []
+  const groups = []
+  const walk = (c, nodes, dbName) => {
+    (nodes || []).forEach(n => {
+      if (!n) return
+      if (n.type === 'db') {
+        if (n.open) dbs.push({ conn: c.id, db: n.name })
+        walk(c, n.children, n.name)
+      } else if (n.type === 'group') {
+        if (n.open && dbName) groups.push({ conn: c.id, db: dbName, group: n.name })
+        walk(c, n.children, dbName)
+      }
+    })
+  }
+  S.connections.forEach(c => {
+    if (c.open) conns.push(c.id)
+    walk(c, c.children, '')
+  })
+  return {
+    conns,
+    dbs,
+    groups,
+    treeCurDb: S.treeCurDb ? JSON.parse(JSON.stringify(S.treeCurDb)) : null,
+    treeSel: S.treeSel || '',
+    treeFilter: S.treeFilter || ''
+  }
+}
+export function saveTreeSnapshot() {
+  try { localStorage.setItem('uvcat.treeSnapshot', JSON.stringify(collectOpenTreeNodes())) } catch (e) {}
+}
 export function wsSave() {
   if (!S.ws) return
+  if (S.restorePrompt && S.restorePrompt.open) return
   if (S.connBarHidden && S.hidden) syncHidden()
   try {
     const out = {
       active: S.ws.active,
       list: S.ws.list.map(w => {
         const cw = {}
-        for (const k of Object.keys(w)) { if (k !== 'connTabs') cw[k] = w[k] }
+        for (const k of Object.keys(w)) { if (k !== 'connTabs' && k !== 'empty') cw[k] = w[k] }
+        const hasContent = (w.connTabs || []).some(ctx => ctx.connId !== SYS_ID && (ctx.tabs || []).length)
+        if (!hasContent) cw.empty = true
         cw.connTabs = (w.connTabs || []).map(ctx => {
           const cc = {}
           for (const k of Object.keys(ctx)) { if (k !== 'tabs') cc[k] = ctx[k] }
@@ -1485,6 +1521,7 @@ export function wsSave() {
     }
     localStorage.setItem(WS_KEY, JSON.stringify(out))
   } catch (e) {}
+  saveTreeSnapshot()
 }
 
 export function wsApply(silent) {
@@ -1725,13 +1762,167 @@ export async function txRollback() {
   finally { S.txBusy = false }
 }
 
-/* ======================= boot ======================= */
+/* ======================= boot / 服务端重启恢复提示 ======================= */
+function emptyWorkspaceObject() {
+  return {
+    active: 'ws-main',
+    list: [{
+      id: 'ws-main', name: '主工作台', group: '默认', pid: 12137,
+      connTabs: [{ connId: SYS_ID, tabs: [], activeTab: null }],
+      activeConn: SYS_ID, empty: true
+    }]
+  }
+}
+function resetConnectionTreeRuntime() {
+  S.connections.forEach(c => {
+    c._cid = ''
+    c.open = false
+    c._loaded = false
+    c._loading = false
+    c._error = ''
+    c.children = []
+  })
+  S.treeCurDb = null
+  S.treeSel = ''
+  S.previewObj = null
+  S.previewCols = {}
+}
+function workspaceHasRestorable(rawWs, treeSnap) {
+  let tabs = 0
+  let explicitEmpty = false
+  try {
+    const p = rawWs ? JSON.parse(rawWs) : null
+    if (p && Array.isArray(p.list)) {
+      p.list.forEach(w => {
+        if (w && w.empty) explicitEmpty = true
+        ;(w.connTabs || []).forEach(ctx => { tabs += (ctx.tabs || []).length })
+      })
+      if (p.list.length && !p.list.some(w => !w.empty)) explicitEmpty = true
+    }
+  } catch (e) {}
+  if (tabs === 0 && explicitEmpty) return false
+  const treeHas = !!(treeSnap && ((treeSnap.conns || []).length || (treeSnap.dbs || []).length || (treeSnap.groups || []).length))
+  return tabs > 0 || treeHas
+}
+function findDbNode(nodes, name) {
+  for (const n of (nodes || [])) {
+    if (!n) continue
+    if (n.type === 'db' && n.name === name) return n
+    if (n.children) { const hit = findDbNode(n.children, name); if (hit) return hit }
+  }
+  return null
+}
+async function restoreTreeSnapshot(snap) {
+  if (!snap) return
+  const connIds = new Set()
+  ;(snap.conns || []).forEach(id => connIds.add(id))
+  ;(snap.dbs || []).forEach(it => { if (it && it.conn) connIds.add(it.conn) })
+  ;(snap.groups || []).forEach(it => { if (it && it.conn) connIds.add(it.conn) })
+  const w = curWs()
+  if (w) (w.connTabs || []).forEach(ctx => { if (ctx.connId && ctx.connId !== SYS_ID) connIds.add(ctx.connId) })
+  for (const id of connIds) {
+    const c = connById(id)
+    if (!c) continue
+    try { await ensureOpen(c) } catch (e) {}
+    if (!c.open) { try { await toggleConnTree(c) } catch (e) {} }
+  }
+  for (const it of (snap.dbs || [])) {
+    const c = connById(it.conn)
+    if (!c) continue
+    const node = findDbNode(c.children, it.db)
+    if (!node) continue
+    try { if (!node.open || !node._loaded) await toggleDbNode(c, node) } catch (e) {}
+  }
+  for (const it of (snap.groups || [])) {
+    const c = connById(it.conn)
+    if (!c) continue
+    const node = findDbNode(c.children, it.db)
+    if (!node) continue
+    const grp = (node.children || []).find(x => x && x.type === 'group' && x.name === it.group)
+    if (grp) grp.open = true
+  }
+  if (snap.treeFilter) S.treeFilter = snap.treeFilter
+  if (snap.treeCurDb && snap.treeCurDb.connId) {
+    const c = connById(snap.treeCurDb.connId)
+    if (c) {
+      S.treeCurDb = Object.assign({}, snap.treeCurDb)
+      if (snap.treeSel) S.treeSel = snap.treeSel
+      syncSessionSchema(c, S.treeCurDb)
+    }
+  }
+  S.tabRev = (S.tabRev || 0) + 1
+}
+export async function acceptRestorePrompt() {
+  const rp = S.restorePrompt
+  if (!rp || !rp.open || rp.busy) return
+  rp.busy = true
+  const savedWs = rp.savedWs
+  const savedTree = rp.savedTree
+  const newInst = rp.newInstance
+  try {
+    if (savedWs) { try { localStorage.setItem(WS_KEY, savedWs) } catch (e) {} }
+    rp.open = false; rp.busy = false
+    try { if (newInst) localStorage.setItem('uvcat.serverInstance', newInst) } catch (e) {}
+    initWorkspaces()
+    await restoreTreeSnapshot(savedTree)
+    wsSave()
+    toast('已重新连接并恢复上次未保存的窗口与对象树连接')
+  } catch (e) {
+    rp.busy = false; rp.open = false
+    toast('恢复失败：' + (e.message || e), 'i-x')
+  } finally {
+    rp.busy = false
+    rp.savedWs = ''; rp.savedTree = null
+  }
+}
+export function declineRestorePrompt() {
+  const rp = S.restorePrompt
+  if (!rp || !rp.open) return
+  const newInst = rp.newInstance
+  try { localStorage.removeItem('uvcat.treeSnapshot') } catch (e) {}
+  try { if (newInst) localStorage.setItem('uvcat.serverInstance', newInst) } catch (e) {}
+  rp.open = false; rp.busy = false; rp.savedWs = ''; rp.savedTree = null
+  closeConnSessions()
+  resetConnectionTreeRuntime()
+  S.ws = emptyWorkspaceObject()
+  S.hidden = null
+  S.mobOpen = null
+  S.tabRev = (S.tabRev || 0) + 1
+  wsSave()
+  toast('已关闭上次的窗口与连接，未恢复')
+}
+
 export async function boot() {
   document.documentElement.dataset.theme = S.theme
   try {
     await loadConnections()
   } catch (e) { toast('读取连接失败：' + (e.message || e), 'i-x') }
-  initWorkspaces()
+  let curInst = ''
+  try {
+    const h = await api('/api/health')
+    curInst = (h && h.instance_id) || ''
+  } catch (e) {}
+  let prevInst = ''
+  try { prevInst = localStorage.getItem('uvcat.serverInstance') || '' } catch (e) {}
+  let rawWs = ''
+  try { rawWs = localStorage.getItem(WS_KEY) || '' } catch (e) {}
+  const treeSnap = readJson('uvcat.treeSnapshot', null)
+  if (curInst && prevInst && prevInst !== curInst && workspaceHasRestorable(rawWs, treeSnap)) {
+    S.restorePrompt.open = true
+    S.restorePrompt.busy = false
+    S.restorePrompt.savedWs = rawWs
+    S.restorePrompt.savedTree = treeSnap
+    S.restorePrompt.newInstance = curInst
+    S.restorePrompt.oldInstance = prevInst
+    closeConnSessions()
+    resetConnectionTreeRuntime()
+    S.ws = emptyWorkspaceObject()
+    S.hidden = null
+    S.tabRev = (S.tabRev || 0) + 1
+  } else {
+    if (curInst) { try { localStorage.setItem('uvcat.serverInstance', curInst) } catch (e) {} }
+    initWorkspaces()
+  }
   loadHistory()
   S.ready = true
 }

@@ -3571,10 +3571,16 @@ class UvcatServer::Impl {
       next();
     });
 
-    // 健康检查
+    // 健康检查：附带每次进程启动唯一的 instance_id，前端用它判断服务端是否重启
     app_.get("/api/health", [](uvcpp_web_request&, uvcpp_web_response& resp,
                                uvcpp_web_next) {
-      resp.json_str("{\"ok\":true,\"service\":\"uvcat\"}");
+      static const uint64_t started_ms = tf_wall_ms();
+      static const std::string inst =
+          std::to_string(started_ms) + "-" +
+          std::to_string(static_cast<unsigned long long>(
+              reinterpret_cast<uintptr_t>(&started_ms)));
+      resp.json_str("{\"ok\":true,\"service\":\"uvcat\",\"instance_id\":\"" +
+                    inst + "\",\"started_at_ms\":" + std::to_string(started_ms) + "}");
       resp.end();
     });
 

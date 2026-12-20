@@ -6,7 +6,8 @@ import {
   activateCtx, closeConnCtx, openModuleTab, setPanelZone, resetLayout, togglePanel, toggleRightDock, toggleLeftDock, toggleConnBar, applyLayout, saveSizes,
   zoneLabel, panelLabel, openDockMenuFor, wsSwitch, wsSave, loadHistory, loadConnections, toast, closeConnSessions,
   toggleConnTree, toggleDbNode, MOD_TITLE, DB_TYPES, TYPE_NAME,
-  refreshTx, toggleTxReal, txBegin, txCommit, txRollback, resolveConfirm
+  refreshTx, toggleTxReal, txBegin, txCommit, txRollback, resolveConfirm,
+  acceptRestorePrompt, declineRestorePrompt
 } from './store'
 import { api } from './api'
 import { P, refresh } from './perm'
@@ -292,6 +293,9 @@ async function startMain() {
   // periodic snapshot of workspace state
   window.__uvSaveTimer = setInterval(() => { if (S.ws) wsSave() }, 2000)
   nextTick(measureCompact)
+  if (S.restorePrompt.open) return
+  const curW = curWs()
+  if (curW && curW.empty) return
   // open the first connection in the object tree with real metadata (lazy load)
   const c0 = activeConn()
   if (c0) {
@@ -620,6 +624,27 @@ onBeforeUnmount(() => {
         <span class="spacer"></span>
         <button class="btn danger" id="cfOk" :disabled="!S.confirmModal.ack" @click="resolveConfirm(true)">
           <svg class="ic"><use href="#i-check"/></svg><span>{{ S.confirmModal.okText }}</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="S.restorePrompt.open" class="modal-backdrop" id="restorePromptModal" style="z-index:320">
+    <div class="modal" style="width:480px" role="dialog" aria-modal="true" aria-label="服务端已重启">
+      <div class="modal-h">
+        <span class="cf-ico warn"><svg class="ic"><use href="#i-refresh"/></svg></span>
+        <span>服务端已重启</span>
+        <span class="spacer"></span>
+      </div>
+      <div class="modal-b">
+        <div class="cf-msg">检测到服务端已重启，上次未保存的窗口和对象树连接已全部停止关闭。是否重新连接并恢复？</div>
+        <div class="cf-detail" style="font-size:12px;line-height:1.7">点是：重新连接并恢复所有工作台标签页与对象树连接；点否：全部关闭，不再恢复。</div>
+      </div>
+      <div class="modal-f">
+        <button class="btn ghost" id="restoreNo" :disabled="S.restorePrompt.busy" @click="declineRestorePrompt">否，全部关闭</button>
+        <span class="spacer"></span>
+        <button class="btn run" id="restoreYes" :disabled="S.restorePrompt.busy" @click="acceptRestorePrompt">
+          <span v-if="S.restorePrompt.busy" class="spin"></span><svg v-else class="ic"><use href="#i-check"/></svg>是，重新连接恢复
         </button>
       </div>
     </div>
