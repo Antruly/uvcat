@@ -167,17 +167,14 @@ export function panelVisible(name) {
   return true
 }
 export function togglePanel(name) {
-  const z0 = S.layout[name] === 'hidden' ? (S.layout[name + 'Prev'] || LAYOUT_DEFAULT[name] || 'left') : S.layout[name]
-  const collapsed = (z0 === 'left' && S.leftDockCollapsed) || (z0 === 'right' && S.rightDockCollapsed)
-  if (S.layout[name] !== 'hidden' && !collapsed) {
-    if (z0 === 'left') { toggleLeftDock(true); return }
-    if (z0 === 'right') { toggleRightDock(true); return }
+  if (panelVisible(name)) {
     S.layout[name + 'Prev'] = S.layout[name]
     S.layout[name] = 'hidden'
     applyLayout()
     return
   }
-  if (S.layout[name] === 'hidden') S.layout[name] = S.layout[name + 'Prev'] || LAYOUT_DEFAULT[name] || 'left'
+  const z0 = S.layout[name] !== 'hidden' ? S.layout[name] : (S.layout[name + 'Prev'] || LAYOUT_DEFAULT[name] || 'left')
+  if (S.layout[name] === 'hidden') S.layout[name] = z0
   if (z0 === 'left') toggleLeftDock(false)
   else if (z0 === 'right') toggleRightDock(false)
   applyLayout()

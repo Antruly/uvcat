@@ -345,7 +345,7 @@ onBeforeUnmount(() => {
            :class="{ 'no-panel': !dockHas('left'), 'mob-open': dockMobOpen('left'), 'dock-collapsed': S.leftDockCollapsed }"
            :style="dockStyle('left')" @dragover="onDockDragOver('left', $event)" @dragleave="onDockDragLeave" @drop="onDockDrop('left', $event)">
       <button v-if="S.leftDockCollapsed" class="dock-rail-btn" id="btnExpandLeft" type="button"
-              title="展开左侧面板（向右展开）" aria-label="展开左侧面板" aria-expanded="false" @click="toggleLeftDock(false)">
+              title="展开对象栏（向右展开）" aria-label="展开对象栏" aria-expanded="false" @click="toggleLeftDock(false)">
         <svg class="ic dock-rail-arrow"><use href="#i-chev"/></svg>
         <span class="dock-rail-label">对象</span>
       </button>
@@ -354,7 +354,7 @@ onBeforeUnmount(() => {
         <ModulesPanel v-if="S.layout.modules === 'left'" />
         <HistoryPanel v-if="S.layout.history === 'left'" />
         <DetailsPanel v-if="S.layout.details === 'left'" />
-        <button class="dock-fold-btn" id="btnCollapseLeft" type="button" title="收起左侧面板" aria-label="收起左侧面板" aria-expanded="true" @click="toggleLeftDock(true)">
+        <button class="dock-fold-btn" id="btnCollapseLeft" type="button" title="收起对象栏" aria-label="收起对象栏" aria-expanded="true" @click="toggleLeftDock(true)">
           <svg class="ic" style="transform:rotate(180deg)"><use href="#i-chev"/></svg>
         </button>
         <div class="dock-rz rz-left" title="拖动调整大小（自动保存）" @mousedown="startResize('left', $event)"></div>
@@ -461,7 +461,7 @@ onBeforeUnmount(() => {
         <ModulesPanel v-if="S.layout.modules === 'right'" />
         <HistoryPanel v-if="S.layout.history === 'right'" />
         <DetailsPanel v-if="S.layout.details === 'right'" />
-        <button class="dock-fold-btn" id="btnCollapseViews" type="button" title="收起视图到右侧" aria-label="收起视图" aria-expanded="true" @click="toggleRightDock(true)">
+        <button class="dock-fold-btn" id="btnCollapseViews" type="button" title="收起视图栏" aria-label="收起视图栏" aria-expanded="true" @click="toggleRightDock(true)">
           <svg class="ic"><use href="#i-chev"/></svg>
         </button>
         <div class="dock-rz rz-right" title="拖动调整大小（自动保存）" @mousedown="startResize('right', $event)"></div>

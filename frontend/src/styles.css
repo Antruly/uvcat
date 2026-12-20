@@ -573,14 +573,14 @@ td.pendcell{padding:3px 5px}
 .dock-left{width:264px;border-right:1px solid var(--border);transition:width .18s ease}
 .dock-left.dock-collapsed{width:32px!important;min-width:32px;max-width:32px;overflow:hidden;align-items:stretch;background:var(--card)}
 .dock-left .dock-rail-arrow{transform:none}
-.dock-left .dock-fold-btn{left:auto;right:0;border-left:1px solid var(--border);border-right:0;border-radius:8px 0 0 8px}
+.dock-left .dock-fold-btn{left:auto;right:0;border-left:1px solid var(--border);border-right:0;border-radius:9px 0 0 9px}
 .dock-right{width:300px;border-left:1px solid var(--border);transition:width .18s ease}
 .dock-right.dock-collapsed{width:32px!important;min-width:32px;max-width:32px;overflow:hidden;align-items:stretch;background:var(--card)}
 .dock-rail-btn{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;width:100%;padding:14px 0;border:0;background:transparent;color:var(--fg-muted);cursor:pointer;transition:background .12s,color .12s}
 .dock-rail-btn:hover,.dock-rail-btn:focus-visible{background:var(--accent-soft);color:var(--fg);outline:none}
 .dock-rail-arrow{width:14px;height:14px;transform:rotate(180deg);flex:none}
 .dock-rail-label{writing-mode:vertical-rl;text-orientation:mixed;font:600 12px var(--font-mono);letter-spacing:.22em;color:inherit}
-.dock-fold-btn{position:absolute;left:0;top:50%;transform:translateY(-50%);z-index:8;display:flex;align-items:center;justify-content:center;width:16px;height:54px;padding:0;border:1px solid var(--border);border-left:0;border-radius:0 8px 8px 0;background:var(--card);color:var(--fg-dim);cursor:pointer;opacity:.72;transition:opacity .12s,background .12s,color .12s}
+.dock-fold-btn{position:absolute;left:0;top:50%;transform:translateY(-50%);z-index:12;display:flex;align-items:center;justify-content:center;width:18px;height:64px;padding:0;border:1px solid var(--border);border-left:0;border-radius:0 9px 9px 0;background:var(--card);color:var(--fg-muted);cursor:pointer;opacity:.95;box-shadow:0 2px 8px rgba(0,0,0,.16);transition:opacity .12s,background .12s,color .12s,width .12s}
 .dock-fold-btn:hover,.dock-fold-btn:focus-visible{opacity:1;background:var(--muted);color:var(--fg);outline:none}
 .dock-fold-btn .ic{width:12px;height:12px;flex:none}
 .dock-top{border-bottom:1px solid var(--border);padding:6px 10px;min-height:42px}
