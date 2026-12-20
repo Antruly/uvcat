@@ -25,10 +25,53 @@ const form = reactive({
 const testState = reactive({ state: '', text: '' })
 const saving = ref(false)
 const nameEl = ref(null)
-
-const NAME_DEFAULTS = { mysql: 'local-mysql', mariadb: 'local-mariadb', postgres: 'local-postgres', oracle: 'local-oracle', sqlserver: 'local-mssql', sqlite: 'local.db', redis: 'local-redis', mongo: 'local-mongo' }
-const AUTO_NAMES = Object.values(NAME_DEFAULTS)
+const nameAuto = ref(!props.conn)
 const USER_DEFAULTS = { mysql: 'root', mariadb: 'root', postgres: 'postgres', oracle: 'system', sqlserver: 'sa', redis: 'default', mongo: 'admin', sqlite: '' }
+
+function sqliteBaseName(pathText) {
+  const raw = String(pathText || '').trim()
+  if (!raw) return 'local.db'
+  let cut = -1
+  const sep = String.fromCharCode(92)
+  for (let i = raw.length - 1; i >= 0; i--) {
+    if (raw[i] === '/' || raw[i] === sep) { cut = i; break }
+  }
+  let base = cut >= 0 ? raw.slice(cut + 1) : raw
+  const dot = base.lastIndexOf('.')
+  if (dot > 0) base = base.slice(0, dot)
+  return base || 'local.db'
+}
+function autoNameBase() {
+  const key = form.type || 'mysql'
+  const t = typeInfo(key)
+  if (key === 'sqlite') return sqliteBaseName(form.db)
+  const host = String(form.host || '').trim() || '127.0.0.1'
+  const port = parseInt(form.port, 10) || t.port || 0
+  return port ? host + '_' + port : host
+}
+function uniqueAutoName(base) {
+  const oldName = props.conn ? props.conn.name : ''
+  const used = new Set((S.connections || []).map(c => c.name).filter(n => n && n !== oldName))
+  if (!used.has(base)) return base
+  for (let i = 2; i < 1000; i++) {
+    const n = base + '_' + i
+    if (!used.has(n)) return n
+  }
+  return base + '_' + Date.now()
+}
+function refreshAutoName() {
+  if (props.conn || !nameAuto.value) return
+  form.name = uniqueAutoName(autoNameBase())
+}
+function onNameInput() {
+  nameAuto.value = false
+}
+function onNameBlur() {
+  if (!props.conn && !form.name.trim()) {
+    nameAuto.value = true
+    refreshAutoName()
+  }
+}
 
 function typeInfo(key) { return DB_TYPES.find(t => t.key === key) || DB_TYPES[0] }
 
@@ -44,7 +87,6 @@ function syncType(key) {
   form.type = key
   const t = typeInfo(key)
   form.port = t.port || ''
-  if (AUTO_NAMES.includes(form.name) || !form.name.trim()) form.name = NAME_DEFAULTS[key]
   if (key === 'sqlite') {
     form.host = ''; form.pass = ''; form.remember = false; form.user = ''
   } else {
@@ -52,13 +94,19 @@ function syncType(key) {
     if (!form.host.trim()) form.host = '127.0.0.1'
   }
   if (key !== 'sqlite' && !USER_DEFAULTS[key]) form.user = ''
+  refreshAutoName()
   testState.state = ''; testState.text = ''
 }
+
+watch(() => [form.type, form.host, form.port, form.db], () => {
+  if (!props.conn && nameAuto.value) refreshAutoName()
+})
 
 function isSqlite() { return form.type === 'sqlite' }
 
 onMounted(async () => {
   if (props.conn) {
+    nameAuto.value = false
     form.type = props.conn.db
     form.name = props.conn.name
     form.db = props.conn.dbname || ''
@@ -183,7 +231,7 @@ async function save() {
           </button>
         </div>
         <div class="cm-grid">
-          <label class="field">连接名<input id="cmName" ref="nameEl" v-model="form.name" placeholder="例如 local-mysql" autocomplete="off"></label>
+          <label class="field">连接名<input id="cmName" ref="nameEl" v-model="form.name" placeholder="默认 主机_端口，如 127.0.0.1_3306" autocomplete="off" @input="onNameInput" @blur="onNameBlur"></label>
           <label class="field">{{ isSqlite() ? '数据库文件' : '数据库 / 库名' }}<input id="cmDb" v-model="form.db" :placeholder="placeholders().db" autocomplete="off"></label>
           <label class="field">主机<input id="cmHost" v-model="form.host" placeholder="127.0.0.1" autocomplete="off" :disabled="isSqlite()"></label>
           <label class="field">端口<input id="cmPort" v-model="form.port" type="number" :placeholder="typeInfo(form.type).port || '（无需端口）'" autocomplete="off" :disabled="isSqlite()"></label>

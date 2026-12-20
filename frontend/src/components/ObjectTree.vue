@@ -728,7 +728,8 @@ onBeforeUnmount(() => {
         <svg v-else class="ic" :class="iconFor(row.group ? groupIconType(row.node.name) : row.node.type)[1]">
           <use :href="'#' + iconFor(row.group ? groupIconType(row.node.name) : row.node.type)[0]"/>
         </svg>
-        <span class="label" :title="row.node.comment || ''" :style="row.group ? { color: 'var(--fg-muted)' } : null">{{ row.node.label || row.node.name }}</span>
+        <span class="label" :title="row.isConn ? (row.node.kind || row.node.name) : (row.node.comment || '')" :style="row.group ? { color: 'var(--fg-muted)' } : null">{{ row.isConn ? row.node.name : (row.node.label || row.node.name) }}</span>
+        <span v-if="row.isConn" class="conn-engine">{{ row.node.label }}</span>
         <span v-if="row.group" class="cnt">{{ (row._forceKids || row.node.children || []).length }}</span>
         <span v-else-if="row.node.count" class="cnt">{{ row.node.count }}</span>
         <button v-if="row.isConn" class="row-act" data-act="edit" title="编辑连接" aria-label="编辑连接" @click.stop="S.connModal.open = true; S.connModal.conn = row.conn">
