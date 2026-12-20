@@ -665,6 +665,8 @@ function attachRo(el) {
   }
 }
 watch(gridScrollRef, el => attachRo(el))
+watch(gridRef, el => { if (el) scheduleFit() })
+watch(() => tab.running, v => { if (!v) scheduleFit() })
 
 /* ---------- snippets ---------- */
 function openSnippetSave() {

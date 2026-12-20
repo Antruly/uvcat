@@ -318,6 +318,7 @@ async function runExec(kind, fn) {
   const ms = Date.now() - runStart.value
   if (token !== execToken) return null
   running.value = false; stopTick()
+  nextTick(() => { measureGrid(); scheduleFit(); if (prefetchAlive) prefetchBlobs() })
   if (tab.error) ok = false
   tab.tbLastRun = { at: Date.now(), ms, ok, canceled: false, kind }
   return { ok, ms, err: tab.error || '' }
@@ -330,6 +331,7 @@ async function stopExec() {
   running.value = false; stopTick()
   tab._loadToken = (tab._loadToken || 0) + 1
   tab.loading = false
+  nextTick(() => { measureGrid(); scheduleFit() })
   tab.tbLastRun = { at: Date.now(), ms, ok: false, canceled: true, kind }
   try {
     const c = conn.value
@@ -1853,6 +1855,8 @@ watch(() => [ui.extOpen, ui.sel && ui.sel.i, ui.sel && ui.sel.j, ui.mode], () =>
 })
 watch(() => [tab.rows, (tab.columns || []).length, tab.page, tab._paged, tab._editUnlocked, disp.value, tab.pending.length], () => { nextTick(scheduleFit) })
 watch(gridScrollRef, el => { attachRo(el); nextTick(measureGrid) })
+watch(gridRef, el => { if (el) nextTick(() => { scheduleFit(); measureGrid() }) })
+watch(running, v => { if (!v) nextTick(() => { measureGrid(); scheduleFit(); if (prefetchAlive) prefetchBlobs() }) })
 
 onMounted(() => {
   sanitize()
