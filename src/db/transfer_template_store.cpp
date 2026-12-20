@@ -1,4 +1,5 @@
 #include "uvcat/db/transfer_template_store.h"
+#include "uvcat/fs_compat.h"
 
 #include <cctype>
 #include <chrono>
@@ -36,7 +37,7 @@ bool write_all_file(const std::string& path, const std::string& content) {
   ::fsync(fd);
   ::close(fd);
   ::chmod(tmp.c_str(), 0600);
-  if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+  if (::uvcat::fs::rename(tmp.c_str(), path.c_str()) != 0) {
     ::unlink(tmp.c_str());
     return false;
   }
@@ -73,7 +74,7 @@ bool TransferTemplateStore::load(std::string* err) {
   } catch (...) {
     // 坏文件备份后按空列表继续（不阻塞启动）
     const std::string bad = path_ + ".bad-" + std::to_string(now_ms());
-    std::rename(path_.c_str(), bad.c_str());
+    ::uvcat::fs::rename(path_.c_str(), bad.c_str());
     if (err) *err = "transfer_templates.json 损坏，已备份为 " + bad;
     return false;
   }

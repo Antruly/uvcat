@@ -1,4 +1,5 @@
 #include "uvcat/server_settings.h"
+#include "uvcat/fs_compat.h"
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -54,7 +55,7 @@ bool write_atomic_0600(const std::string& path, const std::string& content,
     return false;
   }
   ::chmod(tmp.c_str(), 0600);
-  if (::rename(tmp.c_str(), path.c_str()) != 0) {
+  if (::uvcat::fs::rename(tmp.c_str(), path.c_str()) != 0) {
     if (err) *err = "rename 失败: " + std::string(std::strerror(errno));
     ::unlink(tmp.c_str());
     return false;

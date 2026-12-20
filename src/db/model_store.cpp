@@ -2,6 +2,7 @@
  * Model 存储实现 —— 见 include/uvcat/db/model_store.h。
  */
 #include "uvcat/db/model_store.h"
+#include "uvcat/fs_compat.h"
 
 #include <cerrno>
 #include <chrono>
@@ -61,7 +62,7 @@ bool write_atomic_0600(const std::string& path, const std::string& content,
     ::unlink(tmp.c_str());
     return false;
   }
-  if (::rename(tmp.c_str(), path.c_str()) != 0) {
+  if (::uvcat::fs::rename(tmp.c_str(), path.c_str()) != 0) {
     if (err) *err = "rename 到 " + path + " 失败: " + std::strerror(errno);
     ::unlink(tmp.c_str());
     return false;

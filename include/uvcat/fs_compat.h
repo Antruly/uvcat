@@ -100,7 +100,8 @@ inline bool create_directories(const std::string& p) {
 inline bool rename(const std::string& from, const std::string& to) {
 #ifdef _WIN32
   return MoveFileExA(from.c_str(), to.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) != 0;
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED |
+                          MOVEFILE_WRITE_THROUGH) != 0;
 #else
   return ::rename(from.c_str(), to.c_str()) == 0;
 #endif

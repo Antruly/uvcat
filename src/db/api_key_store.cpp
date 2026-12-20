@@ -1,4 +1,5 @@
 #include "uvcat/db/api_key_store.h"
+#include "uvcat/fs_compat.h"
 
 #include <cerrno>
 #include <chrono>
@@ -32,7 +33,7 @@ bool write_atomic_0600(const std::string& path, const std::string& content,
     off += static_cast<size_t>(n);
   }
   ::fsync(fd); ::close(fd); ::chmod(tmp.c_str(), 0600);
-  if (::rename(tmp.c_str(), path.c_str()) != 0) { if (err) *err = "rename 失败"; ::unlink(tmp.c_str()); return false; }
+  if (::uvcat::fs::rename(tmp.c_str(), path.c_str()) != 0) { if (err) *err = "rename 失败"; ::unlink(tmp.c_str()); return false; }
   return true;
 }
 }  // namespace

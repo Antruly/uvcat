@@ -1432,7 +1432,7 @@ bool tf_write_atomic_file(const std::string& path, const std::string& content) {
     if (!out.good()) return false;
   }
   ::chmod(tmp.c_str(), 0600);
-  return std::rename(tmp.c_str(), path.c_str()) == 0;
+  return ::uvcat::fs::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
 bool tf_read_file(const std::string& path, std::string* out) {
@@ -2130,7 +2130,7 @@ bool bk_persist(const std::string& jobs_dir, const std::shared_ptr<BackupJob>& j
     if (!out.good()) { out.close(); ::unlink(tmp.c_str()); return false; }
   }
   ::chmod(tmp.c_str(), 0600);
-  if (::rename(tmp.c_str(), path.c_str()) != 0) {
+  if (::uvcat::fs::rename(tmp.c_str(), path.c_str()) != 0) {
     ::unlink(tmp.c_str());
     return false;
   }
@@ -7397,7 +7397,7 @@ class UvcatServer::Impl {
         return false;
       }
       path_ = std::string(tmpl) + ext;
-      if (std::rename(tmpl, path_.c_str()) != 0) {
+      if (::uvcat::fs::rename(tmpl, path_.c_str()) != 0) {
         ::close(fd_);
         fd_ = -1;
         ::unlink(tmpl);
@@ -22170,7 +22170,7 @@ class UvcatServer::Impl {
           send_err(400, "empty_file", "上传文件为空");
           return;
         }
-        if (::rename(tmp.c_str(), final_path.c_str()) != 0) {
+        if (::uvcat::fs::rename(tmp.c_str(), final_path.c_str()) != 0) {
           ::unlink(tmp.c_str());
           send_err(500, "storage_write_failed", "保存上传文件失败");
           return;
