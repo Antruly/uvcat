@@ -1,6 +1,6 @@
 <script setup>
 import { computed, reactive, ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { S, WS_MAX, activeConn, toggleTheme, togglePanel, toggleConnBar, openQueryTab, openConnTab, switchConnection, wsSwitch, wsNew, wsDelete, wsApply, wsSave, connById, openModuleTab, locateNode, searchIndex, toast, loadConnections, loadHistory, toggleConnTree, toggleDbNode } from '../store'
+import { S, WS_MAX, activeConn, toggleTheme, togglePanel, panelVisible, toggleConnBar, openQueryTab, openConnTab, switchConnection, wsSwitch, wsNew, wsDelete, wsApply, wsSave, connById, openModuleTab, locateNode, searchIndex, toast, loadConnections, loadHistory, toggleConnTree, toggleDbNode } from '../store'
 import { rawFetch, api, enc } from '../api'
 import { P } from '../perm'
 import DbIcon from './DbIcon.vue'
@@ -556,10 +556,10 @@ onBeforeUnmount(() => {
     <span class="tb-btn srv-host-pill" id="srvHostPill" title="工作台与命令窗口全部在服务端运行并绑定登录用户；关闭浏览器不影响执行，重新登录自动恢复。新建工作台 = 单独的工作进程">服务端托管</span>
     <button class="tb-btn primary" id="btnNewQuery" @click="newQuery"><svg class="ic" style="width:14px;height:14px"><use href="#i-plus"/></svg>新建查询</button>
     <button class="tb-btn" :class="{ on: !S.connBarHidden }" id="btnConnBar" :aria-pressed="!S.connBarHidden" title="显示 / 隐藏 连接标签栏" @click="toggleConnBar"><svg class="ic"><use href="#i-tb"/></svg>连接标签</button>
-    <button class="tb-btn" :class="{ on: S.layout.objects !== 'hidden' }" id="btnObjects" aria-pressed="true" title="显示 / 隐藏 对象面板" @click="togglePanel('objects')"><svg class="ic"><use href="#i-db"/></svg>对象</button>
-    <button class="tb-btn" :class="{ on: S.layout.modules !== 'hidden' }" id="btnModules" aria-pressed="true" title="显示 / 隐藏 功能面板" @click="togglePanel('modules')"><svg class="ic"><use href="#i-proc"/></svg>功能</button>
-    <button class="tb-btn" :class="{ on: S.layout.history !== 'hidden' }" id="btnHistory" aria-pressed="true" title="显示 / 隐藏 查询历史面板" @click="togglePanel('history')"><svg class="ic"><use href="#i-hist"/></svg>历史</button>
-    <button class="tb-btn" :class="{ on: S.layout.details !== 'hidden' }" id="btnDetails" aria-pressed="true" title="显示 / 隐藏 预览面板（当前表 / 视图的注释、行数、创建时间、列结构等）" @click="togglePanel('details')"><svg class="ic"><use href="#i-plan"/></svg>预览</button>
+    <button class="tb-btn" :class="{ on: panelVisible('objects') }" id="btnObjects" :aria-pressed="panelVisible('objects') ? 'true' : 'false'" title="展开 / 收起 对象面板" @click="togglePanel('objects')"><svg class="ic"><use href="#i-db"/></svg>对象</button>
+    <button class="tb-btn" :class="{ on: panelVisible('modules') }" id="btnModules" :aria-pressed="panelVisible('modules') ? 'true' : 'false'" title="展开 / 收起 功能面板" @click="togglePanel('modules')"><svg class="ic"><use href="#i-proc"/></svg>功能</button>
+    <button class="tb-btn" :class="{ on: panelVisible('history') }" id="btnHistory" :aria-pressed="panelVisible('history') ? 'true' : 'false'" title="展开 / 收起 查询历史面板" @click="togglePanel('history')"><svg class="ic"><use href="#i-hist"/></svg>历史</button>
+    <button class="tb-btn" :class="{ on: panelVisible('details') }" id="btnDetails" :aria-pressed="panelVisible('details') ? 'true' : 'false'" title="展开 / 收起 预览面板（当前表 / 视图的注释、行数、创建时间、列结构等）" @click="togglePanel('details')"><svg class="ic"><use href="#i-plan"/></svg>预览</button>
     <button class="tb-btn" id="btnHelpAbout" aria-label="帮助与关于" title="帮助与关于（说明文档 · GitHub · Star · 版本更新）" style="width:32px;padding:0;justify-content:center;flex:0 0 auto" @click="openSys('help-about')">
       <span style="font-weight:700;font-size:14px;line-height:1">?</span>
     </button>

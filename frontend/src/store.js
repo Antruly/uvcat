@@ -159,13 +159,27 @@ export function applyLayout() {
   persistLayout()
   S.layoutRev++
 }
+export function panelVisible(name) {
+  if (S.layout[name] === 'hidden') return false
+  const z = S.layout[name]
+  if (z === 'left' && S.leftDockCollapsed) return false
+  if (z === 'right' && S.rightDockCollapsed) return false
+  return true
+}
 export function togglePanel(name) {
-  if (S.layout[name] === 'hidden') {
-    S.layout[name] = S.layout[name + 'Prev'] || LAYOUT_DEFAULT[name] || 'left'
-  } else {
+  const z0 = S.layout[name] === 'hidden' ? (S.layout[name + 'Prev'] || LAYOUT_DEFAULT[name] || 'left') : S.layout[name]
+  const collapsed = (z0 === 'left' && S.leftDockCollapsed) || (z0 === 'right' && S.rightDockCollapsed)
+  if (S.layout[name] !== 'hidden' && !collapsed) {
+    if (z0 === 'left') { toggleLeftDock(true); return }
+    if (z0 === 'right') { toggleRightDock(true); return }
     S.layout[name + 'Prev'] = S.layout[name]
     S.layout[name] = 'hidden'
+    applyLayout()
+    return
   }
+  if (S.layout[name] === 'hidden') S.layout[name] = S.layout[name + 'Prev'] || LAYOUT_DEFAULT[name] || 'left'
+  if (z0 === 'left') toggleLeftDock(false)
+  else if (z0 === 'right') toggleRightDock(false)
   applyLayout()
 }
 export function setPanelZone(name, zone) {
