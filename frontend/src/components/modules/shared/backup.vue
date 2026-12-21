@@ -1490,7 +1490,7 @@ onBeforeUnmount(() => {
                 </label>
                 <span class="spacer"></span>
                 <button class="btn ghost" id="bkRestoreUp" :disabled="backupBusy || uploadBusy" @click="openRestoreUpload">
-                  <svg class="ic"><use href="#i-refresh"/></svg>{{ uploadBusy ? t('上传中…', 'Uploading…') : t('上传备份/SQL 文件', 'Upload backup / SQL file') }}
+                  <svg class="ic"><use href="#i-plus"/></svg>{{ uploadBusy ? t('上传中…', 'Uploading…') : t('上传备份文件', 'Upload backup file') }}
                 </button>
                 <span v-if="uploadBusy" class="muted" id="bkUploading" style="font-size:11.5px">{{ t('正在上传', 'Uploading') }} {{ uploadingName }}…</span>
                 <button
@@ -1827,6 +1827,9 @@ onBeforeUnmount(() => {
               <span class="bk-ttl">{{ t('已上传文件', 'Uploaded files') }}</span>
               <span class="muted" id="bkUploadsSub">{{ uploads.length ? (uploads.length + t(' 个文件', ' files') + ' · ' + t('上传后选择文件还原', 'choose a file to restore')) : t('上传后在此选择还原', 'Choose a file here to restore') }}</span>
               <span class="spacer"></span>
+              <button class="btn ghost" id="bkUploadsAdd" :disabled="backupBusy || uploadBusy" @click="openRestoreUpload">
+                <svg class="ic"><use href="#i-plus"/></svg>{{ uploadBusy ? t('上传中…', 'Uploading…') : t('上传备份文件', 'Upload backup file') }}
+              </button>
               <button class="btn ghost" id="bkUploadsRefresh" :disabled="uploadsLoading" :title="t('刷新已上传文件', 'Refresh uploaded files')" @click="loadUploads()">
                 <svg class="ic"><use href="#i-refresh"/></svg>{{ uploadsLoading ? t('刷新中…', 'Refreshing…') : t('刷新', 'Refresh') }}
               </button>
@@ -1834,7 +1837,12 @@ onBeforeUnmount(() => {
             <div class="card-b" style="overflow-x:auto" id="bkUploadsBody">
               <div v-if="uploadsLoading && !uploadsLoaded" class="muted">{{ t('加载中…', 'Loading…') }}</div>
               <span v-else-if="uploadsError" style="color:var(--danger)">{{ uploadsError }}</span>
-              <span v-else-if="!uploads.length" class="muted" id="bkUploadsEmpty">{{ t('请先上传备份文件到服务器，再选择还原（支持 .sql / .uvbak / .nb3；上传只保存，不会自动开始还原）', 'Upload a backup file to the server first, then choose it to restore (.sql / .uvbak / .nb3 supported; uploading only saves the file and does not start a restore)') }}</span>
+              <div v-else-if="!uploads.length" id="bkUploadsEmpty" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <span class="muted">{{ t('请先上传备份文件到服务器，再选择还原（支持 .sql / .uvbak / .nb3；上传只保存，不会自动开始还原）', 'Upload a backup file to the server first, then choose it to restore (.sql / .uvbak / .nb3 supported; uploading only saves the file and does not start a restore)') }}</span>
+                <button class="btn ghost" id="bkUploadsEmptyAdd" :disabled="backupBusy || uploadBusy" @click="openRestoreUpload">
+                  <svg class="ic"><use href="#i-plus"/></svg>{{ uploadBusy ? t('上传中…', 'Uploading…') : t('上传备份文件', 'Upload backup file') }}
+                </button>
+              </div>
               <table v-else class="mini">
                 <thead>
                   <tr>
