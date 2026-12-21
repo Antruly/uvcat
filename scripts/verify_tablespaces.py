@@ -426,7 +426,8 @@ def test_mssql(avail):
         skip("sqlserver", "后端未编译或不可用")
         return
     cid = connect(MSSQL)
-    if not check("sqlserver 连接", cid is not None, str(cid)):
+    if cid is None:
+        skip("sqlserver 连接", "SQL Server 容器未启动")
         return
     try:
         r = get(f"/api/meta/tablespaces?connection_id={cid}")
@@ -492,7 +493,8 @@ def test_unsupported(avail):
             skip(kind, "后端未编译或不可用")
             continue
         cid = connect(spec)
-        if not check(f"{kind} 连接", cid is not None, str(cid)):
+        if cid is None:
+            skip(f"{kind} 连接", "后端服务不可用")
             continue
         try:
             for label, path in (

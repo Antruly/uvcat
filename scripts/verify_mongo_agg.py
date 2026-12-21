@@ -105,7 +105,8 @@ print("=" * 66)
 
 rc = post("/api/connect", MONGO)[2]
 if not rc.get("ok"):
-    print("\nSKIP 无法连接 MongoDB（容器未启动）")
+    print("  [SKIP] 无法连接 MongoDB（服务未启动）")
+    print("SKIP 无法连接 MongoDB（服务未启动）")
     print("PASS 0  FAIL 0  SKIP 1")
     sys.exit(0)
 cid = rc["connection_id"]

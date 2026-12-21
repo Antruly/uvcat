@@ -122,19 +122,26 @@ subprocess.run(['docker','exec','uvcat-mssql','/opt/mssql-tools18/bin/sqlcmd',
                 '-S','localhost','-U','sa','-P',_vc('UVCAT_MSSQL_PASSWORD'),'-C','-Q',
                 "IF DB_ID('obj_sqlsrv') IS NOT NULL DROP DATABASE obj_sqlsrv; CREATE DATABASE obj_sqlsrv"],
                capture_output=True)
-MS = conn("sqlserver", "obj_sqlsrv", 1433, "sa", _vc("UVCAT_MSSQL_PASSWORD"))
-# FreeTDS 不支持 DROP IF EXISTS，用查询判断再删
-chk = post("/api/query", {"connection_id": MS, "sql":
-    "SELECT 1 FROM sys.tables WHERE name='t1'"})
-if chk.get("ok") and chk.get("rows"):
-    post("/api/query", {"connection_id": MS, "sql": "DROP TABLE t1"})
-r0 = post("/api/query", {"connection_id": MS, "sql":
-    "CREATE TABLE t1 (id INT PRIMARY KEY, v NVARCHAR(20))"})
-check("X0 建表", r0["ok"], (r0.get("error") or "")[:60])
-r = op(MS, "truncate", "table", "dbo", "t1")
-check("X1 清空表", r["ok"], r.get("sql","")[:60])
-r = op(MS, "drop", "table", "dbo", "t1")
-check("X2 删除表", r["ok"], r.get("sql","")[:70])
+try:
+    MS = conn("sqlserver", "obj_sqlsrv", 1433, "sa", _vc("UVCAT_MSSQL_PASSWORD"))
+except Exception as e:
+    MS = None
+    print(f"  [SKIP] SQL Server 连接失败（容器未启动？）: {str(e)[:120]}")
+if not MS:
+    print("  [SKIP] SQL Server 容器未启动，跳过 SQL Server 对象用例")
+else:
+    # FreeTDS 不支持 DROP IF EXISTS，用查询判断再删
+    chk = post("/api/query", {"connection_id": MS, "sql":
+        "SELECT 1 FROM sys.tables WHERE name='t1'"})
+    if chk.get("ok") and chk.get("rows"):
+        post("/api/query", {"connection_id": MS, "sql": "DROP TABLE t1"})
+    r0 = post("/api/query", {"connection_id": MS, "sql":
+        "CREATE TABLE t1 (id INT PRIMARY KEY, v NVARCHAR(20))"})
+    check("X0 建表", r0["ok"], (r0.get("error") or "")[:60])
+    r = op(MS, "truncate", "table", "dbo", "t1")
+    check("X1 清空表", r["ok"], r.get("sql","")[:60])
+    r = op(MS, "drop", "table", "dbo", "t1")
+    check("X2 删除表", r["ok"], r.get("sql","")[:70])
 
 print("\n"+"="*70)
 print(f"PASS {len(PASS)}  FAIL {len(FAIL)}")

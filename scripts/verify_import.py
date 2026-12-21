@@ -400,12 +400,26 @@ def run_max_body_case():
                      f"rc={proc.poll()}"):
             return
 
+        _own_token = [""]
+
         def bpost(path, payload):
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            h = {"Content-Type": "application/json; charset=utf-8"}
+            if not _own_token[0] and path not in ("/api/auth/local-login",
+                                                  "/api/auth/login"):
+                try:
+                    lr = urllib.request.Request(
+                        base + "/api/auth/local-login", data=b"{}",
+                        headers={"Content-Type": "application/json"},
+                        method="POST")
+                    with urllib.request.urlopen(lr, timeout=10) as rr:
+                        _own_token[0] = (json.loads(rr.read().decode("utf-8")) or {}).get("token") or ""
+                except Exception:
+                    _own_token[0] = ""
+            if _own_token[0]:
+                h["Authorization"] = "Bearer " + _own_token[0]
             req = urllib.request.Request(
-                base + path, data=data,
-                headers={"Content-Type": "application/json; charset=utf-8"},
-                method="POST")
+                base + path, data=data, headers=h, method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=60) as r:
                     return json.loads(r.read().decode("utf-8"))

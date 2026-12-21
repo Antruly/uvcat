@@ -21,6 +21,9 @@ cmake --build build -j 8
 python3 tests/tools/check_routes_docs.py
 ```
 
+测试夹具与凭据约定见 [`docs/TESTING.md`](docs/TESTING.md)；`run-all-tests.sh`
+会自动纳入全部 `scripts/verify_*.py`，无需手工启动 8730 服务。
+
 ## 新增一个接口
 
 1. 在 `src/server.cpp` 里注册路由，保持现有风格（`app_.post("/api/...", ...)` 或 `register_*_routes()`）

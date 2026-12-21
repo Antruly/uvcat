@@ -299,6 +299,13 @@ check("mem_setup", r.get("ok") is True, one_line(r.get("error", "")))
 
 def server_pid():
     """找到监听 8730 的 uvcat 进程；找不到返回 None（这一条按 SKIP）。"""
+    try:
+        from lib.uvcat_test_env import managed_server_pid
+        pid = managed_server_pid()
+        if pid:
+            return pid
+    except Exception:
+        pass
     import glob
     import os
     for p in glob.glob("/proc/[0-9]*/status"):

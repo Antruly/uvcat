@@ -30,6 +30,23 @@ import urllib.request
 import zipfile
 
 API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+_LOCAL_TOKEN = None
+
+
+def _local_token():
+    """本机回环用 /api/auth/local-login 取得 local/admin 令牌（认证始终生效）。"""
+    global _LOCAL_TOKEN
+    if _LOCAL_TOKEN is not None:
+        return _LOCAL_TOKEN
+    req = urllib.request.Request(
+        API + "/api/auth/local-login", data=b"{}",
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            _LOCAL_TOKEN = (json.loads(r.read().decode("utf-8", "replace")) or {}).get("token") or ""
+    except Exception:
+        _LOCAL_TOKEN = ""
+    return _LOCAL_TOKEN
 ROOT_PASS = _uvc_os.environ.get("UVDB_MYSQL_ROOT_PASS",
                                 _vc("UVDB_MYSQL_ROOT_PASS"))
 ROOT_MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306,
@@ -60,6 +77,9 @@ def request(path, payload=None, token=None, method="POST", timeout=90,
     data = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if (token is None and
+            path not in ("/api/auth/local-login", "/api/auth/login")):
+        token = _local_token()
     req = urllib.request.Request(API + path, data=data,
                                  headers={"Content-Type": "application/json"},
                                  method=method)
@@ -512,10 +532,11 @@ try:
           (r.get("config") or {}).get("auth_enabled") is True, raw[:180])
 
     # ---- 认证开启后的访问控制 ----
-    st, raw, r = post("/api/query", {"connection_id": cid, "sql": "SELECT 1"})
+    st, raw, r = post("/api/query", {"connection_id": cid, "sql": "SELECT 1"},
+                      token="")
     check("T6 无令牌访问 API → 401", st == 401 and r.get("code") == "unauthorized",
           raw[:160])
-    st, raw, r = get("/api/security/status")
+    st, raw, r = get("/api/security/status", token="")
     check("T6 无令牌可读 status 但 authenticated=false",
           st == 200 and r.get("auth_enabled") is True and
           r.get("authenticated") is False, raw[:160])
@@ -616,8 +637,16 @@ try:
           st == 403 and r.get("code") == "forbidden", raw[:160])
     st, raw, r = post("/api/security/users/delete", {"username": "admin1"},
                       token=admin_tok)
-    check("T6 删除最后一个管理员 → 400",
-          st == 400 and "管理员" in r.get("error", ""), raw[:160])
+    # 强制登录后 local 登录默认开启：为防锁死，local 登录可用时允许删除最后一个
+    # 管理员；删除后原 admin token 失效，用仍有效的 local token 重新建管理员继续后续用例。
+    check("T6 local 登录开启时允许删除最后一个管理员",
+          st == 200 and r.get("ok") is True and r.get("removed") is True, raw[:160])
+    st, raw, r = post("/api/security/users", {"username": "admin1", "role": "admin"},
+                      token=_local_token())
+    admin_tok = r.get("token") or admin_tok
+    TOK["admin1"] = admin_tok
+    check("T6 重新创建管理员 admin1",
+          st == 200 and r.get("ok") is True and bool(admin_tok), raw[:160])
 
     print("\n[T7] 授权用户操作隐私模式 + 全局隐私开关")
     st, raw, r = post("/api/privacy", {"enabled": True}, token=tmpl_tok)

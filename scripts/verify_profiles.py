@@ -25,7 +25,8 @@ MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306, "user": "dev",
          "password": _vc("UVCAT_MYSQL_PASSWORD"), "database": "uvcat_test"}
 PASS, FAIL = [], []
 SECRETS = [MYSQL["password"]]
-PROF_FILE = str(Path(__file__).resolve().parent.parent / "build" / "data" / "profiles.json")
+from lib.uvcat_test_env import managed_data_dir
+PROF_FILE = str(managed_data_dir(Path(__file__).resolve().parent.parent / "build" / "data") / "profiles.json")
 
 
 def mask(s):

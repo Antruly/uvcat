@@ -461,7 +461,9 @@ for tag, spec, schema, suf in [
 # ======================= Redis =======================
 print("\n[R] Redis")
 rc = post("/api/connect", REDIS)[2]
-if check("R0 连接 Redis", rc.get("ok") is True, str(rc)[:120]):
+if not rc.get("ok"):
+    print("  [SKIP] R0 连接 Redis（服务未启动）")
+elif check("R0 连接 Redis", True, str(rc)[:120]):
     rcid = rc["connection_id"]
     for kind, kw in [("view", {"select": "SELECT 1"}),
                      ("routine", {"body": "x"}),

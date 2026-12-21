@@ -199,8 +199,9 @@ BlobUpdateResult update_blob_cell(DbKind kind, DbSession& sess,
       << " SET " << meta.quote_ident(col_name)
       << " = " << value_expr;
   if (!opt.key_columns.empty()) sql << " WHERE " << where.str();
-  const bool limit_ok = kind == DbKind::MySQL || kind == DbKind::MariaDB ||
-                        kind == DbKind::SQLite;
+  // SQLite 与 PG / SQL Server / Oracle 一样不支持 UPDATE ... LIMIT；
+  // WHERE 已按定位键唯一确定一行，由下面的 affected>1 检查兜底。
+  const bool limit_ok = kind == DbKind::MySQL || kind == DbKind::MariaDB;
   if (limit_ok && !opt.key_columns.empty()) sql << " LIMIT 1";
   r.sql = sql.str();
   if (opt.preview) {

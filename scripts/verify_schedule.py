@@ -18,14 +18,26 @@ from pathlib import Path
 
 import os as _uvc_os
 API = _uvc_os.environ.get("UVCAT_API", "http://127.0.0.1:8730")
+
+try:
+    from lib.uvcat_test_env import (managed_active, managed_data_dir,
+                                    managed_direct_port, managed_server_pid,
+                                    start_managed_server)
+except Exception:  # 独立运行且 scripts/lib 不可见时保持旧行为
+    def managed_active(): return False
+    def managed_data_dir(default=None): return default
+    def managed_direct_port(): return 0
+    def managed_server_pid(): return None
+    def start_managed_server(*a, **k): return None
+
 ROOT = Path(__file__).resolve().parent.parent
 OUT = "/tmp/uvcat-sched-test"
 OUT_PERSIST = "/tmp/uvcat-sched-test-persist"
-DATA_DIR = os.environ.get("UVCAT_SCHED_DATA_DIR", str(ROOT / "build" / "data"))
+DATA_DIR = str(managed_data_dir(os.environ.get("UVCAT_SCHED_DATA_DIR", str(ROOT / "build" / "data"))))
 API_PORT = 80
 try:
     from urllib.parse import urlparse
-    API_PORT = urlparse(API).port or 80
+    API_PORT = managed_direct_port() or (urlparse(API).port or 80)
 except Exception:
     pass
 SCHEMA = "devdb"
@@ -203,6 +215,9 @@ def service_env():
 
 
 def restart_server():
+    if managed_active():
+        return bool(start_managed_server([], wait=20)) and bool(
+            wait_for(health_ok, 20, step=0.3))
     # 先取旧进程的环境（含运行库路径），再停（只停目标端口的实例）
     env = service_env()
     import signal

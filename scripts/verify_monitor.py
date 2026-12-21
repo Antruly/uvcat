@@ -233,7 +233,9 @@ if check("U0 连接 SQLite", sc.get("ok") is True, str(sc)[:120]):
           r.get("ok") is False and r.get("code") == "unsupported", raw[:200])
     post("/api/disconnect", {"connection_id": scid})
 rc = post("/api/connect", REDIS)[2]
-if check("U0 连接 Redis", rc.get("ok") is True, str(rc)[:120]):
+if not rc.get("ok"):
+    print("  [SKIP] U0 连接 Redis（服务未启动）")
+elif check("U0 连接 Redis", True, str(rc)[:120]):
     rcid = rc["connection_id"]
     st, raw, r = monitor(rcid)
     rm = metric_map(r)
@@ -249,7 +251,9 @@ if check("U0 连接 Redis", rc.get("ok") is True, str(rc)[:120]):
     post("/api/disconnect", {"connection_id": rcid})
 mc = post("/api/connect", {"kind": "mongodb", "host": "127.0.0.1",
                            "port": 27017, "database": "uvcat_test"})[2]
-if check("U0 连接 MongoDB", mc.get("ok") is True, str(mc)[:120]):
+if not mc.get("ok"):
+    print("  [SKIP] U0 连接 MongoDB（服务未启动）")
+elif check("U0 连接 MongoDB", True, str(mc)[:120]):
     mcid = mc["connection_id"]
     st, raw, r = monitor(mcid)
     mm = metric_map(r)

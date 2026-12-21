@@ -309,14 +309,18 @@ OCI 后端在运行时 `dlopen` 本机的 `libclntsh`，没装时该后端返回
 ## 测试
 
 ```bash
-./scripts/run-all-tests.sh      # 全量套件（需要本机起好 MySQL/PG/Redis/Mongo/SQL Server/Oracle）
+./scripts/run-all-tests.sh      # 全量：自动纳入 scripts/verify_*.py 全部套件
+./scripts/run-ci-tests.sh       # CI 子集（MySQL/PG/SQLite/Redis + 核心功能 + 前端 E2E）
 ./build/uvcat-verify file.uvbak   # 单独验一个备份，无需服务
-./scripts/run-ci-tests.sh       # CI 子集（只需 MySQL/PG/SQLite/Redis/Mongo）
 python3 tests/tools/check_routes_docs.py   # README 的 API 清单与源码路由一致
 ```
 
-每个套件打印 `PASS n FAIL m`，末尾汇总；`FAIL` 非零即失败。缺容器的套件按能力位跳过并打印原因，
-**跳过不是通过**。
+测试统一由 `scripts/lib/uvcat_test_env.py` 夹具启动随机端口临时实例 + 临时
+data-dir（旧脚本经认证注入代理使用 `UVCAT_API`），不依赖手工启动 8730。
+每个套件打印 `PASS n FAIL m`，末尾汇总实际套件数与 `PASS/FAIL/SKIP`；`FAIL`
+非零即失败。缺容器/依赖的套件按能力位或显式 SKIP 跳过并计数，**跳过不是通过**。
+完整用法（单个脚本、临时实例、凭据夹具、`UVCAT_TEST_KEEP`、前端 E2E）见
+[`docs/TESTING.md`](docs/TESTING.md)。
 
 ## 参与
 

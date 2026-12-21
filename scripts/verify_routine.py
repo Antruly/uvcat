@@ -221,7 +221,9 @@ if check("U0 连接 SQLite", sc.get("ok") is True, str(sc)[:120]):
           st == 200 and r.get("supported") is False, raw[:200])
     post("/api/disconnect", {"connection_id": scid})
 rc = post("/api/connect", REDIS)[2]
-if check("U0 连接 Redis", rc.get("ok") is True, str(rc)[:120]):
+if not rc.get("ok"):
+    print("  [SKIP] U0 连接 Redis（服务未启动）")
+elif check("U0 连接 Redis", True, str(rc)[:120]):
     rcid = rc["connection_id"]
     st, raw, r = call(rcid, "0", "x", "PROCEDURE", [])
     check("U1 Redis routine execute → unsupported",

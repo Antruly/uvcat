@@ -334,8 +334,10 @@ for name, spec, schema, tbl in ODBC_CASES:
 print("\n[P6] Redis / MongoDB → unsupported")
 for name, spec in (("redis", REDIS), ("mongodb", MONGO)):
     c = post("/api/connect", spec)[2]
-    if not check(f"P6 连接 {name}", c.get("ok") is True, str(c)[:160]):
+    if not (c.get("ok") is True):
+        print(f"  [SKIP] P6 连接 {name}（服务未启动）")
         continue
+    check(f"P6 连接 {name}", True)
     st, raw, r = profile(c["connection_id"], "s", "t")
     check(f"P6 {name} → ok:false + unsupported",
           r.get("ok") is False and r.get("code") == "unsupported", raw[:200])

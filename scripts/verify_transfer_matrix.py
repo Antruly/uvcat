@@ -114,10 +114,19 @@ print("="*72)
 print("跨库传输矩阵 —— id 完全冲突场景")
 print("="*72)
 
-SRCS=["mysql","mariadb","postgres","sqlite"]
-for k in SRCS:
-    setup_backend(k, f"xsrc_{k}", SRC_ROWS)
-    print(f"  源 {k}: {len(query_rows(k, f'xsrc_{k}'))} 行")
+ALL_SRCS = ["mysql", "mariadb", "postgres", "sqlite"]
+SRCS = []
+for k in ALL_SRCS:
+    try:
+        setup_backend(k, f"xsrc_{k}", SRC_ROWS)
+        print(f"  源 {k}: {len(query_rows(k, f'xsrc_{k}'))} 行")
+        SRCS.append(k)
+    except Exception as e:
+        print(f"  [SKIP] {k} 不可用（容器/服务未启动）：{str(e)[:120]}")
+if len(SRCS) < 2:
+    print("SKIP 可用后端不足 2 个，无法运行跨库传输矩阵")
+    print("PASS 0  FAIL 0  SKIP 1")
+    sys.exit(0)
 
 total=0; fails_by_combo={}
 for sk,dk in itertools.product(SRCS,SRCS):
@@ -167,7 +176,7 @@ for sk,dk in itertools.product(SRCS,SRCS):
         check(f"{sk}→{dk} 异常", False, str(e)[:90])
 
 print("\n"+"="*72)
-print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  (16 组合 × 6 检查)")
+print(f"PASS {len(PASS)}  FAIL {len(FAIL)}  ({len(SRCS)*len(SRCS)} 组合 × 6 检查)")
 if FAIL:
     print("\n失败:")
     for f in FAIL: print("  ✗", f)

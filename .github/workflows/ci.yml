@@ -14,7 +14,7 @@ jobs:
   build-and-test:
     name: build + tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 50
     env:
       # MySQL 8 默认 caching_sha2_password，MariaDB 客户端要能加载它的插件
       MARIADB_PLUGIN_DIR: /usr/lib/x86_64-linux-gnu/libmariadb3/plugin
@@ -27,7 +27,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake g++ ninja-build pkg-config zlib1g-dev libuv1-dev \
-            libmariadb-dev libpq-dev libsqlite3-dev unixodbc-dev nlohmann-json3-dev
+            libmariadb-dev libpq-dev libsqlite3-dev unixodbc-dev nlohmann-json3-dev \
+            mariadb-client postgresql-client python3-websockets
 
       - name: 构建并安装 libuvcpp
         run: |
@@ -50,17 +51,38 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUVCPP_ROOT=/opt/uvcpp
           cmake --build build -j"$(nproc)"
 
+      - name: 检查浏览器与前端 E2E 依赖
+        run: |
+          test -f web/index.html
+          python3 -c "import websockets; print('python websockets OK')"
+          if command -v google-chrome >/dev/null 2>&1 || \
+             command -v chromium >/dev/null 2>&1 || \
+             command -v chromium-browser >/dev/null 2>&1; then
+            echo "Chrome/Chromium 可用，verify_ui_smoke.py 将执行真实浏览器检查"
+          else
+            echo "未找到 Chrome/Chromium：verify_ui_smoke.py 将显式 SKIP（不计 PASS）"
+          fi
+
       - name: 生成测试库口令（不硬编码到仓库）
         run: |
           echo "UVDB_MYSQL_ROOT_PASS=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
           echo "UVCAT_MYSQL_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
           echo "UVCAT_PG_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
-          # 未启动的可选后端（SQL Server / Oracle）只需占位口令，脚本会按连接失败 SKIP
+          # 未启动的可选后端（SQL Server / Oracle / MariaDB / ODBC）只需占位口令，
+          # 相关套件在 CI 中显式 SKIP 或按连接失败 SKIP
           echo "UVCAT_MSSQL_PASSWORD=ci-unavailable" >> "$GITHUB_ENV"
           echo "UVCAT_ORACLE_PASSWORD=ci-unavailable" >> "$GITHUB_ENV"
+          echo "UVCAT_ORACLE_USER_PASSWORD=ci-unavailable" >> "$GITHUB_ENV"
+          echo "UVCAT_ORACLE_DET_PASSWORD=ci-unavailable" >> "$GITHUB_ENV"
+          echo "UVCAT_ORACLE_XFER_PASSWORD=ci-unavailable" >> "$GITHUB_ENV"
+          echo "UVCAT_ORACLE_CANCEL_PASSWORD=ci-unavailable" >> "$GITHUB_ENV"
+          echo "UVCAT_ORACLE_PAGE_PASSWORD=ci-unavailable" >> "$GITHUB_ENV"
+          echo "UVCAT_MARIADB_PASSWORD=ci-unavailable" >> "$GITHUB_ENV"
 
       - name: 起测试库（容器名与脚本一致）
         run: |
+          # 验收脚本（如 verify_sync / verify_tasks）直接调用 docker exec，需当前用户可访问 socket
+          sudo chmod 666 /var/run/docker.sock || true
           sudo docker run -d --name devdb-mysql -e MYSQL_ROOT_PASSWORD="$UVDB_MYSQL_ROOT_PASS" \
             -e MYSQL_DATABASE=uvcat_test -e MYSQL_USER=dev -e MYSQL_PASSWORD="$UVCAT_MYSQL_PASSWORD" \
             -p 3306:3306 mysql:8.4 --character-set-server=utf8mb4
@@ -84,33 +106,30 @@ jobs:
       - name: 导入测试数据
         run: |
           sudo docker exec -i devdb-mysql mysql -uroot -p"$UVDB_MYSQL_ROOT_PASS" uvcat_test < tests/fixtures/schema_mysql.sql
+          sudo docker exec -i devdb-mysql mysql -uroot -p"$UVDB_MYSQL_ROOT_PASS" -e \
+            "CREATE DATABASE IF NOT EXISTS devdb CHARACTER SET utf8mb4; GRANT ALL ON devdb.* TO 'dev'@'%'; FLUSH PRIVILEGES;"
+          sudo docker exec -i devdb-mysql mysql -uroot -p"$UVDB_MYSQL_ROOT_PASS" devdb < tests/fixtures/schema_mysql.sql
           sudo docker exec devdb-mysql mysql -uroot -p"$UVDB_MYSQL_ROOT_PASS" -e "SELECT COUNT(*) FROM uvcat_test.users"
           sudo docker exec -e PGPASSWORD="$UVCAT_PG_PASSWORD" devdb-postgres psql -U dev -d postgres -c "CREATE DATABASE uvcat_pg"
           sudo docker exec -e PGPASSWORD="$UVCAT_PG_PASSWORD" devdb-postgres psql -U dev -d postgres -c "CREATE DATABASE devdb"
           sudo docker exec -i -e PGPASSWORD="$UVCAT_PG_PASSWORD" devdb-postgres psql -U dev -d uvcat_pg < tests/fixtures/pg_uvcat_pg.sql >/dev/null
+          sudo docker exec -i -e PGPASSWORD="$UVCAT_PG_PASSWORD" devdb-postgres psql -U dev -d devdb < tests/fixtures/pg_uvcat_pg.sql >/dev/null
           sudo docker exec -e PGPASSWORD="$UVCAT_PG_PASSWORD" devdb-postgres psql -U dev -d uvcat_pg -c "SELECT COUNT(*) FROM public.users"
 
-      - name: 启动 uvcat
+      - name: 验证统一夹具（临时实例 + 认证代理）
         run: |
-          ./build/uvcat --port 8730 --web-root web >/tmp/uvcat.log 2>&1 &
-          for i in $(seq 1 30); do
-            curl -sf http://127.0.0.1:8730/api/health && break
-            sleep 1
-          done
-
-      - name: 诊断连接
-        if: always()
-        run: |
-          echo "plugin dir: $MARIADB_PLUGIN_DIR"
-          ls /usr/lib/x86_64-linux-gnu/libmariadb3/plugin 2>/dev/null | head -5 || echo "无插件目录"
-          find /usr/lib -name 'caching_sha2_password.so' 2>/dev/null | head -3
-          curl -s -X POST http://127.0.0.1:8730/api/connect -H 'Content-Type: application/json' \
-            -d "{\"kind\":\"mysql\",\"host\":\"127.0.0.1\",\"port\":3306,\"user\":\"dev\",\"password\":\"$UVCAT_MYSQL_PASSWORD\",\"database\":\"uvcat_test\"}"
-          echo
+          python3 scripts/lib/uvcat_test_env.py exec -- python3 -c \
+            "import os, urllib.request; u=os.environ['UVCAT_API']; print(urllib.request.urlopen(u+'/api/health').read().decode()); print(urllib.request.urlopen(u+'/api/auth/me').read().decode())"
 
       - name: 跑 CI 套件
+        env:
+          UVCAT_TEST_KEEP: "1"
         run: ./scripts/run-ci-tests.sh
 
-      - name: 失败时贴服务日志
+      - name: 失败时贴临时实例日志
         if: failure()
-        run: tail -100 /tmp/uvcat.log || true
+        run: |
+          for d in $(ls -dt /tmp/uvcat-test-data-* 2>/dev/null | head -5); do
+            echo "=== $d ==="
+            tail -80 "$d/uvcat-test.log" 2>/dev/null || true
+          done

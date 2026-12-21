@@ -221,9 +221,11 @@ def main():
         st, raw, r = get("/api/security/roles")
         all_perms = r.get("all_permissions") or []
         role_map = {x.get("role"): x for x in (r.get("roles") or [])}
-        check("T7b all_permissions 含 terminal.execute（共 10 项）",
+        check("T7b all_permissions 含 terminal.execute 且无重复（含 system:storage）",
               st == 200 and "terminal.execute" in all_perms and
-              len(all_perms) == 10, raw[:260])
+              "system:storage" in all_perms and
+              len(all_perms) == len(set(all_perms)) and
+              len(all_perms) >= 11, raw[:260])
         check("T7b 内置 admin 默认含 terminal.execute，real/masked 不含",
               "terminal.execute" in role_map.get("admin", {}).get("permissions", []) and
               "terminal.execute" not in role_map.get("real", {}).get("permissions", []) and

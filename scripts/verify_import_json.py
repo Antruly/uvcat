@@ -413,8 +413,10 @@ if check("J10 连接 SQLite", sc.get("ok") is True, str(sc)[:160]):
 
 for name, spec in (("redis", REDIS), ("mongodb", MONGO)):
     cc = post("/api/connect", spec)[2]
-    if not check(f"J10 连接 {name}", cc.get("ok") is True, str(cc)[:120]):
+    if not (cc.get("ok") is True):
+        print(f"  [SKIP] J10 连接 {name}（服务未启动）")
         continue
+    check(f"J10 连接 {name}", True)
     st, raw, r = imp(cc["connection_id"], T, data="[{}]", columns=[])
     check(f"J10 {name} → ok:false",
           r.get("ok") is False and r.get("error"), raw[:220])

@@ -362,8 +362,10 @@ if check("T5 连接 SQLite", sc.get("ok") is True, str(sc)[:160]):
 print("\n[T6] Redis / MongoDB → unsupported")
 for name, spec in (("redis", REDIS), ("mongodb", MONGO)):
     c2 = post("/api/connect", spec)[2]
-    if not check(f"T6 连接 {name}", c2.get("ok") is True, str(c2)[:160]):
+    if not (c2.get("ok") is True):
+        print(f"  [SKIP] T6 连接 {name}（服务未启动）")
         continue
+    check(f"T6 连接 {name}", True)
     rid = c2["connection_id"]
     st, raw, r = xfer(src_obj(rid, "s", "t"), DST, COLS, dry_run=True)
     check(f"T6 {name} 作源 → unsupported",

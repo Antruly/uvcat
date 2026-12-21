@@ -293,8 +293,10 @@ else:
 print("\n[V6] SQLite / Redis / MongoDB → unsupported")
 for name, spec in (("sqlite", SQLITE), ("redis", REDIS), ("mongodb", MONGO)):
     c = connect(spec)
-    if not check(f"V6 连接 {name}", c is not None, str(spec)):
+    if not (c is not None):
+        print(f"  [SKIP] V6 连接 {name}（服务未启动）")
         continue
+    check(f"V6 连接 {name}", True)
     _, raw, b = get("/api/admin/variables?connection_id=" + c)
     check(f"V6 {name} variables → unsupported",
           b.get("ok") is False and b.get("code") == "unsupported", str(b)[:160])

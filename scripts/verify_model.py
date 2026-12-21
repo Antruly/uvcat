@@ -26,7 +26,8 @@ MYSQL = {"kind": "mysql", "host": "127.0.0.1", "port": 3306, "user": "dev",
 SQLITE = {"kind": "sqlite", "database": "/tmp/uvcat_model_test.db"}
 PASS, FAIL = [], []
 SECRETS = [MYSQL["password"]]
-MODEL_FILE = str(Path(__file__).resolve().parent.parent / "build" / "data" / "models.json")
+from lib.uvcat_test_env import managed_data_dir
+MODEL_FILE = str(managed_data_dir(Path(__file__).resolve().parent.parent / "build" / "data") / "models.json")
 MODEL_NAME = "uv-model-test"
 
 

@@ -435,7 +435,9 @@ check("Q5 value 为对象 → 400", st == 400, raw[:140])
 
 # 非 SQL 后端
 rc = post("/api/connect", REDIS)[2]
-if check("Q5 连接 Redis", rc.get("ok") is True, str(rc)[:120]):
+if not rc.get("ok"):
+    print("  [SKIP] Q5 连接 Redis（服务未启动）")
+elif check("Q5 连接 Redis", True, str(rc)[:120]):
     st, raw, r = build(rc["connection_id"],
                        tables=[{"table": "t"}])
     check("Q5 Redis → ok:false + unsupported",
