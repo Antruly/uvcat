@@ -34,6 +34,43 @@ const dbCounts = computed(() => {
 })
 const pkCols = computed(() => (cols.value || []).filter(c => c.pk || String(c.key || '').toUpperCase() === 'PRI' || String(c.column_key || '').toUpperCase() === 'PRI').map(c => c.name))
 
+function nodeCommentFor(conn, o) {
+  if (!conn || !o) return ''
+  const wantName = String(o.name || '')
+  if (!wantName) return ''
+  const wantDb = String(o.db || '')
+  const wantDatabase = String(o.database || '')
+  let best = ''
+  const dbs = []
+  ;(conn.children || []).forEach(x => {
+    if (x && x.type === 'db') dbs.push(x)
+    else if (x && x.type === 'group') (x.children || []).forEach(c => { if (c && c.type === 'db') dbs.push(c) })
+  })
+  dbs.forEach(d => {
+    if (wantDatabase && d.database && String(d.database) !== wantDatabase) return
+    if (wantDb && d.name !== wantDb && d.name !== 'dbo') return
+    ;(d.children || []).forEach(g => {
+      if (g && g.type === 'group') {
+        ;(g.children || []).forEach(k => {
+          if (k && k.name === wantName && (k.type === 'table' || k.type === 'view')) {
+            const cmt = k.comment || k.remarks || k.description || ''
+            if (cmt) best = String(cmt)
+          }
+        })
+      }
+    })
+  })
+  return best
+}
+const tableComment = computed(() => {
+  const o = obj.value
+  const c = conn.value
+  if (!o || !c) return ''
+  if (o.type === 'db') return (dbNode.value && (dbNode.value.comment || dbNode.value.remarks || dbNode.value.description)) || ''
+  if (o.type !== 'table' && o.type !== 'view' && o.type !== 'collection') return ''
+  return String(o.comment || o.remarks || o.description || nodeCommentFor(c, o) || '')
+})
+
 function needCols() {
   const o = obj.value
   if (!o || !conn.value) return
@@ -82,6 +119,11 @@ function refresh() {
                 <span v-else-if="obj.type === 'db' || obj.type === 'connection'" class="det-tag">{{ TYPE_NAME[conn.db] || conn.db }}</span>
               </div>
             </div>
+          </div>
+
+          <div v-if="tableComment && (obj.type === 'table' || obj.type === 'view' || obj.type === 'collection')" class="det-table-comment" id="detTableComment">
+            <div class="det-table-comment-h"><svg class="ic" style="width:12px;height:12px"><use href="#i-cat"/></svg>表注释</div>
+            <div class="det-table-comment-b">{{ tableComment }}</div>
           </div>
 
           <template v-if="obj.type === 'connection'">

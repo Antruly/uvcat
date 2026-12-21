@@ -6409,6 +6409,7 @@ class UvcatServer::Impl {
       auto tables = json_get_array(body, "tables");
       const std::string conflict = json_get(body, "conflict");   // "" | "delete_insert"
       const long long commit_batch = json_get_num(body, "commit_batch", 500);
+      const long long max_rows = json_get_num(body, "max_rows", 100000);
       const std::string where = json_get(body, "where");
       if (where.find(';') != std::string::npos) {
         resp.status(400).json_str(
@@ -6476,7 +6477,7 @@ class UvcatServer::Impl {
       const DbKind k2 = sessions_.kind_of(dstid);
       run_async(resp, next, [s1, s2, k1, k2, src_schema, dst_schema, apply,
                              include_deletes, tables, conflict, commit_batch,
-                             where, column_map, table_map,
+                             max_rows, where, column_map, table_map,
                              auto_column_map, streaming,
                              stream_chunk_rows](std::string* out) {
         auto m1 = make_metadata_provider(k1, *s1);
@@ -6491,6 +6492,7 @@ class UvcatServer::Impl {
         opt.table_map = table_map;
         opt.auto_column_map = auto_column_map;
         if (conflict == "delete_insert") opt.conflict = ConflictMode::DeleteInsert;
+        opt.max_rows = max_rows > 0 ? static_cast<size_t>(max_rows) : 0;
         opt.streaming = streaming;
         if (stream_chunk_rows > 0)
           opt.stream_chunk_rows = static_cast<size_t>(stream_chunk_rows);
@@ -6537,7 +6539,43 @@ class UvcatServer::Impl {
           o << '"' << json_escape(rep.warnings[i]) << '"';
         }
         o << "],\"applied\":" << (apply ? "true" : "false")
-          << ",\"failures\":[";
+          << ",\"table_stats\":[";
+        for (size_t i = 0; i < rep.table_stats.size(); ++i) {
+          if (i) o << ',';
+          const auto& ts = rep.table_stats[i];
+          o << "{\"table\":\"" << json_escape(ts.table) << "\""
+            << ",\"compared\":" << ts.compared
+            << ",\"inserts\":" << ts.inserts
+            << ",\"updates\":" << ts.updates
+            << ",\"deletes\":" << ts.deletes << "}";
+        }
+        o << "],\"diffs_total\":" << rep.diffs.size()
+          << ",\"diffs_truncated\":"
+          << (rep.diffs.size() > 200 ? "true" : "false")
+          << ",\"diffs\":[";
+        const size_t diff_n = std::min<size_t>(rep.diffs.size(), 200);
+        for (size_t i = 0; i < diff_n; ++i) {
+          if (i) o << ',';
+          const auto& d = rep.diffs[i];
+          const char* dk = d.kind == RowDiffKind::MissingInTarget ? "insert"
+                         : d.kind == RowDiffKind::ExtraInTarget ? "delete"
+                         : "update";
+          o << "{\"kind\":\"" << dk << "\""
+            << ",\"table\":\"" << json_escape(d.table) << "\""
+            << ",\"key\":\"" << json_escape(d.key) << "\""
+            << ",\"values\":[";
+          for (size_t j = 0; j < d.values.size(); ++j) {
+            if (j) o << ',';
+            o << '"' << json_escape(d.values[j]) << '"';
+          }
+          o << "],\"old_values\":[";
+          for (size_t j = 0; j < d.old_values.size(); ++j) {
+            if (j) o << ',';
+            o << '"' << json_escape(d.old_values[j]) << '"';
+          }
+          o << "]}";
+        }
+        o << "],\"failures\":[";
         for (size_t i = 0; i < failures.size(); ++i) {
           if (i) o << ',';
           o << '"' << json_escape(failures[i]) << '"';

@@ -93,7 +93,8 @@ const rows = computed(() => {
             let kids = kidsAll
             if (kidsAll.length > FILTER_LIMIT) { kids = kidsAll.slice(0, FILTER_LIMIT); filteredTruncated = true }
             out.push({ kind: 'node', node: c, conn, dbName: rowDbName, depth: depth + 1.2, key: conn.id + '|group|' + c.name, group: true, type: 'group', _forceKids: kids })
-            kids.forEach(k => pushRows(conn, k, depth + 2.2, rowDbName))
+            // 搜索不强制展开分组：保留用户当前收起/展开状态（点击分组行可切换）
+            if (c.open) kids.forEach(k => pushRows(conn, k, depth + 2.2, rowDbName))
           } else {
             out.push({ kind: 'node', node: c, conn, dbName: rowDbName, depth: depth + 1.2, key: conn.id + '|group|' + c.name, group: true, type: 'group' })
             if (c.open) (c.children || []).forEach(k => pushRows(conn, k, depth + 2.2, rowDbName))
@@ -109,11 +110,14 @@ const rows = computed(() => {
   S.connections.forEach(conn => {
     if (f) {
       const dbs = allDbNodes(conn)
+      // 搜索只覆盖已经打开的库（_loaded：展开加载过对象）；没打开过的库不参与搜索。
+      const openedDbs = dbs.filter(d => d && d._loaded)
       const connHit = (conn.name || '').toLowerCase().includes(f)
-      const hitDbs = dbs.filter(d => nodeMatches(d, f))
+      const hitDbs = openedDbs.filter(d => nodeMatches(d, f))
       if (!connHit && !hitDbs.length) return
       out.push({ kind: 'node', node: conn, conn, dbName: null, depth: 0, key: conn.id + '|connection|' + conn.name, isConn: true, type: 'connection' })
-      if (conn._loaded) (connHit ? dbs : hitDbs).forEach(d => pushRows(conn, d, 1, d.name, { forceOpen: true }))
+      // 不强制展开：保留库/分组的 open 状态，搜索时也可点击收起/展开
+      if (conn._loaded) (connHit ? openedDbs : hitDbs).forEach(d => pushRows(conn, d, 1, d.name))
       return
     }
     out.push({ kind: 'node', node: conn, conn, dbName: null, depth: 0, key: conn.id + '|connection|' + conn.name, isConn: true, type: 'connection' })
@@ -612,6 +616,8 @@ function menuItems() {
     act('导入向导…', 'i-plus', () => openMod('import'))
     act('数据字典…', 'i-tb', () => openMod('dictionary'))
     act('结构对比…', 'i-copy', () => openMod('sync-struct'))
+    act('数据同步…', 'i-refresh', () => openMod('sync-data'))
+    act('数据传输…', 'i-refresh', () => openMod('transfer'))
     sep()
     act('刷新', 'i-refresh', () => refreshConnTree(conn, db, { forceOpen: true }))
     act('删除数据库…', 'i-x', () => doDropDb(node, conn), false, { danger: true })
@@ -649,6 +655,8 @@ function menuItems() {
       act('导出…', 'i-copy', () => openMod('export'))
       act('导出 SQL 文件…', 'i-copy', () => openSqlExport({ connId: conn.id, engine: conn.db, dbName: conn.dbname || '' }))
       act('结构对比…', 'i-copy', () => openMod('sync-struct'))
+      act('数据同步…', 'i-refresh', () => openMod('sync-data'))
+      act('数据传输…', 'i-refresh', () => openMod('transfer'))
     }
     if (isConnOpen(conn)) {
       sep()

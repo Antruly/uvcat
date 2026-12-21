@@ -1268,6 +1268,10 @@ bool DataSyncService::diff(const std::string& src_schema,
         bool first_batch = true;
         uint64_t src_seen = 0;
         bool dst_missing_warned = false;
+        const uint64_t stat_cmp0 = report->rows_compared;
+        const uint64_t stat_ins0 = report->inserts;
+        const uint64_t stat_upd0 = report->updates;
+        const uint64_t stat_del0 = report->deletes;
 
         while (!stop) {
           if (opt.is_cancelled && opt.is_cancelled()) {
@@ -1502,6 +1506,15 @@ bool DataSyncService::diff(const std::string& src_schema,
           }
         }
         if (report->cancelled) return true;
+        {
+          DataSyncTableStat ts;
+          ts.table = t.name;
+          ts.compared = report->rows_compared - stat_cmp0;
+          ts.inserts = report->inserts - stat_ins0;
+          ts.updates = report->updates - stat_upd0;
+          ts.deletes = report->deletes - stat_del0;
+          report->table_stats.push_back(ts);
+        }
         report->warnings.push_back("表 " + t.name + ": 比较 " +
                                    std::to_string(src_seen) + " 行");
         continue;
@@ -1665,6 +1678,10 @@ bool DataSyncService::diff(const std::string& src_schema,
       return row;
     };
 
+    const uint64_t stat_cmp0 = report->rows_compared;
+    const uint64_t stat_ins0 = report->inserts;
+    const uint64_t stat_upd0 = report->updates;
+    const uint64_t stat_del0 = report->deletes;
     std::unordered_set<std::string> seen;
     seen.reserve(src_rs.rows.size() * 2 + 1);
     for (const auto& r : src_rs.rows) {
@@ -1801,6 +1818,15 @@ bool DataSyncService::diff(const std::string& src_schema,
           b.col_types.push_back(ttype(key_idx[i]));
         report->batches.push_back(std::move(b));
       }
+    }
+    {
+      DataSyncTableStat ts;
+      ts.table = t.name;
+      ts.compared = report->rows_compared - stat_cmp0;
+      ts.inserts = report->inserts - stat_ins0;
+      ts.updates = report->updates - stat_upd0;
+      ts.deletes = report->deletes - stat_del0;
+      report->table_stats.push_back(ts);
     }
     report->warnings.push_back("表 " + t.name + ": 比较 " + std::to_string(src_rs.rows.size()) +
                                " 行");

@@ -32,7 +32,7 @@ export const LABELS = {
   'ddl:create': 'DDL 新建', 'ddl:alter': 'DDL 修改', 'ddl:drop': 'DDL 删除', 'ddl:maintenance': '表维护',
   'export': '导出', 'import': '导入', 'backup': '备份', 'restore': '还原', 'mask': '数据脱敏',
   'generate': '数据生成', 'profile': '数据分析', 'dictionary': '数据字典',
-  'sync.structure': '结构对比 / 同步', 'sync.data': '数据同步 / 传输', 'transfer': '跨库传输',
+  'sync.structure': '结构对比 / 同步', 'sync.data': '数据同步', 'transfer': '数据传输 / 跨库传输',
   'schedule': '任务调度', 'tasks.runs': '任务运行历史',
   'admin.monitor': '服务器监控', 'admin.processes': '进程列表', 'admin.kill': '结束会话',
   'admin.vars': '服务器变量', 'admin.locks': '锁等待', 'admin.slow': '慢查询', 'admin.connections': '连接管理',
@@ -46,7 +46,7 @@ export const LABELS = {
 }
 
 export const MOD_PERM = {
-  'sync-struct': 'sync.structure', 'sync-data': 'sync.data', 'backup': 'backup', 'import': 'import', 'export': 'export',
+  'sync-struct': 'sync.structure', 'sync-data': 'sync.data', 'transfer': 'transfer', 'backup': 'backup', 'import': 'import', 'export': 'export',
   'schedule': 'schedule', 'monitor': 'admin.monitor', 'security': 'audit.read', 'bi': 'bi.read', 'dictionary': 'dictionary',
   'query-builder': 'query.build', 'masking': 'mask', 'generate': 'generate', 'profile': 'profile',
   'db-users': 'security.users', 'snippets': 'query.snippets', 'models': 'meta.read',

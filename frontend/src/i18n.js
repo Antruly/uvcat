@@ -393,6 +393,8 @@ const EN = {
 
   // 功能模块
   '结构对比': 'Schema Compare',
+  '数据同步': 'Data Sync',
+  '数据传输': 'Data Transfer',
   '数据同步传输': 'Data Sync & Transfer',
   '备份与还原': 'Backup & Restore',
   '导入向导': 'Import Wizard',

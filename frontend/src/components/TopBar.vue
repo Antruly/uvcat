@@ -259,6 +259,7 @@ function localSearchItems(q) {
       else if (x && x.type === 'group') (x.children || []).forEach(k => { if (k && k.type === 'db') dbs.push(k) })
     })
     dbs.forEach(d => {
+      if (!d || !d._loaded) return
       const dn = d.name || ''
       if (!dn) return
       if (!lc(dn).includes(q) && !lc(c.name || '').includes(q)) return

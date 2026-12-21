@@ -952,6 +952,9 @@ select.dbsel-native{position:absolute!important;left:0;bottom:0;opacity:0!import
 .det-cols .pk{color:#ffd166;font-size:9.5px;border:1px solid color-mix(in srgb,#ffd166 45%, transparent);border-radius:99px;padding:0 5px;margin-left:4px;white-space:nowrap}
 .det-cols .nn{color:var(--fg-dim);font-size:10px}
 .det-cmt{color:var(--fg-muted);font-size:11px}
+.det-table-comment{margin:8px 0 2px;padding:7px 9px;border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;background:var(--muted-2)}
+.det-table-comment-h{display:flex;align-items:center;gap:5px;font:600 11px var(--font-mono);color:var(--fg-dim);margin-bottom:3px}
+.det-table-comment-b{font-size:12px;line-height:1.5;color:var(--fg);white-space:pre-wrap;word-break:break-word}
 .det-def{margin:0;padding:8px 9px;border:1px solid var(--border-soft);border-radius:var(--r-sm);background:var(--muted);font:11px/1.6 var(--font-mono);white-space:pre-wrap;word-break:break-word;color:var(--fg)}
 .det-empty{padding:18px 6px;font-size:12px;color:var(--fg-muted);line-height:1.7}
 .det-empty b{display:block;color:var(--fg);font-size:12.5px;margin-bottom:4px}

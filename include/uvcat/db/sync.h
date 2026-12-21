@@ -184,6 +184,15 @@ struct DataSyncBatch {
   std::vector<std::string> col_types;
 };
 
+/// 单表数据差异统计（供前端「先比对差异」展示）。
+struct DataSyncTableStat {
+  std::string table;
+  uint64_t compared = 0;
+  uint64_t inserts = 0;
+  uint64_t updates = 0;
+  uint64_t deletes = 0;
+};
+
 struct DataSyncReport {
   bool cancelled = false;
   bool script_truncated = false;
@@ -193,6 +202,7 @@ struct DataSyncReport {
   uint64_t inserts = 0;
   uint64_t updates = 0;
   uint64_t deletes = 0;
+  std::vector<DataSyncTableStat> table_stats;
   std::vector<std::string> warnings;
   /// conflict=Update 时收集的结构化批量操作（Insert/Update/Delete 按表分组）；
   /// DeleteInsert 仍走脚本（保持先删后插顺序）。

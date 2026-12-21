@@ -9,7 +9,8 @@ export { DB_TYPES, DB_ICONS, TYPE_NAME, dbType }
 
 export const MODS = [
   ['sync-struct', '结构对比', 'i-copy', '#8ea2ff'],
-  ['sync-data', '数据同步传输', 'i-refresh', '#4ce3d0'],
+  ['sync-data', '数据同步', 'i-refresh', '#4ce3d0'],
+  ['transfer', '数据传输', 'i-refresh', '#60a5fa'],
   ['backup', '备份与还原', 'i-down', '#ffb86b'],
   ['import', '导入向导', 'i-plus-tab', '#6ee7a8'],
   ['export', '导出', 'i-down', '#c18bff'],
@@ -44,12 +45,12 @@ export const MODS = [
 export const SYS_MODS = ['user-roles', 'api-keys', 'mcp-skills', 'security', 'schedule', 'snippets', 'models', 'bi', 'terminal', 'server-settings', 'storage-cleaner', 'help-about']
 
 export const DB_CAPS = {
-  mysql: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'events', 'triggers', 'sqlcmd', 'help-about'],
-  mariadb: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'events', 'triggers', 'sqlcmd', 'help-about'],
-  postgres: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'triggers', 'sqlcmd', 'help-about'],
-  oracle: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'triggers', 'sqlcmd', 'help-about'],
-  sqlserver: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'triggers', 'sqlcmd', 'help-about'],
-  sqlite: ['sync-struct', 'sync-data', 'backup', 'import', 'export', 'sqldump', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'triggers', 'sqlcmd', 'help-about'],
+  mysql: ['sync-struct', 'sync-data', 'transfer', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'events', 'triggers', 'sqlcmd', 'help-about'],
+  mariadb: ['sync-struct', 'sync-data', 'transfer', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'events', 'triggers', 'sqlcmd', 'help-about'],
+  postgres: ['sync-struct', 'sync-data', 'transfer', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'triggers', 'sqlcmd', 'help-about'],
+  oracle: ['sync-struct', 'sync-data', 'transfer', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'triggers', 'sqlcmd', 'help-about'],
+  sqlserver: ['sync-struct', 'sync-data', 'transfer', 'backup', 'import', 'export', 'sqldump', 'monitor', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'db-users', 'tablespace', 'triggers', 'sqlcmd', 'help-about'],
+  sqlite: ['sync-struct', 'sync-data', 'transfer', 'backup', 'import', 'export', 'sqldump', 'dictionary', 'query-builder', 'masking', 'generate', 'profile', 'triggers', 'sqlcmd', 'help-about'],
   redis: ['backup', 'import', 'export', 'sqldump', 'monitor', 'db-users', 'sync-data', 'rediscli', 'help-about'],
   mongo: ['sync-data', 'backup', 'import', 'export', 'sqldump', 'monitor', 'db-users', 'mongosh', 'help-about']
 }
@@ -547,7 +548,7 @@ export function selectTreeNode(conn, node, dbName) {
   const database = isMssql ? ctx.database : ''
   const schema = ctx.name
   S.treeSel = conn.id + '|' + node.type + '|' + (node.schema ? node.schema + '.' : '') + node.name
-  S.previewObj = { type: node.type === 'connection' ? 'connection' : node.type, name: node.name, connId: conn.id, db: schema, database, schema, label: node.label }
+  S.previewObj = { type: node.type === 'connection' ? 'connection' : node.type, name: node.name, connId: conn.id, db: schema, database, schema, label: node.label, comment: node.comment || node.remarks || node.description || '' }
   if (node.type === 'table' || node.type === 'view') loadPreviewColumns(conn, schema, node.name, database)
 }
 
