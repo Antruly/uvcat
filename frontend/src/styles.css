@@ -323,6 +323,11 @@ pre.sql-preview{margin:0;padding:12px;background:var(--muted-2);border-radius:va
 .ctx-pill .ctx-db{color:var(--accent);overflow:hidden;text-overflow:ellipsis}
 .ctx-pill .ctx-db.none{color:var(--bad)}
 .ctx-pill .ctx-sep{opacity:.5}
+.ctx-pill .ctx-select{appearance:none;-webkit-appearance:none;background:transparent;border:0;outline:none;cursor:pointer;font:inherit;padding:0 12px 0 0;max-width:180px;text-overflow:ellipsis;color:inherit;background-image:linear-gradient(45deg,transparent 50%,var(--fg-muted) 50%),linear-gradient(135deg,var(--fg-muted) 50%,transparent 50%);background-position:calc(100% - 6px) 7px,calc(100% - 2px) 7px;background-size:4px 4px,4px 4px;background-repeat:no-repeat}
+.ctx-pill select.ctx-conn{color:var(--fg);font-weight:600}
+.ctx-pill select.ctx-db{color:var(--accent);font-weight:600}
+.ctx-pill select.ctx-db.none{color:var(--fg-muted)}
+.ctx-pill select.ctx-select option{background:var(--card);color:var(--fg)}
 /* ======== 连接标签页（最上层） ======== */
 .conn-tabs.hidden{display:none}
 .conn-rail{display:flex;align-items:center;gap:6px;width:100%;height:24px;padding:0 10px;border:0;border-bottom:1px solid var(--border);background:var(--bg-soft);color:var(--fg-muted);font-size:11.5px;cursor:pointer;flex:none;text-align:left;transition:background .12s,color .12s}

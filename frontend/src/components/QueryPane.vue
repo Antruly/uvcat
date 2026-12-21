@@ -1,10 +1,11 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
-  S, connById, activeConn, ensureOpen, runQueryTab, stopQueryTab, openQueryTab, toast, resolveTabDatabase
+  S, connById, activeConn, ensureOpen, runQueryTab, stopQueryTab, openQueryTab, toast,
+  applySessionSchema, moveTabToConn, wsSave
 } from '../store'
 import { highlightSQL, formatSQL, fetchExplain, exportResultCsv, connOfTab, escHtml } from '../query'
-import { api } from '../api'
+import { api, enc } from '../api'
 import { fmtElapsed, fmtClock, fmtFull, isNullVal, isNumCol } from '../format'
 import { fitTable } from '../gridfit'
 import SnippetModal from './SnippetModal.vue'
@@ -31,12 +32,62 @@ if (ui.extOpen === undefined) ui.extOpen = false
 
 const MAX_DOM_ROWS = 500
 
-const ctxConn = computed(() => connById(tab.connId) || activeConn())
-const ctxDb = computed(() => {
+const ctxConn = computed(() => connById(tab.connId) || null)
+const connList = computed(() => S.connections || [])
+const selectedDb = computed(() => String(tab.database || ''))
+const dbOptions = ref([])
+let dbSeq = 0
+async function loadDbOptions() {
   const c = ctxConn.value
-  return c ? (resolveTabDatabase(c, tab) || '') : ''
+  const seq = ++dbSeq
+  if (!c) { dbOptions.value = []; return }
+  let names = []
+  const collect = (nodes) => (nodes || []).forEach(n => {
+    if (!n) return
+    if (n.type === 'db') names.push(n.name)
+    else if (n.type === 'group') collect(n.children)
+  })
+  collect(c.children)
+  if (names.length) dbOptions.value = names
+  try {
+    const cid = await ensureOpen(c)
+    const j = await api('/api/meta/schemas?' + enc({ connection_id: cid }))
+    if (seq !== dbSeq) return
+    if (j && j.ok !== false) {
+      const arr = (j.schemas || []).map(x => (typeof x === 'string') ? x : (x && x.name)).filter(Boolean)
+      if (arr.length) dbOptions.value = arr
+    }
+  } catch (e) {}
+}
+const dbChoices = computed(() => {
+  const arr = dbOptions.value.slice()
+  if (selectedDb.value && !arr.includes(selectedDb.value)) arr.unshift(selectedDb.value)
+  return arr
 })
-watch(ctxDb, (db) => { if (db) tab.database = db }, { immediate: true })
+watch(() => tab.connId, () => { loadDbOptions() })
+async function onConnSelectChange(e) {
+  const cid = String((e && e.target && e.target.value) || '')
+  if (!cid || cid === tab.connId) return
+  const target = connById(cid)
+  if (!target) return
+  moveTabToConn(tab, cid)
+  dbOptions.value = []
+  loadDbOptions()
+  toast('已切换连接：' + target.name)
+}
+async function onDbSelectChange(e) {
+  const val = String((e && e.target && e.target.value) || '')
+  tab.database = val
+  const c = ctxConn.value
+  if (c) {
+    const engNow = String(c.db || '').toLowerCase()
+    if (engNow === 'mysql' || engNow === 'mariadb') {
+      const target = val || (c.dbname || '')
+      if (target) { try { await applySessionSchema(c, target) } catch (err) {} }
+    }
+  }
+  wsSave()
+}
 
 const taRef = ref(null)
 const hlRef = ref(null)
@@ -865,6 +916,17 @@ onMounted(() => {
   setTimeout(() => { const ta = taRef.value; if (ta) ta.focus() }, 0)
   qPrefetchAlive = true
   if (tab.result) prefetchBlobs()
+  loadDbOptions()
+  {
+    const c = ctxConn.value
+    if (c) {
+      const engNow = String(c.db || '').toLowerCase()
+      if (engNow === 'mysql' || engNow === 'mariadb') {
+        const db = tab.database || c.dbname || ''
+        if (db) applySessionSchema(c, db).catch(() => {})
+      }
+    }
+  }
   scheduleFit()
 })
 onBeforeUnmount(() => {
@@ -890,8 +952,15 @@ onBeforeUnmount(() => {
           <template v-else><svg class="ic"><use href="#i-play"/></svg>运行 <span class="kbd">Ctrl+Enter</span></template>
         </button>
         <button class="btn ghost stop-btn" id="btnStop" title="停止当前查询（Esc）" :disabled="!tab.running" @click="stop">■ 停止</button>
-        <span class="ctx-pill" id="qConnDb" :title="'当前连接：' + (ctxConn ? ctxConn.name : '未选择') + '；默认数据库：' + (ctxDb || '未选择数据库')">
-          <span class="ctx-conn">{{ ctxConn ? ctxConn.name : '未选择连接' }}</span><span class="ctx-sep">·</span><span class="ctx-db" :class="{ none: !ctxDb }">{{ ctxDb || '未选择数据库' }}</span>
+        <span class="ctx-pill" id="qConnDb" :title="'当前连接：' + (ctxConn ? ctxConn.name : '未选择') + '；数据库：' + (selectedDb || '未选择（连接默认）')">
+          <select id="qConnSelect" class="ctx-select ctx-conn" :value="tab.connId" aria-label="切换连接" @change="onConnSelectChange">
+            <option v-for="c in connList" :key="c.id" :value="c.id">{{ c.name }}</option>
+          </select>
+          <span class="ctx-sep">·</span>
+          <select id="qDbSelect" class="ctx-select ctx-db" :class="{ none: !selectedDb }" :value="selectedDb" aria-label="选择数据库" @change="onDbSelectChange">
+            <option value="">（未选择数据库）</option>
+            <option v-for="d in dbChoices" :key="d" :value="d">{{ d }}</option>
+          </select>
         </span>
         <span class="exec-stat" id="execStat" :class="{ running: tab.running, stopped: !tab.running && tab.lastRun && tab.lastRun.canceled }" :title="execStatTitle">
           <template v-if="tab.running"><span class="live-dot"></span>执行中 <b id="execT">{{ liveElapsedText }}</b></template>

@@ -259,12 +259,13 @@ function engineOfTab(conn) { return engOf(conn) }
 function openSql(conn, dbName, name, database) {
   const eng = engOf(conn)
   const s = defaultSchema(conn, dbName)
-  if (eng === 'mongo') return openQueryTab(conn, qtable('mongo', s, name) + '.find({}).limit(1000);')
+  const dbOpt = { database: eng === 'sqlserver' ? (database || '') : (s || '') }
+  if (eng === 'mongo') return openQueryTab(conn, qtable('mongo', s, name) + '.find({}).limit(1000);', dbOpt)
   const t = eng === 'sqlserver' ? sqlTableRef(conn, s, name, database) : qtable(eng, s, name)
-  if (eng === 'mysql' || eng === 'mariadb') return openQueryTab(conn, 'SELECT * FROM ' + t + '\nLIMIT 0, 1000;')
-  if (eng === 'postgres' || eng === 'sqlite') return openQueryTab(conn, 'SELECT * FROM ' + t + '\nLIMIT 1000;')
-  if (eng === 'sqlserver') return openQueryTab(conn, 'SELECT TOP 1000 * FROM ' + t + ';')
-  return openQueryTab(conn, 'SELECT * FROM ' + t + ' FETCH FIRST 1000 ROWS ONLY;')
+  if (eng === 'mysql' || eng === 'mariadb') return openQueryTab(conn, 'SELECT * FROM ' + t + '\nLIMIT 0, 1000;', dbOpt)
+  if (eng === 'postgres' || eng === 'sqlite') return openQueryTab(conn, 'SELECT * FROM ' + t + '\nLIMIT 1000;', dbOpt)
+  if (eng === 'sqlserver') return openQueryTab(conn, 'SELECT TOP 1000 * FROM ' + t + ';', dbOpt)
+  return openQueryTab(conn, 'SELECT * FROM ' + t + ' FETCH FIRST 1000 ROWS ONLY;', dbOpt)
 }
 async function execSql(conn, sql) {
   const cid = await ensureOpen(conn)
@@ -546,7 +547,7 @@ function menuItems() {
     const isFn = String(node.routineType || '').toUpperCase() === 'FUNCTION'
     act('查看定义', 'i-copy', () => openDdlModal(conn, schema, node.name, 'fn', database))
     act('设计（ALTER）…', 'i-edit', () => openObjectDesign(conn, schema, 'fn', node.name, { database }))
-    act('在查询页打开', 'i-play', () => openQueryTab(conn, (isFn ? 'SELECT ' : 'CALL ') + (eng === 'sqlserver' ? sqlTableRef(conn, schema, node.name, database) : qtable(eng, schema, node.name)) + '();'))
+    act('在查询页打开', 'i-play', () => openQueryTab(conn, (isFn ? 'SELECT ' : 'CALL ') + (eng === 'sqlserver' ? sqlTableRef(conn, schema, node.name, database) : qtable(eng, schema, node.name)) + '();', { database: eng === 'sqlserver' ? (database || '') : (schema || '') }))
     sep()
     act('重命名…', 'i-edit', () => openRename(node, conn, schema, database))
     act('删除 DROP', 'i-x', () => doDrop(node, conn, schema, kindOfNode(node), database), false, { danger: true })
@@ -583,7 +584,7 @@ function menuItems() {
     }
     if (eng === 'mongo') {
       act('新建集合…', 'i-plus', () => openCreateModal(conn, db, 'collection'))
-      act('在此库新建查询', 'i-play', () => openQueryTab(conn, 'db.getSiblingDB(' + JSON.stringify(db) + ').getCollectionNames()'))
+      act('在此库新建查询', 'i-play', () => openQueryTab(conn, 'db.getSiblingDB(' + JSON.stringify(db) + ').getCollectionNames()', { database: db }))
       act('打开 MongoDB 命令窗口（' + db + '）', 'i-play', () => { try { window.__uvMongoCmdPendingDb = db } catch (e) {} openMod('mongosh') })
       act('查看 ER 关系图', 'i-plan', () => openErTab(conn, db))
       sep()
@@ -604,8 +605,8 @@ function menuItems() {
     }
     sep()
     act('查看 ER 关系图', 'i-plan', () => openErTab(conn, db))
-    act('新建查询', 'i-play', () => openQueryTab(conn, 'SELECT * FROM ' + (eng === 'sqlserver' ? qid(eng, db) + '.' : qtable(eng, db, '')) + ';'))
-    act('打开 SQL 命令窗口（' + db + '）', 'i-play', () => { try { window.__uvSqlCmdPendingDb = db } catch (e) {} openMod('sqlcmd') })
+    act('新建查询', 'i-play', () => openQueryTab(conn, 'SELECT * FROM ' + (eng === 'sqlserver' ? qid(eng, db) + '.' : qtable(eng, db, '')) + ';', { database: db }))
+    act('打开 SQL 命令窗口（' + db + '）', 'i-play', () => openModuleTab('sqlcmd', { conn, database: db }))
     act('备份此库…', 'i-down', () => openMod('backup'))
     act('导出 SQL（结构+数据）…', 'i-copy', () => openSqlExport({ connId: conn.id, engine: conn.db, dbName: db }))
     act('导入向导…', 'i-plus', () => openMod('import'))
@@ -638,7 +639,7 @@ function menuItems() {
       act('备份 (mongodump)…', 'i-down', () => openMod('backup'))
     } else {
       act('新建查询', 'i-play', () => openQueryTab(conn, '-- ' + conn.name + '\n'))
-      act('打开 SQL 命令窗口', 'i-play', () => { try { window.__uvSqlCmdPendingDb = S.treeCurDb && S.treeCurDb.connId === conn.id ? S.treeCurDb.name : (conn.dbname || '') } catch (e) {} openMod('sqlcmd') })
+      act('打开 SQL 命令窗口', 'i-play', () => openModuleTab('sqlcmd', { conn }))
       act('新建数据库…', 'i-db', () => openCreateModal(conn, '', 'database'), !caps.newDb)
       if (eng === 'postgres') act('安装扩展 / 插件…', 'i-key', () => openCreateModal(conn, conn.dbname || '', 'extension'))
       act('查看 ER 关系图', 'i-plan', () => openErTab(conn, conn.dbname || ''))

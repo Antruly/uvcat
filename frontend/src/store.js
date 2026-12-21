@@ -485,15 +485,12 @@ export function treeContextOf(conn, node, dbName) {
 
 const schemaPending = new Map()
 
-/** 查询窗口当前应使用的数据库：优先对象树当前库，其次标签页记住的库，最后连接默认库。 */
+/** 标签页自身的数据库：查询页默认空（仅从指定库打开/手动选择才填写），表页用表所属库。 */
 export function resolveTabDatabase(conn, tab) {
-  if (!conn) return ''
-  const isMssql = conn.db === 'sqlserver' || conn.db === 'mssql'
-  const tc = (S.treeCurDb && S.treeCurDb.connId === conn.id) ? S.treeCurDb : null
-  const treeDb = tc ? (isMssql ? (tc.database || tc.name || tc.dbName || '') : (tc.name || tc.database || tc.dbName || '')) : ''
-  if (isMssql) return (tab && (tab.database || tab.db)) || treeDb || conn.dbname || ''
-  if (tab && tab.type === 'table' && tab.db) return treeDb || tab.db || conn.dbname || ''
-  return treeDb || (tab && (tab.database || tab.db)) || conn.dbname || ''
+  if (!conn || !tab) return ''
+  if (tab.type === 'query') return String(tab.database || '')
+  if (tab.type === 'table') return String(tab.db || tab.database || '')
+  return String(tab.database || tab.db || '')
 }
 
 /** 真实执行 USE，并等待后端完成；MySQL/MariaDB 之外直接跳过。 */
@@ -540,14 +537,6 @@ export function syncSessionSchema(conn, ctx, force) {
 export function setTreeCurContext(conn, node, dbName) {
   const ctx = treeContextOf(conn, node, dbName)
   S.treeCurDb = ctx
-  const w = curWs()
-  if (w && conn) {
-    const cctx = ctxOf(w, conn.id)
-    if (cctx) {
-      const active = (cctx.tabs || []).find(t => t.id === cctx.activeTab)
-      if (active && active.type === 'query') active.database = ctx.name || ctx.dbName || ''
-    }
-  }
   syncSessionSchema(conn, ctx)
   return ctx
 }
@@ -591,17 +580,12 @@ export function ensureCtx(w, connId) {
 }
 export function ensureSysCtx(w) { return ensureCtx(w, SYS_ID) }
 
-function freshQuery(conn) {
+function freshQuery(conn, database) {
   const id = 'q' + Date.now() + Math.floor(Math.random() * 1000)
-  let db = ''
-  if (conn) {
-    const tc = (S.treeCurDb && S.treeCurDb.connId === conn.id) ? S.treeCurDb : null
-    db = tc ? (tc.database || tc.name || tc.dbName || '') : (conn.dbname || '')
-  }
   return {
     id, type: 'query', title: '查询', sql: '-- ' + (conn ? conn.name : '') + '\n',
     sqlInit: '-- ' + (conn ? conn.name : '') + '\n', ran: false, result: null, error: '',
-    running: false, elapsed: 0, connId: conn ? conn.id : '', database: db
+    running: false, elapsed: 0, connId: conn ? conn.id : '', database: database ? String(database) : ''
   }
 }
 function nextQueryTitle(list) {
@@ -746,42 +730,74 @@ function collapseSubtree(node) {
   ;(node.children || []).forEach(collapseSubtree)
 }
 
-export function openQueryTab(conn, sql) {
+export function openQueryTab(conn, sql, opts) {
   if (!permCan('query.execute')) { toast(permWhy('query.execute'), 'i-x'); return }
   const w = curWs(); if (!w) return
   const target = conn || activeConn()
-  let owner
+  if (!target) { toast('请先打开一个数据库连接', 'i-x'); return }
+  const opt = opts || {}
+  const owner = target.id
   if (S.connBarHidden) {
     ensureSysCtx(w)
-    owner = target ? target.id : (w.activeConn && w.activeConn !== SYS_ID ? w.activeConn : (w.connTabs[0] ? w.connTabs[0].connId : null))
-    if (!owner || owner === SYS_ID) { toast('请先打开一个数据库连接', 'i-x'); return }
     const ctx = ensureCtx(w, owner)
-    const q = freshQuery(target); q.title = nextQueryTitle(ctx.tabs); q.__owner = owner
+    const q = freshQuery(target, opt.database); q.title = nextQueryTitle(ctx.tabs); q.__owner = owner
     if (sql != null) { q.sql = sql; q.sqlInit = sql }
     ctx.tabs.push(q); ctx.activeTab = q.id
     if (!S.hidden) buildHidden()
     if (!S.hidden.tabs.find(x => x.id === q.id)) S.hidden.tabs.push(q)
     S.hidden.activeTab = q.id
     w.activeConn = owner
-    if (target) switchConnection(target)
+    switchConnection(target)
     S.tabRev = (S.tabRev || 0) + 1
     return S.hidden.tabs.find(x => x.id === q.id) || q
   }
-  let ctx
-  if (w.activeConn === SYS_ID || !ctxOf(w, w.activeConn)) {
-    if (!target) { toast('请先打开一个数据库连接', 'i-x'); return }
-    ctx = ensureCtx(w, target.id)
-    w.activeConn = ctx.connId
-    if (target) switchConnection(target)
-  } else {
-    ctx = curCtx()
-  }
-  const q = freshQuery(target); q.title = nextQueryTitle(ctx.tabs)
+  // 始终把标签放到目标连接自己的上下文里，不借用其它连接的当前标签列表
+  const ctx = ctxOf(w, owner) || ensureCtx(w, owner)
+  const q = freshQuery(target, opt.database); q.title = nextQueryTitle(ctx.tabs)
   if (sql != null) { q.sql = sql; q.sqlInit = sql }
   ctx.tabs.push(q); ctx.activeTab = q.id
+  w.activeConn = owner
+  switchConnection(target)
   S.tabRev = (S.tabRev || 0) + 1
   wsSave()
   return ctx.tabs[ctx.tabs.length - 1]
+}
+
+/** 在查询/命令窗口里切换连接：把该标签移到目标连接的标签列表并激活。 */
+export function moveTabToConn(tab, newConnId) {
+  if (!tab) return false
+  const w = curWs(); if (!w) return false
+  const newId = String(newConnId || '')
+  const c = connById(newId)
+  if (!c) return false
+  const oldCtx = (w.connTabs || []).find(ctx => (ctx.tabs || []).some(t => t === tab || t.id === tab.id))
+  if (oldCtx && oldCtx.connId === newId) return true
+  if (oldCtx) {
+    oldCtx.tabs = (oldCtx.tabs || []).filter(t => t !== tab && t.id !== tab.id)
+    if (oldCtx.activeTab === tab.id) oldCtx.activeTab = oldCtx.tabs[0] ? oldCtx.tabs[0].id : null
+  }
+  let target = ctxOf(w, newId) || ensureCtx(w, newId)
+  const conflict = (target.tabs || []).find(t => t !== tab && t.id === tab.id)
+  if (conflict) {
+    target.activeTab = conflict.id
+    w.activeConn = newId
+    switchConnection(c)
+    S.tabRev = (S.tabRev || 0) + 1
+    wsSave()
+    return true
+  }
+  tab.connId = newId
+  if (tab.type === 'query') {
+    tab.database = ''
+    tab.result = null; tab.error = ''; tab.ran = false; tab.running = false; tab.lastRun = null
+  }
+  if (tab.type === 'module') tab.__ctxRev = (tab.__ctxRev || 0) + 1
+  target.tabs.push(tab); target.activeTab = tab.id
+  w.activeConn = newId
+  switchConnection(c)
+  S.tabRev = (S.tabRev || 0) + 1
+  wsSave()
+  return true
 }
 
 /** 表 / 集合数据标签的初始状态（字段与参考前端 renderTablePane 的 t.* 对齐） */
@@ -1264,17 +1280,18 @@ export async function runQueryTab(tab, opts = {}) {
   try {
     const conn = connById(tab.connId) || activeConn()
     if (!conn) throw new Error('请选择连接')
+    const engNow = String(conn.db || '').toLowerCase()
     const dbForRun = resolveTabDatabase(conn, tab)
-    if (dbForRun) {
-      tab.database = dbForRun
-      const engNow = String(conn.db || '').toLowerCase()
-      if (engNow === 'mysql' || engNow === 'mariadb') {
-        try { await applySessionSchema(conn, dbForRun) } catch (e) {}
-      }
+    if (dbForRun) tab.database = dbForRun
+    const useDb = dbForRun || (engNow === 'mysql' || engNow === 'mariadb' ? (conn.dbname || '') : '')
+    if (useDb && (engNow === 'mysql' || engNow === 'mariadb')) {
+      try { await applySessionSchema(conn, useDb) } catch (e) {}
     }
     const cid = await ensureOpen(conn)
     const t0 = performance.now()
-    const j = await api('/api/query', { method: 'POST', body: { connection_id: cid, sql } })
+    const body = { connection_id: cid, sql }
+    if (dbForRun) body.schema = dbForRun
+    const j = await api('/api/query', { method: 'POST', body })
     if (tab._runToken !== token) return
     ms = Math.max(0, Math.round(performance.now() - t0))
     if (!j || j.ok === false) {
@@ -1392,6 +1409,18 @@ export function openModuleTab(key, opts) {
     tab = { id: 'mod-' + key, type: 'module', mod: key, title, closable: true }
     ctx.tabs.push(tab)
   }
+  if (!isSys) tab.connId = owner
+  if (key === 'sqlcmd') {
+    try {
+      if (opts && opts.database) {
+        window.__uvSqlCmdPendingDb = String(opts.database)
+        window.__uvSqlCmdResetDb = false
+      } else {
+        window.__uvSqlCmdPendingDb = ''
+        window.__uvSqlCmdResetDb = true
+      }
+    } catch (e) {}
+  }
   if (isSys && key === 'schedule' && opts && opts.prefill) {
     schedulePrefill = opts.prefill
     tab.__ctxRev = (tab.__ctxRev || 0) + 1
@@ -1400,7 +1429,7 @@ export function openModuleTab(key, opts) {
     backupPrefill = opts.prefill
     tab.__ctxRev = (tab.__ctxRev || 0) + 1
   }
-  if (!isSys && opts && (opts.conn || opts.node || opts.dbName || opts.schema)) {
+  if (!isSys && opts && (opts.conn || opts.node || opts.dbName || opts.schema || opts.database)) {
     tab.__ctxRev = (tab.__ctxRev || 0) + 1
   }
   ctx.activeTab = tab.id
@@ -1922,17 +1951,20 @@ async function restoreTreeSnapshot(snap) {
       const c = connById(ctx.connId)
       if (!c) continue
       const active = (ctx.tabs || []).find(t => t.id === ctx.activeTab) || (ctx.tabs || [])[0]
-      const tabDb = active ? String(active.db || active.database || active.schema || '') : ''
-      const treeIsThis = S.treeCurDb && S.treeCurDb.connId === c.id
-      const targetDb = (treeIsThis ? (c.db === 'sqlserver' ? (S.treeCurDb.database || S.treeCurDb.name || '') : (S.treeCurDb.name || S.treeCurDb.database || '')) : '') || tabDb || c.dbname || ''
+      if (!active) continue
+      if (active.type === 'query') {
+        const qdb = String(active.database || '')
+        if (qdb) await applySessionSchema(c, qdb).catch(() => ({}))
+        else if ((c.db === 'mysql' || c.db === 'mariadb') && c.dbname) await applySessionSchema(c, c.dbname).catch(() => ({}))
+        continue
+      }
+      const tabDb = String(active.db || active.database || active.schema || '')
+      const targetDb = tabDb || c.dbname || ''
       if (!targetDb) continue
+      const treeIsThis = S.treeCurDb && S.treeCurDb.connId === c.id
       if (!treeIsThis) {
         S.treeCurDb = { connId: c.id, name: c.db === 'sqlserver' ? 'dbo' : targetDb, database: c.db === 'sqlserver' ? targetDb : '', dbName: targetDb }
       }
-      for (const t of (ctx.tabs || [])) {
-        if (t && t.type === 'query' && !t.database) t.database = targetDb
-      }
-      if (active && active.type === 'query') active.database = targetDb
       await applySessionSchema(c, targetDb).catch(() => ({}))
     }
   }

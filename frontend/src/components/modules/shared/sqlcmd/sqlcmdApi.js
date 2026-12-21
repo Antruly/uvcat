@@ -61,14 +61,9 @@ export function sqlClientLine(eng, inf, db) {
 }
 
 export function sqlDefaultDb(conn, eng, pendDb, treeCurDb) {
-  if (pendDb) return pendDb
-  try {
-    if (treeCurDb && conn && treeCurDb.connId === conn.id && treeCurDb.name) return treeCurDb.name
-  } catch (e) {}
+  if (pendDb) return String(pendDb)
   if (eng === 'sqlite') return 'main'
-  if (eng === 'postgres') return 'public'
-  if (eng === 'sqlserver') return 'dbo'
-  return (conn && conn.dbname) || ''
+  return ''
 }
 
 export function sqlSwitchStmt(eng, nd) {

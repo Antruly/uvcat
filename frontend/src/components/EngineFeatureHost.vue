@@ -1,11 +1,11 @@
 <script setup>
 import { computed } from 'vue'
-import { activeConn, MOD_TITLE } from '../store'
+import { activeConn, connById, MOD_TITLE } from '../store'
 import { getEngineModule } from '../engineModules'
 import { getSharedModule } from '../sharedModules'
 
 const props = defineProps({ tab: Object })
-const conn = computed(() => activeConn())
+const conn = computed(() => (props.tab && props.tab.connId && connById(props.tab.connId)) || activeConn())
 const comp = computed(() => {
   const key = props.tab && props.tab.mod
   return getEngineModule(conn.value && conn.value.db, key) || getSharedModule(key)

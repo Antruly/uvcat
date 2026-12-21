@@ -6,7 +6,7 @@ const SQL_RUNTIMES = new Map()
 
 <script setup>
 import { ref, shallowRef, reactive, computed, watch, nextTick, onMounted } from 'vue'
-import { S, toast } from '../../../store'
+import { S, toast, moveTabToConn } from '../../../store'
 import { fmtElapsed } from '../../../format'
 import {
   SQL_ENG, engineOf, isSqlConn, connInfo, sqlClientLine, sqlDefaultDb, sqlSwitchStmt,
@@ -24,6 +24,42 @@ const engC = computed(() => engineOf(conn.value))
 const E = computed(() => SQL_ENG[engC.value] || SQL_ENG.mysql)
 const inf = computed(() => connInfo(conn.value))
 const sessionKey = computed(() => (conn.value && conn.value.id) ? conn.value.id : '__noconn__')
+const connList = computed(() => (S.connections || []).filter(function (c) { return c && c.id && isSqlConn(c) }))
+const scDbChoices = computed(() => {
+  const arr = (st.value && Array.isArray(st.value.schemas) ? st.value.schemas.slice() : [])
+  const cur = String((st.value && st.value.db) || '')
+  if (cur && arr.indexOf(cur) < 0) arr.unshift(cur)
+  return arr
+})
+async function onConnPick(e) {
+  const id = String((e && e.target && e.target.value) || '')
+  if (!id || !props.tab || !conn.value || id === conn.value.id) return
+  moveTabToConn(props.tab, id)
+}
+async function loadSchemaOptions() {
+  try {
+    if (!hasSql.value || !st.value) return
+    const cid = await ensureCid()
+    const j = await fetchMetaSchemas(cid)
+    const names = (j && j.ok) ? nameList(j.schemas || j.items || []) : []
+    if (names.length) st.value.schemas = names
+  } catch (e) {}
+}
+async function onDbPick(e) {
+  const nd = String((e && e.target && e.target.value) || '')
+  if (!nd) {
+    st.value.db = ''
+    st.value._dbResolved = true
+    st.value.tables = []
+    return
+  }
+  try {
+    const cid = await ensureCid()
+    await useDb(cid, nd)
+  } catch (err) {
+    out('切换数据库失败：' + fmtErr(err))
+  }
+}
 
 function makeState(db) {
   return {
@@ -53,10 +89,14 @@ function runtimeOf(k) {
 
 /* 与参考页一致：消费对象树右键「打开 SQL 命令窗口（db）」传入的目标库 */
 let pendDb = null
+let forceResetDb = false
 try {
-  if (typeof window !== 'undefined' && window.__uvSqlCmdPendingDb) {
-    pendDb = window.__uvSqlCmdPendingDb
-    window.__uvSqlCmdPendingDb = null
+  if (typeof window !== 'undefined') {
+    if (window.__uvSqlCmdResetDb) { forceResetDb = true; window.__uvSqlCmdResetDb = false }
+    if (window.__uvSqlCmdPendingDb) {
+      pendDb = window.__uvSqlCmdPendingDb
+      window.__uvSqlCmdPendingDb = null
+    }
   }
 } catch (e) {}
 
@@ -96,6 +136,14 @@ function bindSession() {
       if (s.cid) { disconnectSqlSession(s.cid).catch(function () {}); s.cid = null }
       rt.opening = null
       rt.openGen++
+    } else if (forceResetDb && s.db) {
+      s.db = ''
+      s._dbResolved = false
+      s.connected = true
+      s.tables = []
+      if (s.cid) { disconnectSqlSession(s.cid).catch(function () {}); s.cid = null }
+      rt.opening = null
+      rt.openGen++
     }
   }
   try { if (props.tab) props.tab._sqlcmd = s } catch (e) {}
@@ -108,7 +156,7 @@ watch(() => [sessionKey.value, hasSql.value], function () {
   inputVal.value = ''
   bindSession()
   nextTick(function () {
-    if (hasSql.value && st.value.connected && !st.value.cid) ensureCid().catch(function () {})
+    if (hasSql.value && st.value.connected && !st.value.cid) ensureCid().then(loadSchemaOptions).catch(function () {})
     focusInput()
     scrollBottom()
   })
@@ -249,6 +297,7 @@ async function reconnect() {
   logLine({ t: '$ ' + clientLine.value })
   try {
     await ensureCid()
+    loadSchemaOptions()
     return true
   } catch (e) {
     return false
@@ -630,7 +679,7 @@ function onChip(c) {
 }
 
 onMounted(function () {
-  if (hasSql.value && st.value.connected && !st.value.cid) ensureCid().catch(function () {})
+  if (hasSql.value && st.value.connected && !st.value.cid) ensureCid().then(loadSchemaOptions).catch(function () {})
   setTimeout(focusInput, 30)
   nextTick(focusInput)
   scrollBottom()
@@ -683,6 +732,17 @@ onMounted(function () {
               </button>
             </div>
             <div class="sc-connbar">
+              <span class="sc-pickwrap" title="切换连接">
+                <select id="scConnSelect" class="sc-select" :value="conn ? conn.id : ''" aria-label="切换连接" @change="onConnPick">
+                  <option v-for="c in connList" :key="c.id" :value="c.id">{{ c.name }}</option>
+                </select>
+              </span>
+              <span class="sc-pickwrap" title="选择数据库/schema">
+                <select id="scDbSelect" class="sc-select" :value="(st && st.db) || ''" aria-label="选择数据库" @change="onDbPick">
+                  <option value="">（未选择）</option>
+                  <option v-for="d in scDbChoices" :key="d" :value="d">{{ d }}</option>
+                </select>
+              </span>
               <span class="mono" id="scCmdLine">$ {{ clientLine }}</span>
               <span class="spacer"></span>
               <span v-if="st.lastMeta" class="sc-meta" id="scMeta">
@@ -728,6 +788,9 @@ onMounted(function () {
   .sc-body{height:min(390px,48vh)}
   .sc-connbar{flex-wrap:wrap;row-gap:4px}
   .sc-connbar .mono{max-width:100%}
+.sc-pickwrap{display:inline-flex;align-items:center}
+.sc-select{background:var(--card);border:1px solid var(--border);border-radius:6px;color:var(--fg);font:11.5px var(--font-mono);padding:2px 6px;max-width:190px;outline:none;cursor:pointer}
+.sc-select option{background:var(--card);color:var(--fg)}
   .sc-inputrow .sc-ps1{max-width:42vw;overflow:hidden;text-overflow:ellipsis}
 }
 </style>
