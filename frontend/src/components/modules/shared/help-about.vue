@@ -146,7 +146,7 @@ onBeforeUnmount(() => { alive = false })
                 </a>
                 <a class="ha-link" :href="DOCS_DIR" target="_blank" rel="noopener">
                   <svg class="ic" aria-hidden="true"><use href="#i-tb"/></svg>
-                  <span><b>docs 文档目录</b><br><span style="font-size:11.5px">功能清单、备份同步、UVB 格式等</span></span>
+                  <span><b>docs 文档目录</b><br><span style="font-size:11.5px">功能清单、备份同步、UVBAK 格式等</span></span>
                   <span class="ha-sub">/docs</span>
                 </a>
                 <a class="ha-link" :href="ISSUES_URL" target="_blank" rel="noopener">

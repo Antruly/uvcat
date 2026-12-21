@@ -20395,7 +20395,7 @@ class UvcatServer::Impl {
                   nlohmann::json e;
                   e["ok"] = false;
                   e["format"] = "uvb";
-                  e["error"] = "读取 UVB 失败: " + sanitize_error(err);
+                  e["error"] = "读取 UVBAK 失败: " + sanitize_error(err);
                   fail_job(e["error"].get<std::string>(), e);
                   return;
                 }
@@ -20429,7 +20429,7 @@ class UvcatServer::Impl {
                   p.rows_done = rows_done;
                   on_progress(p);
                 };
-                emit(0, "", "正在读取 UVB 归档", 0);
+                emit(0, "", "正在读取 UVBAK 归档", 0);
                 auto exec_sql = [&](const std::string& sql) -> bool {
                   if (dry_run) { ++statements; return true; }
                   ResultSet rs = sess->query(sql);
@@ -21782,7 +21782,7 @@ class UvcatServer::Impl {
               if (rep.cancelled || job->control()->is_cancelled()) {
                 cancel_job();
               } else {
-                fail_job(err.empty() ? "UVB 备份失败" : err);
+                fail_job(err.empty() ? "UVBAK 备份失败" : err);
               }
               return;
             }
@@ -22335,7 +22335,7 @@ class UvcatServer::Impl {
       const bool is_uvb = ext == "uvbak" || ext == "uvb" || ext == "nb3";
       if (!is_sql && !is_uvb) {
         send_err(400, "unsupported_file_type",
-                 "仅支持上传 .sql / .uvbak / .uvb / .nb3 备份文件");
+                 "仅支持上传 .sql / .uvbak / .nb3 备份文件");
         return;
       }
       const std::string eff_kind = is_uvb ? "uvb" : "sql";
@@ -22731,7 +22731,7 @@ class UvcatServer::Impl {
         std::string err;
         if (!rd.read_metadata(path, &bk, &err)) {
           nlohmann::json e; e["ok"] = false; e["format"] = "uvb";
-          e["error"] = "读取 UVB 失败: " + err;
+          e["error"] = "读取 UVBAK 失败: " + err;
           *out = e.dump(); return true;
         }
         auto meta = make_metadata_provider(kind, *sess);

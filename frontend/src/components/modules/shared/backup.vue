@@ -378,7 +378,7 @@ const cmdPreview = computed(() => {
   const dumpPath = String(pathInput.value || '').trim() || defaultToolPath(tools.value, m.dump)
   const args = String(argsInput.value || '').trim()
   const nat = dumpPath + (args ? ' ' + args : '') + ' → ' + natPath
-  const uvb = 'uvcat backup write --format uvb --connection ' + c.name + ' --out ' + uvbPath
+  const uvb = 'uvcat backup write --format uvbak --connection ' + c.name + ' --out ' + uvbPath
   if (fmt.value === 'uvb') return uvb
   if (fmt.value === 'native') return nat
   return uvb + '\n' + nat
@@ -428,9 +428,9 @@ const activeCompressJobs = computed(() => activeJobs.value.filter(j => j && j.ki
 const displayJobs = computed(() => (jobs.value || []).slice(0, 30))
 
 function jobKindLabel(k) {
-  if (k === 'uvb') return 'UVB'
+  if (k === 'uvb') return 'UVBAK'
   if (k === 'native') return t('原生工具', 'Native tool')
-  if (k === 'both') return t('UVB + 原生', 'UVB + Native')
+  if (k === 'both') return t('UVBAK + 原生', 'UVBAK + Native')
   if (k === 'sql') return t('SQL 导出', 'SQL export')
   if (k === 'compress') return t('压缩 ZIP', 'ZIP archive')
   return k || t('备份', 'Backup')
@@ -746,7 +746,7 @@ async function backupOne(kind, c, cidv, schema, scopeVal, selected) {
       tables: scopeVal === 'tables' ? selected : []
     }
     const j = await writeUvb(body)
-    if (!j || j.ok === false) throw new Error(apiErr(j, 'UVB 备份失败'))
+    if (!j || j.ok === false) throw new Error(apiErr(j, 'UVBAK 备份失败'))
     const outPath = j.output_path || j.path || path
     return {
       kind: 'uvb',
@@ -838,7 +838,7 @@ async function startBackup() {
     return
   }
   if (parseMaxRows() > 0) {
-    const msg = '当前后端 UVB / 原生备份接口不支持 max_rows_per_table；请将每表最大行数设为 0，或使用「导出 SQL（流式）」（该接口接收 max_rows_per_table，实际截断以服务端返回为准）。'
+    const msg = '当前后端 UVBAK / 原生备份接口不支持 max_rows_per_table；请将每表最大行数设为 0，或使用「导出 SQL（流式）」（该接口接收 max_rows_per_table，实际截断以服务端返回为准）。'
     result.value = { mode: 'backup', status: 'err', text: msg }
     toast(msg, 'i-x')
     return
@@ -875,7 +875,7 @@ async function runSqlStream() {
   const schema = String(schemaInput.value || '').trim()
   if (!schema) { toast(t('请填写库 / 模式名', 'Enter the database / schema name'), 'i-x'); return }
   if (scope.value === 'tables') {
-    const msg = '流式 SQL 导出不支持按选定表筛选（/api/backup/sql_stream 仅支持整库）；请使用 UVB 或原生备份。'
+    const msg = '流式 SQL 导出不支持按选定表筛选（/api/backup/sql_stream 仅支持整库）；请使用 UVBAK 或原生备份。'
     result.value = { mode: 'stream', status: 'err', text: msg }
     toast(msg, 'i-x')
     return
@@ -1146,8 +1146,8 @@ function uploadIsUvb(it) {
 }
 function uploadFmtLabel(it) {
   const e = uploadExt(it)
-  if (e === 'uvbak' || e === 'uvb' || e === 'nb3') return e.toUpperCase()
-  return uploadIsUvb(it) ? 'UVB' : 'SQL'
+  if (e === 'nb3') return 'NB3'
+  return uploadIsUvb(it) ? 'UVBAK' : 'SQL'
 }
 
 const upRestore = reactive({
@@ -1507,9 +1507,9 @@ onBeforeUnmount(() => {
                 <div class="bk-form">
                   <label class="field bk-span2">备份格式
                     <select class="inp" id="bkFmt" :value="fmt" :disabled="backupBusy || streamBusy" @change="onFmtChange">
-                      <option value="uvb">UVB（.uvbak 自有格式，跨版本可读）</option>
+                      <option value="uvb">UVBAK（.uvbak 自有格式，跨版本可读）</option>
                       <option value="native">{{ nativeFormatOptionText }}</option>
-                      <option value="both">两者都做（UVB + 原生）</option>
+                      <option value="both">两者都做（UVBAK + 原生）</option>
                     </select>
                   </label>
                   <label class="field">备份范围
@@ -1539,7 +1539,7 @@ onBeforeUnmount(() => {
                       <option v-for="s in schemas" :key="s" :value="s" />
                     </datalist>
                   </label>
-                  <label class="field" title="每表最大行数（0 = 不限制；仅传给 /api/backup/sql_stream，UVB / 原生备份接口不支持该字段）">
+                  <label class="field" title="每表最大行数（0 = 不限制；仅传给 /api/backup/sql_stream，UVBAK / 原生备份接口不支持该字段）">
                     每表最大行数
                     <input
                       class="inp"
@@ -1602,7 +1602,7 @@ onBeforeUnmount(() => {
                 <pre class="bk-cmd mono" id="bkCmd">{{ cmdPreview }}</pre>
 
                 <div class="muted bk-hint">
-                  UVB 为自有格式（跨版本、跨平台可读，可还原到任意同类库）；原生备份用于对接服务器现有的运维工具链；两者都做时分别落盘两份。文件默认保存在服务器
+                  UVBAK 为自有格式（跨版本、跨平台可读，可还原到任意同类库）；原生备份用于对接服务器现有的运维工具链；两者都做时分别落盘两份。文件默认保存在服务器
                   <span class="mono" id="bkDirLabel">{{ backupDir || 'backups/' }}</span>，完成后可在右下列表中可选下载，不强制下载到本机。
                 </div>
 
@@ -1649,7 +1649,7 @@ onBeforeUnmount(() => {
                         <div style="margin-top:6px">
                           <template v-for="(r, i) in result.items" :key="i">
                             <div class="mono" style="font-size:12px;margin:4px 0">
-                              {{ r.kind === 'uvb' ? 'UVB' : '原生' }}：{{ r.file }} · {{ fmtSize(r.bytes) }}
+                              {{ r.kind === 'uvb' ? 'UVBAK' : '原生' }}：{{ r.file }} · {{ fmtSize(r.bytes) }}
                               <template v-if="r.kind === 'uvb'"> · {{ r.objects }} 对象 · {{ r.rows }} 行</template>
                               <template v-if="r.elapsed != null"> · 耗时 {{ r.elapsed }} ms</template>
                               <template v-if="r.warnings && r.warnings.length">
@@ -1834,7 +1834,7 @@ onBeforeUnmount(() => {
             <div class="card-b" style="overflow-x:auto" id="bkUploadsBody">
               <div v-if="uploadsLoading && !uploadsLoaded" class="muted">{{ t('加载中…', 'Loading…') }}</div>
               <span v-else-if="uploadsError" style="color:var(--danger)">{{ uploadsError }}</span>
-              <span v-else-if="!uploads.length" class="muted" id="bkUploadsEmpty">{{ t('请先上传备份文件到服务器，再选择还原（支持 .sql / .uvbak / .uvb / .nb3；上传只保存，不会自动开始还原）', 'Upload a backup file to the server first, then choose it to restore (.sql / .uvbak / .uvb / .nb3 supported; uploading only saves the file and does not start a restore)') }}</span>
+              <span v-else-if="!uploads.length" class="muted" id="bkUploadsEmpty">{{ t('请先上传备份文件到服务器，再选择还原（支持 .sql / .uvbak / .nb3；上传只保存，不会自动开始还原）', 'Upload a backup file to the server first, then choose it to restore (.sql / .uvbak / .nb3 supported; uploading only saves the file and does not start a restore)') }}</span>
               <table v-else class="mini">
                 <thead>
                   <tr>
@@ -1933,7 +1933,7 @@ onBeforeUnmount(() => {
       id="bkFilePicker"
       ref="filePicker"
       type="file"
-      accept=".sql,.uvbak,.uvb,.nb3,text/plain"
+      accept=".sql,.uvbak,.nb3,text/plain"
       style="display:none"
       @change="onFilePicked"
     >
@@ -2040,7 +2040,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="modal-b">
             <div class="muted" style="line-height:1.7">
-              当前「上传备份文件」支持 <b>.sql / .uvbak / .uvb / .nb3</b> 备份文件。<br>
+              当前「上传备份文件」支持 <b>.sql / .uvbak / .nb3</b> 备份文件。<br>
               上传的文件是 <span class="mono">.{{ formatNotice.ext }}</span>，请转换为受支持的格式后再上传。
             </div>
           </div>

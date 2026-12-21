@@ -192,7 +192,7 @@ onMounted(() => {
             <div class="term-body">
               <div class="term-row"><span class="term-prompt">$</span><span class="term-cmd">uvcat query local-mysql</span><span class="term-ok">connected</span></div>
               <div class="term-row muted"><span class="term-prompt">›</span><span>SELECT id, email FROM users LIMIT 3;</span><span class="term-ok">12 ms</span></div>
-              <div class="term-row muted"><span class="term-prompt">›</span><span>backup devdb --format uvb --zip</span><span class="term-ok">done</span></div>
+              <div class="term-row muted"><span class="term-prompt">›</span><span>backup devdb --format uvbak --zip</span><span class="term-ok">done</span></div>
               <div class="term-caret"><span></span></div>
             </div>
           </div>

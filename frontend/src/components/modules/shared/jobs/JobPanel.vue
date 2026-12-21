@@ -74,7 +74,7 @@ function subtypeLabel(j) {
   if (!j) return ''
   const sub = String(j.subtype || '')
   if (j.kind === 'restore') {
-    if (sub === 'uvb') return t('UVB 归档', 'UVB archive')
+    if (sub === 'uvb') return t('UVBAK 归档', 'UVBAK archive')
     if (sub === 'dir') return t('目录备份', 'Directory backup')
     if (sub === 'sql') return t('SQL 脚本', 'SQL script')
     return t('还原', 'Restore')
