@@ -17,6 +17,10 @@ const form = reactive({
   remember: props.conn ? !!props.conn.has_password : true,
   ssh: false,
   charset: 'utf8mb4',
+  sslMode: '',
+  sslCa: '',
+  sslCert: '',
+  sslKey: '',
   env: '开发',
   sshHost: '',
   sshPort: 22,
@@ -87,6 +91,9 @@ function syncType(key) {
   form.type = key
   const t = typeInfo(key)
   form.port = t.port || ''
+  if (!['mysql', 'mariadb'].includes(key)) {
+    form.sslMode = ''; form.sslCa = ''; form.sslCert = ''; form.sslKey = ''
+  }
   if (key === 'sqlite') {
     form.host = ''; form.pass = ''; form.remember = false; form.user = ''
   } else {
@@ -103,6 +110,7 @@ watch(() => [form.type, form.host, form.port, form.db], () => {
 })
 
 function isSqlite() { return form.type === 'sqlite' }
+function isSslCapable() { return form.type === 'mysql' || form.type === 'mariadb' }
 
 onMounted(async () => {
   if (props.conn) {
@@ -115,6 +123,11 @@ onMounted(async () => {
     form.user = props.conn.user || ''
     form.pass = ''
     form.remember = !!props.conn.has_password
+    form.charset = props.conn.charset || 'utf8mb4'
+    form.sslMode = props.conn.ssl_mode || ''
+    form.sslCa = props.conn.ssl_ca || ''
+    form.sslCert = props.conn.ssl_cert || ''
+    form.sslKey = props.conn.ssl_key || ''
   } else {
     const t = props.conn ? props.conn.db : (form.type || 'mysql')
     syncType(t)
@@ -140,7 +153,12 @@ function payload() {
     user: isSqlite() ? '' : form.user.trim(),
     database: form.db.trim(),
     password: isSqlite() ? '' : form.pass,
-    save_password: remember && !!form.pass
+    save_password: remember && !!form.pass,
+    charset: (isSslCapable() && form.charset && form.charset !== '跟随服务器') ? form.charset : '',
+    ssl_mode: isSslCapable() ? String(form.sslMode || '').trim() : '',
+    ssl_ca: isSslCapable() ? String(form.sslCa || '').trim() : '',
+    ssl_cert: isSslCapable() ? String(form.sslCert || '').trim() : '',
+    ssl_key: isSslCapable() ? String(form.sslKey || '').trim() : ''
   }
 }
 
@@ -150,15 +168,24 @@ async function testConn() {
   testState.state = ''; testState.text = '测试连接中…'
   try {
     const p = payload()
-    const j = await testConnection({ kind: p.kind, host: p.host, port: p.port, user: p.user, password: p.password, database: p.database })
+    const j = await testConnection({
+      kind: p.kind, host: p.host, port: p.port, user: p.user, password: p.password,
+      database: p.database, charset: p.charset || undefined,
+      ssl_mode: p.ssl_mode || undefined, ssl_ca: p.ssl_ca || undefined,
+      ssl_cert: p.ssl_cert || undefined, ssl_key: p.ssl_key || undefined
+    })
     const t = typeInfo(form.type)
     if (j && j.ok) {
       const addr = isSqlite() ? (form.db.trim() || '~/data/local.db') : (p.host + ':' + (p.port || t.port))
       testState.state = 'ok'
       testState.text = '✓ 连接成功 · ' + t.label + ' (' + addr + ')'
     } else {
+      let msg = (j && (j.error || j.message)) || '连接失败'
+      if (isSslCapable() && /certificate|证书|tls|ssl verification/i.test(msg)) {
+        msg += '（可在「SSL 模式」选择「强制 SSL，不校验证书（require）」或「禁用 SSL（disable）」后重试）'
+      }
       testState.state = 'err'
-      testState.text = '✗ ' + ((j && (j.error || j.message)) || '连接失败')
+      testState.text = '✗ ' + msg
     }
   } catch (e) { testState.state = 'err'; testState.text = '✗ ' + (e.message || String(e)) }
 }
@@ -237,13 +264,26 @@ async function save() {
           <label class="field">端口<input id="cmPort" v-model="form.port" type="number" :placeholder="typeInfo(form.type).port || '（无需端口）'" autocomplete="off" :disabled="isSqlite()"></label>
           <label class="field">用户名<input id="cmUser" v-model="form.user" :placeholder="isSqlite() ? '' : (form.type === 'redis' ? 'default（可留空）' : 'root')" autocomplete="off" :disabled="isSqlite()"></label>
           <label class="field">密码<input id="cmPass" v-model="form.pass" type="password" :placeholder="conn && conn.has_password ? '已保存 · 留空保持不变' : '••••••'" autocomplete="off" :disabled="isSqlite()"></label>
+          <label v-if="isSslCapable()" class="field">SSL 模式
+            <select id="cmSslMode" v-model="form.sslMode">
+              <option value="">默认（驱动自动协商）</option>
+              <option value="disable">禁用 SSL（disable）</option>
+              <option value="prefer">优先 SSL，不校验证书（prefer）</option>
+              <option value="require">强制 SSL，不校验证书（require）</option>
+              <option value="verify-ca">强制 SSL 并校验 CA 证书（verify-ca）</option>
+              <option value="verify-identity">强制 SSL 并校验证书与主机名（verify-identity）</option>
+            </select>
+          </label>
           <label class="cm-check" :style="{ opacity: isSqlite() ? '.5' : '1' }">
             <input type="checkbox" id="cmRemember" v-model="form.remember" :disabled="isSqlite()"> 记住密码<span class="dim">（保存到本机配置，下次免输）</span>
           </label>
         </div>
+        <div v-if="isSslCapable()" class="muted" id="cmSslHint" style="font-size:11.5px;margin-top:6px;line-height:1.6">
+          SSL：遇到「证书不受信任 / Certificate is NOT trusted」时，选择 <b>强制 SSL，不校验证书（require）</b> 可忽略证书校验；不需要加密选 <b>禁用 SSL（disable）</b>。
+        </div>
         <div v-if="isSqlite()" class="muted" style="font-size:11.5px;margin-top:6px">SQLite：填写 .db 文件路径（如 <span class="mono">~/data/local.db</span>）；父目录不存在会自动创建，填写目录路径会自动在目录内使用 <span class="mono">local.db</span>。</div>
         <details class="cm-adv">
-          <summary>高级选项（SSH 隧道 / 字符集 / 环境）</summary>
+          <summary>高级选项（SSH 隧道 / SSL 证书 / 字符集 / 环境）</summary>
           <div class="cm-grid" style="margin-top:10px">
             <label class="field" style="flex-direction:row;align-items:center;gap:8px;color:var(--fg)"><input type="checkbox" id="cmSsh" v-model="form.ssh" style="height:auto;width:14px;accent-color:var(--accent)"> 通过 SSH 隧道连接</label>
             <label class="field">字符集
@@ -259,6 +299,11 @@ async function save() {
             <label class="field">SSH 主机<input id="cmSshHost" v-model="form.sshHost" placeholder="10.0.0.5" :disabled="!form.ssh" autocomplete="off"></label>
             <label class="field">SSH 端口<input id="cmSshPort" v-model="form.sshPort" type="number" value="22" :disabled="!form.ssh" autocomplete="off"></label>
             <label class="field">SSH 用户<input id="cmSshUser" v-model="form.sshUser" placeholder="tunnel" :disabled="!form.ssh" autocomplete="off"></label>
+            <template v-if="isSslCapable()">
+              <label class="field">SSL CA 证书<input id="cmSslCa" v-model="form.sslCa" placeholder="/path/on/server/ca.pem（服务器路径，可选）" autocomplete="off"></label>
+              <label class="field">SSL 客户端证书<input id="cmSslCert" v-model="form.sslCert" placeholder="/path/on/server/client-cert.pem（可选）" autocomplete="off"></label>
+              <label class="field">SSL 客户端私钥<input id="cmSslKey" v-model="form.sslKey" placeholder="/path/on/server/client-key.pem（可选）" autocomplete="off"></label>
+            </template>
           </div>
         </details>
         <div class="cm-test" id="cmTest" :class="testState.state">{{ testState.text }}</div>

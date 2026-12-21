@@ -245,6 +245,11 @@ export async function loadConnections() {
     node.dbname = c.database || ''
     node.has_password = !!c.has_password
     node.auto_reconnect = !!c.auto_reconnect
+    node.charset = c.charset || ''
+    node.ssl_mode = c.ssl_mode || ''
+    node.ssl_ca = c.ssl_ca || ''
+    node.ssl_cert = c.ssl_cert || ''
+    node.ssl_key = c.ssl_key || ''
     node.status = 'ok'
     node.type = 'connection'
     return node

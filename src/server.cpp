@@ -7853,6 +7853,11 @@ class UvcatServer::Impl {
       << ",\"database\":\"" << json_escape(c.database) << "\""
       << ",\"has_password\":" << (s.has_password ? "true" : "false")
       << ",\"auto_reconnect\":" << (c.auto_reconnect ? "true" : "false")
+      << ",\"charset\":\"" << json_escape(c.charset) << "\""
+      << ",\"ssl_mode\":\"" << json_escape(c.ssl_mode) << "\""
+      << ",\"ssl_ca\":\"" << json_escape(c.ssl_ca) << "\""
+      << ",\"ssl_cert\":\"" << json_escape(c.ssl_cert) << "\""
+      << ",\"ssl_key\":\"" << json_escape(c.ssl_key) << "\""
       << "}";
     return o.str();
   }

@@ -47,7 +47,7 @@ std::string ConnectionSpec::to_dsn() const {
   }
   // ? 参数：MySQL 的 charset + SSL
   std::ostringstream opts;
-  if (kind == DbKind::MySQL) {
+  if (kind == DbKind::MySQL || kind == DbKind::MariaDB) {
     if (!charset.empty()) opts << "&charset=" << charset;
     if (!ssl_mode.empty()) opts << "&sslmode=" << ssl_mode;
     if (!ssl_ca.empty()) opts << "&ssl-ca=" << ssl_ca;
