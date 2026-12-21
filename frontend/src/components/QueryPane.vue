@@ -896,6 +896,80 @@ function onSnipSaved() {
   snipMode.value = 'library'
 }
 
+/* ---------- editor height resize ---------- */
+const EDITOR_H_KEY = 'uvcat.queryEditorHeight'
+const editorWrapRef = ref(null)
+const editorDragging = ref(false)
+const editorHeight = ref(null)
+try {
+  const v = Number(localStorage.getItem(EDITOR_H_KEY))
+  if (Number.isFinite(v) && v >= 96 && v <= 1600) editorHeight.value = v
+} catch (e) {}
+const editorWrapStyle = computed(() => (editorHeight.value ? { height: editorHeight.value + 'px' } : {}))
+let edDrag = null
+let edRaf = 0
+let edPending = null
+function clampEditorH(h) {
+  const el = editorWrapRef.value
+  const pane = el && el.parentElement
+  const paneH = pane && pane.clientHeight ? pane.clientHeight : window.innerHeight
+  const minH = el ? (parseFloat(window.getComputedStyle(el).minHeight) || 96) : 96
+  const maxH = Math.max(minH, paneH - 150)
+  return Math.max(minH, Math.min(maxH, Math.round(h)))
+}
+function onEditorResizeMove(e) {
+  if (!edDrag) return
+  edPending = clampEditorH(edDrag.startH + (e.clientY - edDrag.startY))
+  if (!edRaf) {
+    edRaf = requestAnimationFrame(() => {
+      edRaf = 0
+      if (edPending != null) editorHeight.value = edPending
+    })
+  }
+}
+function onEditorResizeEnd() {
+  if (!edDrag) return
+  edDrag = null
+  editorDragging.value = false
+  if (edRaf) { cancelAnimationFrame(edRaf); edRaf = 0 }
+  window.removeEventListener('pointermove', onEditorResizeMove)
+  window.removeEventListener('pointerup', onEditorResizeEnd)
+  window.removeEventListener('pointercancel', onEditorResizeEnd)
+  document.body.classList.remove('q-vsplit-dragging')
+  if (edPending != null) {
+    const h = clampEditorH(edPending)
+    edPending = null
+    editorHeight.value = h
+    try { localStorage.setItem(EDITOR_H_KEY, String(h)) } catch (e) {}
+    nextTick(() => { measureQGrid(); scheduleFit() })
+  }
+}
+function startEditorResize(e) {
+  if (e.button !== undefined && e.button !== 0) return
+  e.preventDefault()
+  const el = editorWrapRef.value
+  if (!el) return
+  edDrag = { startH: el.getBoundingClientRect().height, startY: e.clientY }
+  edPending = null
+  editorDragging.value = true
+  try { if (e.currentTarget && e.currentTarget.setPointerCapture) e.currentTarget.setPointerCapture(e.pointerId) } catch (err) {}
+  document.body.classList.add('q-vsplit-dragging')
+  window.addEventListener('pointermove', onEditorResizeMove)
+  window.addEventListener('pointerup', onEditorResizeEnd)
+  window.addEventListener('pointercancel', onEditorResizeEnd)
+}
+function resetEditorHeight() {
+  editorHeight.value = null
+  try { localStorage.removeItem(EDITOR_H_KEY) } catch (e) {}
+  nextTick(() => { measureQGrid(); scheduleFit() })
+}
+function clampEditorHeightOnResize() {
+  if (editorHeight.value) {
+    const h = clampEditorH(editorHeight.value)
+    if (h !== editorHeight.value) editorHeight.value = h
+  }
+}
+
 /* ---------- pane-level hotkeys ---------- */
 function onPaneKeydown(e) {
   if (e.key === 'Escape' && tab.running && !findOpen.value) { e.preventDefault(); stop(); return }
@@ -906,7 +980,7 @@ function onPaneKeydown(e) {
 }
 
 /* ---------- lifecycle ---------- */
-function onResize() { measureQGrid(); scheduleFit() }
+function onResize() { measureQGrid(); scheduleFit(); clampEditorHeightOnResize() }
 onMounted(() => {
   window.addEventListener('resize', onResize)
   window.addEventListener('uvcat-layout-resize-end', onLayoutResizeEnd)
@@ -916,6 +990,7 @@ onMounted(() => {
   setTimeout(() => { const ta = taRef.value; if (ta) ta.focus() }, 0)
   qPrefetchAlive = true
   if (tab.result) prefetchBlobs()
+  nextTick(() => { clampEditorHeightOnResize() })
   loadDbOptions()
   {
     const c = ctxConn.value
@@ -937,6 +1012,12 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
   window.removeEventListener('uvcat-layout-resize-end', onLayoutResizeEnd)
   document.removeEventListener('selectionchange', onDocSelectionChange)
+  if (edRaf) { cancelAnimationFrame(edRaf); edRaf = 0 }
+  edDrag = null
+  window.removeEventListener('pointermove', onEditorResizeMove)
+  window.removeEventListener('pointerup', onEditorResizeEnd)
+  window.removeEventListener('pointercancel', onEditorResizeEnd)
+  document.body.classList.remove('q-vsplit-dragging')
   stopTick()
   if (ro) ro.disconnect()
 })
@@ -944,7 +1025,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="pane active" role="tabpanel" :data-tab="tab.id" @keydown="onPaneKeydown">
-    <div class="editor-wrap">
+    <div class="editor-wrap" ref="editorWrapRef" :style="editorWrapStyle">
       <div class="editor-bar">
         <button class="btn run" id="btnRun" :class="{ 'is-running': tab.running, 'has-sel': selLen > 0 && !tab.running }" :disabled="tab.running" @click="run">
           <template v-if="tab.running"><span class="spin"></span>执行中…</template>
@@ -1000,6 +1081,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    <div class="q-vsplit" id="qEditorSplit" :class="{ dragging: editorDragging }" title="拖动调整 SQL 编辑区高度，双击恢复默认" role="separator" aria-orientation="horizontal" aria-label="调整 SQL 编辑区高度" @pointerdown="startEditorResize" @dblclick="resetEditorHeight"><span class="q-vsplit-grip"></span></div>
 
     <div class="results" id="results" :class="{ 'uv-form-mode': ui.view === 'form' && hasGrid, 'uv-ext-open': ui.extOpen }">
       <!-- running（无旧结果时显示占位；有旧结果时保留表格并用执行中栏覆盖，避免重建单元格 DOM） -->

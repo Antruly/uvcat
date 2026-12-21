@@ -185,6 +185,12 @@ svg.ic{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-wid
 
 /* results */
 .results{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--card)}
+.q-vsplit{flex:none;height:8px;display:flex;align-items:center;justify-content:center;background:var(--card);border-top:1px solid var(--border);border-bottom:1px solid var(--border-soft);cursor:row-resize;touch-action:none;user-select:none;position:relative;z-index:6}
+.q-vsplit-grip{width:46px;height:3px;border-radius:3px;background:var(--border);transition:background .12s,width .12s}
+.q-vsplit:hover .q-vsplit-grip,.q-vsplit.dragging .q-vsplit-grip{background:var(--accent);width:72px}
+.q-vsplit.dragging{background:var(--muted)}
+body.q-vsplit-dragging{cursor:row-resize!important;user-select:none!important}
+body.q-vsplit-dragging *{cursor:row-resize!important}
 .res-bar{height:30px;flex:none;display:flex;align-items:center;gap:10px;padding:0 10px;border-bottom:1px solid var(--border-soft);font-size:11.5px;color:var(--fg-muted)}
 .res-bar .ok{color:var(--accent);display:inline-flex;align-items:center;gap:4px}
 .res-bar .pill{border:1px solid var(--border);border-radius:99px;padding:1px 7px;font:500 10.5px var(--font-mono)}
