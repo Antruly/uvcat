@@ -308,18 +308,10 @@ async function startMain() {
   if (S.restorePrompt.open) return
   const curW = curWs()
   if (curW && curW.empty) return
-  // open the first connection in the object tree with real metadata (lazy load)
+  // 默认登录只加载第一个连接的数据库列表；不自动展开/打开任何数据库
   const c0 = activeConn()
   if (c0) {
-    toggleConnTree(c0).then(() => {
-      // SQL Server：顶层按「系统数据库 / 数据库」分组，不在启动时自动展开某个数据库
-      if (c0.db === 'sqlserver') return
-      const d0 = (c0.children || []).find(x => x.name === c0.dbname) || (c0.children || [])[0]
-      if (d0 && c0.open) return toggleDbNode(c0, d0).then(() => {
-        const g0 = (d0.children || []).find(x => x.type === 'group' && /^表/.test(x.name))
-        if (g0) g0.open = true
-      })
-    })
+    toggleConnTree(c0)
   }
 }
 
