@@ -19886,10 +19886,19 @@ class UvcatServer::Impl {
     std::string base = name;
     const size_t dot = name.rfind('.');
     if (dot != std::string::npos) base = name.substr(0, dot);
+    std::string ext = "sql";
+    if (dot != std::string::npos) {
+      ext = name.substr(dot + 1);
+      for (size_t i = 0; i < ext.size(); ++i)
+        ext[i] = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(ext[i])));
+    }
+    if (ext != "sql" && ext != "uvbak" && ext != "uvb" && ext != "nb3")
+      ext = "sql";
     std::string safe = unified_safe_name(base);
     if (safe.size() > 64) safe = safe.substr(0, 64);
     if (safe.empty()) safe = "upload";
-    return safe + ".sql";
+    return safe + "." + ext;
   }
 
   std::string uploads_root() const { return cfg_.data_dir + "/uploads"; }
@@ -21289,25 +21298,47 @@ class UvcatServer::Impl {
 
     if (kind == "restore") {
       if (subtype == "uvb") {
-        std::string rel = doc_str("rel", "");
-        std::string path = doc_str("path", "");
-        if (path.empty() && !rel.empty()) {
-          if (rel.find('/') != std::string::npos ||
-              rel.find("..") != std::string::npos)
-            return fail(400, "forbidden_path", "非法备份文件名");
-          path = cfg_.data_dir + "/backups/" + rel;
+        std::string resolved;
+        const std::string upload_id = doc_str("upload_id", "");
+        if (!upload_id.empty()) {
+          if (!upload_id_valid(upload_id))
+            return fail(400, "invalid_upload_id", "非法上传文件 ID");
+          nlohmann::json um;
+          std::string uabs, uerr;
+          if (!upload_meta_load(upload_id, &um, &uabs, &uerr))
+            return fail(404, "upload_not_found",
+                        uerr.empty() ? "上传文件不存在" : uerr);
+          const std::string owner = tf_str(um, "owner", "");
+          if (!upload_visible_to(auth, owner))
+            return fail(404, "upload_not_found", "上传文件不存在或无权访问");
+          resolved = uabs;
+          file_name = tf_str(um, "name", bk_basename(uabs));
+          wdoc["upload_id"] = upload_id;
+          wdoc["filename"] = file_name;
+          wdoc.erase("rel");
+          wdoc.erase("_uploaded_file");
+          uploaded_file.clear();
+        } else {
+          std::string rel = doc_str("rel", "");
+          std::string path = doc_str("path", "");
+          if (path.empty() && !rel.empty()) {
+            if (rel.find('/') != std::string::npos ||
+                rel.find("..") != std::string::npos)
+              return fail(400, "forbidden_path", "非法备份文件名");
+            path = cfg_.data_dir + "/backups/" + rel;
+          }
+          if (path.empty())
+            return fail(400, "missing_path", "缺少 path 或 rel");
+          if (path.find("..") != std::string::npos)
+            return fail(400, "forbidden_path", "非法备份路径");
+          std::string perr;
+          if (!bk_allowed_input(cfg_.data_dir, path, &resolved, &perr))
+            return fail(400, "forbidden_path", perr);
         }
-        if (path.empty())
-          return fail(400, "missing_path", "缺少 path 或 rel");
-        if (path.find("..") != std::string::npos)
-          return fail(400, "forbidden_path", "非法备份路径");
-        std::string resolved, perr;
-        if (!bk_allowed_input(cfg_.data_dir, path, &resolved, &perr))
-          return fail(400, "forbidden_path", perr);
         wdoc["path"] = resolved;
         wdoc.erase("rel");
         input_path = resolved;
-        file_name = bk_basename(resolved);
+        if (file_name.empty()) file_name = bk_basename(resolved);
         struct stat st;
         if (::stat(resolved.c_str(), &st) == 0)
           file_size = static_cast<uint64_t>(st.st_size);
@@ -22286,12 +22317,12 @@ class UvcatServer::Impl {
         }
       }
       std::string kind = qs("kind");
-      if (kind.empty()) kind = "sql";
+      if (kind.empty()) kind = "";
       for (size_t i = 0; i < kind.size(); ++i)
         kind[i] = static_cast<char>(
             std::tolower(static_cast<unsigned char>(kind[i])));
-      if (kind != "sql") {
-        send_err(400, "unsupported_kind", "目前仅支持上传 .sql 文件");
+      if (!kind.empty() && kind != "sql" && kind != "uvb") {
+        send_err(400, "unsupported_kind", "kind 仅支持 sql 或 uvb");
         return;
       }
       const size_t dot = filename.rfind('.');
@@ -22300,11 +22331,14 @@ class UvcatServer::Impl {
       for (size_t i = 0; i < ext.size(); ++i)
         ext[i] = static_cast<char>(
             std::tolower(static_cast<unsigned char>(ext[i])));
-      if (ext != "sql") {
+      const bool is_sql = ext == "sql";
+      const bool is_uvb = ext == "uvbak" || ext == "uvb" || ext == "nb3";
+      if (!is_sql && !is_uvb) {
         send_err(400, "unsupported_file_type",
-                 "仅支持上传 .sql 文件；.uvb/.nb3 请放入服务器备份目录后从「最近备份」还原");
+                 "仅支持上传 .sql / .uvbak / .uvb / .nb3 备份文件");
         return;
       }
+      const std::string eff_kind = is_uvb ? "uvb" : "sql";
       const std::string root = uploads_root();
       bk_mkdir_p(root);
       char rbuf[PATH_MAX];
@@ -22362,7 +22396,7 @@ class UvcatServer::Impl {
       };
       auto finish_and_respond =
           [this, id, filename, stored, root, final_path, tmp, auth, limit,
-           received, over, write_failed, rp, send_err]() {
+           received, over, write_failed, rp, send_err, eff_kind, ext]() {
         if (*over) {
           ::unlink(tmp.c_str());
           send_err(413, "upload_too_large",
@@ -22393,8 +22427,9 @@ class UvcatServer::Impl {
         meta["size"] = *received;
         meta["created_at_ms"] = now_ms;
         meta["created_at"] = upload_iso_utc(now_ms);
-        meta["kind"] = "sql";
-        meta["format"] = "sql";
+        meta["kind"] = eff_kind;
+        meta["format"] = eff_kind;
+        meta["ext"] = ext;
         meta["owner"] = auth.username;
         const std::string meta_path = root + "/" + id + ".json";
         if (!tf_write_atomic_file(

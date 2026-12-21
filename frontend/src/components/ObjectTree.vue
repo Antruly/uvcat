@@ -109,6 +109,8 @@ const rows = computed(() => {
 
   S.connections.forEach(conn => {
     if (f) {
+      // 未打开/未加载的连接不参与搜索，也不产生可定位的结果
+      if (!conn || !conn._loaded) return
       const dbs = allDbNodes(conn)
       // 搜索只覆盖已经打开的库（_loaded：展开加载过对象）；没打开过的库不参与搜索。
       const openedDbs = dbs.filter(d => d && d._loaded)

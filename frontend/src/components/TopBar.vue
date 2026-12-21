@@ -1,6 +1,6 @@
 <script setup>
 import { computed, reactive, ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { S, WS_MAX, activeConn, toggleTheme, togglePanel, panelVisible, toggleTopBtns, toggleConnBar, openQueryTab, openConnTab, switchConnection, wsSwitch, wsNew, wsDelete, wsApply, wsSave, connById, openModuleTab, locateNode, searchIndex, toast, loadConnections, loadHistory, toggleConnTree, toggleDbNode } from '../store'
+import { S, WS_MAX, activeConn, toggleTheme, togglePanel, panelVisible, toggleTopBtns, toggleConnBar, openQueryTab, openConnTab, switchConnection, wsSwitch, wsNew, wsDelete, wsApply, wsSave, connById, openModuleTab, locateNode, searchIndex, toast, loadConnections, loadHistory, toggleConnTree, toggleDbNode, openConnIds } from '../store'
 import { rawFetch, api, enc } from '../api'
 import { P } from '../perm'
 import DbIcon from './DbIcon.vue'
@@ -220,6 +220,19 @@ function scoreItem(it, q) {
   else if (it.category === 'backup') recency = Number(it.mtime_ms || 0)
   return Object.assign({}, it, { match_field: mf, _quality: quality, _weight: weight, _recency: recency })
 }
+function connIsOpened(c) {
+  if (!c || !c.id) return false
+  return !!c._loaded || openConnIds().includes(c.id)
+}
+function findDbNodeIn(c, dbName) {
+  if (!c || !dbName) return null
+  let hit = null
+  ;(c.children || []).forEach(x => {
+    if (x && x.type === 'db' && x.name === dbName) hit = x
+    else if (x && x.type === 'group') (x.children || []).forEach(k => { if (!hit && k && k.type === 'db' && k.name === dbName) hit = k })
+  })
+  return hit
+}
 function localSearchItems(q) {
   const out = []
   // 已加载对象树里的表 / 视图 / 例程 / 触发器 / 事件（名称 + 注释）
@@ -243,6 +256,8 @@ function localSearchItems(q) {
   // 连接与已加载的库节点
   ;(S.connections || []).forEach(c => {
     if (!c || !c.id) return
+    // 没打开/没加载的连接不进入搜索结果，也不提供定位入口
+    if (!connIsOpened(c)) return
     const connHay = [c.name, c.kind, c.label, c.host, c.dbname].filter(Boolean).join(' ')
     const nq = qScore(c.name || '', q)
     if (nq > 2 && !lc(connHay).includes(q)) return
@@ -287,6 +302,15 @@ const searchResults = computed(() => {
   localSearchItems(q).forEach(it => push(it))
   remoteItems.value.forEach(raw => {
     const it = normalizeItem(raw, 'remote')
+    if (it && it.category === 'object') {
+      const c = findConnForItem(it)
+      if (!c || !connIsOpened(c)) return
+      if (it.type === 'db') {
+        const dbName = it.database || it.name || ''
+        const dbNode = findDbNodeIn(c, dbName)
+        if (!dbNode || !dbNode._loaded) return
+      }
+    }
     push(it)
   })
   merged.sort((a, b) => {
@@ -400,6 +424,11 @@ async function openSearchResult(it) {
   if (!it) return
   closeSearch()
   if (it.category === 'object') {
+    const oc = findConnForItem(it)
+    if (oc && !connIsOpened(oc)) {
+      toast(t('连接尚未打开，不执行定位', 'Connection is not open; locate skipped'), 'i-x')
+      return
+    }
     if (it.type === 'connection') {
       const c = findConnForItem(it)
       if (!c) { toast(t('连接不可用', 'Connection unavailable'), 'i-x'); return }

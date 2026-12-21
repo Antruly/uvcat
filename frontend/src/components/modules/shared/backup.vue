@@ -1134,6 +1134,22 @@ let loadUploadsSeq = 0
 const uploadBusy = ref(false)
 const uploadingName = ref('')
 
+function uploadExt(it) {
+  const n = String((it && it.name) || '')
+  const i = n.lastIndexOf('.')
+  return i < 0 ? '' : n.slice(i + 1).toLowerCase()
+}
+function uploadIsUvb(it) {
+  const f = String((it && (it.format || it.kind)) || '').toLowerCase()
+  const e = uploadExt(it)
+  return f === 'uvb' || e === 'uvbak' || e === 'uvb' || e === 'nb3'
+}
+function uploadFmtLabel(it) {
+  const e = uploadExt(it)
+  if (e === 'uvbak' || e === 'uvb' || e === 'nb3') return e.toUpperCase()
+  return uploadIsUvb(it) ? 'UVB' : 'SQL'
+}
+
 const upRestore = reactive({
   open: false,
   item: null,
@@ -1154,8 +1170,8 @@ const uploadRestoreCmdPreview = computed(() => {
   const db = String(upRestore.targetSchema || '').trim() || '—'
   const base = (c ? c.name : '') + '/' + db
   const dry = upRestore.dryRun ? ' --dry-run' : ''
-  return 'POST /api/jobs/start kind=restore subtype=sql upload_id=' + it.id +
-    ' target=' + base + dry
+  return 'POST /api/jobs/start kind=restore subtype=' + (uploadIsUvb(it) ? 'uvb' : 'sql') +
+    ' upload_id=' + it.id + ' target=' + base + dry
 })
 
 async function loadUploads() {
@@ -1207,9 +1223,11 @@ async function onFilePicked(e) {
   const f = input && input.files && input.files[0]
   if (!f) return
   const ext = (f.name.split('.').pop() || '').toLowerCase()
-  if (ext !== 'sql') {
+  const isSql = ext === 'sql'
+  const isUvb = ext === 'uvbak' || ext === 'uvb' || ext === 'nb3'
+  if (!isSql && !isUvb) {
     formatNotice.ext = ext || '(无扩展名)'
-    formatNotice.kind = (ext === 'uvbak' || ext === 'uvb' || ext === 'nb3') ? 'uvb' : 'other'
+    formatNotice.kind = 'other'
     formatNotice.open = true
     if (input) input.value = ''
     return
@@ -1217,7 +1235,7 @@ async function onFilePicked(e) {
   uploadBusy.value = true
   uploadingName.value = f.name
   try {
-    const j = await uploadBackupFile(f, 'sql')
+    const j = await uploadBackupFile(f, isUvb ? 'uvb' : 'sql')
     if (!alive) return
     if (!j || j.ok === false || !j.upload) throw new Error(apiErr(j, '上传失败'))
     toast(t('已上传到服务器：', 'Uploaded to server: ') + (j.upload.name || f.name))
@@ -1274,9 +1292,10 @@ async function submitUploadRestore() {
   try {
     const cidv = await ensureOpen(target)
     if (!alive) return
+    const isUvb = uploadIsUvb(upRestore.item)
     const j = await startJob({
       kind: 'restore',
-      subtype: 'sql',
+      subtype: isUvb ? 'uvb' : 'sql',
       connection_id: cidv,
       target_schema: schema,
       upload_id: upRestore.item.id,
@@ -1815,7 +1834,7 @@ onBeforeUnmount(() => {
             <div class="card-b" style="overflow-x:auto" id="bkUploadsBody">
               <div v-if="uploadsLoading && !uploadsLoaded" class="muted">{{ t('加载中…', 'Loading…') }}</div>
               <span v-else-if="uploadsError" style="color:var(--danger)">{{ uploadsError }}</span>
-              <span v-else-if="!uploads.length" class="muted" id="bkUploadsEmpty">{{ t('请先上传备份文件到服务器，再选择还原（仅支持 .sql；上传只保存，不会自动开始还原）', 'Upload a backup file to the server first, then choose it to restore (only .sql; uploading only saves the file and does not start a restore)') }}</span>
+              <span v-else-if="!uploads.length" class="muted" id="bkUploadsEmpty">{{ t('请先上传备份文件到服务器，再选择还原（支持 .sql / .uvbak / .uvb / .nb3；上传只保存，不会自动开始还原）', 'Upload a backup file to the server first, then choose it to restore (.sql / .uvbak / .uvb / .nb3 supported; uploading only saves the file and does not start a restore)') }}</span>
               <table v-else class="mini">
                 <thead>
                   <tr>
@@ -1829,7 +1848,7 @@ onBeforeUnmount(() => {
                       <div>{{ up.name }}</div>
                       <div class="muted bk-file-meta">{{ up.id }}</div>
                     </td>
-                    <td><span class="badge n">SQL</span></td>
+                    <td><span class="badge" :class="uploadIsUvb(up) ? 'y' : 'n'">{{ uploadFmtLabel(up) }}</span></td>
                     <td class="mono">{{ fmtSize(up.size) }}</td>
                     <td class="mono dim">{{ fmtUploadTime(up) }}</td>
                     <td>
@@ -1914,7 +1933,7 @@ onBeforeUnmount(() => {
       id="bkFilePicker"
       ref="filePicker"
       type="file"
-      accept=".sql,text/plain"
+      accept=".sql,.uvbak,.uvb,.nb3,text/plain"
       style="display:none"
       @change="onFilePicked"
     >
@@ -2020,13 +2039,9 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div class="modal-b">
-            <div v-if="formatNotice.kind === 'uvb'" class="muted" style="line-height:1.7">
-              <b>.uvbak / .uvb / .nb3</b> 是服务端备份格式，当前「上传备份/SQL 文件」只接受 <b>.sql</b> 文本。<br>
-              请把文件放到服务器备份目录 <span class="mono">{{ backupDir || 'backups/' }}</span> 后刷新「最近备份」，在列表中选择该文件点击「还原」。
-            </div>
-            <div v-else class="muted" style="line-height:1.7">
-              当前真实还原通道接受 <b>.sql</b> 文本备份（由「备份数据库」导出或 mysqldump/pg_dump 生成）。<br>
-              上传的文件是 <span class="mono">.{{ formatNotice.ext }}</span>。请先用 SQL 工具转换为 .sql 后再还原。
+            <div class="muted" style="line-height:1.7">
+              当前「上传备份文件」支持 <b>.sql / .uvbak / .uvb / .nb3</b> 备份文件。<br>
+              上传的文件是 <span class="mono">.{{ formatNotice.ext }}</span>，请转换为受支持的格式后再上传。
             </div>
           </div>
           <div class="modal-f">
@@ -2049,7 +2064,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="modal-b" style="max-height:74vh;overflow:auto">
             <div class="cf-target" style="margin-bottom:8px">
-              {{ upRestore.item && upRestore.item.name }} · {{ fmtSize(upRestore.item && upRestore.item.size) }} · {{ t('服务器端已上传文件', 'server-side uploaded file') }} · SQL
+              {{ upRestore.item && upRestore.item.name }} · {{ fmtSize(upRestore.item && upRestore.item.size) }} · {{ t('服务器端已上传文件', 'server-side uploaded file') }} · {{ uploadFmtLabel(upRestore.item) }}
             </div>
             <div class="bk-form bk-modal-form" style="grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:8px">
               <label class="field">{{ t('目标连接', 'Target connection') }}
@@ -2073,7 +2088,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="modal-f">
-            <span class="muted" style="font-size:11.5px">{{ t('通过 POST /api/jobs/start 提交：kind=restore、subtype=sql、upload_id', 'Submitted via POST /api/jobs/start: kind=restore, subtype=sql, upload_id') }}</span>
+            <span class="muted" style="font-size:11.5px">{{ t('通过 POST /api/jobs/start 提交：kind=restore、subtype=', 'Submitted via POST /api/jobs/start: kind=restore, subtype=') }}{{ uploadIsUvb(upRestore.item) ? 'uvb' : 'sql' }}{{ t('、upload_id', ', upload_id') }}</span>
             <span class="spacer"></span>
             <button class="btn ghost" id="bkUpRsCancel" :disabled="upRestore.busy" @click="closeUploadRestore">{{ t('取消', 'Cancel') }}</button>
             <button class="btn run" id="bkUpRsGo" :disabled="upRestore.busy" @click="submitUploadRestore">
