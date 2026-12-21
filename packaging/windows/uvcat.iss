@@ -2,7 +2,7 @@
 ; Build with ISCC /DAppVersion=<VERSION> /DStageDir=... /DOutputDir=... uvcat.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.2.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\build-win\pkgroot\uvcat"

@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
     "  data dir  : %s\n"
     "  max rows  : %zu\n"
     "  history   : %zu\n",
-    "0.2.0", cfg.bind.c_str(), cfg.port, cfg.data_dir.c_str(),
+    "0.2.1", cfg.bind.c_str(), cfg.port, cfg.data_dir.c_str(),
     cfg.web_root.c_str(), cfg.data_dir.c_str(), cfg.max_rows,
     cfg.history_size);
   std::fflush(stdout);

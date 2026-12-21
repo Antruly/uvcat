@@ -15865,7 +15865,7 @@ class UvcatServer::Impl {
             {"tools", {{"listChanged", false}}},
             {"resources", {{"listChanged", false}}},
             {"prompts", {{"listChanged", false}}}};
-        result["serverInfo"] = {{"name", "uvcat"}, {"version", "0.2.0"}};
+        result["serverInfo"] = {{"name", "uvcat"}, {"version", "0.2.1"}};
         result["instructions"] =
             "UVcat local database service. Use uvcat_list_connections / uvcat_query "
             "to inspect data according to the API Key permissions; use "
