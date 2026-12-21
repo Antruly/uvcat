@@ -111,9 +111,12 @@ std::string sha256_hex_s(const std::string& msg) {
 // 旧版内置角色默认权限（不含 terminal.execute / system:storage），用于加载时兼容旧 security.json
 std::vector<std::string> legacy_default_permissions(const std::string& role) {
   std::vector<std::string> p = SecurityStore::default_permissions(role);
-  if (role == "admin") {
+  if (role == "admin" || role == "real") {
     for (std::vector<std::string>::iterator it = p.begin(); it != p.end();) {
-      if (*it == "terminal.execute" || *it == "system:storage") it = p.erase(it);
+      if (*it == "routine:execute" ||
+          (role == "admin" &&
+           (*it == "terminal.execute" || *it == "system:storage")))
+        it = p.erase(it);
       else ++it;
     }
   }
@@ -123,9 +126,11 @@ std::vector<std::string> legacy_default_permissions(const std::string& role) {
 // 新增 system:storage 之前的 admin 默认权限（含 terminal.execute）
 std::vector<std::string> pre_storage_default_permissions(const std::string& role) {
   std::vector<std::string> p = SecurityStore::default_permissions(role);
-  if (role == "admin") {
+  if (role == "admin" || role == "real") {
     for (std::vector<std::string>::iterator it = p.begin(); it != p.end();) {
-      if (*it == "system:storage") it = p.erase(it);
+      if (*it == "routine:execute" ||
+          (role == "admin" && *it == "system:storage"))
+        it = p.erase(it);
       else ++it;
     }
   }
@@ -152,6 +157,7 @@ std::vector<std::string> SecurityStore::default_permissions(const std::string& r
     p.push_back("ddl:alter");
     p.push_back("ddl:drop");
     p.push_back("ddl:maintenance");
+    p.push_back("routine:execute");
     p.push_back("mask:manage");
     p.push_back("security:manage");
     p.push_back("approval:request");
@@ -164,6 +170,7 @@ std::vector<std::string> SecurityStore::default_permissions(const std::string& r
     p.push_back("ddl:alter");
     p.push_back("ddl:drop");
     p.push_back("ddl:maintenance");
+    p.push_back("routine:execute");
     p.push_back("approval:request");
   }
   return p;
@@ -179,9 +186,9 @@ bool SecurityStore::valid_role(const std::string& role) {
 bool SecurityStore::valid_permission(const std::string& p) {
   return p == "data:real" || p == "data:edit" || p == "ddl:create" ||
          p == "ddl:alter" || p == "ddl:drop" || p == "ddl:maintenance" ||
-         p == "mask:manage" || p == "security:manage" ||
-         p == "approval:request" || p == "terminal.execute" ||
-         p == "system:storage";
+         p == "routine:execute" || p == "mask:manage" ||
+         p == "security:manage" || p == "approval:request" ||
+         p == "terminal.execute" || p == "system:storage";
 }
 std::string SecurityStore::hash_password(const std::string& password,
                                          const std::string& salt) {
@@ -339,6 +346,15 @@ bool SecurityStore::load(std::string* err) {
       roles_migrated = true;
     } else if (!has_perm_key(roles_[k].permissions, "system:storage")) {
       roles_[k].permissions.push_back("system:storage");
+      roles_migrated = true;
+    }
+  }
+  // 新增运行例程权限：为内置 admin/real 角色补齐 routine:execute（自定义角色由管理员在界面勾选）
+  for (size_t k = 0; k < roles_.size(); ++k) {
+    if (!roles_[k].builtin) continue;
+    if (roles_[k].name != "admin" && roles_[k].name != "real") continue;
+    if (!has_perm_key(roles_[k].permissions, "routine:execute")) {
+      roles_[k].permissions.push_back("routine:execute");
       roles_migrated = true;
     }
   }
@@ -535,8 +551,9 @@ bool SecurityStore::set_role(const UvcatRole& role, bool* created,
   if (n == "masked") {
     for (size_t i = 0; i < role.permissions.size(); ++i) {
       const std::string& p = role.permissions[i];
-      if (p == "data:real" || p == "data:edit" || p.rfind("ddl:", 0) == 0) {
-        if (err) *err = "masked 角色不能拥有 data:real / data:edit / ddl:* 权限";
+      if (p == "data:real" || p == "data:edit" || p.rfind("ddl:", 0) == 0 ||
+          p == "routine:execute") {
+        if (err) *err = "masked 角色不能拥有 data:real / data:edit / ddl:* / routine:execute 权限";
         return false;
       }
     }

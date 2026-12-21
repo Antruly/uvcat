@@ -41,7 +41,8 @@ bool is_result_statement(const std::string& sql) {
   // `/* x */ SELECT` 当 DML。见 sql_split.h。
   const std::string kw = first_sql_keyword(sql);
   return kw == "SELECT" || kw == "SHOW" || kw == "DESC" || kw == "DESCRIBE" ||
-         kw == "EXPLAIN" || kw == "WITH" || kw == "TABLE" || kw == "VALUES";
+         kw == "EXPLAIN" || kw == "WITH" || kw == "TABLE" || kw == "VALUES" ||
+         kw == "CALL";
 }
 
 void fill_from_table(const uvcpp::uvcpp_db_table& table, ResultSet& rs) {
@@ -58,7 +59,8 @@ void fill_from_table(const uvcpp::uvcpp_db_table& table, ResultSet& rs) {
     }
     rs.rows.push_back(std::move(out));
   }
-  rs.affected_rows = static_cast<uint64_t>(table.affected_rows());
+  const int64_t ar = table.affected_rows();
+  rs.affected_rows = ar > 0 ? static_cast<uint64_t>(ar) : 0;
 }
 
 }  // namespace
@@ -163,7 +165,7 @@ class MysqlSession final : public DbSession {
         rs.error = client_.last_error().empty() ? "execute failed" : client_.last_error();
       } else {
         rs.ok = true;
-        rs.affected_rows = static_cast<uint64_t>(affected);
+        rs.affected_rows = affected > 0 ? static_cast<uint64_t>(affected) : 0;
       }
     }
     rs.elapsed_ms = elapsed_ms(t0);
@@ -209,7 +211,7 @@ class MysqlSession final : public DbSession {
         rs.error = client_.last_error().empty() ? "execute failed" : client_.last_error();
       } else {
         rs.ok = true;
-        rs.affected_rows = static_cast<uint64_t>(affected);
+        rs.affected_rows = affected > 0 ? static_cast<uint64_t>(affected) : 0;
       }
     }
     rs.elapsed_ms = elapsed_ms(t0);

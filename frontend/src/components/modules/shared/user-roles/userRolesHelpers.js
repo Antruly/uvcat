@@ -10,7 +10,8 @@ export const PERMISSION_GROUPS = [
     g: '数据与查询',
     items: [
       ['data:real', '数据读取'],
-      ['data:edit', '数据编辑（插改删）']
+      ['data:edit', '数据编辑（插改删）'],
+      ['routine:execute', '运行存储过程/函数']
     ]
   },
   {

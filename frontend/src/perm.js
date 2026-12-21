@@ -14,7 +14,7 @@ export const ALL = [
   'data.read', 'data.edit', 'query.execute', 'query.cancel', 'query.explain',
   'query.build', 'query.history', 'query.favorites', 'query.snippets',
   'meta.read', 'meta.ddl', 'search', 'complete',
-  'ddl:create', 'ddl:alter', 'ddl:drop', 'ddl:maintenance',
+  'ddl:create', 'ddl:alter', 'ddl:drop', 'ddl:maintenance', 'routine:execute',
   'export', 'import', 'backup', 'restore', 'mask', 'generate', 'profile', 'dictionary', 'bi.read',
   'sync.structure', 'sync.data', 'transfer', 'schedule', 'tasks.runs',
   'admin.monitor', 'admin.processes', 'admin.kill', 'admin.vars', 'admin.locks', 'admin.slow', 'admin.connections',
@@ -30,6 +30,7 @@ export const LABELS = {
   'query.history': '查询历史', 'query.favorites': '收藏 SQL', 'query.snippets': '代码片段',
   'meta.read': '元数据读取', 'meta.ddl': '查看 DDL', 'search': '对象搜索', 'complete': 'SQL 补全',
   'ddl:create': 'DDL 新建', 'ddl:alter': 'DDL 修改', 'ddl:drop': 'DDL 删除', 'ddl:maintenance': '表维护',
+  'routine:execute': '运行存储过程/函数',
   'export': '导出', 'import': '导入', 'backup': '备份', 'restore': '还原', 'mask': '数据脱敏',
   'generate': '数据生成', 'profile': '数据分析', 'dictionary': '数据字典',
   'sync.structure': '结构对比 / 同步', 'sync.data': '数据同步', 'transfer': '数据传输 / 跨库传输',
@@ -76,7 +77,10 @@ export const CTRL = {
   '#tbEditLock': 'data.edit',
   '#tbCommit': 'data.edit',
   '#tbRollback': 'data.edit',
-  '#tbDesign': 'ddl:alter'
+  '#tbDesign': 'ddl:alter',
+  '#objDefRunBtn': 'routine:execute',
+  '#routineRunGo': 'routine:execute',
+  '#routineRunBtn': 'routine:execute'
 }
 
 const ALL_SET = new Set(ALL)
@@ -120,6 +124,7 @@ export function expandBackendPerms(raw) {
   if (list.indexOf('ddl:alter') >= 0) out['ddl:alter'] = true
   if (list.indexOf('ddl:drop') >= 0) out['ddl:drop'] = true
   if (list.indexOf('ddl:maintenance') >= 0) out['ddl:maintenance'] = true
+  if (list.indexOf('routine:execute') >= 0) out['routine:execute'] = true
   if (list.indexOf('mask:manage') >= 0) { out['mask'] = true; out['privacy'] = true }
   if (list.indexOf('security:manage') >= 0) {
     addAll(out, ['security.users', 'security.roles', 'audit.read', 'audit.clear', 'api-keys.manage', 'skills.manage', 'server.settings'])

@@ -155,7 +155,7 @@ RoutineCallResult call_routine(DbKind kind, DbSession& sess,
     return res;
   }
   res.ok = true;
-  res.affected_rows = rs.affected_rows;
+  res.affected_rows = (rs.affected_rows == static_cast<uint64_t>(-1)) ? 0 : rs.affected_rows;
   res.elapsed_ms = rs.elapsed_ms;
   for (const auto& c : rs.columns) res.columns.push_back(c.name);
   res.rows = rs.rows;

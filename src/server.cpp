@@ -2522,7 +2522,8 @@ class UvcatServer::Impl {
     if (a.role == "admin") return true;
     if (a.role == "masked") {
       const std::string p(perm);
-      if (p == "data:real" || p == "data:edit" || p.rfind("ddl:", 0) == 0)
+      if (p == "data:real" || p == "data:edit" || p.rfind("ddl:", 0) == 0 ||
+          p == "routine:execute")
         return false;
     }
     for (size_t i = 0; i < a.permissions.size(); ++i)
@@ -2754,7 +2755,7 @@ class UvcatServer::Impl {
         "/api/backup/job/pause", "/api/backup/job/resume",
         "/api/backup/job/stop", "/api/backup/job/delete",
         "/api/backup/compress", "/api/job/delete",
-        "/api/routine/execute", "/api/redis/publish",
+        "/api/redis/publish",
         "/api/schedule/add", "/api/schedule/remove", "/api/schedule/enable",
         "/api/schedule/run_now", nullptr};
     for (int i = 0; prefixes[i]; ++i)
@@ -3474,6 +3475,8 @@ class UvcatServer::Impl {
         } else {
           if (!require_perm("ddl:alter")) return;
         }
+      } else if (path == "/api/routine/execute") {
+        if (!require_perm("routine:execute")) return;
       } else if (path == "/api/maintenance") {
         if (!require_perm("ddl:maintenance")) return;
       } else if (path == "/api/backup/restore") {
@@ -14014,8 +14017,9 @@ class UvcatServer::Impl {
       r["roles"] = std::move(roles);
       r["all_permissions"] = nlohmann::json::array(
           {"data:real", "data:edit", "ddl:create", "ddl:alter", "ddl:drop",
-           "ddl:maintenance", "mask:manage", "security:manage",
-           "approval:request", "terminal.execute", "system:storage"});
+           "ddl:maintenance", "routine:execute", "mask:manage",
+           "security:manage", "approval:request", "terminal.execute",
+           "system:storage"});
       resp.json_str(r.dump());
       resp.end();
     });
@@ -14125,8 +14129,9 @@ class UvcatServer::Impl {
         if (u.custom_permissions) {
           for (size_t i = 0; i < u.permissions.size(); ++i) {
             const std::string& p = u.permissions[i];
-            if (p == "data:real" || p == "data:edit" || p.rfind("ddl:", 0) == 0) {
-              bad("masked 角色不能拥有 data:real / data:edit / ddl:* 权限"); return;
+            if (p == "data:real" || p == "data:edit" || p.rfind("ddl:", 0) == 0 ||
+                p == "routine:execute") {
+              bad("masked 角色不能拥有 data:real / data:edit / ddl:* / routine:execute 权限"); return;
             }
           }
         }

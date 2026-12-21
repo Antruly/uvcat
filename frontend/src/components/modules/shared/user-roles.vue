@@ -646,6 +646,7 @@ function toggleEnforceMask(ev) {
     editPerms['ddl:alter'] = false
     editPerms['ddl:drop'] = false
     editPerms['ddl:maintenance'] = false
+    editPerms['routine:execute'] = false
   } else {
     editPerms['data:real'] = true
   }

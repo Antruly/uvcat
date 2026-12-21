@@ -7,10 +7,22 @@ import {
 } from '../store'
 import { api, enc } from '../api'
 import { designQIdent, designQTable, normDesignEngine } from '../design'
+import { can as permCan, why as permWhy } from '../perm'
 import DbIcon from './DbIcon.vue'
+import RoutineRunModal from './RoutineRunModal.vue'
 
 const menu = reactive({ open: false, x: 0, y: 0, node: null, conn: null, dbName: '' })
 const ren = reactive({ open: false, oldName: '', newName: '', node: null, conn: null, type: '', dbName: '', database: '', busy: false, error: '' })
+const runDlg = reactive({ open: false, connId: '', schema: '', name: '', type: '' })
+function openRoutineRunDialog(conn, schema, node) {
+  if (!conn || !node) return
+  if (!permCan('routine:execute')) { toast(permWhy('routine:execute'), 'i-x'); return }
+  runDlg.connId = conn.id
+  runDlg.schema = schema || ''
+  runDlg.name = node.name || ''
+  runDlg.type = String(node.routineType || '').toUpperCase()
+  runDlg.open = true
+}
 const menuRef = reactive({ el: null })
 const GROUP_LIMIT = 200
 const FILTER_LIMIT = 400
@@ -551,6 +563,7 @@ function menuItems() {
     act('删除视图 DROP', 'i-x', () => doDrop(node, conn, schema, 'view', database), false, { danger: true })
   } else if (node.type === 'fn') {
     const isFn = String(node.routineType || '').toUpperCase() === 'FUNCTION'
+    act('运行…', 'i-play', () => openRoutineRunDialog(conn, schema, node), !permCan('routine:execute'), { title: permCan('routine:execute') ? '输入参数并运行，查看返回结果' : permWhy('routine:execute') })
     act('查看定义', 'i-copy', () => openDdlModal(conn, schema, node.name, 'fn', database))
     act('设计（ALTER）…', 'i-edit', () => openObjectDesign(conn, schema, 'fn', node.name, { database }))
     act('在查询页打开', 'i-play', () => openQueryTab(conn, (isFn ? 'SELECT ' : 'CALL ') + (eng === 'sqlserver' ? sqlTableRef(conn, schema, node.name, database) : qtable(eng, schema, node.name)) + '();', { database: eng === 'sqlserver' ? (database || '') : (schema || '') }))
@@ -754,7 +767,7 @@ onBeforeUnmount(() => {
       <div class="menu-title">{{ menuTitle() }}</div>
       <template v-for="(it, i) in menuItems()" :key="i">
         <hr v-if="it.sep">
-        <button v-else role="menuitem" :data-i="i" :disabled="it.disabled" :style="it.danger ? { color: 'var(--danger)' } : null" @click="runItem(it)">
+        <button v-else role="menuitem" :data-i="i" :disabled="it.disabled" :title="it.title || ''" :style="it.danger ? { color: 'var(--danger)' } : null" @click="runItem(it)">
           <svg v-if="it.icon" class="ic"><use :href="'#' + it.icon"/></svg>{{ it.label }}
         </button>
       </template>
@@ -786,5 +799,14 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+
+    <RoutineRunModal
+      :open="runDlg.open"
+      :conn-id="runDlg.connId"
+      :schema="runDlg.schema"
+      :name="runDlg.name"
+      :type="runDlg.type"
+      @close="runDlg.open = false"
+    />
   </div>
 </template>

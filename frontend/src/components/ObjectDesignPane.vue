@@ -2,6 +2,7 @@
 import { computed, ref, watch, onMounted } from 'vue'
 import { connById, ensureOpen, refreshConnTree, toast } from '../store'
 import { api, enc } from '../api'
+import RoutineRunner from './RoutineRunner.vue'
 
 const props = defineProps({ tab: Object })
 const emit = defineEmits(['close'])
@@ -122,6 +123,22 @@ watch(() => [state.connId, state.schema, state.name, state.objType], () => { loa
             <div class="muted" style="font-size:11.5px;margin-top:6px">{{ sqlHint }} · 保存接口 <span class="mono">{{ endpoint }}</span></div>
           </template>
           <div v-else class="idx-error-box" id="objDefLoadError">读取失败：{{ error }}</div>
+        </div>
+      </div>
+
+      <div v-if="!loading && !error && (objType === 'fn' || objType === 'routine')" class="card" id="objDefRunCard">
+        <div class="card-h">
+          <svg class="ic" style="color:var(--accent)"><use href="#i-play"/></svg>运行{{ typeName }}
+          <span class="muted">直接调用数据库中的已保存定义并查看返回结果（需 routine:execute 权限；修改定义后请先「应用更改」再运行）</span>
+        </div>
+        <div class="card-b">
+          <RoutineRunner
+            :conn-id="state.connId"
+            :schema="state.schema"
+            :name="state.name"
+            :type="routineType"
+            btn-id="objDefRunBtn"
+          />
         </div>
       </div>
 
