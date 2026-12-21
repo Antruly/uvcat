@@ -20,6 +20,7 @@ const tab = props.tab
 /* ---------- 基础状态 ---------- */
 const gridRef = ref(null)
 const gridScrollRef = ref(null)
+const pendingGridScroll = ref(null)
 const smTaRef = ref(null)
 const smHlRef = ref(null)
 
@@ -888,6 +889,14 @@ function mongoDocFromPending(p) {
   })
   return doc
 }
+function captureGridScroll() {
+  const el = gridScrollRef.value
+  pendingGridScroll.value = {
+    top: el ? Math.max(0, el.scrollTop) : Math.max(0, gridScrollTop.value || 0),
+    left: el ? Math.max(0, el.scrollLeft) : 0
+  }
+  return Math.max(1, Number(tab.page) || 1)
+}
 async function commitMongoAll() {
   const em = tab._edits, dm = tab._delSet
   const c = conn.value
@@ -937,9 +946,10 @@ async function commitMongoAll() {
       const r = await api('/api/mongo/insert', { method: 'POST', body: { connection_id: cid, collection: tab.name, documents: inserts } })
       if (!r || r.ok === false) throw new Error((r && r.error) || 'MongoDB 插入失败')
     }
+    const keepPage = captureGridScroll()
     tab._edits = new Map(); tab._delSet = new Set(); tab._selSet = new Set()
     tab.pending = []; clearCells()
-    await loadTableTab(tab)
+    await loadTableTab(tab, { page: keepPage, count: true })
     toast('提交成功：新增 ' + inserts.length + ' 行 · 修改 ' + updates.length + ' 行 · 删除 ' + dels.length + ' 行')
   } catch (e) {
     toast('提交失败：' + (e.message || e), 'i-x')
@@ -1031,10 +1041,11 @@ async function commitAllNow() {
         return
       }
     }
+    const keepPage = captureGridScroll()
     tab._edits = new Map(); tab._delSet = new Set(); tab._selSet = new Set()
     tab._blobEdits = new Map(); tab.pending = []; clearCells()
     ui.extError = ''; ui.extStatus = ''
-    await loadTableTab(tab, { page: 1, count: true })
+    await loadTableTab(tab, { page: keepPage, count: true })
     toast('提交成功：新增 ' + nAdd + ' 行 · 修改 ' + nEdit + ' 行 · 删除 ' + nDel + ' 行')
   } catch (e) {
     toast('提交失败：' + (e.message || e), 'i-x')
@@ -1916,8 +1927,19 @@ watch(() => [tab.rows, tab.columns, tab.page, tab.dataSource, tab.querySql], () 
   vWinEnd.value = 0
   nextTick(() => {
     const el = gridScrollRef.value
-    if (el) el.scrollTop = 0
-    gridScrollTop.value = 0
+    const want = pendingGridScroll.value
+    pendingGridScroll.value = null
+    if (el) {
+      if (want) {
+        el.scrollLeft = want.left || 0
+        el.scrollTop = want.top || 0
+      } else {
+        el.scrollTop = 0
+      }
+    }
+    gridScrollTop.value = el ? el.scrollTop : 0
+    vWinStart.value = 0
+    vWinEnd.value = 0
     measureGrid()
     prefetchBlobs()
   })
