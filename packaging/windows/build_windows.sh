@@ -3,8 +3,10 @@
 #   dist/uvcat-<ver>-windows-x64.zip        (portable)
 #   dist/uvcat-<ver>-windows-x64-setup.exe  (Inno Setup installer)
 #
-# Toolchain: MinGW-w64 cross compiler (POSIX threads), libuvcpp 1.16.0
-# mingw-x64 release, Inno Setup 6.7.4 (compiled under Wine).
+# Toolchain: MinGW-w64 cross compiler (POSIX threads, msvcrt), libuvcpp 1.16.0
+# rebuilt for this toolchain by build_libuvcpp_win.sh (the published
+# libuvcpp-*-mingw-x64.zip is UCRT-built and must not be mixed with msvcrt
+# uvcat.exe), Inno Setup 6.7.4 (compiled under Wine).
 set -euo pipefail
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -53,23 +55,14 @@ Z_INCLUDE="$MINGW64_ROOT/usr/x86_64-w64-mingw32/include"
 Z_LIB="$MINGW64_ROOT/usr/x86_64-w64-mingw32/lib/libz.a"
 [ -f "$Z_LIB" ] || die "missing Windows libz.a"
 
-# --- 2. libuvcpp Windows release -------------------------------------------
-UVCPP_WIN_ROOT="${UVCPP_WIN_ROOT:-$WIN_DEPS_CACHE/libuvcpp/libuvcpp-${UVCPP_VERSION}-mingw-x64}"
+# --- 2. libuvcpp for this toolchain (msvcrt) -------------------------------
+# Do not download the prebuilt libuvcpp-*-mingw-x64.zip: it is UCRT-built and
+# mixing it with the msvcrt uvcat.exe crashes with 0xC0000005 during startup.
+UVCPP_WIN_ROOT="${UVCPP_WIN_ROOT:-$WIN_DEPS_CACHE/libuvcpp/libuvcpp-${UVCPP_VERSION}-mingw64-msvcrt}"
 if [ ! -f "$UVCPP_WIN_ROOT/lib/libuvcpp.dll.a" ]; then
-  mkdir -p "$WIN_DEPS_CACHE"
-  ZIP="$WIN_DEPS_CACHE/libuvcpp.zip"
-  if [ ! -f "$ZIP" ]; then
-    log "downloading libuvcpp ${UVCPP_VERSION} mingw-x64"
-    URL="https://gh-proxy.com/https://github.com/Antruly/libuvcpp/releases/download/v${UVCPP_VERSION}/libuvcpp-${UVCPP_VERSION}-mingw-x64.zip"
-    if ! curl -fL --retry 3 --connect-timeout 20 --max-time 900 -o "$ZIP" "$URL"; then
-      URL="https://github.com/Antruly/libuvcpp/releases/download/v${UVCPP_VERSION}/libuvcpp-${UVCPP_VERSION}-mingw-x64.zip"
-      log "retrying $URL"
-      curl -fL --retry 3 --connect-timeout 20 --max-time 900 -o "$ZIP" "$URL"
-    fi
-  fi
-  unzip -tq "$ZIP" >/dev/null || die "libuvcpp zip is corrupt: $ZIP"
-  mkdir -p "$WIN_DEPS_CACHE/libuvcpp"
-  unzip -q -o "$ZIP" -d "$WIN_DEPS_CACHE/libuvcpp"
+  log "building libuvcpp ${UVCPP_VERSION} with the same msvcrt toolchain"
+  MINGW64_ROOT="$MINGW64_ROOT" UVCPP_WIN_ROOT="$UVCPP_WIN_ROOT" UVCPP_VERSION="$UVCPP_VERSION" \
+    bash "$SCRIPT_DIR/build_libuvcpp_win.sh"
 fi
 [ -f "$UVCPP_WIN_ROOT/lib/libuvcpp.dll.a" ] || die "libuvcpp Windows package incomplete"
 
@@ -148,6 +141,26 @@ while [ "${#queue[@]}" -gt 0 ]; do
     fi
   done < <(objdump -p "$f" | awk '/DLL Name:/ {print $3}')
 done
+
+# CRT consistency: uvcat.exe and libuvcpp.dll must use the same C runtime
+# (both msvcrt or both UCRT). Mixed runtimes crash with access violation when
+# C++ objects cross the DLL boundary.
+crt_family() {
+  objdump -p "$1" | awk '
+    tolower($1) == "dll" && tolower($2) == "name:" {
+      d = tolower($3)
+      if (!fam && d ~ /^msvcrt/) fam = "msvcrt"
+      if (!fam && d ~ /^(ucrtbase|api-ms-win-crt)/) fam = "ucrt"
+    }
+    END { if (fam) print fam }
+  '
+}
+UVCAT_CRT=$(crt_family "$STAGE/uvcat.exe" || true)
+UVCPP_CRT=$(crt_family "$STAGE/libuvcpp.dll" || true)
+if [ -n "$UVCAT_CRT" ] && [ -n "$UVCPP_CRT" ] && [ "$UVCAT_CRT" != "$UVCPP_CRT" ]; then
+  die "CRT mismatch: uvcat.exe imports $UVCAT_CRT but libuvcpp.dll imports $UVCPP_CRT"
+fi
+log "CRT check: uvcat.exe=$UVCAT_CRT libuvcpp.dll=$UVCPP_CRT"
 
 # --- 5. Portable zip --------------------------------------------------------
 mkdir -p "$DIST_DIR"

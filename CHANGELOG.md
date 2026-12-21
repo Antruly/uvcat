@@ -16,6 +16,7 @@
 ### 构建与发布
 
 - 版本号统一为 0.2.1；Linux、Windows x64、Windows 7 SP1 x64 三平台产物与校验文件同步更新。
+- Windows 标准包（非 Win7 变体）改用与 `uvcat.exe` 相同 msvcrt 工具链重建的 `libuvcpp`，修复混用 UCRT/msvcrt 运行时导致的启动崩溃（`0xC0000005`）；打包脚本增加 CRT 一致性校验，防止再次混用。
 
 ## 0.2.0 (2026-12-20)
 
