@@ -1,6 +1,6 @@
 # uvcat 打包与发布说明
 
-本目录包含 uvcat v0.2.1 的可复现打包脚本与安装包定义：
+本目录包含 uvcat v0.3.0 的可复现打包脚本与安装包定义：
 
 - `linux/build_linux.sh`：构建 Linux x86_64 便携 tar.gz、`.deb`、`.rpm` 与 `sha256sums.txt`
 - `linux/uvcat-run`：Linux 启动脚本（设置 `LD_LIBRARY_PATH` / `MARIADB_PLUGIN_DIR`，默认 `--web-root` 指向自带前端）
@@ -35,9 +35,9 @@
 
 产物（版本取自根目录 `VERSION`）：
 
-- `dist/uvcat-0.2.1-linux-x86_64.tar.gz`
-- `dist/uvcat_0.2.1_amd64.deb`
-- `dist/uvcat-0.2.1-1.x86_64.rpm`
+- `dist/uvcat-0.3.0-linux-x86_64.tar.gz`
+- `dist/uvcat_0.3.0_amd64.deb`
+- `dist/uvcat-0.3.0-1.x86_64.rpm`
 - `dist/sha256sums.txt`
 
 便携包布局：`bin/uvcat`、`bin/uvcat-verify`、`bin/uvcat-run`、`web/`、`lib/`（含 MySQL 客户端插件 `lib/mariadb/plugin/`）、`README.md`、`CHANGELOG.md`、`LICENSE`。
@@ -48,7 +48,7 @@
 便携 tar.gz：
 
 ```bash
-tar -xzf uvcat-0.2.1-linux-x86_64.tar.gz -C /opt/uvcat
+tar -xzf uvcat-0.3.0-linux-x86_64.tar.gz -C /opt/uvcat
 /opt/uvcat/bin/uvcat-run --port 8730 --bind 127.0.0.1
 ```
 
@@ -58,7 +58,7 @@ tar -xzf uvcat-0.2.1-linux-x86_64.tar.gz -C /opt/uvcat
 Debian / Ubuntu：
 
 ```bash
-sudo apt install ./uvcat_0.2.1_amd64.deb
+sudo apt install ./uvcat_0.3.0_amd64.deb
 # 手动前台运行
 uvcat --port 8730 --bind 127.0.0.1
 ```
@@ -66,8 +66,8 @@ uvcat --port 8730 --bind 127.0.0.1
 RHEL / Fedora / openSUSE：
 
 ```bash
-sudo dnf install ./uvcat-0.2.1-1.x86_64.rpm
-# 或 sudo zypper install ./uvcat-0.2.1-1.x86_64.rpm
+sudo dnf install ./uvcat-0.3.0-1.x86_64.rpm
+# 或 sudo zypper install ./uvcat-0.3.0-1.x86_64.rpm
 ```
 
 deb / rpm 安装布局：
@@ -134,8 +134,8 @@ sudo dnf remove uvcat
 
 产物（普通 Windows x64，基于 libuvcpp 1.16.0 mingw-x64，UCRT）：
 
-- `dist/uvcat-0.2.1-windows-x64.zip`（绿色版）
-- `dist/uvcat-0.2.1-windows-x64-setup.exe`（Inno Setup 6.7.4 安装向导）
+- `dist/uvcat-0.3.0-windows-x64.zip`（绿色版）
+- `dist/uvcat-0.3.0-windows-x64-setup.exe`（Inno Setup 6.7.4 安装向导）
 - 随包附带完整非系统运行时 DLL：`libuvcpp.dll`、`libwinpthread-1.dll`（C++ 运行时与 libgcc 静态链接；脚本递归检查 PE 导入闭包，缺失即报错）
 
 ### Windows 7 SP1 x64 变体（GCC 8.1）
@@ -153,8 +153,8 @@ Windows 7 变体使用 Windows 原生 MinGW-w64 GCC 8.1（x86_64-posix-seh，通
 
 产物：
 
-- `dist/uvcat-0.2.1-windows-x64-win7.zip`（绿色版，含 `libuvcpp.dll`、`libuv.dll`、`libwinpthread-1.dll`）
-- `dist/uvcat-0.2.1-windows-x64-win7-setup.exe`（Inno Setup 6.2.2，仍支持 Win7；`MinVersion=6.1sp1`）
+- `dist/uvcat-0.3.0-windows-x64-win7.zip`（绿色版，含 `libuvcpp.dll`、`libuv.dll`、`libwinpthread-1.dll`）
+- `dist/uvcat-0.3.0-windows-x64-win7-setup.exe`（Inno Setup 6.2.2，仍支持 Win7；`MinVersion=6.1sp1`）
 - `dist/sha256sums-windows.txt`（汇总全部 Windows 产物）
 
 Win7 包要求 Windows 7 SP1 x64 或更高版本；安装器与 `uvcat.exe` / `uvcat-verify.exe` / `libuvcpp.dll` / `libuv.dll` 均检查不得导入 Win8+/Win10-only API（`GetSystemTimePreciseAsFileTime` / `SetThreadDescription` / `GetDpiForWindow` / `CreateFile2`），且 `libuvcpp.dll` 不得导入 `zlib1*.dll`。安装向导仍为欢迎 → 目录 → 安装 → 完成，默认 `%LOCALAPPDATA%\uvcat`，可选桌面快捷方式/开机启动/完成后启动并打开 <http://127.0.0.1:8730/>。
@@ -169,7 +169,7 @@ Win7 变体的 libuvcpp 实际启用能力（`uvcpp_config.h`：`UVCPP_DB_ENABLE
 
 绿色版：解压后运行 `uvcat-run.bat --port 8730` 或 `uvcat.exe --port 8730 --web-root web`。
 
-安装包：双击 `uvcat-0.2.1-windows-x64-setup.exe`，按向导「欢迎 → 选择安装目录 → 安装 → 完成」操作：
+安装包：双击 `uvcat-0.3.0-windows-x64-setup.exe`，按向导「欢迎 → 选择安装目录 → 安装 → 完成」操作：
 
 - 默认安装到 `%LOCALAPPDATA%\uvcat`，普通用户无需管理员权限；
 - 可选任务：创建桌面快捷方式、开机自动启动（写入当前用户 `Run` 注册表项）；
