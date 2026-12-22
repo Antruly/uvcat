@@ -1,4 +1,4 @@
-uvcat 0.3.3 - Windows x64 (Windows 7 SP1) notes
+uvcat 0.3.4 - Windows x64 (Windows 7 SP1) notes
 =================================================
 
 This is a native Windows x64 build for Windows 7 SP1 x64 and later, compiled

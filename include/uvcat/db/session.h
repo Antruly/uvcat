@@ -321,6 +321,31 @@ class DbSession {
   virtual ResultSet query(const std::string& sql,
                           const std::vector<std::string>& params) = 0;
 
+  // ---- 流式查询（超大结果集逐行回调，不整包缓冲）----
+  struct StreamQueryResult {
+    bool ok = false;
+    bool unsupported = false;
+    bool stopped = false;  ///< 回调返回 false 提前停止
+    std::string error;
+    std::vector<ColumnMeta> columns;
+    uint64_t elapsed_ms = 0;
+    uint64_t row_count = 0;
+  };
+  /// 每行回调：columns 在首行确定后固定；row 单元格已转为展示文本（NULL 为 "\\N"）。
+  /// 回调返回 false 表示提前停止（客户端断开 / 用户取消）。
+  using StreamRowCallback = std::function<bool(
+      const std::vector<ColumnMeta>&, const std::vector<std::string>&)>;
+  virtual bool supports_stream_query() const { return false; }
+  virtual StreamQueryResult query_stream(
+      const std::string& sql, const std::vector<std::string>& params,
+      const StreamRowCallback& on_row) {
+    (void)sql; (void)params; (void)on_row;
+    StreamQueryResult r;
+    r.unsupported = true;
+    r.error = "stream query unsupported";
+    return r;
+  }
+
   // ---- 会话级事务 ----
   //
   // 默认实现返回 `Unsupported`，与「不支持就以 `ok:false` 明说」的约定一致；

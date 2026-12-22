@@ -250,6 +250,7 @@ export async function loadConnections() {
     node.ssl_ca = c.ssl_ca || ''
     node.ssl_cert = c.ssl_cert || ''
     node.ssl_key = c.ssl_key || ''
+    node.init_sql = c.init_sql || ''
     node.status = 'ok'
     node.type = 'connection'
     return node
@@ -669,7 +670,8 @@ function freshQuery(conn, database) {
   return {
     id, type: 'query', title: '查询', sql: '-- ' + (conn ? conn.name : '') + '\n',
     sqlInit: '-- ' + (conn ? conn.name : '') + '\n', ran: false, result: null, error: '',
-    running: false, elapsed: 0, connId: conn ? conn.id : '', database: database ? String(database) : ''
+    running: false, elapsed: 0, connId: conn ? conn.id : '', database: database ? String(database) : '',
+    streaming: false
   }
 }
 function nextQueryTitle(list) {
@@ -1354,6 +1356,164 @@ export async function loadTableTab(tab, opts = {}) {
   }
 }
 
+async function runQueryStreamOnce(tab, opts, sql, token, conn, isMysql, dbForRun, useDb, cid, retried) {
+  const startedAt = tab.startedAt || Date.now()
+  let resultObj = null
+  let ok = false
+  const ac = new AbortController()
+  tab._streamAbort = ac
+  const body = { connection_id: cid, sql }
+  if (dbForRun) body.schema = dbForRun
+  const ensureResult = () => {
+    if (resultObj && tab.result === resultObj) return resultObj
+    if (tab.result && tab.result.streaming && resultObj && tab.result.rows === resultObj.rows) {
+      resultObj = tab.result
+      return resultObj
+    }
+    if (tab.result && tab.result.streaming_done) {
+      const exist = tab.result
+      resultObj = exist
+      return resultObj
+    }
+    if (tab.result && resultObj && tab.result !== resultObj) {
+      resultObj = tab.result
+      return resultObj
+    }
+    const obj = {
+      columns: [], rows: [], elapsed_ms: 0, truncated: false, affected_rows: 0,
+      multi: 0, total: 0, at: Date.now(), ms: 0, sql,
+      selected: !!opts.selected, len: opts.len || 0,
+      streaming: true, streaming_done: false
+    }
+    tab.result = obj
+    resultObj = tab.result
+    tab.error = ''
+    tab.ran = true
+    return resultObj
+  }
+  let fatal = ''
+  try {
+    const resp = await rawFetch('/api/query/stream', { method: 'POST', body, signal: ac.signal })
+    if (!resp.ok) {
+      let j = {}
+      try { j = await resp.json() } catch (e) {}
+      throw new Error(j.error || ('流式查询失败（HTTP ' + resp.status + '）'))
+    }
+    if (!resp.body || !resp.body.getReader) throw new Error('当前浏览器不支持流式响应')
+    const reader = resp.body.getReader()
+    const dec = new TextDecoder()
+    let buf = ''
+    while (true) {
+      const rd = await reader.read()
+      if (rd.done) break
+      if (tab._runToken !== token) { try { ac.abort() } catch (e) {} break }
+      buf += dec.decode(rd.value, { stream: true })
+      let nl = -1
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (!line) continue
+        let ev = null
+        try { ev = JSON.parse(line) } catch (e) { continue }
+        if (!ev || !ev.t) continue
+        if (ev.t === 'meta') {
+          const cols = (ev.columns || []).map(c => (typeof c === 'string') ? { name: c, type: '' } : c)
+          const obj = {
+            columns: cols, rows: [], elapsed_ms: 0, truncated: false, affected_rows: 0,
+            multi: 0, total: 0, at: Date.now(), ms: 0, sql,
+            selected: !!opts.selected, len: opts.len || 0,
+            streaming: true, streaming_done: false
+          }
+          tab.result = obj
+          resultObj = tab.result
+          tab.error = ''
+          tab.ran = true
+        } else if (ev.t === 'rows') {
+          const r = ensureResult()
+          const arr = ev.rows || []
+          if (arr.length) {
+            for (let i = 0; i < arr.length; i++) r.rows.push(arr[i])
+            r.total = r.rows.length
+          }
+        } else if (ev.t === 'done') {
+          const r = ensureResult()
+          r.streaming = false
+          r.streaming_done = true
+          r.elapsed_ms = Number(ev.elapsed_ms || 0)
+          r.ms = r.elapsed_ms || Math.max(0, Date.now() - startedAt)
+          r.affected_rows = Number(ev.affected_rows || 0)
+          r.total = r.rows.length
+          tab.ran = true
+          ok = ev.ok !== false
+          tab.lastRun = { at: Date.now(), ms: r.ms, ok, canceled: false }
+        } else if (ev.t === 'error') {
+          fatal = ev.error || ev.code || '流式查询失败'
+          if (resultObj && resultObj.rows.length) {
+            resultObj.streaming = false
+            resultObj.streaming_done = true
+            resultObj.error = fatal
+            resultObj.ms = Math.max(0, Date.now() - startedAt)
+            tab.ran = true
+            ok = false
+            tab.lastRun = { at: Date.now(), ms: resultObj.ms, ok: false, canceled: false }
+            fatal = ''
+          }
+        }
+      }
+    }
+    if (fatal) throw new Error(fatal)
+    if (tab._runToken !== token) return false
+    if (!resultObj) {
+      const r = ensureResult()
+      r.streaming = false
+      r.streaming_done = true
+      r.elapsed_ms = Math.max(0, Date.now() - startedAt)
+      r.ms = r.elapsed_ms
+      tab.lastRun = { at: Date.now(), ms: r.ms, ok: true, canceled: false }
+      ok = true
+    } else {
+      resultObj.streaming = false
+      resultObj.streaming_done = true
+      if (!tab.lastRun) {
+        resultObj.ms = resultObj.ms || Math.max(0, Date.now() - startedAt)
+        tab.lastRun = { at: Date.now(), ms: resultObj.ms, ok: true, canceled: false }
+      }
+    }
+  } catch (e) {
+    if (tab._runToken !== token) return false
+    if (e && e.name === 'AbortError') return false
+    const msg = (e && e.message) || String(e)
+    const hasRows = !!(resultObj && resultObj.rows && resultObj.rows.length)
+    if (!retried && !hasRows && isDisconnectMessage(msg)) {
+      try {
+        let ncid = await recoverConnection(conn)
+        if (useDb && isMysql) {
+          if (S._schemaSync) delete S._schemaSync[conn.id]
+          if (S._schemaCid) delete S._schemaCid[conn.id]
+          try { await applySessionSchema(conn, useDb) } catch (e2) {}
+          ncid = await ensureOpen(conn)
+        }
+        return await runQueryStreamOnce(tab, opts, sql, token, conn, isMysql, dbForRun, useDb, ncid, true)
+      } catch (e2) {}
+    }
+    if (hasRows) {
+      resultObj.streaming = false
+      resultObj.streaming_done = true
+      resultObj.error = msg
+      resultObj.ms = Math.max(0, Date.now() - startedAt)
+      tab.ran = true
+      ok = false
+      tab.lastRun = { at: Date.now(), ms: resultObj.ms, ok: false, canceled: false }
+      return false
+    }
+    throw e
+  } finally {
+    if (tab._streamAbort === ac) tab._streamAbort = null
+    if (resultObj) { resultObj.streaming = false; resultObj.streaming_done = true }
+  }
+  return ok
+}
+
 export async function runQueryTab(tab, opts = {}) {
   if (!tab || tab.running) return
   if (!permCan('query.execute')) { toast(permWhy('query.execute'), 'i-x'); return false }
@@ -1386,6 +1546,10 @@ export async function runQueryTab(tab, opts = {}) {
       try { await applySessionSchema(conn, useDb) } catch (e) {}
     }
     let cid = await ensureOpen(conn)
+    if (tab.streaming) {
+      ok = await runQueryStreamOnce(tab, opts, sql, token, conn, isMysql, dbForRun, useDb, cid, false)
+      return ok
+    }
     const t0 = performance.now()
     const makeBody = () => {
       const b = { connection_id: cid, sql }
@@ -1417,14 +1581,30 @@ export async function runQueryTab(tab, opts = {}) {
       ok = true
       tab.error = ''
       const cols = (j.columns || []).map(c => (typeof c === 'string') ? { name: c, type: '' } : c)
+      const normSet = (s) => ({
+        columns: (s.columns || []).map(c => (typeof c === 'string') ? { name: c, type: '' } : c),
+        rows: s.rows || [],
+        elapsed_ms: s.elapsed_ms != null ? s.elapsed_ms : ms,
+        truncated: !!s.truncated,
+        affected_rows: s.affected_rows || 0,
+        sql
+      })
+      const topSet = normSet({
+        columns: cols, rows: j.rows || [], elapsed_ms: j.elapsed_ms, truncated: j.truncated,
+        affected_rows: j.affected_rows || 0
+      })
+      const sets = (Array.isArray(j.results) && j.results.length)
+        ? j.results.map(normSet)
+        : [topSet]
       tab.result = {
-        columns: cols,
-        rows: j.rows || [],
+        columns: topSet.columns,
+        rows: topSet.rows,
         elapsed_ms: j.elapsed_ms != null ? j.elapsed_ms : ms,
         truncated: !!j.truncated,
         affected_rows: j.affected_rows || 0,
         multi: (j.results && j.results.length) || 0,
         total: j.total || 0,
+        sets,
         at: Date.now(),
         ms,
         sql,
@@ -1454,13 +1634,28 @@ export async function runQueryTab(tab, opts = {}) {
 export async function stopQueryTab(tab) {
   if (!tab || !tab.running) return
   const ms = Math.max(0, Date.now() - (tab.startedAt || Date.now()))
+  const streaming = !!(tab._streamAbort || (tab.result && tab.result.streaming))
+  if (tab._streamAbort) {
+    try { tab._streamAbort.abort() } catch (e) {}
+    tab._streamAbort = null
+  }
   tab._runToken = (tab._runToken || 0) + 1
   tab.running = false
   tab.canceled = true
-  tab.ran = false
-  tab.result = null
-  tab.error = ''
-  tab.lastRun = { at: Date.now(), ms, ok: false, canceled: true }
+  if (streaming && tab.result) {
+    // 流式查询停止后保留已经取回的（部分）结果，便于查看已显示的行
+    tab.result.streaming = false
+    tab.result.streaming_done = true
+    tab.result.ms = ms
+    tab.ran = true
+    tab.error = ''
+    tab.lastRun = { at: Date.now(), ms, ok: false, canceled: true }
+  } else {
+    tab.ran = false
+    tab.result = null
+    tab.error = ''
+    tab.lastRun = { at: Date.now(), ms, ok: false, canceled: true }
+  }
   try {
     const conn = connById(tab.connId) || activeConn()
     if (conn) {

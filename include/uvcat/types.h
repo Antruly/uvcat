@@ -88,6 +88,9 @@ struct ConnectionSpec {
   std::string ssl_ca;
   std::string ssl_cert;
   std::string ssl_key;
+  /// 会话初始化 SQL：每次新建后端会话（含重连）成功后按顺序执行，
+  /// 多条语句用换行或分号分隔；为空表示不执行。例如 SET sql_mode=...。
+  std::string init_sql;
 
   /// SSH 隧道（跳板机）。`ssh_host` 为空表示不走隧道 —— 此时下面的字段
   /// 全部忽略，连接行为与之前逐字节一致。

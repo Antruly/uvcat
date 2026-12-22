@@ -46,9 +46,10 @@ export async function api(path, opts = {}) {
 export async function rawFetch(path, opts = {}) {
   const headers = authHeaders(opts.headers || {})
   const init = { method: opts.method || 'GET', headers, credentials: 'same-origin' }
+  if (opts.signal) init.signal = opts.signal
   if (opts.body !== undefined) {
     headers['Content-Type'] = 'application/json'
-    init.body = JSON.stringify(opts.body)
+    init.body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body)
   }
   return fetch(path, init)
 }

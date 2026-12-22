@@ -29,6 +29,7 @@ if (!ui.blobMeta || typeof ui.blobMeta !== 'object') ui.blobMeta = {}
 if (typeof ui.blobSeq !== 'number') ui.blobSeq = 0
 if (ui.extHeight === undefined) ui.extHeight = null
 if (ui.extOpen === undefined) ui.extOpen = false
+if (typeof ui.resTab !== 'string') ui.resTab = ''
 
 
 const ctxConn = computed(() => connById(tab.connId) || null)
@@ -439,7 +440,7 @@ async function explainSql() {
 /* ---------- export ---------- */
 async function exportCsv() {
   if (exporting.value) return
-  const r = tab.result
+  const r = activeResult.value || tab.result
   if (!r) return
   if (!r.columns || !r.columns.length) { toast('当前结果没有可导出的数据集', 'i-x'); return }
   const conn = connOfTab(tab)
@@ -455,10 +456,151 @@ async function exportCsv() {
 }
 
 /* ---------- results grid ---------- */
-const rows = computed(() => (tab.result && tab.result.rows) || [])
+const qAllSets = computed(() => {
+  const r = tab.result
+  if (!r) return []
+  if (Array.isArray(r.sets) && r.sets.length) return r.sets
+  return [r]
+})
+const resultSets = computed(() => qAllSets.value.filter(s => s && Array.isArray(s.columns) && s.columns.length > 0))
+const activeTab = computed(() => {
+  const sets = resultSets.value
+  const want = String(ui.resTab || '')
+  if (want.startsWith('result:')) {
+    const idx = Number(want.slice(7))
+    if (Number.isInteger(idx) && idx >= 0 && idx < sets.length) return want
+  }
+  if (want === 'info' || want === 'profile' || want === 'status') return want
+  return sets.length ? 'result:0' : 'info'
+})
+const activeResultIndex = computed(() => {
+  const m = /^result:(\d+)$/.exec(activeTab.value)
+  if (!m) return -1
+  const idx = Number(m[1])
+  return idx >= 0 && idx < resultSets.value.length ? idx : -1
+})
+const activeResult = computed(() => activeResultIndex.value >= 0 ? resultSets.value[activeResultIndex.value] : null)
+const rows = computed(() => (activeResult.value && activeResult.value.rows) || [])
 const visibleRows = computed(() => rows.value)
-const cols = computed(() => (tab.result && tab.result.columns) || [])
-const hasGrid = computed(() => !!tab.result && cols.value.length > 0)
+const cols = computed(() => (activeResult.value && activeResult.value.columns) || [])
+const hasGrid = computed(() => !!activeResult.value && cols.value.length > 0)
+const qResultTruncated = computed(() => activeResult.value ? !!activeResult.value.truncated : !!(tab.result && tab.result.truncated))
+const qCanceledResult = computed(() => !!(tab.lastRun && tab.lastRun.canceled))
+function setResTab(key) {
+  ui.resTab = String(key || 'info')
+  ui.sel = { i: null, j: null }
+  selRow.value = -1
+  qScrollTop.value = 0
+  qWinStart.value = 0
+  qWinEnd.value = 0
+  clearBlobMeta()
+  nextTick(() => {
+    const el = gridScrollRef.value
+    if (el) el.scrollTop = 0
+    measureQGrid()
+  })
+}
+/* 结果页签「信息 / 剖析 / 状态」的展示数据 */
+const qInfoMessages = computed(() => {
+  const out = []
+  if (tab.running) out.push({ level: 'info', text: '正在执行 SQL…' })
+  if (tab.error) {
+    out.push({ level: 'err', text: tab.error })
+    out.push({ level: 'err', text: '执行失败 · 用时 ' + fmtElapsed((tab.lastRun && tab.lastRun.ms) || 0) })
+    return out
+  }
+  if (tab.canceled && !tab.result && tab.lastRun) {
+    out.push({ level: 'warn', text: '查询已停止 · 用时 ' + fmtElapsed(tab.lastRun.ms) })
+    return out
+  }
+  const r = tab.result
+  if (!r) return out
+  const sets = qAllSets.value
+  if (r.streaming) {
+    out.push({ level: 'info', text: '流式查询接收中：已返回 ' + ((activeResult.value && activeResult.value.rows.length) || 0) + ' 行…' })
+  } else if (qCanceledResult.value) {
+    out.push({ level: 'warn', text: '查询已停止（保留已取回的结果） · 用时 ' + fmtElapsed((tab.lastRun && tab.lastRun.ms) || r.ms || 0) })
+  } else {
+    out.push({ level: 'ok', text: '执行成功' + (r.multi > 1 ? ' · 共 ' + r.multi + ' 条语句' : '') + ' · 用时 ' + fmtElapsed(r.ms || r.elapsed_ms || 0) })
+  }
+  const streamDone = !!r.streaming_done && !Array.isArray(r.sets)
+  if (streamDone) {
+    out.push({ level: 'info', text: '返回 ' + rows.value.length + ' 行' + (activeResult.value && activeResult.value.truncated ? '（已截断）' : '（未截断）') + ' · 流式查询' })
+    return out
+  }
+  let rn = 0
+  sets.forEach((s, i) => {
+    const isRes = s && Array.isArray(s.columns) && s.columns.length > 0
+    if (isRes) rn++
+    const ms = fmtElapsed(s.elapsed_ms || 0)
+    if (isRes) {
+      out.push({ level: s.truncated ? 'warn' : 'info', text: '结果 ' + rn + '：返回 ' + ((s.rows && s.rows.length) || 0) + ' 行' + (s.truncated ? '（已截断）' : '（未截断）') + ' · 用时 ' + ms })
+    } else {
+      out.push({ level: 'info', text: '语句 ' + (i + 1) + '：影响 ' + (s.affected_rows || 0) + ' 行 · 用时 ' + ms })
+    }
+  })
+  if (tab.lastRun && tab.lastRun.at) out.push({ level: 'info', text: '最后执行：' + fmtFull(tab.lastRun.at) })
+  return out
+})
+const qProfileRows = computed(() => {
+  const out = []
+  if (tab.error) {
+    out.push({ step: '执行', status: '失败', rows: '-', affected: '-', ms: fmtElapsed((tab.lastRun && tab.lastRun.ms) || 0), note: tab.error || '' })
+    return out
+  }
+  const sets = qAllSets.value
+  if (!sets.length) {
+    if (tab.canceled && tab.lastRun) out.push({ step: '执行', status: '已停止', rows: '-', affected: '-', ms: fmtElapsed(tab.lastRun.ms || 0), note: '查询已取消' })
+    return out
+  }
+  let rn = 0
+  sets.forEach((s, i) => {
+    const isRes = s && Array.isArray(s.columns) && s.columns.length > 0
+    if (isRes) rn++
+    out.push({
+      step: isRes ? ('结果 ' + rn) : ('语句 ' + (i + 1)),
+      status: qCanceledResult.value ? '已停止' : ((tab.result && tab.result.streaming) ? '进行中' : '成功'),
+      rows: isRes ? String((s.rows && s.rows.length) || 0) : '-',
+      affected: isRes ? '-' : String(s.affected_rows || 0),
+      ms: fmtElapsed(s.elapsed_ms || 0),
+      note: isRes ? (s.truncated ? '已截断' : '') : '无结果集'
+    })
+  })
+  const totalRows = resultSets.value.reduce((a, s) => a + ((s.rows && s.rows.length) || 0), 0)
+  const totalAffected = sets.filter(s => !(s && Array.isArray(s.columns) && s.columns.length > 0)).reduce((a, s) => a + (s.affected_rows || 0), 0)
+  out.push({
+    step: '合计',
+    status: tab.error ? '失败' : (qCanceledResult.value ? '已停止' : ((tab.result && tab.result.streaming) ? '进行中' : '成功')),
+    rows: String(totalRows),
+    affected: String(totalAffected),
+    ms: fmtElapsed((tab.result && (tab.result.ms || tab.result.elapsed_ms)) || (tab.lastRun && tab.lastRun.ms) || 0),
+    note: (tab.result && tab.result.streaming) ? '流式查询' : ((tab.result && tab.result.multi > 1) ? (tab.result.multi + ' 条语句') : '')
+  })
+  return out
+})
+const qStatusRows = computed(() => {
+  const r = tab.result
+  const sets = qAllSets.value
+  const totalRows = resultSets.value.reduce((a, s) => a + ((s.rows && s.rows.length) || 0), 0)
+  const totalAffected = sets.filter(s => !(s && Array.isArray(s.columns) && s.columns.length > 0)).reduce((a, s) => a + (s.affected_rows || 0), 0)
+  const c = ctxConn.value
+  const state = tab.running ? '执行中' : (tab.error ? '失败' : (qCanceledResult.value ? '已停止' : (r ? '成功' : (tab.canceled ? '已停止' : '等待执行'))))
+  const mode = r && r.streaming ? '流式查询（接收中）' : (r && r.streaming_done ? '流式查询' : '普通查询')
+  return [
+    { k: '执行状态', v: state },
+    { k: '连接', v: c ? c.name : (tab.connId || '-') },
+    { k: '当前数据库', v: tab.database || (c && c.dbname) || '-' },
+    { k: '语句数', v: r && r.multi > 1 ? String(r.multi) : '1' },
+    { k: '结果集数', v: String(resultSets.value.length) },
+    { k: '返回行数', v: String(totalRows) },
+    { k: '影响行数', v: String(totalAffected) },
+    { k: '用时', v: fmtElapsed((r && (r.ms || r.elapsed_ms)) || (tab.lastRun && tab.lastRun.ms) || 0) },
+    { k: '最后执行', v: (r && r.at) ? fmtFull(r.at) : (tab.lastRun ? fmtFull(tab.lastRun.at) : '-') },
+    { k: '执行模式', v: mode },
+    { k: '结果截断', v: resultSets.value.some(s => s.truncated) ? '是（已截断）' : '否' },
+    { k: '错误', v: tab.error || '-' }
+  ]
+})
 /* 结果表格行虚拟滚动：所有结果行都纳入滚动范围（总高度 = 行数 × 行高），
    只按当前滚动位置渲染视口附近的行；拖到中间/底部即时渲染对应位置的行，无缝滚动。 */
 const Q_ROW_H = 30
@@ -582,6 +724,26 @@ function clearBlobMeta() {
   ui.blobSeq++
   ui.blobMeta = {}
 }
+let qResResultRef = null
+watch(() => tab.result, (r) => {
+  if (r === qResResultRef) return
+  qResResultRef = r
+  const sets = (r && Array.isArray(r.sets)) ? r.sets : (r ? [r] : [])
+  const hasResultSet = sets.some(s => s && Array.isArray(s.columns) && s.columns.length > 0)
+  ui.resTab = hasResultSet ? 'result:0' : 'info'
+  ui.sel = { i: null, j: null }
+  selRow.value = -1
+  qScrollTop.value = 0
+  qWinStart.value = 0
+  qWinEnd.value = 0
+  clearBlobMeta()
+}, { immediate: true })
+watch(() => tab.error, (e) => {
+  if (e && !tab.result) ui.resTab = 'info'
+})
+watch(activeTab, () => {
+  nextTick(() => { measureQGrid() })
+})
 function binIsNull(ri, ci, v) {
   const m = binMetaAt(ri, ci)
   if (m && !m.loading) return !!m.is_null
@@ -1038,6 +1200,10 @@ onBeforeUnmount(() => {
           <template v-else><svg class="ic"><use href="#i-play"/></svg>运行 <span class="kbd">Ctrl+Enter</span></template>
         </button>
         <button class="btn ghost stop-btn" id="btnStop" title="停止当前查询（Esc）" :disabled="!tab.running" @click="stop">■ 停止</button>
+        <label class="q-stream-opt" title="流式查询：不限制返回行数，先显示前面的行，后续边查边追加；超大结果会占用浏览器内存，可随时停止">
+          <input type="checkbox" id="qStreamToggle" v-model="tab.streaming" @change="wsSave()">
+          <span>流式查询</span>
+        </label>
         <span class="ctx-pill" id="qConnDb" :title="'当前连接：' + (ctxConn ? ctxConn.name : '未选择') + '；数据库：' + (selectedDb || '未选择（连接默认）')">
           <select id="qConnSelect" class="ctx-select ctx-conn" :value="tab.connId" aria-label="切换连接" @change="onConnSelectChange">
             <option v-for="c in connList" :key="c.id" :value="c.id">{{ c.name }}</option>
@@ -1104,41 +1270,8 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
-      <!-- error -->
-      <template v-else-if="tab.error">
-        <div class="res-bar">
-          <span class="fail"><svg class="ic"><use href="#i-x"/></svg> 执行失败</span>
-          <span>{{ fmtElapsed((tab.lastRun && tab.lastRun.ms) || 0) }}</span>
-          <span v-if="tab.lastRun" class="last-run" :title="'最后执行：' + fmtFull(tab.lastRun.at)">最后执行 {{ fmtClock(tab.lastRun.at) }}</span>
-          <span class="spacer"></span>
-          <button class="btn ghost" id="btnRerunErr" style="height:22px" @click="run"><svg class="ic"><use href="#i-play"/></svg>重新运行</button>
-        </div>
-        <div class="empty q-error">
-          <svg class="ic"><use href="#i-x"/></svg>
-          <b>查询执行失败</b>
-          <span class="q-err-msg">{{ tab.error }}</span>
-          <span>SQL 保留在编辑器中，可修改后重新运行（Ctrl+Enter）</span>
-        </div>
-      </template>
-
-      <!-- canceled -->
-      <template v-else-if="tab.canceled && tab.lastRun">
-        <div class="res-bar">
-          <span class="fail"><svg class="ic"><use href="#i-x"/></svg> 已停止</span>
-          <span>用时 {{ fmtElapsed(tab.lastRun.ms) }}</span>
-          <span class="last-run" :title="'最后执行：' + fmtFull(tab.lastRun.at)">最后执行 {{ fmtClock(tab.lastRun.at) }}</span>
-          <span class="spacer"></span>
-          <button class="btn ghost" id="btnRerun" style="height:22px" @click="run"><svg class="ic"><use href="#i-play"/></svg>重新运行</button>
-        </div>
-        <div class="empty">
-          <svg class="ic"><use href="#i-x"/></svg>
-          <b>查询已停止</b>
-          <span>SQL 保留在编辑器中，可修改后重新运行（Ctrl+Enter）</span>
-        </div>
-      </template>
-
       <!-- waiting -->
-      <template v-else-if="!tab.result && !tab.ran">
+      <template v-else-if="!tab.result && !tab.ran && !tab.error">
         <div class="empty">
           <svg class="ic"><use href="#i-play"/></svg>
           <b>等待执行</b>
@@ -1146,8 +1279,8 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
-      <!-- success -->
-      <template v-else-if="tab.result">
+      <!-- executed: success / error / canceled / running with old result -->
+      <template v-else>
         <div class="res-bar">
           <template v-if="tab.running">
             <span class="run-tag"><span class="spin"></span> 执行中</span>
@@ -1155,101 +1288,202 @@ onBeforeUnmount(() => {
             <span class="spacer"></span>
             <button class="btn ghost" id="resStopBtn" style="height:22px" @click="stop">■ 停止查询</button>
           </template>
-          <template v-else>
-            <span class="ok"><svg class="ic"><use href="#i-check"/></svg> 执行成功</span>
-            <span v-if="cols.length">{{ rows.length }} 行</span>
+          <template v-else-if="tab.error">
+            <span class="fail"><svg class="ic"><use href="#i-x"/></svg> 执行失败</span>
+            <span>{{ fmtElapsed((tab.lastRun && tab.lastRun.ms) || 0) }}</span>
+            <span v-if="tab.lastRun" class="last-run" :title="'最后执行：' + fmtFull(tab.lastRun.at)">最后执行 {{ fmtClock(tab.lastRun.at) }}</span>
+            <span class="spacer"></span>
+            <button class="btn ghost" id="btnRerunErr" style="height:22px" @click="run"><svg class="ic"><use href="#i-play"/></svg>重新运行</button>
+          </template>
+          <template v-else-if="tab.canceled && !tab.result && tab.lastRun">
+            <span class="fail"><svg class="ic"><use href="#i-x"/></svg> 已停止</span>
+            <span>用时 {{ fmtElapsed(tab.lastRun.ms) }}</span>
+            <span class="last-run" :title="'最后执行：' + fmtFull(tab.lastRun.at)">最后执行 {{ fmtClock(tab.lastRun.at) }}</span>
+            <span class="spacer"></span>
+            <button class="btn ghost" id="btnRerun" style="height:22px" @click="run"><svg class="ic"><use href="#i-play"/></svg>重新运行</button>
+          </template>
+          <template v-else-if="tab.result">
+            <span v-if="qCanceledResult" class="fail"><svg class="ic"><use href="#i-x"/></svg> 已停止</span>
+            <span v-else class="ok"><svg class="ic"><use href="#i-check"/></svg> 执行成功</span>
+            <span v-if="activeResult && cols.length">{{ rows.length }} 行</span>
             <span v-else>影响 {{ tab.result.affected_rows }} 行</span>
             <span>{{ fmtElapsed(tab.result.ms || 0) }}</span>
             <span class="last-run" :title="'最后执行：' + fmtFull(tab.result.at)">最后执行 {{ fmtClock(tab.result.at) }}</span>
-            <span class="pill">{{ tab.result.truncated ? '已截断' : '未截断' }}</span>
+            <span class="pill">{{ qResultTruncated ? '已截断' : '未截断' }}</span>
+            <span v-if="tab.result.streaming" class="pill" style="color:var(--accent);border-color:var(--accent)">流式加载中…</span>
+            <span v-else-if="tab.result.streaming_done" class="pill" title="流式查询：不限制后端返回行数，边接收边渲染">流式</span>
+            <span v-if="tab.result.error" class="pill" style="color:var(--accent);border-color:var(--accent)" :title="tab.result.error">部分失败</span>
             <span v-if="tab.result.selected" class="pill" style="color:var(--accent);border-color:var(--accent)">选中片段 {{ tab.result.len }} 字符</span>
             <span v-if="tab.result.multi > 1" class="pill">{{ tab.result.multi }} 条语句</span>
             <span v-if="qVirtual" class="pill" title="按滚动位置动态渲染可见行，支持滚动查看全部结果">虚拟滚动</span>
-            <div v-if="cols.length" class="uv-view-switch" role="group" aria-label="结果视图">
+            <div v-if="activeResult && cols.length" class="uv-view-switch" role="group" aria-label="结果视图">
               <button type="button" :class="{ on: ui.view === 'grid' }" @click="setQView('grid')">网格视图</button>
               <button type="button" :class="{ on: ui.view === 'form' }" @click="setQView('form')">表单视图</button>
             </div>
             <span class="spacer"></span>
-            <button class="btn ghost" id="btnExportRes" style="height:22px" :disabled="exporting" @click="exportCsv"><svg class="ic"><use href="#i-down"/></svg>导出</button>
+            <button class="btn ghost" id="btnExportRes" style="height:22px" :disabled="exporting || !cols.length" @click="exportCsv"><svg class="ic"><use href="#i-down"/></svg>导出</button>
           </template>
         </div>
-        <div v-if="!cols.length" class="empty">
-          <svg class="ic"><use href="#i-check"/></svg>
-          <b>执行成功</b>
-          <span>影响 {{ tab.result.affected_rows }} 行 · 用时 {{ fmtElapsed(tab.result.ms || 0) }}</span>
+
+        <div class="q-res-tabs" id="qResTabs" role="tablist" aria-label="查询结果标签">
+          <button v-for="(rs, i) in resultSets" :key="'rt' + i" type="button" role="tab" class="q-res-tab" :class="{ on: activeTab === 'result:' + i }" :aria-selected="activeTab === 'result:' + i" :id="'qResTab' + (i + 1)" @click="setResTab('result:' + i)">结果{{ i + 1 }}</button>
+          <button type="button" role="tab" class="q-res-tab" :class="{ on: activeTab === 'info' }" :aria-selected="activeTab === 'info'" id="qResTabInfo" @click="setResTab('info')">信息</button>
+          <button type="button" role="tab" class="q-res-tab" :class="{ on: activeTab === 'profile' }" :aria-selected="activeTab === 'profile'" id="qResTabProfile" @click="setResTab('profile')">剖析</button>
+          <button type="button" role="tab" class="q-res-tab" :class="{ on: activeTab === 'status' }" :aria-selected="activeTab === 'status'" id="qResTabStatus" @click="setResTab('status')">状态</button>
+          <span class="spacer"></span>
+          <span v-if="resultSets.length > 1" class="q-res-tabs-hint">{{ resultSets.length }} 个结果集</span>
         </div>
-        <div v-else class="grid-scroll qres-scroll" id="qResultsGrid" ref="gridScrollRef" @scroll.passive="onQGridScroll">
-          <table class="grid" data-grid="res" ref="gridRef">
-            <thead>
-              <tr>
-                <th style="width:1%" class="rowno">#</th>
-                <th v-for="(c, ci) in cols" :key="ci" :class="{ pl: c.pk }">{{ c.name }}<span class="tname">{{ c.type_name || c.type }}</span></th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="qTopPad > 0" class="q-vspace" aria-hidden="true"><td :colspan="qColspan" :style="{ height: qTopPad + 'px' }"></td></tr>
-              <tr v-for="vr in qVrows" :key="'qr' + vr.ri" :data-i="vr.ri" class="q-drow"
-                  v-memo="[vr.cells, selRow === vr.ri, ui.sel ? (ui.sel.i + ':' + ui.sel.j) : '', blobTick]"
-                  :class="{ sel: selRow === vr.ri, 'uv-q-row-sel': ui.sel && ui.sel.i === vr.ri }" @click="onResultRowClick($event, vr.ri)">
-                <td class="rowno">{{ vr.ri + 1 }}</td>
-                <td v-for="(cd, ci) in vr.cells" :key="ci" :data-j="ci"
-                    :class="[cd.cls, cd.bin ? 'bin' : '', (ui.sel && ui.sel.i === vr.ri && ui.sel.j === ci) ? 'uv-q-cell-sel' : '']"
-                    :title="cd.title">
-                  <template v-if="cd.bin">
-                    <span v-if="binIsNull(vr.ri, ci, cd.v)" class="nul">NULL</span>
-                    <span v-else class="bin-ph">{{ binPlaceholderText(vr.ri, ci, cd.v) }}</span>
-                  </template>
-                  <template v-else-if="cd.badge"><span class="badge" :class="cd.badgeCls">{{ cd.text }}</span></template>
-                  <template v-else>{{ cd.text }}</template>
-                </td>
-              </tr>
-              <tr v-if="qBottomPad > 0" class="q-vspace" aria-hidden="true"><td :colspan="qColspan" :style="{ height: qBottomPad + 'px' }"></td></tr>
-            </tbody>
-          </table>
-        </div>
-        <template v-if="cols.length">
-          <div v-if="ui.view === 'form'" id="uvQForm" class="uv-form-view uv-q-form">
-            <div class="uv-form-head">
-              <span><svg class="ic"><use href="#i-edit"/></svg> <b>表单视图</b></span>
-              <span class="uv-form-meta">查询结果 · 只读</span>
-              <span class="badge" style="font:600 10.5px var(--font-mono);border:1px solid var(--border);border-radius:99px;padding:1px 8px;background:transparent;color:var(--fg)">行 {{ qFormRowIndex + 1 }} / {{ visibleRows.length }}</span>
-              <button type="button" class="btn ghost" title="上一行" @click="qFormNav(-1)">↑ 上一行</button>
-              <button type="button" class="btn ghost" title="下一行" @click="qFormNav(1)">↓ 下一行</button>
-              <span class="spacer"></span>
+
+        <!-- 信息 -->
+        <template v-if="activeTab === 'info'">
+          <template v-if="tab.error">
+            <div class="empty q-error">
+              <svg class="ic"><use href="#i-x"/></svg>
+              <b>查询执行失败</b>
+              <span class="q-err-msg">{{ tab.error }}</span>
+              <span>SQL 保留在编辑器中，可修改后重新运行（Ctrl+Enter）</span>
             </div>
-            <div v-if="!qFormRow" class="uv-form-empty">查询结果没有数据行</div>
-            <div v-else class="uv-form-body">
-              <div v-for="(c, ci) in cols" :key="c.name + ':' + ci" class="uv-form-item" :data-j="ci"
-                   @click="selectQFormField(qFormRowIndex, ci)">
-                <div class="uv-form-label">
-                  <b>{{ c.name }}</b>
-                  <span v-if="c.type || c.type_name" class="uv-form-type">{{ c.type || c.type_name }}</span>
-                </div>
-                <div class="uv-form-val" :class="{ nul: isNullVal(qFormRow[ci]) }">
-                  <button v-if="isBinaryCol(c)" type="button" class="btn ghost uv-form-btn uv-q-bin uv-bin-open" @click="openQExtCell(qFormRowIndex, ci)">
-                    <span v-if="binIsNull(qFormRowIndex, ci, qFormRow[ci])" class="nul">NULL</span>
-                    <span v-else class="bin-ph">{{ binPlaceholderText(qFormRowIndex, ci, qFormRow[ci]) }}</span>
-                  </button>
-                  <template v-else>{{ isNullVal(qFormRow[ci]) ? 'NULL' : valueText(qFormRow[ci]) }}</template>
+          </template>
+          <template v-else-if="tab.canceled && !tab.result && tab.lastRun">
+            <div class="empty">
+              <svg class="ic"><use href="#i-x"/></svg>
+              <b>查询已停止</b>
+              <span>SQL 保留在编辑器中，可修改后重新运行（Ctrl+Enter）</span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="q-info-panel" id="qInfoPanel">
+              <div class="q-subhead">执行信息</div>
+              <div v-if="qInfoMessages.length" class="q-info-list">
+                <div v-for="(m, i) in qInfoMessages" :key="i" class="q-info-line" :class="m.level"><span class="q-info-dot"></span><span>{{ m.text }}</span></div>
+              </div>
+              <div v-if="tab.result && !resultSets.length" class="q-info-big">
+                <b>执行成功</b>
+                <span>影响 {{ tab.result.affected_rows }} 行 · 用时 {{ fmtElapsed(tab.result.ms || 0) }}</span>
+              </div>
+              <div class="q-subhead" style="margin-top:12px">执行 SQL</div>
+              <pre class="q-info-sql">{{ tab.sql }}</pre>
+            </div>
+          </template>
+        </template>
+
+        <!-- 剖析 -->
+        <template v-else-if="activeTab === 'profile'">
+          <div class="q-profile-panel" id="qProfilePanel">
+            <div class="q-subhead">执行剖析</div>
+            <table class="grid q-meta-grid">
+              <thead>
+                <tr><th>步骤</th><th>状态</th><th>返回行数</th><th>影响行数</th><th>用时</th><th>备注</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="(p, i) in qProfileRows" :key="i">
+                  <td>{{ p.step }}</td>
+                  <td>{{ p.status }}</td>
+                  <td class="num">{{ p.rows }}</td>
+                  <td class="num">{{ p.affected }}</td>
+                  <td class="num">{{ p.ms }}</td>
+                  <td class="muted">{{ p.note }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+
+        <!-- 状态 -->
+        <template v-else-if="activeTab === 'status'">
+          <div class="q-status-panel" id="qStatusPanel">
+            <div class="q-subhead">执行状态</div>
+            <table class="grid q-meta-grid q-status-grid">
+              <tbody>
+                <tr v-for="(it, i) in qStatusRows" :key="i">
+                  <td class="q-meta-k">{{ it.k }}</td>
+                  <td class="q-meta-v">{{ it.v }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+
+        <!-- 结果集 -->
+        <template v-else-if="activeResult">
+          <div v-if="!cols.length" class="empty">
+            <svg class="ic"><use href="#i-check"/></svg>
+            <b>执行成功</b>
+            <span>影响 {{ tab.result.affected_rows }} 行 · 用时 {{ fmtElapsed(tab.result.ms || 0) }}</span>
+          </div>
+          <div v-else class="grid-scroll qres-scroll" id="qResultsGrid" ref="gridScrollRef" @scroll.passive="onQGridScroll">
+            <table class="grid" data-grid="res" ref="gridRef">
+              <thead>
+                <tr>
+                  <th style="width:1%" class="rowno">#</th>
+                  <th v-for="(c, ci) in cols" :key="ci" :class="{ pl: c.pk }">{{ c.name }}<span class="tname">{{ c.type_name || c.type }}</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-if="qTopPad > 0" class="q-vspace" aria-hidden="true"><td :colspan="qColspan" :style="{ height: qTopPad + 'px' }"></td></tr>
+                <tr v-for="vr in qVrows" :key="'qr' + vr.ri" :data-i="vr.ri" class="q-drow"
+                    v-memo="[vr.cells, selRow === vr.ri, ui.sel ? (ui.sel.i + ':' + ui.sel.j) : '', blobTick]"
+                    :class="{ sel: selRow === vr.ri, 'uv-q-row-sel': ui.sel && ui.sel.i === vr.ri }" @click="onResultRowClick($event, vr.ri)">
+                  <td class="rowno">{{ vr.ri + 1 }}</td>
+                  <td v-for="(cd, ci) in vr.cells" :key="ci" :data-j="ci"
+                      :class="[cd.cls, cd.bin ? 'bin' : '', (ui.sel && ui.sel.i === vr.ri && ui.sel.j === ci) ? 'uv-q-cell-sel' : '']"
+                      :title="cd.title">
+                    <template v-if="cd.bin">
+                      <span v-if="binIsNull(vr.ri, ci, cd.v)" class="nul">NULL</span>
+                      <span v-else class="bin-ph">{{ binPlaceholderText(vr.ri, ci, cd.v) }}</span>
+                    </template>
+                    <template v-else-if="cd.badge"><span class="badge" :class="cd.badgeCls">{{ cd.text }}</span></template>
+                    <template v-else>{{ cd.text }}</template>
+                  </td>
+                </tr>
+                <tr v-if="qBottomPad > 0" class="q-vspace" aria-hidden="true"><td :colspan="qColspan" :style="{ height: qBottomPad + 'px' }"></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <template v-if="cols.length">
+            <div v-if="ui.view === 'form'" id="uvQForm" class="uv-form-view uv-q-form">
+              <div class="uv-form-head">
+                <span><svg class="ic"><use href="#i-edit"/></svg> <b>表单视图</b></span>
+                <span class="uv-form-meta">查询结果 · 只读</span>
+                <span class="badge" style="font:600 10.5px var(--font-mono);border:1px solid var(--border);border-radius:99px;padding:1px 8px;background:transparent;color:var(--fg)">行 {{ qFormRowIndex + 1 }} / {{ visibleRows.length }}</span>
+                <button type="button" class="btn ghost" title="上一行" @click="qFormNav(-1)">↑ 上一行</button>
+                <button type="button" class="btn ghost" title="下一行" @click="qFormNav(1)">↓ 下一行</button>
+                <span class="spacer"></span>
+              </div>
+              <div v-if="!qFormRow" class="uv-form-empty">查询结果没有数据行</div>
+              <div v-else class="uv-form-body">
+                <div v-for="(c, ci) in cols" :key="c.name + ':' + ci" class="uv-form-item" :data-j="ci"
+                     @click="selectQFormField(qFormRowIndex, ci)">
+                  <div class="uv-form-label">
+                    <b>{{ c.name }}</b>
+                    <span v-if="c.type || c.type_name" class="uv-form-type">{{ c.type || c.type_name }}</span>
+                  </div>
+                  <div class="uv-form-val" :class="{ nul: isNullVal(qFormRow[ci]) }">
+                    <button v-if="isBinaryCol(c)" type="button" class="btn ghost uv-form-btn uv-q-bin uv-bin-open" @click="openQExtCell(qFormRowIndex, ci)">
+                      <span v-if="binIsNull(qFormRowIndex, ci, qFormRow[ci])" class="nul">NULL</span>
+                      <span v-else class="bin-ph">{{ binPlaceholderText(qFormRowIndex, ci, qFormRow[ci]) }}</span>
+                    </button>
+                    <template v-else>{{ isNullVal(qFormRow[ci]) ? 'NULL' : valueText(qFormRow[ci]) }}</template>
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
-          <ExtBox :open="ui.extOpen" :height="ui.extHeight" :meta="qExtInfo.meta" :mode="qExtInfo.mode"
-                  :badge="qExtInfo.badge" :badge-class="qExtInfo.badgeClass" :text="qExtInfo.text"
-                  :read-only="true" :is-binary="qExtInfo.mode === 'HEX'" :hint="qExtInfo.hint"
-                  :status="qExtInfo.status" :status-err="qExtInfo.statusErr" :error="qExtInfo.error"
-                  :show-save="false" :show-submit="false" :doc-switch="false" :doc-mode="false" :layout-key="ui.view"
-                  @close="ui.extOpen = false" @update:height="v => ui.extHeight = v" @reset-height="ui.extHeight = null" />
-          <div class="uv-ext-foot-bar">
-            <button type="button" class="btn ghost uv-ext-toggle" :class="{ on: ui.extOpen }"
-                    title="打开/关闭扩展框（点击二进制单元格会自动打开）" @click="ui.extOpen = !ui.extOpen">
-              <svg class="ic"><use href="#i-edit"/></svg><span>{{ ui.extOpen ? '关闭扩展框' : '扩展框' }}</span>
-            </button>
-            <span class="uv-ext-foot-info">{{ qExtFootInfo }}</span>
-            <span class="spacer"></span>
-            <span class="uv-ext-foot-hint">单击结果单元格查看；二进制自动以 HEX 打开；查询结果只读</span>
-          </div>
+            <ExtBox :open="ui.extOpen" :height="ui.extHeight" :meta="qExtInfo.meta" :mode="qExtInfo.mode"
+                    :badge="qExtInfo.badge" :badge-class="qExtInfo.badgeClass" :text="qExtInfo.text"
+                    :read-only="true" :is-binary="qExtInfo.mode === 'HEX'" :hint="qExtInfo.hint"
+                    :status="qExtInfo.status" :status-err="qExtInfo.statusErr" :error="qExtInfo.error"
+                    :show-save="false" :show-submit="false" :doc-switch="false" :doc-mode="false" :layout-key="ui.view"
+                    @close="ui.extOpen = false" @update:height="v => ui.extHeight = v" @reset-height="ui.extHeight = null" />
+            <div class="uv-ext-foot-bar">
+              <button type="button" class="btn ghost uv-ext-toggle" :class="{ on: ui.extOpen }"
+                      title="打开/关闭扩展框（点击二进制单元格会自动打开）" @click="ui.extOpen = !ui.extOpen">
+                <svg class="ic"><use href="#i-edit"/></svg><span>{{ ui.extOpen ? '关闭扩展框' : '扩展框' }}</span>
+              </button>
+              <span class="uv-ext-foot-info">{{ qExtFootInfo }}</span>
+              <span class="spacer"></span>
+              <span class="uv-ext-foot-hint">单击结果单元格查看；二进制自动以 HEX 打开；查询结果只读</span>
+            </div>
+          </template>
         </template>
       </template>
     </div>

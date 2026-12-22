@@ -138,6 +138,33 @@ inline void fill_columns(const uvcpp::uvcpp_db_table& table, ResultSet& rs) {
   }
 }
 
+/// 流式查询用：只有列名 + 当前行样本，按同样规则推断类型。
+inline void fill_columns_from_row(const std::vector<std::string>& names,
+                                  const uvcpp::uvcpp_db_row& row,
+                                  std::vector<ColumnMeta>* out) {
+  out->clear();
+  const size_t ncols = names.size();
+  out->reserve(ncols);
+  for (size_t i = 0; i < ncols; ++i) {
+    ColumnMeta cm;
+    cm.name = names[i];
+    cm.nullable = true;
+    const uvcpp::uvcpp_db_value* sample = nullptr;
+    if (i < row.cells().size() && !row.cells()[i].is_null())
+      sample = &row.cells()[i];
+    else if (i < row.cells().size())
+      sample = &row.cells()[i];
+    if (sample) {
+      cm.type = generic_type_name(sample->type());
+      cm.type_name = sample->native_type_name();
+      if (cm.type == std::string("unknown") && !cm.type_name.empty())
+        cm.type = generic_from_native(cm.type_name);
+    }
+    if (cm.type.empty()) cm.type = "unknown";
+    out->push_back(std::move(cm));
+  }
+}
+
 /// Oracle 的定点数规范名兜底。
 ///
 /// 本机安装的 libuvcpp（1.15.2 快照）的 ODBC 驱动没有把

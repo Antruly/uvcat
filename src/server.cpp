@@ -87,6 +87,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -297,6 +298,46 @@ struct ProxyTunnelInfo {
   bool valid() const { return local_port != 0; }
 };
 
+/// 连接建立成功后执行「会话初始化 SQL」：每条按后端方言切分后顺序执行，
+/// 任一语句失败即让连接建立失败（避免带着错误的会话参数继续工作）。
+bool apply_session_init_sql(DbSession* sess, const std::string& init_sql,
+                            std::string* err) {
+  if (!sess || init_sql.empty()) return true;
+  if (!has_cap(sess->capabilities(), DbCapability::Sql)) {
+    if (err) *err = "会话初始化 SQL 失败：当前数据库类型不支持 SQL 语句";
+    return false;
+  }
+  // 配置里「每条一行」：逐行按方言切分（一行里写多条用分号也可以），
+  // 这样用户不必为每条 SET 语句都手写分号。
+  std::vector<SqlFragment> frags;
+  std::string line;
+  std::istringstream iss(init_sql);
+  while (std::getline(iss, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const size_t b = line.find_first_not_of(" \t");
+    if (b == std::string::npos) continue;
+    const size_t e = line.find_last_not_of(" \t");
+    const std::string one = line.substr(b, e - b + 1);
+    std::vector<SqlFragment> part;
+    std::string split_err;
+    if (!split_sql(one, dialect_for_backend(sess->backend()), &part,
+                   &split_err)) {
+      if (err) *err = "会话初始化 SQL 解析失败：" + sanitize_error(split_err);
+      return false;
+    }
+    for (auto& f : part) frags.push_back(std::move(f));
+  }
+  for (size_t i = 0; i < frags.size(); ++i) {
+    ResultSet rs = sess->query(frags[i].text, {});
+    if (!rs.ok) {
+      if (err) *err = "会话初始化 SQL 第 " + std::to_string(i + 1) +
+                      " 条执行失败：" + sanitize_error(rs.error);
+      return false;
+    }
+  }
+  return true;
+}
+
 // 会话注册表：连接 id -> 会话
 class SessionRegistry {
  public:
@@ -388,6 +429,12 @@ class SessionRegistry {
           throw std::runtime_error(r.error + "（隧道 stderr：" + tail + "）");
         }
       }
+      throw std::runtime_error(r.error);
+    }
+    if (!apply_session_init_sql(r.session.get(), spec.init_sql, &r.error)) {
+      if (r.session) r.session->close();
+      if (proxy) proxy->close();
+      if (tunnel) tunnel->close();
       throw std::runtime_error(r.error);
     }
     std::string id = "c" + std::to_string(++next_id_);
@@ -541,6 +588,13 @@ class SessionRegistry {
     OpenSessionResult r =
         open_session_with_timeout(std::move(nsess), effective, timeout_ms);
     if (!r.ok) {
+      if (new_proxy && proxy) proxy->close();
+      if (new_tunnel && tunnel) tunnel->close();
+      if (err) *err = r.error;
+      return false;
+    }
+    if (!apply_session_init_sql(r.session.get(), spec.init_sql, &r.error)) {
+      if (r.session) r.session->close();
       if (new_proxy && proxy) proxy->close();
       if (new_tunnel && tunnel) tunnel->close();
       if (err) *err = r.error;
@@ -3739,6 +3793,7 @@ class UvcatServer::Impl {
       spec.ssl_cert = json_get(body, "ssl_cert");
       spec.ssl_key  = json_get(body, "ssl_key");
       spec.auto_reconnect = json_get_bool(body, "auto_reconnect", false);
+      spec.init_sql = json_get(body, "init_sql");
 
       // 连接字符集：body 里有就用，没有则保持 ConnectionSpec 默认（utf8mb4）。
       // 只做「是否允许」的校验，允许集合从服务器取（MySQL/MariaDB 查
@@ -4219,6 +4274,286 @@ class UvcatServer::Impl {
             n();
             delete w;
           });
+    });
+
+    // 流式查询：chunked NDJSON，先显示前面的行，后续持续追加；不套用 --max-rows 上限。
+    // 仅在客户端显式勾选「流式查询」时调用；普通 /api/query 行为不变。
+    app_.post("/api/query/stream", [this](uvcpp_web_request& req,
+                                          uvcpp_web_response& resp,
+                                          uvcpp_web_next next) {
+      std::string body(req.body_data(), req.body_size());
+      auto id = json_get(body, "connection_id");
+      auto sql = json_get(body, "sql");
+      const std::string schema_ctx = json_get(body, "schema");
+      auto params = json_get_array(body, "params");
+      if (id.empty() || sql.empty()) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"缺少 connection_id 或 sql\"}");
+        resp.end();
+        return;
+      }
+      const AuthInfo auth = auth_for(req);
+      MaskRuntime mask_rt;
+      std::string mask_tname, mcode, merr;
+      bool do_mask = false;
+      if (!resolve_mask_runtime(auth, "", false, true, &mask_rt, &mask_tname,
+                                &do_mask, &mcode, &merr)) {
+        nlohmann::json e;
+        e["ok"] = false;
+        e["code"] = mcode;
+        e["error"] = merr;
+        resp.status(400).json_str(e.dump());
+        resp.end();
+        return;
+      }
+      auto* sess = sessions_.get(id);
+      if (!sess) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"code\":\"unknown_connection\","
+            "\"error\":\"unknown connection\"}");
+        resp.end();
+        return;
+      }
+      std::string terr;
+      if (sessions_.tunnel_broken(id, &terr) &&
+          !sessions_.spec_of(id).auto_reconnect) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"code\":\"ssh_tunnel_down\",\"error\":\"" +
+            json_escape(terr) + "\"}");
+        resp.end();
+        return;
+      }
+      struct StreamCtx {
+        uvcpp_web_response* rp = nullptr;
+        std::atomic<bool> aborted{false};
+        std::mutex mu;
+        std::condition_variable cv;
+        bool paused = false;
+      };
+      auto ctx = std::make_shared<StreamCtx>();
+      ctx->rp = &resp;
+      resp.set_max_stream_buffer_bytes(256 * 1024);
+      resp.set_stream_finished_cb([ctx](int) {
+        ctx->aborted.store(true);
+        {
+          std::lock_guard<std::mutex> lk(ctx->mu);
+          ctx->paused = false;
+        }
+        ctx->cv.notify_all();
+      });
+      resp.on_drain([ctx]() {
+        {
+          std::lock_guard<std::mutex> lk(ctx->mu);
+          ctx->paused = false;
+        }
+        ctx->cv.notify_all();
+      });
+      resp.begin_chunked("application/x-ndjson; charset=utf-8");
+      auto post_chunk = [this, ctx](std::string chunk) {
+        app_.post([ctx, chunk = std::move(chunk)]() {
+          if (ctx->aborted.load()) return;
+          const bool ok = ctx->rp->write_chunk(chunk);
+          if (!ok) {
+            std::lock_guard<std::mutex> lk(ctx->mu);
+            ctx->paused = true;
+          }
+        });
+      };
+      auto wait_flow = [ctx]() -> bool {
+        std::unique_lock<std::mutex> lk(ctx->mu);
+        ctx->cv.wait(lk, [&] {
+          return ctx->aborted.load() || !ctx->paused;
+        });
+        return !ctx->aborted.load();
+      };
+      auto finish_stream = [this, post_chunk, ctx](std::string tail) {
+        post_chunk(std::move(tail));
+        app_.post([ctx]() {
+          if (!ctx->aborted.load()) ctx->rp->end();
+        });
+      };
+      auto cols_json = [](const std::vector<ColumnMeta>& cols) {
+        std::ostringstream o;
+        o << '[';
+        for (size_t i = 0; i < cols.size(); ++i) {
+          if (i) o << ',';
+          o << "{\"name\":\"" << json_escape(cols[i].name)
+            << "\",\"type\":\"" << json_escape(cols[i].type) << "\"";
+          if (!cols[i].type_name.empty())
+            o << ",\"type_name\":\"" << json_escape(cols[i].type_name) << "\"";
+          o << '}';
+        }
+        o << ']';
+        return o.str();
+      };
+      const std::string conn_name = sessions_.saved_name_of(id);
+      QueryHistory* hist = &history_;
+      auto* w = new uvcpp_work();
+      w->init();
+      w->queue_work(
+          app_.loop(),
+          [sess, id, sql, params, schema_ctx, auth, mask_rt, do_mask,
+           ctx, post_chunk, wait_flow, finish_stream, cols_json,
+           conn_name, hist](uvcpp_work*) mutable {
+            ScopedSchema schema_scope;
+            std::string schema_err;
+            if (!schema_scope.enter(sess, schema_ctx, &schema_err)) {
+              finish_stream("{\"t\":\"error\",\"ok\":false,\"error\":\"" +
+                            json_escape(sanitize_error(schema_err)) +
+                            "\"}\n");
+              return;
+            }
+            bool meta_sent = false;
+            uint64_t total_rows = 0;
+            std::string rows_buf;
+            size_t rows_in_buf = 0;
+            auto send_meta = [&](const std::vector<ColumnMeta>& cols) {
+              if (meta_sent) return;
+              meta_sent = true;
+              post_chunk("{\"t\":\"meta\",\"columns\":" + cols_json(cols) +
+                         "}\n");
+            };
+            auto flush_rows = [&]() {
+              if (rows_buf.empty()) return;
+              std::string chunk =
+                  "{\"t\":\"rows\",\"rows\":[" + rows_buf + "]}\n";
+              rows_buf.clear();
+              rows_in_buf = 0;
+              post_chunk(std::move(chunk));
+            };
+            auto add_row = [&](const std::vector<ColumnMeta>& cols,
+                               std::vector<std::string> row) -> bool {
+              if (ctx->aborted.load()) return false;
+              send_meta(cols);
+              if (do_mask) {
+                ResultSet tmp;
+                tmp.columns = cols;
+                tmp.rows.push_back(row);
+                mask_rt.mask_result(&tmp, sql, sess->database_name());
+                if (!tmp.rows.empty()) row = std::move(tmp.rows[0]);
+              }
+              if (!rows_buf.empty()) rows_buf += ',';
+              rows_buf += '[';
+              for (size_t i = 0; i < row.size(); ++i) {
+                if (i) rows_buf += ',';
+                rows_buf += '"';
+                rows_buf += json_escape(row[i]);
+                rows_buf += '"';
+              }
+              rows_buf += ']';
+              ++rows_in_buf;
+              ++total_rows;
+              if (rows_in_buf >= 200 || rows_buf.size() >= 256 * 1024 ||
+                  total_rows == 1) {
+                if (!wait_flow()) return false;
+                flush_rows();
+              }
+              return true;
+            };
+            auto done_event = [&](uint64_t elapsed_ms, uint64_t affected) {
+              return "{\"t\":\"done\",\"ok\":true,\"elapsed_ms\":" +
+                     std::to_string(elapsed_ms) +
+                     ",\"row_count\":" + std::to_string(total_rows) +
+                     ",\"affected_rows\":" + std::to_string(affected) + "}\n";
+            };
+            auto error_event = [](const std::string& msg,
+                                  const std::string& code) {
+              return "{\"t\":\"error\",\"ok\":false,\"error\":\"" +
+                     json_escape(sanitize_error(msg)) + "\",\"code\":\"" +
+                     json_escape(code) + "\"}\n";
+            };
+            auto record_history = [&](bool ok, const std::string& err,
+                                      uint64_t ms) {
+              if (!hist) return;
+              QueryHistoryEntry he;
+              he.ts = QueryHistory::now_iso8601_ms();
+              he.username = auth.username;
+              he.connection_id = id;
+              he.connection_name = conn_name;
+              he.connection_kind = sess->backend();
+              he.database = sess->database_name();
+              he.sql = sql;
+              he.elapsed_ms = ms;
+              he.ok = ok;
+              he.rows = total_rows;
+              if (!ok) {
+                he.error = sanitize_error(err);
+                he.error_code = "failed";
+              }
+              he.source = "stream";
+              hist->record(std::move(he));
+            };
+            auto finish_ok = [&](uint64_t elapsed, uint64_t affected) {
+              record_history(true, "", elapsed);
+              finish_stream(done_event(elapsed, affected));
+            };
+            auto finish_err = [&](const std::string& msg,
+                                  const std::string& code,
+                                  uint64_t elapsed) {
+              record_history(false, msg, elapsed);
+              finish_stream(error_event(msg, code));
+            };
+            const std::string kw = first_sql_keyword(sql);
+            const bool result_sql = kw == "SELECT" || kw == "SHOW" ||
+                                    kw == "DESC" || kw == "DESCRIBE" ||
+                                    kw == "EXPLAIN" || kw == "WITH" ||
+                                    kw == "TABLE" || kw == "VALUES" ||
+                                    kw == "CALL";
+            if (sess->supports_stream_query() && result_sql) {
+              auto sr = sess->query_stream(
+                  sql, params,
+                  [&](const std::vector<ColumnMeta>& cols,
+                      const std::vector<std::string>& row) {
+                    return add_row(cols, row);
+                  });
+              if (sr.ok && total_rows > 0) {
+                if (!wait_flow()) return;
+                flush_rows();
+                finish_ok(sr.elapsed_ms, 0);
+                return;
+              }
+              if (sr.ok && total_rows == 0) {
+                // 零行结果：回退普通查询取列名（仅结果语句，安全）
+                ResultSet rs = sess->query(sql, params);
+                if (!rs.ok) {
+                  finish_err(rs.error, "query_failed", rs.elapsed_ms);
+                  return;
+                }
+                send_meta(rs.columns);
+                for (const auto& row : rs.rows) {
+                  if (!add_row(rs.columns, row)) return;
+                }
+                if (!wait_flow()) return;
+                flush_rows();
+                finish_ok(rs.elapsed_ms, rs.affected_rows);
+                return;
+              }
+              if (!sr.ok && !sr.unsupported && total_rows > 0) {
+                if (!wait_flow()) return;
+                flush_rows();
+                finish_ok(sr.elapsed_ms, 0);
+                return;
+              }
+              if (ctx->aborted.load()) return;
+              // 不支持预处理或非结果语句：回退普通查询（完整提交，不重复执行）
+            }
+            ResultSet rs = sess->query(sql, params);
+            if (!rs.ok) {
+              finish_err(rs.error, "query_failed", rs.elapsed_ms);
+              return;
+            }
+            send_meta(rs.columns);
+            for (const auto& row : rs.rows) {
+              if (!add_row(rs.columns, row)) return;
+            }
+            if (!wait_flow()) return;
+            flush_rows();
+            finish_ok(rs.elapsed_ms, rs.affected_rows);
+          },
+          [w](uvcpp_work*, int) { delete w; });
+      // 流式响应：立刻放行中间件链，让框架安装 sink 并把响应切换到线上；
+      // 后续 chunk 由 worker 通过 app_.post 写回，最终由 finish_stream 调 end()。
+      next();
     });
 
     // 结果分页：把用户 SQL 包一层，按后端方言取 limit/offset。
@@ -7867,6 +8202,7 @@ class UvcatServer::Impl {
       << ",\"ssl_ca\":\"" << json_escape(c.ssl_ca) << "\""
       << ",\"ssl_cert\":\"" << json_escape(c.ssl_cert) << "\""
       << ",\"ssl_key\":\"" << json_escape(c.ssl_key) << "\""
+      << ",\"init_sql\":\"" << json_escape(c.init_sql) << "\""
       << "}";
     return o.str();
   }
@@ -7921,6 +8257,7 @@ class UvcatServer::Impl {
     spec.ssl_key = str("ssl_key");
     spec.save_password = boolean("save_password", false);
     spec.auto_reconnect = boolean("auto_reconnect", false);
+    spec.init_sql = str("init_sql");
     spec.proxy_type = str("proxy_type");
     spec.proxy_host = str("proxy_host");
     spec.proxy_port = 0;
@@ -15922,7 +16259,7 @@ class UvcatServer::Impl {
             {"tools", {{"listChanged", false}}},
             {"resources", {{"listChanged", false}}},
             {"prompts", {{"listChanged", false}}}};
-        result["serverInfo"] = {{"name", "uvcat"}, {"version", "0.3.3"}};
+        result["serverInfo"] = {{"name", "uvcat"}, {"version", "0.3.4"}};
         result["instructions"] =
             "UVcat local database service. Use uvcat_list_connections / uvcat_query "
             "to inspect data according to the API Key permissions; use "

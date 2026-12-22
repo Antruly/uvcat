@@ -159,6 +159,7 @@ bool ConnectionStore::load(std::string* err) {
             c.ssl_cert = str_field(*oit, "ssl_cert");
             c.ssl_key = str_field(*oit, "ssl_key");
             c.auto_reconnect = bool_field(*oit, "auto_reconnect", false);
+            c.init_sql = str_field(*oit, "init_sql");
             c.proxy_type = str_field(*oit, "proxy_type");
             c.proxy_host = str_field(*oit, "proxy_host");
             c.proxy_port = port_field(*oit, "proxy_port");
@@ -233,6 +234,7 @@ std::string ConnectionStore::to_json_locked(
     if (!c.ssl_cert.empty()) opts["ssl_cert"] = c.ssl_cert;
     if (!c.ssl_key.empty()) opts["ssl_key"] = c.ssl_key;
     if (c.auto_reconnect) opts["auto_reconnect"] = true;
+    if (!c.init_sql.empty()) opts["init_sql"] = c.init_sql;
     if (!c.proxy_type.empty()) {
       opts["proxy_type"] = c.proxy_type;
       opts["proxy_host"] = c.proxy_host;
@@ -287,6 +289,7 @@ std::string ConnectionStore::export_json(bool include_passwords,
     if (!c.ssl_cert.empty()) opts["ssl_cert"] = c.ssl_cert;
     if (!c.ssl_key.empty()) opts["ssl_key"] = c.ssl_key;
     if (c.auto_reconnect) opts["auto_reconnect"] = true;
+    if (!c.init_sql.empty()) opts["init_sql"] = c.init_sql;
     if (!c.proxy_type.empty()) {
       opts["proxy_type"] = c.proxy_type;
       opts["proxy_host"] = c.proxy_host;
@@ -377,6 +380,7 @@ bool ConnectionStore::import_json(const std::string& text,
       c.ssl_cert = str_field(*oit, "ssl_cert");
       c.ssl_key = str_field(*oit, "ssl_key");
       c.auto_reconnect = bool_field(*oit, "auto_reconnect", false);
+      c.init_sql = str_field(*oit, "init_sql");
       c.proxy_type = str_field(*oit, "proxy_type");
       c.proxy_host = str_field(*oit, "proxy_host");
       c.proxy_port = port_field(*oit, "proxy_port");

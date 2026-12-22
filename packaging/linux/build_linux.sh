@@ -186,7 +186,7 @@ gen_config() {
         -e "s|@RELEASE@|$release|g" > "$target"
 }
 
-# Deb: version 0.3.3 (no revision in metadata); local filename keeps _amd64.
+# Deb: version 0.3.4 (no revision in metadata); local filename keeps _amd64.
 DEBCFG="$BUILD_DIR/pkgroot/nfpm-deb.yaml"
 RPMCFG="$BUILD_DIR/pkgroot/nfpm-rpm.yaml"
 gen_config "$DEBCFG" amd64 "" 

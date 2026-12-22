@@ -27,7 +27,8 @@ const form = reactive({
   env: '开发',
   sshHost: '',
   sshPort: 22,
-  sshUser: ''
+  sshUser: '',
+  initItems: [{ enabled: true, sql: '' }]
 })
 const testState = reactive({ state: '', text: '' })
 const saving = ref(false)
@@ -114,6 +115,22 @@ watch(() => [form.type, form.host, form.port, form.db], () => {
 
 function isSqlite() { return form.type === 'sqlite' }
 function isSslCapable() { return form.type === 'mysql' || form.type === 'mariadb' }
+function isSqlInitCapable() { return !['redis', 'mongo'].includes(form.type) }
+function parseInitItems(text) {
+  const lines = String(text || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+  return lines.length ? lines.map(sql => ({ enabled: true, sql })) : [{ enabled: true, sql: '' }]
+}
+function addInitItem() { form.initItems.push({ enabled: true, sql: '' }) }
+function removeInitItem(i) {
+  form.initItems.splice(i, 1)
+  if (!form.initItems.length) form.initItems.push({ enabled: true, sql: '' })
+}
+function initSqlValue() {
+  return form.initItems
+    .filter(it => it.enabled && String(it.sql || '').trim())
+    .map(it => String(it.sql).trim())
+    .join('\n')
+}
 
 onMounted(async () => {
   if (props.conn) {
@@ -131,6 +148,7 @@ onMounted(async () => {
     form.sslCa = props.conn.ssl_ca || ''
     form.sslCert = props.conn.ssl_cert || ''
     form.sslKey = props.conn.ssl_key || ''
+    form.initItems = parseInitItems(props.conn.init_sql || '')
   } else {
     const t = props.conn ? props.conn.db : (form.type || 'mysql')
     syncType(t)
@@ -166,7 +184,8 @@ function payload() {
     ssl_mode: isSslCapable() ? String(form.sslMode || '').trim() : '',
     ssl_ca: isSslCapable() ? String(form.sslCa || '').trim() : '',
     ssl_cert: isSslCapable() ? String(form.sslCert || '').trim() : '',
-    ssl_key: isSslCapable() ? String(form.sslKey || '').trim() : ''
+    ssl_key: isSslCapable() ? String(form.sslKey || '').trim() : '',
+    init_sql: isSqlInitCapable() ? initSqlValue() : ''
   }
 }
 
@@ -186,7 +205,8 @@ async function testConn() {
       kind: p.kind, host: p.host, port: p.port, user: p.user, password: p.password,
       database: p.database, charset: p.charset || undefined,
       ssl_mode: p.ssl_mode || undefined, ssl_ca: p.ssl_ca || undefined,
-      ssl_cert: p.ssl_cert || undefined, ssl_key: p.ssl_key || undefined
+      ssl_cert: p.ssl_cert || undefined, ssl_key: p.ssl_key || undefined,
+      init_sql: p.init_sql || undefined
     }
     if (p.saved_connection) spec.saved_connection = p.saved_connection
     const j = await testConnection(spec)
@@ -225,7 +245,8 @@ async function save() {
     String(oldConn.ssl_ca || '') !== String(p.ssl_ca || '') ||
     String(oldConn.ssl_cert || '') !== String(p.ssl_cert || '') ||
     String(oldConn.ssl_key || '') !== String(p.ssl_key || '') ||
-    String(oldConn.charset || '') !== String(p.charset || '')
+    String(oldConn.charset || '') !== String(p.charset || '') ||
+    String(oldConn.init_sql || '') !== String(p.init_sql || '')
   )
   saving.value = true
   try {
@@ -260,6 +281,7 @@ async function save() {
         saved._opening = null
       }
       if (p.password) saved._password = p.password
+      saved.init_sql = p.init_sql || ''
       if (p.save_password) { try { localStorage.setItem('uvcat.pass.' + name, 'saved') } catch (e) {} } else if (!p.saved_connection) { try { localStorage.removeItem('uvcat.pass.' + name) } catch (e) {} }
       saved.has_password = !!j.has_password
     }
@@ -321,7 +343,7 @@ async function save() {
         </div>
         <div v-if="isSqlite()" class="muted" style="font-size:11.5px;margin-top:6px">SQLite：填写 .db 文件路径（如 <span class="mono">~/data/local.db</span>）；父目录不存在会自动创建，填写目录路径会自动在目录内使用 <span class="mono">local.db</span>。</div>
         <details class="cm-adv">
-          <summary>高级选项（SSH 隧道 / SSL 证书 / 字符集 / 环境）</summary>
+          <summary>高级选项（SSH 隧道 / SSL 证书 / 字符集 / 会话初始化）</summary>
           <div class="cm-grid" style="margin-top:10px">
             <label class="field" style="flex-direction:row;align-items:center;gap:8px;color:var(--fg)"><input type="checkbox" id="cmSsh" v-model="form.ssh" style="height:auto;width:14px;accent-color:var(--accent)"> 通过 SSH 隧道连接</label>
             <label class="field">字符集
@@ -342,6 +364,18 @@ async function save() {
               <label class="field">SSL 客户端证书<input id="cmSslCert" v-model="form.sslCert" placeholder="/path/on/server/client-cert.pem（可选）" autocomplete="off"></label>
               <label class="field">SSL 客户端私钥<input id="cmSslKey" v-model="form.sslKey" placeholder="/path/on/server/client-key.pem（可选）" autocomplete="off"></label>
             </template>
+            <div v-if="isSqlInitCapable()" class="cm-init-wrap">
+              <div class="cm-init-head">
+                <span>会话初始化 SQL（每次新建会话 / 重连后执行，可多选）</span>
+                <button type="button" class="btn ghost cm-init-add" id="cmInitAdd" @click="addInitItem">+ 添加</button>
+              </div>
+              <div v-for="(it, idx) in form.initItems" :key="idx" class="cm-init-row">
+                <input type="checkbox" class="cm-init-check" :id="'cmInitOn' + idx" v-model="it.enabled" title="勾选启用；可同时勾选多条">
+                <input class="cm-init-input" :id="'cmInitSql' + idx" v-model="it.sql" placeholder="例如：SET sql_mode='STRICT_TRANS_TABLES,NO_ZERO_DATE'" autocomplete="off" spellcheck="false">
+                <button type="button" class="icon-btn cm-init-del" :id="'cmInitDel' + idx" title="删除这一条" @click="removeInitItem(idx)">×</button>
+              </div>
+              <div class="muted cm-init-hint">可添加多条，用左侧复选框多选启用；按从上到下顺序执行。任一语句失败会阻止连接并提示原因；例如 <span class="mono">SET sql_mode='STRICT_TRANS_TABLES,NO_ZERO_DATE'</span>。</div>
+            </div>
           </div>
         </details>
         <div class="cm-test" id="cmTest" :class="testState.state">{{ testState.text }}</div>

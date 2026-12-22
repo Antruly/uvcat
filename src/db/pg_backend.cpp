@@ -13,6 +13,7 @@
 #include <db/uvcpp_db_table.h>
 #include <db/uvcpp_db_params.h>
 #include <db/uvcpp_db_value.h>
+#include <db/uvcpp_db_stream.h>
 #include <db/uvcpp_db_status.h>
 #endif
 
@@ -151,6 +152,55 @@ class PgSession final : public DbSession {
     if (!open_) { if (err) *err = "not connected"; return TxStatus::Failed; }
     return tx_.begin([this](TxOp op, std::string* e) { return exec_tx(op, e); },
                      err);
+  }
+  bool supports_stream_query() const override { return true; }
+  StreamQueryResult query_stream(
+      const std::string& sql, const std::vector<std::string>& params,
+      const StreamRowCallback& on_row) override {
+    StreamQueryResult out;
+    if (!open_) { out.error = "not connected"; return out; }
+    std::string tx_err;
+    if (!tx_.prepare_statement(sql, [this](TxOp op, std::string* e) {
+          return exec_tx(op, e);
+        }, &tx_err)) {
+      out.error = tx_err;
+      return out;
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    uvcpp::uvcpp_db_params p;
+    for (const auto& v : params) p.add(uvcpp::uvcpp_db_value(v));
+    std::vector<ColumnMeta> cols;
+    bool have_cols = false;
+    uint64_t count = 0;
+    auto st = client_.query_stream(
+        sql, p,
+        [&](const std::vector<std::string>& names,
+            const uvcpp::uvcpp_db_row& row) {
+          if (!have_cols) {
+            db_column::fill_columns_from_row(names, row, &cols);
+            have_cols = true;
+          }
+          std::vector<std::string> cells;
+          cells.reserve(row.cells().size());
+          for (const auto& cell : row.cells())
+            cells.push_back(cell.is_null() ? std::string("\\N") : cell.to_text());
+          ++count;
+          if (!on_row(cols, cells)) { out.stopped = true; return false; }
+          return true;
+        });
+    out.elapsed_ms = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    out.row_count = count;
+    out.columns = std::move(cols);
+    if (!is_ok_status(st)) {
+      out.error = client_.last_error().empty() ? "query_stream failed"
+                                                : client_.last_error();
+      tx_.after_statement(sql, false);
+      return out;
+    }
+    out.ok = true;
+    tx_.after_statement(sql, true);
+    return out;
   }
   TxStatus commit(std::string* err) override {
     if (!open_) { if (err) *err = "not connected"; return TxStatus::Failed; }
