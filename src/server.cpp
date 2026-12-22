@@ -4329,26 +4329,58 @@ class UvcatServer::Impl {
         std::mutex mu;
         std::condition_variable cv;
         bool paused = false;
+        std::shared_ptr<std::function<void()>> drain_fn;
       };
       auto ctx = std::make_shared<StreamCtx>();
       ctx->rp = &resp;
       resp.set_max_stream_buffer_bytes(256 * 1024);
-      resp.set_stream_finished_cb([ctx](int) {
+      resp.begin_chunked("application/x-ndjson; charset=utf-8");
+      resp.set_stream_finished_cb([this, ctx, id](int) {
         ctx->aborted.store(true);
         {
           std::lock_guard<std::mutex> lk(ctx->mu);
           ctx->paused = false;
         }
-        ctx->cv.notify_all();
-      });
-      resp.on_drain([ctx]() {
         {
-          std::lock_guard<std::mutex> lk(ctx->mu);
-          ctx->paused = false;
+          std::lock_guard<std::mutex> lk(stream_ctl_mu_);
+          stream_aborts_.erase(id);
         }
         ctx->cv.notify_all();
       });
-      resp.begin_chunked("application/x-ndjson; charset=utf-8");
+      // on_drain 是一次性回调：每次触发后需要在下一轮事件循环重新注册，
+      // 否则第二次触到高水位后再也收不到 drain 信号，流会卡死。
+      ctx->drain_fn = std::make_shared<std::function<void()>>();
+      std::weak_ptr<StreamCtx> wctx = ctx;
+      *ctx->drain_fn = [this, wctx]() {
+        auto c = wctx.lock();
+        if (!c) return;
+        {
+          std::lock_guard<std::mutex> lk(c->mu);
+          c->paused = false;
+        }
+        c->cv.notify_all();
+        auto self_fn = c->drain_fn;
+        app_.post([this, wctx, self_fn]() {
+          auto c2 = wctx.lock();
+          if (!c2 || c2->aborted.load()) return;
+          c2->rp->on_drain(*self_fn);
+        });
+      };
+      resp.on_drain(*ctx->drain_fn);
+      // 登记本连接的流式查询，/api/cancel 时立即唤醒并中止，避免工作线程卡在背压等待里。
+      {
+        std::lock_guard<std::mutex> lk(stream_ctl_mu_);
+        stream_aborts_[id] = [wctx]() {
+          if (auto c = wctx.lock()) {
+            {
+              std::lock_guard<std::mutex> l2(c->mu);
+              c->paused = false;
+            }
+            c->aborted.store(true);
+            c->cv.notify_all();
+          }
+        };
+      }
       auto post_chunk = [this, ctx](std::string chunk) {
         app_.post([ctx, chunk = std::move(chunk)]() {
           if (ctx->aborted.load()) return;
@@ -4361,14 +4393,23 @@ class UvcatServer::Impl {
       };
       auto wait_flow = [ctx]() -> bool {
         std::unique_lock<std::mutex> lk(ctx->mu);
-        ctx->cv.wait(lk, [&] {
-          return ctx->aborted.load() || !ctx->paused;
-        });
+        while (!ctx->aborted.load() && ctx->paused) {
+          if (ctx->cv.wait_for(lk, std::chrono::seconds(15)) ==
+              std::cv_status::timeout) {
+            // 客户端长时间不再读取且连接状态异常时放弃，避免工作线程永久挂起。
+            ctx->aborted.store(true);
+            return false;
+          }
+        }
         return !ctx->aborted.load();
       };
-      auto finish_stream = [this, post_chunk, ctx](std::string tail) {
+      auto finish_stream = [this, post_chunk, ctx, id](std::string tail) {
         post_chunk(std::move(tail));
-        app_.post([ctx]() {
+        app_.post([this, ctx, id]() {
+          {
+            std::lock_guard<std::mutex> lk(stream_ctl_mu_);
+            stream_aborts_.erase(id);
+          }
           if (!ctx->aborted.load()) ctx->rp->end();
         });
       };
@@ -5421,6 +5462,18 @@ class UvcatServer::Impl {
       auto* sess = sessions_.get(id);
       if (!sess) { resp.status(400).json_str("{\"ok\":false,\"error\":\"unknown connection\"}"); resp.end(); return; }
       const uint64_t sid = sess->server_session_id();
+      {
+        std::function<void()> abort_stream;
+        {
+          std::lock_guard<std::mutex> lk(stream_ctl_mu_);
+          auto it = stream_aborts_.find(id);
+          if (it != stream_aborts_.end()) {
+            abort_stream = it->second;
+            stream_aborts_.erase(it);
+          }
+        }
+        if (abort_stream) abort_stream();
+      }
       if (sid == 0) {
         resp.status(400).json_str("{\"ok\":false,\"error\":\"backend does not expose a session id\"}");
         resp.end(); return;
@@ -27871,6 +27924,8 @@ class UvcatServer::Impl {
   uvcpp_web_app app_;
   SessionRegistry sessions_;
   ImportJobs import_jobs_;
+  std::mutex stream_ctl_mu_;
+  std::unordered_map<std::string, std::function<void()>> stream_aborts_;
   std::mutex transfer_jobs_mu_;
   std::unordered_map<std::string, std::shared_ptr<TransferJob>> transfer_jobs_;
   std::atomic<uint64_t> transfer_job_seq_{0};
