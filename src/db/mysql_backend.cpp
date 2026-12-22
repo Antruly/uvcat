@@ -74,11 +74,59 @@ class MysqlSession final : public DbSession {
       error_ = "MysqlSession handles mysql/mariadb";
       return false;
     }
-    const std::string dsn = spec.to_dsn();
-    auto st = client_.open(dsn);
-    if (!is_ok_status(st)) {
-      error_ = client_.last_error().empty() ? "open failed" : client_.last_error();
-      return false;
+    // 未显式指定 SSL 模式（或选择 prefer）时自动适配：
+    // 先尝试不加密连接；若服务器拒绝/握手失败，再回退到强制 TLS 但不校验证书。
+    // 仅在未提供 CA/证书/私钥时启用，避免忽略用户明确提供的证书配置。
+    std::string mode = spec.ssl_mode;
+    for (char& c : mode)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool adaptive =
+        (mode.empty() || mode == "prefer" || mode == "preferred") &&
+        spec.ssl_ca.empty() && spec.ssl_cert.empty() && spec.ssl_key.empty();
+    if (adaptive) {
+      ConnectionSpec plain = spec;
+      plain.ssl_mode = "disable";
+      auto st = client_.open(plain.to_dsn());
+      if (!is_ok_status(st)) {
+        const std::string first_err = client_.last_error();
+        std::string low = first_err;
+        for (char& c : low)
+          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        // 只有服务器明确要求 TLS/SSL（如 require_secure_transport=ON、
+        // insecure transport prohibited）时才回退到 TLS；普通认证失败/
+        // 连接超时直接返回原错误，避免把服务器不支持 SSL 误判并再次尝试。
+        const bool need_tls =
+            low.find("ssl") != std::string::npos ||
+            low.find("tls") != std::string::npos ||
+            low.find("secure") != std::string::npos ||
+            low.find("encrypt") != std::string::npos ||
+            low.find("3159") != std::string::npos;
+        if (!need_tls) {
+          error_ = first_err.empty() ? "open failed" : first_err;
+          client_.close();
+          return false;
+        }
+        client_.close();
+        ConnectionSpec tls = spec;
+        tls.ssl_mode = "require";
+        st = client_.open(tls.to_dsn());
+        if (!is_ok_status(st)) {
+          error_ = client_.last_error().empty() ? first_err : client_.last_error();
+          client_.close();
+          return false;
+        }
+        cancel_spec_.ssl_mode = "require";
+      } else {
+        cancel_spec_.ssl_mode = "disable";
+      }
+    } else {
+      const std::string dsn = spec.to_dsn();
+      auto st = client_.open(dsn);
+      if (!is_ok_status(st)) {
+        error_ = client_.last_error().empty() ? "open failed" : client_.last_error();
+        client_.close();
+        return false;
+      }
     }
     open_ = true;
     error_.clear();

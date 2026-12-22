@@ -1,6 +1,7 @@
 <script setup>
 import { reactive, ref, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { DB_TYPES, dbType, S, toast, testConnection, saveConnection, loadConnections, deleteConnection, openConnTab, switchConnection, curWs, ensureCtx, connById } from '../store'
+import { api } from '../api'
 import DbIcon from './DbIcon.vue'
 
 const props = defineProps({ conn: { type: Object, default: null } })
@@ -198,6 +199,19 @@ async function save() {
   const p = payload()
   const wasEdit = !!props.conn
   const oldName = props.conn ? props.conn.name : ''
+  const oldCid = (props.conn && props.conn._cid) || ''
+  const oldConn = props.conn || null
+  const connParamsChanged = !!wasEdit && !!oldConn && (
+    String(oldConn.host || '') !== String(p.host || '') ||
+    String(oldConn.port || '') !== String(p.port || '') ||
+    String(oldConn.user || '') !== String(p.user || '') ||
+    String(oldConn.dbname || '') !== String(p.database || '') ||
+    String(oldConn.ssl_mode || '') !== String(p.ssl_mode || '') ||
+    String(oldConn.ssl_ca || '') !== String(p.ssl_ca || '') ||
+    String(oldConn.ssl_cert || '') !== String(p.ssl_cert || '') ||
+    String(oldConn.ssl_key || '') !== String(p.ssl_key || '') ||
+    String(oldConn.charset || '') !== String(p.charset || '')
+  )
   saving.value = true
   try {
     let j
@@ -221,6 +235,15 @@ async function save() {
     // password is used immediately for this session; backend stores it when save_password
     const saved = connById(name)
     if (saved) {
+      if (connParamsChanged) {
+        // 连接参数（含 SSL 模式/证书）变更后旧后端会话仍使用旧参数：
+        // 主动断开并清掉缓存 session id，下一次使用按新配置重新建连。
+        if (oldCid) {
+          try { await api('/api/disconnect', { method: 'POST', body: { connection_id: oldCid } }) } catch (e) {}
+        }
+        saved._cid = ''
+        saved._opening = null
+      }
       if (p.password) saved._password = p.password
       if (p.save_password) { try { localStorage.setItem('uvcat.pass.' + name, 'saved') } catch (e) {} } else { try { localStorage.removeItem('uvcat.pass.' + name) } catch (e) {} }
       saved.has_password = !!j.has_password
@@ -266,7 +289,7 @@ async function save() {
           <label class="field">密码<input id="cmPass" v-model="form.pass" type="password" :placeholder="conn && conn.has_password ? '已保存 · 留空保持不变' : '••••••'" autocomplete="off" :disabled="isSqlite()"></label>
           <label v-if="isSslCapable()" class="field">SSL 模式
             <select id="cmSslMode" v-model="form.sslMode">
-              <option value="">默认（驱动自动协商）</option>
+              <option value="">自动（优先直连，服务器要求时启用 SSL）</option>
               <option value="disable">禁用 SSL（disable）</option>
               <option value="prefer">优先 SSL，不校验证书（prefer）</option>
               <option value="require">强制 SSL，不校验证书（require）</option>
@@ -279,7 +302,7 @@ async function save() {
           </label>
         </div>
         <div v-if="isSslCapable()" class="muted" id="cmSslHint" style="font-size:11.5px;margin-top:6px;line-height:1.6">
-          SSL：遇到「证书不受信任 / Certificate is NOT trusted」时，选择 <b>强制 SSL，不校验证书（require）</b> 可忽略证书校验；不需要加密选 <b>禁用 SSL（disable）</b>。
+          SSL：默认「自动」会先尝试直连，只有服务器明确要求 SSL 时才自动启用强制 SSL（不校验证书）；也可手动选择 <b>强制 SSL，不校验证书（require）</b> 忽略证书校验，或 <b>禁用 SSL（disable）</b>。
         </div>
         <div v-if="isSqlite()" class="muted" style="font-size:11.5px;margin-top:6px">SQLite：填写 .db 文件路径（如 <span class="mono">~/data/local.db</span>）；父目录不存在会自动创建，填写目录路径会自动在目录内使用 <span class="mono">local.db</span>。</div>
         <details class="cm-adv">
