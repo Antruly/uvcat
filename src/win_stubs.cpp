@@ -4,7 +4,6 @@
 // return an explicit unsupported error instead of silently misbehaving.
 #ifdef _WIN32
 
-#include "uvcat/terminal.h"
 #include "uvcat/db/native_backup.h"
 #include "uvcat/db/proxy_tunnel.h"
 #include "uvcat/db/ssh_tunnel.h"
@@ -13,30 +12,6 @@
 #include <string>
 
 namespace uvcat {
-
-// --- terminal ---------------------------------------------------------------
-std::string terminal_default_cwd() {
-  char buf[4096];
-  if (_getcwd(buf, sizeof(buf))) return std::string(buf);
-  return ".";
-}
-
-bool terminal_resolve_cwd(const std::string&, std::string* out,
-                          std::string* error) {
-  if (out) out->clear();
-  if (error) *error = "Windows build does not support terminal commands";
-  return false;
-}
-
-TerminalExecResult run_terminal_command(const std::string&, const std::string&,
-                                        long long) {
-  TerminalExecResult r;
-  r.ok = false;
-  r.exit_code = -1;
-  r.code = "unsupported";
-  r.error = "Windows build does not support terminal commands";
-  return r;
-}
 
 // --- SSH tunnel -------------------------------------------------------------
 bool validate_ssh_spec(const ConnectionSpec& spec, std::string* err) {

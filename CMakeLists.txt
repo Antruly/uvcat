@@ -116,7 +116,7 @@ if(WIN32)
     src/db/native_backup.cpp
     src/db/ssh_tunnel.cpp
     src/db/proxy_tunnel.cpp)
-  list(APPEND UVCAT_CORE_SOURCES src/win_stubs.cpp src/win_client_libs.cpp)
+  list(APPEND UVCAT_CORE_SOURCES src/terminal_win.cpp src/win_stubs.cpp src/win_client_libs.cpp)
 endif()
 add_library(uvcat_core STATIC ${UVCAT_CORE_SOURCES})
 target_include_directories(uvcat_core PUBLIC include PRIVATE ${UVCPP_PC_INCLUDE_DIRS})

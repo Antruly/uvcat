@@ -628,7 +628,7 @@ onBeforeUnmount(function () {
               · 命令经 <span class="mono">POST /api/terminal/exec</span> 在服务端真实执行；当前目录、命令历史与输出按「用户 / 工作台 / 连接」独立保留。</span>
           </div>
           <div class="muted tm-note" style="font-size:11.5px;margin-top:8px">
-            终端命令窗口属于系统功能（<span class="mono">terminal.execute</span> 权限）：命令通过 <span class="mono">POST /api/terminal/exec</span> 在本机 <span class="mono">/bin/bash -lc</span> 真实执行，stdout / stderr / 退出码 / 耗时均为后端原始返回；失败命令原样展示退出码与 stderr 原文；执行记录写入审计日志（命令超长会截断，不记录任何连接口令）；超时后终止进程组。输入 <span class="mono">\q</span> 断开后可输入 <span class="mono">\c</span> 或点击「重新连接」恢复；<span class="mono">cd</span> 通过后端真实验证并保留在当前会话；前端不伪造任何输出。与数据库功能里的「SQL 命令窗口」（模拟 SQL REPL）不同。
+            终端命令窗口属于系统功能（<span class="mono">terminal.execute</span> 权限）：命令通过 <span class="mono">POST /api/terminal/exec</span> 在本机 shell（Linux 为 <span class="mono">/bin/bash -lc</span>，Windows 为 PowerShell）真实执行，stdout / stderr / 退出码 / 耗时均为后端原始返回；失败命令原样展示退出码与 stderr 原文；执行记录写入审计日志（命令超长会截断，不记录任何连接口令）；超时后终止进程组。输入 <span class="mono">\q</span> 断开后可输入 <span class="mono">\c</span> 或点击「重新连接」恢复；<span class="mono">cd</span> 通过后端真实验证并保留在当前会话；前端不伪造任何输出。与数据库功能里的「SQL 命令窗口」（模拟 SQL REPL）不同。
           </div>
         </template>
       </div>

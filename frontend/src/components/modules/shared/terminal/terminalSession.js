@@ -202,7 +202,7 @@ export function isDisconnectCmd(cmd) {
 }
 
 export const TERMINAL_HELP_LINES = [
-  '终端命令窗口（真实虚拟控制台 · 服务端 /bin/bash -lc · POST /api/terminal/exec）可用命令：',
+  '终端命令窗口（真实虚拟控制台 · 服务端本机 shell（Linux bash / Windows PowerShell） · POST /api/terminal/exec）可用命令：',
   '  help / ?                    显示本帮助',
   '  pwd / ls [-la] / whoami     执行真实系统命令（原样返回 stdout / stderr / 退出码）',
   '  cd <dir>                    切换当前目录（经 /api/terminal/exec 真实验证，并保留在本会话）',
