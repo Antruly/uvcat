@@ -30,7 +30,6 @@ if (typeof ui.blobSeq !== 'number') ui.blobSeq = 0
 if (ui.extHeight === undefined) ui.extHeight = null
 if (ui.extOpen === undefined) ui.extOpen = false
 
-const MAX_DOM_ROWS = 500
 
 const ctxConn = computed(() => connById(tab.connId) || null)
 const connList = computed(() => S.connections || [])
@@ -457,10 +456,11 @@ async function exportCsv() {
 
 /* ---------- results grid ---------- */
 const rows = computed(() => (tab.result && tab.result.rows) || [])
-const visibleRows = computed(() => rows.value.slice(0, MAX_DOM_ROWS))
+const visibleRows = computed(() => rows.value)
 const cols = computed(() => (tab.result && tab.result.columns) || [])
 const hasGrid = computed(() => !!tab.result && cols.value.length > 0)
-/* 结果表格行虚拟滚动：大结果 / 宽表只渲染视口附近行，避免弱机器上万个单元格卡死 */
+/* 结果表格行虚拟滚动：所有结果行都纳入滚动范围（总高度 = 行数 × 行高），
+   只按当前滚动位置渲染视口附近的行；拖到中间/底部即时渲染对应位置的行，无缝滚动。 */
 const Q_ROW_H = 30
 const Q_VIRTUAL_THRESHOLD = 80
 const Q_OVERSCAN = 8
@@ -1164,7 +1164,7 @@ onBeforeUnmount(() => {
             <span class="pill">{{ tab.result.truncated ? '已截断' : '未截断' }}</span>
             <span v-if="tab.result.selected" class="pill" style="color:var(--accent);border-color:var(--accent)">选中片段 {{ tab.result.len }} 字符</span>
             <span v-if="tab.result.multi > 1" class="pill">{{ tab.result.multi }} 条语句</span>
-            <span v-if="rows.length > MAX_DOM_ROWS" class="pill">仅渲染前 {{ MAX_DOM_ROWS }} 行</span>
+            <span v-if="qVirtual" class="pill" title="按滚动位置动态渲染可见行，支持滚动查看全部结果">虚拟滚动</span>
             <div v-if="cols.length" class="uv-view-switch" role="group" aria-label="结果视图">
               <button type="button" :class="{ on: ui.view === 'grid' }" @click="setQView('grid')">网格视图</button>
               <button type="button" :class="{ on: ui.view === 'form' }" @click="setQView('form')">表单视图</button>
