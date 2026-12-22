@@ -2,7 +2,7 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
   S, connById, activeConn, ensureOpen, runQueryTab, stopQueryTab, openQueryTab, toast,
-  applySessionSchema, moveTabToConn, wsSave
+  applySessionSchema, moveTabToConn, wsSave, recoverConnection, isDisconnectResponse
 } from '../store'
 import { highlightSQL, formatSQL, fetchExplain, exportResultCsv, connOfTab, escHtml } from '../query'
 import { api, enc } from '../api'
@@ -50,8 +50,13 @@ async function loadDbOptions() {
   collect(c.children)
   if (names.length) dbOptions.value = names
   try {
-    const cid = await ensureOpen(c)
-    const j = await api('/api/meta/schemas?' + enc({ connection_id: cid }))
+    let cid = await ensureOpen(c)
+    const fetchSchemas = () => api('/api/meta/schemas?' + enc({ connection_id: cid }))
+    let j = await fetchSchemas()
+    if (j && j.ok === false && isDisconnectResponse(j)) {
+      cid = await recoverConnection(c)
+      j = await fetchSchemas()
+    }
     if (seq !== dbSeq) return
     if (j && j.ok !== false) {
       const arr = (j.schemas || []).map(x => (typeof x === 'string') ? x : (x && x.name)).filter(Boolean)

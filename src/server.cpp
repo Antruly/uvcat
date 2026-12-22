@@ -3705,6 +3705,15 @@ class UvcatServer::Impl {
       spec.user = json_get(body, "user");
       spec.password = json_get(body, "password");
       spec.database = json_get(body, "database");
+      // 编辑已保存连接时测试连接：前端只显示掩码，未重新输入密码时用已保存口令测试。
+      if (spec.password.empty()) {
+        const std::string saved_conn = json_get(body, "saved_connection");
+        if (!saved_conn.empty()) {
+          ConnectionSpec saved_spec;
+          if (connections_.get(saved_conn, &saved_spec) && !saved_spec.password.empty())
+            spec.password = saved_spec.password;
+        }
+      }
       if (spec.kind == DbKind::SQLite) {
         spec.database = cc_normalize_sqlite_path(spec.database);
         std::string serr;
@@ -15913,7 +15922,7 @@ class UvcatServer::Impl {
             {"tools", {{"listChanged", false}}},
             {"resources", {{"listChanged", false}}},
             {"prompts", {{"listChanged", false}}}};
-        result["serverInfo"] = {{"name", "uvcat"}, {"version", "0.3.2"}};
+        result["serverInfo"] = {{"name", "uvcat"}, {"version", "0.3.3"}};
         result["instructions"] =
             "UVcat local database service. Use uvcat_list_connections / uvcat_query "
             "to inspect data according to the API Key permissions; use "

@@ -274,6 +274,69 @@ export async function ensureOpen(conn) {
   try { return await conn._opening } finally { conn._opening = null }
 }
 
+function clearSchemaCache(conn) {
+  if (!conn) return
+  if (S._schemaSync) delete S._schemaSync[conn.id]
+  if (S._schemaCid) delete S._schemaCid[conn.id]
+}
+
+/** 判断接口错误是否属于连接/会话已断（可重连恢复），区别于普通 SQL 错误。 */
+export function isDisconnectMessage(msg) {
+  const s = String(msg || '').toLowerCase()
+  if (!s) return false
+  return /unknown connection|unknown_connection|disconnected|not connected|not open|连接没打开|没有打开|gone away|lost connection|server has gone away|server closed the connection|connection (was )?(closed|reset|refused|aborted|dropped)|broken pipe|unexpected eof|\beof\b|mysql.*(2006|2013|2014|2003|4031|1040|1053)|重连失败|连接已断|连接断开|连接失效|会话.*(断|失效)|未连接|无法连接|通信.*(断|失败)/i.test(s)
+}
+
+export function isDisconnectResponse(j) {
+  if (!j || j.ok !== false) return false
+  const code = String(j.code || '').toLowerCase()
+  if (code === 'unknown_connection' || code === 'disconnected' || code === 'connection_lost' || code === 'ssh_tunnel_down') return true
+  return isDisconnectMessage(j.error || j.message || '')
+}
+
+/** 会话断线恢复：先尝试 /api/reconnect 保持原 connection_id；uvcat 重启导致会话不存在时按保存的连接重开。 */
+export async function recoverConnection(conn) {
+  if (!conn) throw new Error('未选择连接')
+  const oldCid = conn._cid || ''
+  if (oldCid) {
+    let j = null
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        j = await api('/api/reconnect', { method: 'POST', body: { connection_id: oldCid } })
+      } catch (e) {
+        throw e
+      }
+      if (j && j.ok) {
+        clearSchemaCache(conn)
+        return oldCid
+      }
+      if (j && j.code === 'reconnect_failed') {
+        // 数据库刚重启时可能短暂连不上：稍等重试几次再报错
+        if (attempt < 2) { await new Promise((resolve) => setTimeout(resolve, 400)); continue }
+        throw new Error((j && j.error) || '重新连接失败')
+      }
+      break
+    }
+    // unknown connection 等：后端会话已不存在，清掉旧 id 走重新打开
+    try { await api('/api/disconnect', { method: 'POST', body: { connection_id: oldCid } }) } catch (e) {}
+  }
+  conn._cid = ''
+  conn._opening = null
+  clearSchemaCache(conn)
+  return await ensureOpen(conn)
+}
+
+async function connGetJson(conn, path, params) {
+  let cid = await ensureOpen(conn)
+  const q = (id) => path + '?' + enc(Object.assign({ connection_id: id }, params || {}))
+  let j = await api(q(cid))
+  if (j && j.ok === false && isDisconnectResponse(j)) {
+    cid = await recoverConnection(conn)
+    j = await api(q(cid))
+  }
+  return { j, cid }
+}
+
 export function closeConnSessions() {
   S.connections.forEach(c => { c._cid = '' })
   S._schemaSync = {}
@@ -327,7 +390,7 @@ export async function toggleConnTree(conn) {
   if (conn._loaded) return
   conn._loading = true; conn._error = ''
   try {
-    const cid = await ensureOpen(conn)
+    await ensureOpen(conn)
     if (conn.db === 'mongo') {
       const dbName = conn.dbname || 'admin'
       conn.children = [{ type: 'db', name: dbName, open: false, children: null, _loaded: false }]
@@ -335,7 +398,7 @@ export async function toggleConnTree(conn) {
       const dbName = 'db' + (conn.dbname || '0')
       conn.children = [{ type: 'db', name: dbName, open: false, children: null, _loaded: false }]
     } else if (conn.db === 'sqlserver') {
-      const j = await api('/api/meta/databases?' + enc({ connection_id: cid }))
+      const { j } = await connGetJson(conn, '/api/meta/databases')
       if (!j || j.ok === false) throw new Error((j && j.error) || '读取数据库列表失败')
       const dbs = (j.databases || []).map(x => typeof x === 'string' ? { name: x, is_system: false } : x).filter(x => x && x.name)
       const mkDb = d => ({ type: 'db', name: d.name, database: d.name, isSystem: !!d.is_system, state: d.state || '', open: false, children: null, _loaded: false })
@@ -345,7 +408,7 @@ export async function toggleConnTree(conn) {
       if (sys.length) conn.children.push({ type: 'group', name: '系统数据库', open: true, children: sys.map(mkDb) })
       conn.children.push({ type: 'group', name: '数据库', open: true, children: user.map(mkDb) })
     } else {
-      const j = await api('/api/meta/schemas?' + enc({ connection_id: cid }))
+      const { j } = await connGetJson(conn, '/api/meta/schemas')
       if (!j || j.ok === false) throw new Error((j && j.error) || '读取数据库列表失败')
       const schemas = (j.schemas || []).map(x => typeof x === 'string' ? x : x.name).filter(Boolean)
       if (conn.dbname && schemas.includes(conn.dbname)) {
@@ -381,7 +444,7 @@ export async function toggleDbNode(conn, dbNode) {
   if (!dbNode._loaded) {
     dbNode._loading = true; dbNode._error = ''
     try {
-      const cid = await ensureOpen(conn)
+      let cid = await ensureOpen(conn)
       if (conn.db === 'mongo') {
         const j = await api('/api/mongo/collections?' + enc({ connection_id: cid }))
         if (!j || j.ok === false) throw new Error((j && j.error) || '读取集合失败')
@@ -420,7 +483,13 @@ export async function toggleDbNode(conn, dbNode) {
         let eps = ['tables', 'views', 'routines', 'triggers']
         if (conn.db === 'mysql' || conn.db === 'mariadb') eps.push('events')
         if (conn.db === 'sqlite') eps = ['tables', 'views', 'triggers']
-        const res = await Promise.all(eps.map(ep => api('/api/meta/' + ep + '?' + enc(base)).catch(e => ({ ok: false, error: e.message }))))
+        const loadAll = () => Promise.all(eps.map(ep => api('/api/meta/' + ep + '?' + enc(base)).catch(e => ({ ok: false, error: e.message }))))
+        let res = await loadAll()
+        if (res.some(x => x && x.ok === false && isDisconnectResponse(x))) {
+          cid = await recoverConnection(conn)
+          base.connection_id = cid
+          res = await loadAll()
+        }
         const by = {}
         eps.forEach((ep, i) => { by[ep] = res[i] })
         const groups = []
@@ -515,10 +584,19 @@ export async function applySessionSchema(conn, target) {
   const key = cid + '|' + db
   if (schemaPending.has(key)) return schemaPending.get(key)
   const p = (async () => {
-    const j = await api('/api/connections/use', { method: 'POST', body: { connection_id: cid, schema: db } })
+    let cid0 = cid
+    let j = await api('/api/connections/use', { method: 'POST', body: { connection_id: cid0, schema: db } })
+    if ((!j || j.ok === false) && isDisconnectResponse(j)) {
+      try {
+        cid0 = await recoverConnection(conn)
+        j = await api('/api/connections/use', { method: 'POST', body: { connection_id: cid0, schema: db } })
+      } catch (e) {
+        return { ok: false, error: String((e && e.message) || e) }
+      }
+    }
     if (j && j.ok !== false) {
       S._schemaSync[conn.id] = db
-      S._schemaCid[conn.id] = cid
+      S._schemaCid[conn.id] = cid0
       return j || { ok: true, schema: db, supported: true }
     }
     if (S._schemaSync[conn.id] === db) delete S._schemaSync[conn.id]
@@ -1262,6 +1340,12 @@ export async function loadTableTab(tab, opts = {}) {
       }
     }
   } catch (e) {
+    if (conn && !opts._reconnected && isDisconnectMessage(e.message || e)) {
+      try {
+        await recoverConnection(conn)
+        return await loadTableTab(tab, Object.assign({}, opts, { _reconnected: true }))
+      } catch (e2) {}
+    }
     tab.error = e.message || String(e)
   } finally {
     tab.loading = false
@@ -1287,17 +1371,41 @@ export async function runQueryTab(tab, opts = {}) {
     const conn = connById(tab.connId) || activeConn()
     if (!conn) throw new Error('请选择连接')
     const engNow = String(conn.db || '').toLowerCase()
-    const dbForRun = resolveTabDatabase(conn, tab)
-    if (dbForRun) tab.database = dbForRun
-    const useDb = dbForRun || (engNow === 'mysql' || engNow === 'mariadb' ? (conn.dbname || '') : '')
-    if (useDb && (engNow === 'mysql' || engNow === 'mariadb')) {
+    const isMysql = engNow === 'mysql' || engNow === 'mariadb'
+    let dbForRun = resolveTabDatabase(conn, tab)
+    const treeDb = (S.treeCurDb && S.treeCurDb.connId === conn.id)
+      ? String(S.treeCurDb.database || S.treeCurDb.dbName || S.treeCurDb.name || '') : ''
+    const useDb = dbForRun || (isMysql ? (treeDb || conn.dbname || '') : '')
+    if (useDb && !dbForRun && isMysql) {
+      dbForRun = useDb
+      if (tab.type === 'query') tab.database = useDb
+    } else if (dbForRun && tab.type === 'query') {
+      tab.database = dbForRun
+    }
+    if (useDb && isMysql) {
       try { await applySessionSchema(conn, useDb) } catch (e) {}
     }
-    const cid = await ensureOpen(conn)
+    let cid = await ensureOpen(conn)
     const t0 = performance.now()
-    const body = { connection_id: cid, sql }
-    if (dbForRun) body.schema = dbForRun
-    const j = await api('/api/query', { method: 'POST', body })
+    const makeBody = () => {
+      const b = { connection_id: cid, sql }
+      if (dbForRun) b.schema = dbForRun
+      return b
+    }
+    let j = await api('/api/query', { method: 'POST', body: makeBody() })
+    if ((!j || j.ok === false) && isDisconnectResponse(j)) {
+      // MySQL 服务重启/网络中断后旧会话已失效：自动重连、按所选数据库 USE 后重试一次
+      try {
+        cid = await recoverConnection(conn)
+        if (useDb && isMysql) {
+          try { await applySessionSchema(conn, useDb) } catch (e) {}
+          cid = await ensureOpen(conn)
+        }
+        j = await api('/api/query', { method: 'POST', body: makeBody() })
+      } catch (e) {
+        j = { ok: false, error: (e && e.message) || String(e) }
+      }
+    }
     if (tab._runToken !== token) return
     ms = Math.max(0, Math.round(performance.now() - t0))
     if (!j || j.ok === false) {

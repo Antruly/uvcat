@@ -6,6 +6,8 @@ import DbIcon from './DbIcon.vue'
 
 const props = defineProps({ conn: { type: Object, default: null } })
 const emit = defineEmits(['close'])
+// 编辑已保存口令的连接时显示掩码；不重新输入即沿用后端保存的口令测试/保存
+const PASS_MASK = '••••••••'
 
 const form = reactive({
   type: props.conn ? props.conn.db : 'mysql',
@@ -122,7 +124,7 @@ onMounted(async () => {
     form.host = props.conn.host || ''
     form.port = props.conn.port || typeInfo(props.conn.db).port || ''
     form.user = props.conn.user || ''
-    form.pass = ''
+    form.pass = props.conn.has_password ? PASS_MASK : ''
     form.remember = !!props.conn.has_password
     form.charset = props.conn.charset || 'utf8mb4'
     form.sslMode = props.conn.ssl_mode || ''
@@ -144,6 +146,9 @@ function close() { emit('close') }
 function payload() {
   const port = isSqlite() ? 0 : (parseInt(form.port, 10) || typeInfo(form.type).port || 0)
   const remember = !!form.remember && !isSqlite()
+  const hasSavedPass = !!props.conn && !!props.conn.has_password
+  const untouched = hasSavedPass && (form.pass === PASS_MASK || form.pass === '')
+  const actualPass = isSqlite() || untouched ? '' : form.pass
   return {
     name: form.name.trim(),
     kind: form.type,
@@ -153,13 +158,21 @@ function payload() {
     port,
     user: isSqlite() ? '' : form.user.trim(),
     database: form.db.trim(),
-    password: isSqlite() ? '' : form.pass,
-    save_password: remember && !!form.pass,
+    password: actualPass,
+    // 未改密码时不覆盖已保存口令（update 在 save_password=false 时保留旧口令）
+    save_password: isSqlite() ? false : (untouched ? false : (remember && !!actualPass)),
+    saved_connection: (hasSavedPass && untouched) ? props.conn.name : '',
     charset: (isSslCapable() && form.charset && form.charset !== '跟随服务器') ? form.charset : '',
     ssl_mode: isSslCapable() ? String(form.sslMode || '').trim() : '',
     ssl_ca: isSslCapable() ? String(form.sslCa || '').trim() : '',
     ssl_cert: isSslCapable() ? String(form.sslCert || '').trim() : '',
     ssl_key: isSslCapable() ? String(form.sslKey || '').trim() : ''
+  }
+}
+
+function onPassFocus(e) {
+  if (props.conn && props.conn.has_password && form.pass === PASS_MASK && e.target && e.target.select) {
+    e.target.select()
   }
 }
 
@@ -169,12 +182,14 @@ async function testConn() {
   testState.state = ''; testState.text = '测试连接中…'
   try {
     const p = payload()
-    const j = await testConnection({
+    const spec = {
       kind: p.kind, host: p.host, port: p.port, user: p.user, password: p.password,
       database: p.database, charset: p.charset || undefined,
       ssl_mode: p.ssl_mode || undefined, ssl_ca: p.ssl_ca || undefined,
       ssl_cert: p.ssl_cert || undefined, ssl_key: p.ssl_key || undefined
-    })
+    }
+    if (p.saved_connection) spec.saved_connection = p.saved_connection
+    const j = await testConnection(spec)
     const t = typeInfo(form.type)
     if (j && j.ok) {
       const addr = isSqlite() ? (form.db.trim() || '~/data/local.db') : (p.host + ':' + (p.port || t.port))
@@ -245,7 +260,7 @@ async function save() {
         saved._opening = null
       }
       if (p.password) saved._password = p.password
-      if (p.save_password) { try { localStorage.setItem('uvcat.pass.' + name, 'saved') } catch (e) {} } else { try { localStorage.removeItem('uvcat.pass.' + name) } catch (e) {} }
+      if (p.save_password) { try { localStorage.setItem('uvcat.pass.' + name, 'saved') } catch (e) {} } else if (!p.saved_connection) { try { localStorage.removeItem('uvcat.pass.' + name) } catch (e) {} }
       saved.has_password = !!j.has_password
     }
     try { localStorage.removeItem('uvcat.pass.' + oldName) } catch (e) {}
@@ -286,7 +301,7 @@ async function save() {
           <label class="field">主机<input id="cmHost" v-model="form.host" placeholder="127.0.0.1" autocomplete="off" :disabled="isSqlite()"></label>
           <label class="field">端口<input id="cmPort" v-model="form.port" type="number" :placeholder="typeInfo(form.type).port || '（无需端口）'" autocomplete="off" :disabled="isSqlite()"></label>
           <label class="field">用户名<input id="cmUser" v-model="form.user" :placeholder="isSqlite() ? '' : (form.type === 'redis' ? 'default（可留空）' : 'root')" autocomplete="off" :disabled="isSqlite()"></label>
-          <label class="field">密码<input id="cmPass" v-model="form.pass" type="password" :placeholder="conn && conn.has_password ? '已保存 · 留空保持不变' : '••••••'" autocomplete="off" :disabled="isSqlite()"></label>
+          <label class="field">密码<input id="cmPass" v-model="form.pass" type="password" :placeholder="conn && conn.has_password ? '已保存 · 留空保持不变' : '••••••'" autocomplete="off" :disabled="isSqlite()" @focus="onPassFocus"></label>
           <label v-if="isSslCapable()" class="field">SSL 模式
             <select id="cmSslMode" v-model="form.sslMode">
               <option value="">自动（优先直连，服务器要求时启用 SSL）</option>

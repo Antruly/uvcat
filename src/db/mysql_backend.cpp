@@ -155,6 +155,7 @@ class MysqlSession final : public DbSession {
 
     // libuvcpp 的 DSN 不支持 charset 参数，显式设置连接字符集。
     // 不设置时 MySQL 用 latin1，中文读出来是 mojibake。
+    charset_ = spec.charset;
     if (!spec.charset.empty()) {
       uvcpp::uvcpp_db_table ignored;
       auto cs = client_.query("SET NAMES " + spec.charset, &ignored);
@@ -243,6 +244,7 @@ class MysqlSession final : public DbSession {
       rs.error = "not connected";
       return rs;
     }
+    drain_pending();
     std::string tx_err;
     if (!tx_.prepare_statement(sql, [this](TxOp op, std::string* err) {
           return exec_tx(op, err);
@@ -499,10 +501,35 @@ class MysqlSession final : public DbSession {
   /// 若连接处于 "commands out of sync"，ping() 会失败，我们就重连一次。
   void drain_pending() {
     if (!is_ok_status(client_.ping())) {
-      // 连接已处于不可用状态：尝试重连。重连后旧连接上的事务已不存在，
-      // 状态机必须先归零，否则 `status` 会报告一个实际并不存在的事务。
+      // 连接已处于不可用状态（服务重启/网络断开/残留结果）：尝试重连。
+      // 重连后旧连接上的事务已不存在，状态机必须先归零，否则 `status`
+      // 会报告一个实际并不存在的事务。
       tx_.reset();
       client_.reconnect();
+      // 重连后会话回到 DSN 的默认库/默认字符集：恢复连接级状态，
+      // 否则用户通过 USE 选择的库会悄悄变回默认库，`db_name_` 也与
+      // 真实会话不一致（ScopedSchema 会误以为已在目标库而跳过 USE）。
+      if (!charset_.empty()) {
+        uvcpp::uvcpp_db_table ignored;
+        auto cs = client_.query("SET NAMES " + charset_, &ignored);
+        (void)cs;
+      }
+      if (!db_name_.empty()) {
+        std::string q = "USE `";
+        for (char c : db_name_) {
+          if (c == '`') q += "``";
+          else q += c;
+        }
+        q += "`";
+        uvcpp::uvcpp_db_table ignored;
+        if (!is_ok_status(client_.query(q, &ignored))) db_name_.clear();
+      }
+      // 新连接的服务器会话 id 会变化，取消查询要用新的 id。
+      uvcpp::uvcpp_db_table t;
+      if (is_ok_status(client_.query("SELECT CONNECTION_ID()", &t)) &&
+          t.row_count()) {
+        try { session_id_ = std::stoull(t.rows()[0][0].to_text()); } catch (...) {}
+      }
     }
   }
   static uint64_t elapsed_ms(std::chrono::steady_clock::time_point t0) {
@@ -517,6 +544,7 @@ class MysqlSession final : public DbSession {
   uint64_t session_id_ = 0;
   ConnectionSpec cancel_spec_;  ///< 取消时用独立连接，需要原连接参数
   std::string db_name_;
+  std::string charset_;
   std::string error_;
 };
 
