@@ -7,6 +7,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+# 验收脚本通过 sitecustomize.py 自动为 uvcat API 请求附加本地登录令牌
+# （CI 由 workflow 写入 UVCAT_TEST_TOKEN；本地未设置时按需调用 local-login）。
+export PYTHONPATH="$PWD/scripts${PYTHONPATH:+:$PYTHONPATH}"
+
 export MARIADB_PLUGIN_DIR="${MARIADB_PLUGIN_DIR:-}"
 if [ -n "${UVCAT_LIB_PATH:-}" ]; then
   export LD_LIBRARY_PATH="$UVCAT_LIB_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

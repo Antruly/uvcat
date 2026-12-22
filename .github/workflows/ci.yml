@@ -98,13 +98,21 @@ jobs:
             sleep 1
           done
 
+      - name: 本地登录获取验收令牌
+        run: |
+          TOKEN=$(curl -sf -X POST http://127.0.0.1:8730/api/auth/local-login \
+            -H 'Content-Type: application/json' -d '{}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')
+          echo "UVCAT_TEST_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
       - name: 诊断连接
         if: always()
         run: |
           echo "plugin dir: $MARIADB_PLUGIN_DIR"
           ls /usr/lib/x86_64-linux-gnu/libmariadb3/plugin 2>/dev/null | head -5 || echo "无插件目录"
           find /usr/lib -name 'caching_sha2_password.so' 2>/dev/null | head -3
-          curl -s -X POST http://127.0.0.1:8730/api/connect -H 'Content-Type: application/json' \
+          curl -s -X POST http://127.0.0.1:8730/api/connect \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer ${UVCAT_TEST_TOKEN:-}" \
             -d "{\"kind\":\"mysql\",\"host\":\"127.0.0.1\",\"port\":3306,\"user\":\"dev\",\"password\":\"$UVCAT_MYSQL_PASSWORD\",\"database\":\"uvcat_test\"}"
           echo
 
