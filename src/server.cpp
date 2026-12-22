@@ -22342,7 +22342,9 @@ class UvcatServer::Impl {
         ext[i] = static_cast<char>(
             std::tolower(static_cast<unsigned char>(ext[i])));
       const bool is_sql = ext == "sql";
-      const bool is_uvb = ext == "uvbak" || ext == "uvb" || ext == "nb3";
+      // 对外备份格式统一为 .uvbak（.nb3 为兼容名）；历史 .uvb 后缀不再接受新上传，
+      // 已存在的旧文件读取/还原路径仍保留兼容。
+      const bool is_uvb = ext == "uvbak" || ext == "nb3";
       if (!is_sql && !is_uvb) {
         send_err(400, "unsupported_file_type",
                  "仅支持上传 .sql / .uvbak / .nb3 备份文件");
