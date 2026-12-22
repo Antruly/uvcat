@@ -30,6 +30,9 @@ if (typeof ui.blobSeq !== 'number') ui.blobSeq = 0
 if (ui.extHeight === undefined) ui.extHeight = null
 if (ui.extOpen === undefined) ui.extOpen = false
 if (typeof ui.resTab !== 'string') ui.resTab = ''
+if (typeof tab.optInfo !== 'boolean') tab.optInfo = true
+if (typeof tab.optProfile !== 'boolean') tab.optProfile = true
+if (typeof tab.optStatus !== 'boolean') tab.optStatus = true
 
 
 const ctxConn = computed(() => connById(tab.connId) || null)
@@ -463,6 +466,9 @@ const qAllSets = computed(() => {
   return [r]
 })
 const resultSets = computed(() => qAllSets.value.filter(s => s && Array.isArray(s.columns) && s.columns.length > 0))
+const showInfoTab = computed(() => tab.optInfo !== false || resultSets.value.length === 0)
+const showProfileTab = computed(() => tab.optProfile !== false)
+const showStatusTab = computed(() => tab.optStatus !== false)
 const activeTab = computed(() => {
   const sets = resultSets.value
   const want = String(ui.resTab || '')
@@ -470,8 +476,14 @@ const activeTab = computed(() => {
     const idx = Number(want.slice(7))
     if (Number.isInteger(idx) && idx >= 0 && idx < sets.length) return want
   }
-  if (want === 'info' || want === 'profile' || want === 'status') return want
-  return sets.length ? 'result:0' : 'info'
+  if (want === 'info' && showInfoTab.value) return 'info'
+  if (want === 'profile' && showProfileTab.value) return 'profile'
+  if (want === 'status' && showStatusTab.value) return 'status'
+  if (sets.length) return 'result:0'
+  if (showInfoTab.value) return 'info'
+  if (showProfileTab.value) return 'profile'
+  if (showStatusTab.value) return 'status'
+  return 'info'
 })
 const activeResultIndex = computed(() => {
   const m = /^result:(\d+)$/.exec(activeTab.value)
@@ -517,7 +529,7 @@ const qInfoMessages = computed(() => {
   if (!r) return out
   const sets = qAllSets.value
   if (r.streaming) {
-    out.push({ level: 'info', text: '流式查询接收中：已返回 ' + ((activeResult.value && activeResult.value.rows.length) || 0) + ' 行…' })
+    out.push({ level: 'info', text: '流式查询接收中：已返回 ' + ((tab.result && tab.result.rows && tab.result.rows.length) || 0) + ' 行…' })
   } else if (qCanceledResult.value) {
     out.push({ level: 'warn', text: '查询已停止（保留已取回的结果） · 用时 ' + fmtElapsed((tab.lastRun && tab.lastRun.ms) || r.ms || 0) })
   } else {
@@ -525,7 +537,7 @@ const qInfoMessages = computed(() => {
   }
   const streamDone = !!r.streaming_done && !Array.isArray(r.sets)
   if (streamDone) {
-    out.push({ level: 'info', text: '返回 ' + rows.value.length + ' 行' + (activeResult.value && activeResult.value.truncated ? '（已截断）' : '（未截断）') + ' · 流式查询' })
+    out.push({ level: 'info', text: '返回 ' + ((r.rows && r.rows.length) || 0) + ' 行' + (activeResult.value && activeResult.value.truncated ? '（已截断）' : '（未截断）') + ' · 流式查询' })
     return out
   }
   let rn = 0
@@ -1204,6 +1216,12 @@ onBeforeUnmount(() => {
           <input type="checkbox" id="qStreamToggle" v-model="tab.streaming" @change="wsSave()">
           <span>流式查询</span>
         </label>
+        <span class="q-tab-opts" title="执行查询时是否收集并显示对应结果页签（可多选）">
+          <span class="q-tab-opts-label">页签</span>
+          <label class="q-tab-opt" title="执行时收集并显示「信息」页签（执行结果摘要、SQL 与错误信息）"><input type="checkbox" id="qOptInfo" v-model="tab.optInfo" @change="wsSave()"><span>信息</span></label>
+          <label class="q-tab-opt" title="执行时收集并显示「剖析」页签（按语句/结果集的耗时与行数明细）"><input type="checkbox" id="qOptProfile" v-model="tab.optProfile" @change="wsSave()"><span>剖析</span></label>
+          <label class="q-tab-opt" title="执行时收集并显示「状态」页签（执行状态、连接与结果统计）"><input type="checkbox" id="qOptStatus" v-model="tab.optStatus" @change="wsSave()"><span>状态</span></label>
+        </span>
         <span class="ctx-pill" id="qConnDb" :title="'当前连接：' + (ctxConn ? ctxConn.name : '未选择') + '；数据库：' + (selectedDb || '未选择（连接默认）')">
           <select id="qConnSelect" class="ctx-select ctx-conn" :value="tab.connId" aria-label="切换连接" @change="onConnSelectChange">
             <option v-for="c in connList" :key="c.id" :value="c.id">{{ c.name }}</option>
@@ -1327,9 +1345,9 @@ onBeforeUnmount(() => {
 
         <div class="q-res-tabs" id="qResTabs" role="tablist" aria-label="查询结果标签">
           <button v-for="(rs, i) in resultSets" :key="'rt' + i" type="button" role="tab" class="q-res-tab" :class="{ on: activeTab === 'result:' + i }" :aria-selected="activeTab === 'result:' + i" :id="'qResTab' + (i + 1)" @click="setResTab('result:' + i)">结果{{ i + 1 }}</button>
-          <button type="button" role="tab" class="q-res-tab" :class="{ on: activeTab === 'info' }" :aria-selected="activeTab === 'info'" id="qResTabInfo" @click="setResTab('info')">信息</button>
-          <button type="button" role="tab" class="q-res-tab" :class="{ on: activeTab === 'profile' }" :aria-selected="activeTab === 'profile'" id="qResTabProfile" @click="setResTab('profile')">剖析</button>
-          <button type="button" role="tab" class="q-res-tab" :class="{ on: activeTab === 'status' }" :aria-selected="activeTab === 'status'" id="qResTabStatus" @click="setResTab('status')">状态</button>
+          <button v-if="showInfoTab" type="button" role="tab" class="q-res-tab" :class="{ on: activeTab === 'info' }" :aria-selected="activeTab === 'info'" id="qResTabInfo" @click="setResTab('info')">信息</button>
+          <button v-if="showProfileTab" type="button" role="tab" class="q-res-tab" :class="{ on: activeTab === 'profile' }" :aria-selected="activeTab === 'profile'" id="qResTabProfile" @click="setResTab('profile')">剖析</button>
+          <button v-if="showStatusTab" type="button" role="tab" class="q-res-tab" :class="{ on: activeTab === 'status' }" :aria-selected="activeTab === 'status'" id="qResTabStatus" @click="setResTab('status')">状态</button>
           <span class="spacer"></span>
           <span v-if="resultSets.length > 1" class="q-res-tabs-hint">{{ resultSets.length }} 个结果集</span>
         </div>

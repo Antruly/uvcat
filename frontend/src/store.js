@@ -671,7 +671,8 @@ function freshQuery(conn, database) {
     id, type: 'query', title: '查询', sql: '-- ' + (conn ? conn.name : '') + '\n',
     sqlInit: '-- ' + (conn ? conn.name : '') + '\n', ran: false, result: null, error: '',
     running: false, elapsed: 0, connId: conn ? conn.id : '', database: database ? String(database) : '',
-    streaming: false
+    streaming: false,
+    optInfo: true, optProfile: true, optStatus: true
   }
 }
 function nextQueryTitle(list) {
