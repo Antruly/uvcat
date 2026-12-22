@@ -732,18 +732,24 @@ onMounted(function () {
               </button>
             </div>
             <div class="sc-connbar">
-              <span class="sc-pickwrap" title="切换连接">
-                <select id="scConnSelect" class="sc-select" :value="conn ? conn.id : ''" aria-label="切换连接" @change="onConnPick">
-                  <option v-for="c in connList" :key="c.id" :value="c.id">{{ c.name }}</option>
-                </select>
-              </span>
-              <span class="sc-pickwrap" title="选择数据库/schema">
-                <select id="scDbSelect" class="sc-select" :value="(st && st.db) || ''" aria-label="选择数据库" @change="onDbPick">
-                  <option value="">（未选择）</option>
-                  <option v-for="d in scDbChoices" :key="d" :value="d">{{ d }}</option>
-                </select>
-              </span>
-              <span class="mono" id="scCmdLine">$ {{ clientLine }}</span>
+              <label class="sc-pick" title="切换连接">
+                <span class="sc-pick-label">连接</span>
+                <span class="sc-pickwrap">
+                  <select id="scConnSelect" class="sc-select sc-select-conn" :value="conn ? conn.id : ''" aria-label="切换连接" @change="onConnPick">
+                    <option v-for="c in connList" :key="c.id" :value="c.id">{{ c.name }}</option>
+                  </select>
+                </span>
+              </label>
+              <label class="sc-pick" title="选择数据库/schema">
+                <span class="sc-pick-label">数据库</span>
+                <span class="sc-pickwrap">
+                  <select id="scDbSelect" class="sc-select sc-select-db" :class="{ empty: !(st && st.db) }" :value="(st && st.db) || ''" aria-label="选择数据库" @change="onDbPick">
+                    <option value="">（未选择）</option>
+                    <option v-for="d in scDbChoices" :key="d" :value="d">{{ d }}</option>
+                  </select>
+                </span>
+              </label>
+              <span class="sc-cmdline-wrap" :title="clientLine"><span class="mono sc-cmdline" id="scCmdLine">$ {{ clientLine }}</span></span>
               <span class="spacer"></span>
               <span v-if="st.lastMeta" class="sc-meta" id="scMeta">
                 <span class="sc-tag">耗时 {{ fmtElapsed(st.lastMeta.ms) }}</span>
@@ -752,7 +758,6 @@ onMounted(function () {
                 <span v-if="st.lastMeta.statements > 1" class="sc-tag">{{ st.lastMeta.statements }} 条语句</span>
                 <span class="sc-tag" :class="{ bad: !st.lastMeta.ok }">{{ st.lastMeta.ok ? '成功' : '失败' }}</span>
               </span>
-              <span class="muted">连接窗口 · 当前库/schema <b id="scDb" class="mono">{{ st.db || '-' }}</b></span>
             </div>
             <div class="sc-body" id="scBody" ref="bodyEl" @click="focusInput">
               <div v-for="(l, i) in st.log" :key="i" class="sc-line" :class="{ 'sc-out': !l.p }">
@@ -788,9 +793,22 @@ onMounted(function () {
   .sc-body{height:min(390px,48vh)}
   .sc-connbar{flex-wrap:wrap;row-gap:4px}
   .sc-connbar .mono{max-width:100%}
-.sc-pickwrap{display:inline-flex;align-items:center}
-.sc-select{background:var(--card);border:1px solid var(--border);border-radius:6px;color:var(--fg);font:11.5px var(--font-mono);padding:2px 6px;max-width:190px;outline:none;cursor:pointer}
-.sc-select option{background:var(--card);color:var(--fg)}
   .sc-inputrow .sc-ps1{max-width:42vw;overflow:hidden;text-overflow:ellipsis}
 }
+#scWrap .sc-connbar{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;padding:8px 14px;background:var(--bg-soft,#0b1220);border-top:1px solid var(--border-soft);border-bottom:1px solid var(--border-soft);font-size:11.5px;color:var(--fg-muted)}
+#scWrap .sc-pick{display:inline-flex;align-items:center;height:30px;border:1px solid var(--border);border-color:color-mix(in srgb,var(--fg) 34%,transparent);border-radius:8px;background:var(--bg);overflow:hidden;flex:none;max-width:100%;transition:border-color .15s,box-shadow .15s;cursor:pointer}
+#scWrap .sc-pick:hover{border-color:color-mix(in srgb,var(--accent) 60%,var(--border))}
+#scWrap .sc-pick:focus-within{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 24%,transparent)}
+#scWrap .sc-pick-label{display:inline-flex;align-items:center;justify-content:center;min-width:44px;height:100%;padding:0 9px;background:color-mix(in srgb,var(--card) 80%,var(--bg));border-right:1px solid color-mix(in srgb,var(--fg) 16%,transparent);color:var(--fg-muted);font-size:11px;font-weight:650;letter-spacing:.02em;white-space:nowrap;user-select:none}
+#scWrap .sc-pickwrap{position:relative;display:inline-flex;align-items:center;height:100%}
+#scWrap .sc-pickwrap::after{content:'';position:absolute;right:10px;top:50%;width:6px;height:6px;border-right:1.8px solid var(--fg-muted);border-bottom:1.8px solid var(--fg-muted);transform:translateY(-68%) rotate(45deg);pointer-events:none}
+#scWrap .sc-select{appearance:none;-webkit-appearance:none;height:100%;border:0;outline:none;background:transparent;color:var(--fg);-webkit-text-fill-color:var(--fg);font:600 12px/1 var(--font-mono);padding:0 28px 0 11px;max-width:210px;cursor:pointer;color-scheme:dark}
+[data-theme="light"] #scWrap .sc-select,[data-theme="eye"] #scWrap .sc-select,[data-theme="contrast"] #scWrap .sc-select{color-scheme:light}
+#scWrap .sc-select option{background:var(--card);color:var(--fg);font-weight:500}
+#scWrap .sc-select-db{min-width:132px}
+#scWrap .sc-select-db.empty{color:var(--fg-muted);-webkit-text-fill-color:var(--fg-muted);font-weight:500}
+#scWrap .sc-cmdline-wrap{flex:1 1 160px;min-width:0;display:flex;align-items:center}
+#scWrap .sc-cmdline{color:var(--fg-muted);font:11.5px var(--font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+#scWrap .sc-connbar .spacer{flex:1 1 0}
+#scWrap .sc-meta{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap;margin-left:auto}
 </style>
