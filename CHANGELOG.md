@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.3.2 (2026-12-23)
+
+### 修复
+
+- **修复 Windows / MariaDB Connector/C 3.4 下「禁用 SSL」仍走 TLS、无 SSL 的 MySQL 连不上**：Windows 发布包的 MariaDB 客户端库默认强制校验证书，认证握手时会把 `sslmode=disable` 重新置回使用 SSL，导致不支持 SSL 的服务器报 `SSL is required, but the server does not support it`。连接前设置 `MARIADB_TLS_DISABLE_PEER_VERIFICATION=1`，使禁用 SSL 真正走明文连接；默认自动模式对无 SSL 服务器直连成功，显式 `verify-ca` / `verify-identity` 仍由 libuvcpp 的校验选项覆盖并正常校验证书。
+
 ## 0.3.1 (2026-12-23)
 
 ### 修复与改进

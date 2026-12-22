@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(uvcat VERSION 0.3.1 LANGUAGES CXX)
+project(uvcat VERSION 0.3.2 LANGUAGES CXX)
 if(WIN32)
   add_compile_options(-include ${CMAKE_SOURCE_DIR}/include/uvcat/win_compat.h)
 endif()

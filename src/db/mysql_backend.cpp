@@ -10,6 +10,8 @@
 #include "uvcat/compat.h"
 #include "column_meta.h"
 
+#include <cstdlib>
+
 #include <uvcpp/uvcpp_config.h>
 
 #if UVCPP_DB_ENABLE
@@ -77,6 +79,18 @@ class MysqlSession final : public DbSession {
     // 未显式指定 SSL 模式（或选择 prefer）时自动适配：
     // 先尝试不加密连接；若服务器拒绝/握手失败，再回退到强制 TLS 但不校验证书。
     // 仅在未提供 CA/证书/私钥时启用，避免忽略用户明确提供的证书配置。
+    // MariaDB Connector/C 3.4 在启用 DEFAULT_SSL_VERIFY_SERVER_CERT 的构建
+    // （Windows 发布包使用该构建）中，认证握手阶段只要 tls_allow_invalid_server_cert
+    // 为 0 就会把 use_ssl 强制置 1，导致 sslmode=disable（option 38=0）
+    // 仍然发起 TLS 并在不支持 TLS 的服务器上报
+    // “SSL is required, but the server does not support it”。
+    // 设置该标准环境变量让库默认允许无效证书（关闭默认 verify-peer）；
+    // 显式 verify-ca/verify-identity 时 libuvcpp 会调用 option 21=1 重新开启校验。
+#if defined(_WIN32)
+    _putenv_s("MARIADB_TLS_DISABLE_PEER_VERIFICATION", "1");
+#else
+    setenv("MARIADB_TLS_DISABLE_PEER_VERIFICATION", "1", 1);
+#endif
     std::string mode = spec.ssl_mode;
     for (char& c : mode)
       c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
