@@ -1134,9 +1134,12 @@ table.grid tr.pending.err td{box-shadow:inset 0 0 0 1px var(--danger)}
 
 table.grid.editable-grid td.cell.cell-allsel{background:color-mix(in srgb,var(--accent) 9%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 40%,transparent)}
 
-table.grid.editable-grid thead th.rowno.corner-all{cursor:pointer;user-select:none}
-table.grid.editable-grid thead th.rowno.corner-all:hover{background:var(--accent-soft);color:var(--accent)}
-table.grid.editable-grid thead th.corner-all::after{content:"全选";font-size:9px;position:absolute;right:3px;top:1px;opacity:.65}
+table.grid.editable-grid thead th.rowno.corner-all,
+#results table.grid[data-grid="res"] thead th.rowno.corner-all{cursor:pointer;user-select:none;position:relative}
+table.grid.editable-grid thead th.rowno.corner-all:hover,
+#results table.grid[data-grid="res"] thead th.rowno.corner-all:hover{background:var(--accent-soft);color:var(--accent)}
+table.grid.editable-grid thead th.corner-all::after,
+#results table.grid[data-grid="res"] thead th.corner-all::after{content:"全选";font-size:9px;position:absolute;right:3px;top:1px;opacity:.65}
 table.grid.editable-grid thead th.rowno{position:relative}
 table.grid.editable-grid td.rowno{cursor:pointer}
 table.grid.editable-grid td.rowno:hover{color:var(--accent)}
@@ -1865,6 +1868,8 @@ td.bin .bin-ph{color:#8fb7ff;border-color:rgba(126,145,255,.45);background:rgba(
 /* query result selection */
 #results table.grid td.uv-q-cell-sel{box-shadow:inset 0 0 0 1.5px var(--accent);background:var(--accent-soft)}
 #results table.grid tr.uv-q-row-sel td{background:rgba(126,145,255,.08)}
+#results table.grid[data-grid="res"] tbody tr.q-drow.q-all-sel td{background:var(--accent-soft)}
+#results table.grid[data-grid="res"] tbody tr.q-drow.q-all-sel:hover td{background:color-mix(in srgb,var(--accent) 20%,transparent)}
 #results table.grid td{cursor:cell}
 /* raw modal */
 .uv-raw-modal{position:fixed;inset:0;background:rgba(3,7,18,.66);z-index:9999;display:flex;align-items:center;justify-content:center;padding:24px}

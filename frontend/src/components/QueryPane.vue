@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
   S, connById, activeConn, ensureOpen, runQueryTab, stopQueryTab, openQueryTab, toast,
   applySessionSchema, moveTabToConn, wsSave, recoverConnection, isDisconnectResponse
@@ -111,6 +111,12 @@ const findIdx = ref(-1)
 const repText = ref('')
 const selLen = ref(0)
 const selRow = ref(-1)
+const qSelAll = ref(false)
+const qMenu = reactive({ open: false, x: 0, y: 0, kind: '', ri: -1, ci: -1, title: '' })
+const qDelim = ref('tab')
+try { qDelim.value = localStorage.getItem('uvcat.copyDelim') || 'tab' } catch (e) {}
+const qDelimChar = computed(() => ({ tab: '\t', comma: ',', pipe: '|', semi: ';' })[qDelim.value] || '\t')
+const qDelimLabel = computed(() => ({ tab: 'Tab', comma: '逗号 ,', pipe: '竖线 |', semi: '分号 ;' })[qDelim.value] || 'Tab')
 const nowTick = ref(Date.now())
 const exporting = ref(false)
 const snipMode = ref('')
@@ -502,6 +508,8 @@ function setResTab(key) {
   ui.resTab = String(key || 'info')
   ui.sel = { i: null, j: null }
   selRow.value = -1
+  qSelAll.value = false
+  closeQMenu()
   qScrollTop.value = 0
   qWinStart.value = 0
   qWinEnd.value = 0
@@ -712,6 +720,7 @@ function measureQGrid() {
 let qScrollRaf = 0
 let qBlobTimer = 0
 function onQGridScroll() {
+  if (qMenu.open) closeQMenu()
   if (qScrollRaf) return
   qScrollRaf = requestAnimationFrame(() => {
     qScrollRaf = 0
@@ -745,6 +754,8 @@ watch(() => tab.result, (r) => {
   ui.resTab = hasResultSet ? 'result:0' : 'info'
   ui.sel = { i: null, j: null }
   selRow.value = -1
+  qSelAll.value = false
+  closeQMenu()
   qScrollTop.value = 0
   qWinStart.value = 0
   qWinEnd.value = 0
@@ -908,6 +919,8 @@ function openQExtCell(ri, ci) {
   ensureBlobLoaded(ri, ci)
 }
 function onResultRowClick(e, ri) {
+  qSelAll.value = false
+  closeQMenu()
   selRow.value = ri
   const td = e.target && e.target.closest ? e.target.closest('td[data-j]') : null
   const j = td ? Number(td.getAttribute('data-j')) : null
@@ -919,6 +932,136 @@ function onResultRowClick(e, ri) {
       ensureBlobLoaded(ri, j)
     }
   }
+}
+function closeQMenu() { qMenu.open = false }
+function qCopyText(txt, msg) {
+  const done = () => { toast(msg || '已复制', 'i-copy') }
+  const fallback = (t2) => {
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = t2; ta.style.position = 'fixed'; ta.style.left = '-9999px'
+      document.body.appendChild(ta); ta.select()
+      document.execCommand('copy')
+      done(); ta.remove()
+    } catch (err) { toast('复制失败', 'i-x') }
+  }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(done, () => fallback(txt))
+    } else fallback(txt)
+  } catch (err) { fallback(txt) }
+}
+function qCleanCell(v) {
+  return String(v == null ? '' : (v === '\\N' ? '' : v)).replace(/\t/g, ' ').replace(/\r?\n/g, ' ')
+}
+function qTargetRows(ri) {
+  const rs = rows.value || []
+  if (qSelAll.value) return rs.slice()
+  if (ri >= 0 && rs[ri]) return [rs[ri]]
+  return []
+}
+function qCopyRows(ri, withHeader) {
+  const rs = qTargetRows(ri)
+  const cs = cols.value || []
+  if (!rs.length || !cs.length) { toast('没有可复制的数据', 'i-x'); return }
+  const d = qDelimChar.value
+  const lines = []
+  if (withHeader) lines.push(cs.map(c => c.name).join(d))
+  rs.forEach(r => lines.push(cs.map((c, j) => qCleanCell(r[j])).join(d)))
+  qCopyText(lines.join('\n'), '已复制 ' + rs.length + ' 行（' + (withHeader ? '数据 + 标题' : '数据') + ' · 分隔符 ' + qDelimLabel.value + '）')
+}
+function qCopyHeader() {
+  const cs = cols.value || []
+  if (!cs.length) return
+  qCopyText(cs.map(c => c.name).join(qDelimChar.value), '已复制标题（' + cs.length + ' 列）')
+}
+function qCopyCell(ri, ci) {
+  const r = rows.value[ri]
+  if (!r || ci < 0) return
+  const col = cols.value[ci]
+  const raw = r[ci]
+  qCopyText(isNullVal(raw) ? '' : String(raw), '已复制单元格' + (col ? '：' + col.name : '') + ' · 行 ' + (ri + 1))
+}
+function qCopyCol(ci, withHeader) {
+  const cs = cols.value || []
+  if (ci < 0 || !cs[ci]) return
+  const rs = rows.value || []
+  const d = qDelimChar.value
+  const lines = []
+  if (withHeader) lines.push(cs[ci].name)
+  rs.forEach(r => lines.push(qCleanCell(r[ci])))
+  qCopyText(lines.join('\n'), '已复制列 ' + cs[ci].name + '（' + rs.length + ' 行' + (withHeader ? ' · 带标题' : '') + '）')
+}
+function qMenuTitle(kind, ri, ci) {
+  if (qSelAll.value) return '已选 ' + rows.value.length + ' 行 · 查询结果'
+  if (kind === 'col') return '列 · ' + (cols.value[ci] ? cols.value[ci].name : '')
+  if (ri >= 0) {
+    let s = '行 #' + (ri + 1)
+    if (ci >= 0 && cols.value[ci]) s += ' · ' + cols.value[ci].name
+    return s
+  }
+  return '查询结果'
+}
+function openQMenuAt(e, kind, ri, ci) {
+  e.preventDefault(); e.stopPropagation()
+  if (ri >= 0 && !qSelAll.value) {
+    selRow.value = ri
+    ui.sel = { i: ri, j: ci >= 0 ? ci : null }
+  }
+  qMenu.kind = kind
+  qMenu.ri = ri
+  qMenu.ci = ci
+  qMenu.title = qMenuTitle(kind, ri, ci)
+  qMenu.x = Math.max(6, Math.min(e.clientX, window.innerWidth - 300))
+  qMenu.y = Math.max(6, Math.min(e.clientY, window.innerHeight - 360))
+  qMenu.open = true
+  nextTick(() => {
+    const el = document.getElementById('qResMenu')
+    const mw = el && el.offsetWidth ? el.offsetWidth : 270
+    const mh = el && el.offsetHeight ? el.offsetHeight : 280
+    qMenu.x = Math.max(6, Math.min(e.clientX, window.innerWidth - mw - 8))
+    qMenu.y = Math.max(6, Math.min(e.clientY, window.innerHeight - mh - 8))
+  })
+}
+function openQCellMenu(e, ri, ci) { openQMenuAt(e, 'cell', ri, ci) }
+function openQRowMenu(e, ri) { openQMenuAt(e, 'row', ri, -1) }
+function openQColMenu(e, ci) { openQMenuAt(e, 'col', -1, ci) }
+function toggleQSelectAll() {
+  closeQMenu()
+  if (qSelAll.value) {
+    qSelAll.value = false
+    toast('已取消全选')
+    return
+  }
+  qSelAll.value = true
+  selRow.value = -1
+  ui.sel = { i: null, j: null }
+  try { const s = window.getSelection ? window.getSelection() : null; if (s && s.removeAllRanges) s.removeAllRanges() } catch (e) {}
+  toast('已全选当前查询结果 ' + rows.value.length + ' 行 × ' + cols.value.length + ' 列（右键可复制）', 'i-check')
+}
+function onQMenuClick(e) {
+  const chip = e.target.closest ? e.target.closest('[data-delim]') : null
+  if (chip) {
+    qDelim.value = chip.getAttribute('data-delim')
+    try { localStorage.setItem('uvcat.copyDelim', qDelim.value) } catch (err) {}
+    toast('复制分隔符已切换为：' + qDelimLabel.value)
+    return
+  }
+  const b = e.target.closest ? e.target.closest('[data-a]') : null
+  if (!b) return
+  const a = b.getAttribute('data-a')
+  const ri = qMenu.ri, ci = qMenu.ci
+  closeQMenu()
+  if (a === 'copy-cell') qCopyCell(ri, ci)
+  else if (a === 'copy-row') qCopyRows(ri, true)
+  else if (a === 'copy-data') qCopyRows(ri, false)
+  else if (a === 'copy-header') qCopyHeader()
+  else if (a === 'copy-col') qCopyCol(ci, false)
+  else if (a === 'copy-col-h') qCopyCol(ci, true)
+  else if (a === 'select-all') toggleQSelectAll()
+}
+function onQDocClick(e) {
+  if (qMenu.open && !(e.target && e.target.closest && e.target.closest('#qResMenu'))) closeQMenu()
 }
 const qExtInfo = computed(() => {
   const rs = visibleRows.value || []
@@ -1151,6 +1294,7 @@ function clampEditorHeightOnResize() {
 
 /* ---------- pane-level hotkeys ---------- */
 function onPaneKeydown(e) {
+  if (e.key === 'Escape' && qMenu.open) { e.preventDefault(); closeQMenu(); return }
   if (e.key === 'Escape' && tab.running && !findOpen.value) { e.preventDefault(); stop(); return }
   if (!(e.ctrlKey || e.metaKey)) return
   const k = String(e.key || '').toLowerCase()
@@ -1164,6 +1308,7 @@ onMounted(() => {
   window.addEventListener('resize', onResize)
   window.addEventListener('uvcat-layout-resize-end', onLayoutResizeEnd)
   document.addEventListener('selectionchange', onDocSelectionChange)
+  document.addEventListener('click', onQDocClick, true)
   renderHighlight()
   updateCursor(); updateSel()
   setTimeout(() => { const ta = taRef.value; if (ta) ta.focus() }, 0)
@@ -1191,6 +1336,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
   window.removeEventListener('uvcat-layout-resize-end', onLayoutResizeEnd)
   document.removeEventListener('selectionchange', onDocSelectionChange)
+  document.removeEventListener('click', onQDocClick, true)
+  closeQMenu()
   if (edRaf) { cancelAnimationFrame(edRaf); edRaf = 0 }
   edDrag = null
   window.removeEventListener('pointermove', onEditorResizeMove)
@@ -1433,19 +1580,20 @@ onBeforeUnmount(() => {
             <table class="grid" data-grid="res" ref="gridRef">
               <thead>
                 <tr>
-                  <th style="width:1%" class="rowno">#</th>
-                  <th v-for="(c, ci) in cols" :key="ci" :class="{ pl: c.pk }">{{ c.name }}<span class="tname">{{ c.type_name || c.type }}</span></th>
+                  <th style="width:1%" class="rowno corner-all" title="点击 # 全选当前查询结果的全部行（再点一次取消全选）" @click="toggleQSelectAll">#</th>
+                  <th v-for="(c, ci) in cols" :key="ci" :class="{ pl: c.pk }" @contextmenu.prevent.stop="openQColMenu($event, ci)">{{ c.name }}<span class="tname">{{ c.type_name || c.type }}</span></th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-if="qTopPad > 0" class="q-vspace" aria-hidden="true"><td :colspan="qColspan" :style="{ height: qTopPad + 'px' }"></td></tr>
                 <tr v-for="vr in qVrows" :key="'qr' + vr.ri" :data-i="vr.ri" class="q-drow"
-                    v-memo="[vr.cells, selRow === vr.ri, ui.sel ? (ui.sel.i + ':' + ui.sel.j) : '', blobTick]"
-                    :class="{ sel: selRow === vr.ri, 'uv-q-row-sel': ui.sel && ui.sel.i === vr.ri }" @click="onResultRowClick($event, vr.ri)">
+                    v-memo="[vr.cells, selRow === vr.ri, ui.sel ? (ui.sel.i + ':' + ui.sel.j) : '', blobTick, qSelAll]"
+                    :class="{ sel: selRow === vr.ri, 'uv-q-row-sel': ui.sel && ui.sel.i === vr.ri, 'q-all-sel': qSelAll }"
+                    @click="onResultRowClick($event, vr.ri)" @contextmenu.prevent.stop="openQRowMenu($event, vr.ri)">
                   <td class="rowno">{{ vr.ri + 1 }}</td>
                   <td v-for="(cd, ci) in vr.cells" :key="ci" :data-j="ci"
                       :class="[cd.cls, cd.bin ? 'bin' : '', (ui.sel && ui.sel.i === vr.ri && ui.sel.j === ci) ? 'uv-q-cell-sel' : '']"
-                      :title="cd.title">
+                      :title="cd.title" @contextmenu.prevent.stop="openQCellMenu($event, vr.ri, ci)">
                     <template v-if="cd.bin">
                       <span v-if="binIsNull(vr.ri, ci, cd.v)" class="nul">NULL</span>
                       <span v-else class="bin-ph">{{ binPlaceholderText(vr.ri, ci, cd.v) }}</span>
@@ -1503,6 +1651,33 @@ onBeforeUnmount(() => {
             </div>
           </template>
         </template>
+      </template>
+    </div>
+
+    <div v-if="qMenu.open" class="row-menu q-res-menu" id="qResMenu" :style="{ left: qMenu.x + 'px', top: qMenu.y + 'px' }" @click.stop="onQMenuClick">
+      <div class="rm-hd">{{ qMenu.title }}</div>
+      <template v-if="qMenu.kind === 'col'">
+        <button type="button" class="rm-item rm-strong" data-a="copy-col"><svg class="ic"><use href="#i-copy"/></svg><span>复制列（每行一个值）</span></button>
+        <button type="button" class="rm-item" data-a="copy-col-h"><svg class="ic"><use href="#i-copy"/></svg><span>复制列（带标题）</span></button>
+        <div class="rm-sep"></div>
+        <button type="button" class="rm-item" data-a="select-all"><svg class="ic"><use href="#i-check"/></svg><span>{{ qSelAll ? '取消全选' : '全选所有行' }}</span></button>
+      </template>
+      <template v-else>
+        <button v-if="qMenu.kind === 'cell'" type="button" class="rm-item rm-strong" data-a="copy-cell"><svg class="ic"><use href="#i-copy"/></svg><span>复制单元格</span><span class="rm-tip">值</span></button>
+        <button type="button" class="rm-item rm-strong" data-a="copy-row"><svg class="ic"><use href="#i-copy"/></svg><span>复制{{ qSelAll ? '所有行' : '行' }}（数据 + 标题）</span><span class="rm-tip">默认 · {{ qDelimLabel }}</span></button>
+        <button type="button" class="rm-item" data-a="copy-data"><svg class="ic"><use href="#i-copy"/></svg><span>复制数据（不带标题）</span></button>
+        <button type="button" class="rm-item" data-a="copy-header"><svg class="ic"><use href="#i-copy"/></svg><span>复制标题</span></button>
+        <button v-if="qMenu.kind === 'cell' && qMenu.ci >= 0" type="button" class="rm-item" data-a="copy-col"><svg class="ic"><use href="#i-copy"/></svg><span>复制整列（每行一个值）</span></button>
+        <div class="rm-sep"></div>
+        <button type="button" class="rm-item" data-a="select-all"><svg class="ic"><use href="#i-check"/></svg><span>{{ qSelAll ? '取消全选' : '全选所有行' }}</span></button>
+        <div class="rm-sep"></div>
+        <div class="rm-lbl">复制分隔符 <span class="muted">（当前 {{ qDelimLabel }}）</span></div>
+        <div class="rm-delims">
+          <button type="button" class="rm-chip" :class="{ on: qDelim === 'tab' }" data-delim="tab">Tab</button>
+          <button type="button" class="rm-chip" :class="{ on: qDelim === 'comma' }" data-delim="comma">逗号 ,</button>
+          <button type="button" class="rm-chip" :class="{ on: qDelim === 'pipe' }" data-delim="pipe">竖线 |</button>
+          <button type="button" class="rm-chip" :class="{ on: qDelim === 'semi' }" data-delim="semi">分号 ;</button>
+        </div>
       </template>
     </div>
 
