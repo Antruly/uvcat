@@ -102,6 +102,13 @@ cp -f "$SCRIPT_DIR/WINDOWS-NOTES-win7.txt" "$STAGE/WINDOWS-NOTES.txt"
 cp -a "$ROOT/web" "$STAGE/web"
 # 效果参考页不进入发布包
 rm -f "$STAGE/web/reference.html"
+# 防止打包陈旧前端：构建产物必须含当前版本与关键 UI 功能
+WEB_JS=$(ls "$STAGE"/web/assets/index-*.js 2>/dev/null | head -1 || true)
+[ -n "$WEB_JS" ] || die "缺少前端构建产物 web/assets/index-*.js（请先执行 npm --prefix frontend run build）"
+grep -q "v$VERSION" "$WEB_JS" || die "前端构建产物版本不是 v$VERSION，疑似 web/ 未更新（请先执行 npm --prefix frontend run build）"
+for marker in '流式查询' '会话初始化 SQL'; do
+  grep -q "$marker" "$WEB_JS" || die "前端构建产物缺少「$marker」，疑似 web/ 未更新（请先执行 npm --prefix frontend run build）"
+done
 cp -f "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$ROOT/LICENSE" "$STAGE/"
 cp -f "$UVCPP_WIN7_ROOT/bin/libuvcpp.dll" "$STAGE/libuvcpp.dll"
 cp -f "$UVCPP_WIN7_ROOT/bin/libuv.dll" "$STAGE/libuv.dll"

@@ -47,6 +47,13 @@ install -m 0755 "$SCRIPT_DIR/uvcat-run" "$STAGE/bin/uvcat-run"
 cp -a "$ROOT/web/." "$STAGE/web/"
 # 效果参考页不进入发布包
 rm -f "$STAGE/web/reference.html"
+# 防止打包陈旧前端：构建产物必须含当前版本与关键 UI 功能
+WEB_JS=$(ls "$STAGE"/web/assets/index-*.js 2>/dev/null | head -1 || true)
+[ -n "$WEB_JS" ] || die "缺少前端构建产物 web/assets/index-*.js（请先执行 npm --prefix frontend run build）"
+grep -q "v$VERSION" "$WEB_JS" || die "前端构建产物版本不是 v$VERSION，疑似 web/ 未更新（请先执行 npm --prefix frontend run build）"
+for marker in '流式查询' '会话初始化 SQL'; do
+  grep -q "$marker" "$WEB_JS" || die "前端构建产物缺少「$marker」，疑似 web/ 未更新（请先执行 npm --prefix frontend run build）"
+done
 cp -f "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$ROOT/LICENSE" "$STAGE/"
 
 LIB_SEARCH=""
@@ -186,7 +193,7 @@ gen_config() {
         -e "s|@RELEASE@|$release|g" > "$target"
 }
 
-# Deb: version 0.3.4 (no revision in metadata); local filename keeps _amd64.
+# Deb: version 0.3.5 (no revision in metadata); local filename keeps _amd64.
 DEBCFG="$BUILD_DIR/pkgroot/nfpm-deb.yaml"
 RPMCFG="$BUILD_DIR/pkgroot/nfpm-rpm.yaml"
 gen_config "$DEBCFG" amd64 "" 

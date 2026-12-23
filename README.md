@@ -128,31 +128,31 @@ uvcat 负责的是「数据库管理」这层语义 —— 连接注册表、元
 
 完整清单与每条的实现位置、验收脚本见 [`docs/GAPS.md`](docs/GAPS.md) 与 [`docs/COVERAGE.md`](docs/COVERAGE.md)。
 
-## 下载与安装（v0.3.4）
+## 下载与安装（v0.3.5）
 
 发布产物位于 `dist/`（本地构建，`sha256sums.txt` / `sha256sums-windows.txt` 提供校验值）：
 
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
-| Linux x86_64 | `uvcat-0.3.4-linux-x86_64.tar.gz` | 便携包：`bin/uvcat-run` 启动，自带 `lib/` 与 MySQL 客户端插件 |
-| Debian / Ubuntu | `uvcat_0.3.4_amd64.deb` | 安装到 `/opt/uvcat`，提供 `/usr/bin/uvcat` 与 systemd 单元 `/etc/systemd/system/uvcat.service`（默认不启用） |
-| RHEL / Fedora | `uvcat-0.3.4-1.x86_64.rpm` | 布局同上 |
-| Windows x64 | `uvcat-0.3.4-windows-x64-setup.exe` | Inno Setup 安装向导，默认安装到 `%LOCALAPPDATA%\uvcat`，普通用户无需管理员权限；自带完整运行时 DLL 与 MySQL（libmariadb.dll）/ PostgreSQL（libpq.dll 及其依赖）客户端库 |
-| Windows x64 | `uvcat-0.3.4-windows-x64.zip` | 绿色版，解压后运行 `uvcat-run.bat`；自带完整运行时 DLL 与 MySQL / PostgreSQL 客户端库 |
-| Windows x64（Win7 SP1+） | `uvcat-0.3.4-windows-x64-win7-setup.exe` | Windows 7 SP1 x64 安装向导（GCC 8.1 / Win7 floor，Inno Setup 6.2.2），自带 `libuvcpp.dll`、`libuv.dll`、`libwinpthread-1.dll` 以及 MySQL / PostgreSQL 客户端库 |
-| Windows x64（Win7 SP1+） | `uvcat-0.3.4-windows-x64-win7.zip` | 绿色版，解压后运行 `uvcat-run.bat`，适用于 Windows 7 SP1 x64 及以上 |
+| Linux x86_64 | `uvcat-0.3.5-linux-x86_64.tar.gz` | 便携包：`bin/uvcat-run` 启动，自带 `lib/` 与 MySQL 客户端插件 |
+| Debian / Ubuntu | `uvcat_0.3.5_amd64.deb` | 安装到 `/opt/uvcat`，提供 `/usr/bin/uvcat` 与 systemd 单元 `/etc/systemd/system/uvcat.service`（默认不启用） |
+| RHEL / Fedora | `uvcat-0.3.5-1.x86_64.rpm` | 布局同上 |
+| Windows x64 | `uvcat-0.3.5-windows-x64-setup.exe` | Inno Setup 安装向导，默认安装到 `%LOCALAPPDATA%\uvcat`，普通用户无需管理员权限；自带完整运行时 DLL 与 MySQL（libmariadb.dll）/ PostgreSQL（libpq.dll 及其依赖）客户端库 |
+| Windows x64 | `uvcat-0.3.5-windows-x64.zip` | 绿色版，解压后运行 `uvcat-run.bat`；自带完整运行时 DLL 与 MySQL / PostgreSQL 客户端库 |
+| Windows x64（Win7 SP1+） | `uvcat-0.3.5-windows-x64-win7-setup.exe` | Windows 7 SP1 x64 安装向导（GCC 8.1 / Win7 floor，Inno Setup 6.2.2），自带 `libuvcpp.dll`、`libuv.dll`、`libwinpthread-1.dll` 以及 MySQL / PostgreSQL 客户端库 |
+| Windows x64（Win7 SP1+） | `uvcat-0.3.5-windows-x64-win7.zip` | 绿色版，解压后运行 `uvcat-run.bat`，适用于 Windows 7 SP1 x64 及以上 |
 
 Linux 快速安装：
 
 ```bash
 # 便携包
-tar -xzf uvcat-0.3.4-linux-x86_64.tar.gz -C /opt/uvcat
+tar -xzf uvcat-0.3.5-linux-x86_64.tar.gz -C /opt/uvcat
 /opt/uvcat/bin/uvcat-run --port 8730 --bind 127.0.0.1
 
 # Debian / Ubuntu
-sudo apt install ./uvcat_0.3.4_amd64.deb
+sudo apt install ./uvcat_0.3.5_amd64.deb
 # RHEL / Fedora
-sudo dnf install ./uvcat-0.3.4-1.x86_64.rpm
+sudo dnf install ./uvcat-0.3.5-1.x86_64.rpm
 
 # systemd（安装后手动启用）
 sudo systemctl daemon-reload && sudo systemctl enable --now uvcat
