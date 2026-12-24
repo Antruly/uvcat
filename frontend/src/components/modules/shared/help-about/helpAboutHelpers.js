@@ -23,7 +23,7 @@ export function readVersion() {
   try {
     if (typeof window !== 'undefined' && window.__uvVersion) return String(window.__uvVersion)
   } catch (e) {}
-  return 'v0.3.8'
+  return 'v0.3.9'
 }
 
 export function parseVer(v) {
