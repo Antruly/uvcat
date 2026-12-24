@@ -1136,6 +1136,14 @@ const uploadsError = ref('')
 let loadUploadsSeq = 0
 const uploadBusy = ref(false)
 const uploadingName = ref('')
+// 「从备份还原…」入口的待处理状态：选文件后自动上传并进入还原确认
+let pendingPickRestore = false
+let pendingTarget = null
+
+function clearPendingPickRestore() {
+  pendingPickRestore = false
+  pendingTarget = null
+}
 
 function uploadExt(it) {
   const n = String((it && it.name) || '')
@@ -1160,6 +1168,7 @@ const upRestore = reactive({
   targetSchema: '',
   dryRun: false,
   overwrite: true,
+  agreeRisk: false,
   busy: false,
   error: ''
 })
@@ -1224,11 +1233,15 @@ function closeFormatNotice() {
 async function onFilePicked(e) {
   const input = e && e.target
   const f = input && input.files && input.files[0]
-  if (!f) return
+  if (!f) {
+    clearPendingPickRestore()
+    return
+  }
   const ext = (f.name.split('.').pop() || '').toLowerCase()
   const isSql = ext === 'sql'
   const isUvb = ext === 'uvbak' || ext === 'uvb' || ext === 'nb3'
   if (!isSql && !isUvb) {
+    clearPendingPickRestore()
     formatNotice.ext = ext || '(无扩展名)'
     formatNotice.kind = 'other'
     formatNotice.open = true
@@ -1241,9 +1254,16 @@ async function onFilePicked(e) {
     const j = await uploadBackupFile(f, isUvb ? 'uvb' : 'sql')
     if (!alive) return
     if (!j || j.ok === false || !j.upload) throw new Error(apiErr(j, '上传失败'))
+    const autoRestore = pendingPickRestore
+    if (autoRestore) pendingPickRestore = false
     toast(t('已上传到服务器：', 'Uploaded to server: ') + (j.upload.name || f.name))
     await loadUploads()
+    if (autoRestore) {
+      const item = uploads.value.find(x => x && x.id === j.upload.id) || j.upload
+      openUploadRestore(item)
+    }
   } catch (err) {
+    clearPendingPickRestore()
     if (alive) toast(t('上传失败：', 'Upload failed: ') + errText(err), 'i-x')
   } finally {
     if (alive) {
@@ -1254,17 +1274,25 @@ async function onFilePicked(e) {
   }
 }
 
+function onFilePickCancel() {
+  clearPendingPickRestore()
+}
+
 function openUploadRestore(it) {
   if (!it) return
   const list = sqlConns.value
   const cur = curConn.value
-  const target = (cur && list.some(c => c.id === cur.id)) ? cur : (list[0] || null)
+  const pend = pendingTarget
+  let target = (pend && pend.connId) ? (list.find(c => c.id === pend.connId) || null) : null
+  if (!target) target = (cur && list.some(c => c.id === cur.id)) ? cur : (list[0] || null)
+  pendingTarget = null
   if (!target) { toast(t('没有可用的 SQL 连接', 'No SQL connection available'), 'i-x'); return }
   upRestore.item = it
   upRestore.targetConnId = target.id
-  upRestore.targetSchema = defaultSchema(target, S.treeCurDb) || target.dbname || ''
+  upRestore.targetSchema = (pend && pend.schema) || defaultSchema(target, S.treeCurDb) || target.dbname || ''
   upRestore.dryRun = false
   upRestore.overwrite = true
+  upRestore.agreeRisk = false
   upRestore.busy = false
   upRestore.error = ''
   upRestore.open = true
@@ -1279,11 +1307,16 @@ function closeUploadRestore() {
   if (upRestore.busy) return
   upRestore.open = false
   upRestore.item = null
+  upRestore.agreeRisk = false
   upRestore.error = ''
 }
 
 async function submitUploadRestore() {
   if (upRestore.busy || !upRestore.item) return
+  if (!upRestore.agreeRisk) {
+    upRestore.error = t('请先勾选确认风险', 'Please confirm the risk first')
+    return
+  }
   const target = findConn(upRestore.targetConnId)
   const schema = String(upRestore.targetSchema || '').trim()
   if (!target || !schema) {
@@ -1409,10 +1442,24 @@ function applyPrefill() {
     if (hit && hit.id !== selectedConnId.value) { selectedConnId.value = hit.id; resetConnView() }
   }
   nextTick(() => { const el = document.getElementById('bkRecent'); if (el && el.scrollIntoView) try { el.scrollIntoView({ block: 'nearest' }) } catch (e) {} })
+  pendingTarget = null
+  if (p && (p.targetConnId || p.targetSchema)) {
+    pendingTarget = {
+      connId: p.targetConnId ? String(p.targetConnId) : '',
+      schema: p.targetSchema ? String(p.targetSchema) : ''
+    }
+  }
+  if (p && p.pick === true) pendingPickRestore = true
   if (p && p.focus === 'restore') {
     nextTick(() => {
       const el = document.getElementById('bkUploads')
       if (el && el.scrollIntoView) try { el.scrollIntoView({ block: 'start' }) } catch (e) {}
+      if (p.pick === true) {
+        setTimeout(() => {
+          if (!alive || !pendingPickRestore) return
+          openRestoreUpload()
+        }, 0)
+      }
     })
   }
 }
@@ -1980,6 +2027,7 @@ onBeforeUnmount(() => {
       accept=".sql,.uvbak,.nb3,text/plain"
       style="display:none"
       @change="onFilePicked"
+      @cancel="onFilePickCancel"
     >
 
     <Teleport to="body">
@@ -2124,18 +2172,25 @@ onBeforeUnmount(() => {
               <label class="sw"><input type="checkbox" id="bkUpRsOver" v-model="upRestore.overwrite" :disabled="upRestore.busy">{{ t('覆盖已存在对象', 'Overwrite existing objects') }}</label>
               <label class="sw"><input type="checkbox" id="bkUpRsDry" v-model="upRestore.dryRun" :disabled="upRestore.busy">{{ t('仅校验不写入（dry-run）', 'Validate only (dry-run)') }}</label>
             </div>
+            <label class="sw" style="display:flex;align-items:flex-start;gap:8px;padding:10px 12px;margin:0 0 10px;border:1px solid var(--danger);border-radius:8px;background:rgba(220,38,38,.06);color:var(--fg);line-height:1.6">
+              <input type="checkbox" id="bkUpRsRisk" v-model="upRestore.agreeRisk" :disabled="upRestore.busy" style="margin-top:3px">
+              <span>{{ t('我已了解风险：还原会向目标库写入并可能覆盖/删除现有对象与数据，请确认已做好备份', 'I understand the risk: restore writes to the target database and may overwrite or delete existing objects and data; ensure you have a backup') }}</span>
+            </label>
             <div class="du-sec-t">{{ t('命令预览', 'Command preview') }}</div>
             <pre class="bk-cmd mono">{{ uploadRestoreCmdPreview }}</pre>
             <div id="bkUpRsMsg" class="mono" style="font-size:12px;margin-top:10px">
               <span v-if="upRestore.error" style="color:var(--danger)">{{ upRestore.error }}</span>
-              <span v-else class="muted">{{ t('服务器将直接读取已上传文件执行持久化还原任务（后台执行，可暂停/停止，刷新不丢）。', 'The server reads the uploaded file directly and runs a persistent restore job in the background (pausable/stoppable, survives refresh).') }}</span>
+              <template v-else>
+                <span class="muted">{{ t('服务器将直接读取已上传文件执行持久化还原任务（后台执行，可暂停/停止，刷新不丢）。', 'The server reads the uploaded file directly and runs a persistent restore job in the background (pausable/stoppable, survives refresh).') }}</span>
+                <div v-if="!upRestore.agreeRisk" class="muted" style="margin-top:4px">{{ t('请先勾选确认风险', 'Please confirm the risk first') }}</div>
+              </template>
             </div>
           </div>
           <div class="modal-f">
             <span class="muted" style="font-size:11.5px">{{ t('通过 POST /api/jobs/start 提交：kind=restore、subtype=', 'Submitted via POST /api/jobs/start: kind=restore, subtype=') }}{{ uploadIsUvb(upRestore.item) ? 'uvb' : 'sql' }}{{ t('、upload_id', ', upload_id') }}</span>
             <span class="spacer"></span>
             <button class="btn ghost" id="bkUpRsCancel" :disabled="upRestore.busy" @click="closeUploadRestore">{{ t('取消', 'Cancel') }}</button>
-            <button class="btn run" id="bkUpRsGo" :disabled="upRestore.busy" @click="submitUploadRestore">
+            <button class="btn run" id="bkUpRsGo" :disabled="upRestore.busy || !upRestore.agreeRisk" @click="submitUploadRestore">
               <svg class="ic"><use href="#i-play"/></svg>{{ upRestore.busy ? t('提交中…', 'Submitting…') : t('开始还原', 'Start restore') }}
             </button>
           </div>
