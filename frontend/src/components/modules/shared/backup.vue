@@ -1409,6 +1409,12 @@ function applyPrefill() {
     if (hit && hit.id !== selectedConnId.value) { selectedConnId.value = hit.id; resetConnView() }
   }
   nextTick(() => { const el = document.getElementById('bkRecent'); if (el && el.scrollIntoView) try { el.scrollIntoView({ block: 'nearest' }) } catch (e) {} })
+  if (p && p.focus === 'restore') {
+    nextTick(() => {
+      const el = document.getElementById('bkUploads')
+      if (el && el.scrollIntoView) try { el.scrollIntoView({ block: 'start' }) } catch (e) {}
+    })
+  }
 }
 
 function resetConnView() {
