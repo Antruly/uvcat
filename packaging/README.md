@@ -17,6 +17,12 @@
 
 所有构建产物输出到仓库根目录的 `dist/`。
 
+## 自动发布（GitHub Actions）
+
+推送版本 tag（`v*`，如 `v0.3.8`）时会自动触发发布工作流；也可以在 Actions 页面手动运行 `Release` 工作流并填写已存在的 tag 进行补发或重跑。tag 指向的提交中 `VERSION` 应与 tag 去掉前缀 `v` 后的版本一致。
+
+工作流会构建并汇总 Linux（tar.gz / deb / rpm / `sha256sums.txt`）、Windows x64（zip / setup.exe）与 Windows 7 SP1 x64（zip / setup.exe）全部产物及 `sha256sums-windows.txt`，随后自动创建或更新该 tag 对应的 GitHub Release 并上传全部资产；已存在 Release 时会覆盖同名资产，不会创建或移动 tag。
+
 ## Linux
 
 ### 构建

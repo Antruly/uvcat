@@ -1,0 +1,248 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to build & publish'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  linux:
+    name: linux packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ ninja-build pkg-config zlib1g-dev libuv1-dev \
+            libmariadb-dev libpq-dev libsqlite3-dev unixodbc-dev nlohmann-json3-dev
+
+      - name: 构建并安装 libuvcpp v1.16.0
+        run: |
+          git clone --depth 1 --branch v1.16.0 https://github.com/Antruly/libuvcpp.git /tmp/libuvcpp
+          cmake -S /tmp/libuvcpp -B /tmp/libuvcpp/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/opt/uvcpp \
+            -DUVCPP_ENABLE_DB=ON -DUVCPP_BUILD_WEB=ON -DUVCPP_BUILD_WEBAPP=ON \
+            -DUVCPP_ENABLE_DB_MYSQL=ON -DUVCPP_ENABLE_DB_PGSQL=ON \
+            -DUVCPP_ENABLE_DB_SQLITE=ON \
+            -DUVCPP_DB_MYSQL_INCLUDE_DIR=/usr/include/mariadb \
+            -DUVCPP_DB_MYSQL_LIBRARY=/usr/lib/x86_64-linux-gnu/libmariadb.so \
+            -DUVCPP_DB_PGSQL_INCLUDE_DIR=/usr/include/postgresql \
+            -DUVCPP_DB_PGSQL_LIBRARY=/usr/lib/x86_64-linux-gnu/libpq.so
+          cmake --build /tmp/libuvcpp/build -j"$(nproc)"
+          sudo cmake --install /tmp/libuvcpp/build
+          find /opt/uvcpp -maxdepth 3 -name 'libuvcpp*' | sort
+          test -n "$(find /opt/uvcpp -name 'libuvcpp.so*' -print -quit)"
+
+      - name: 构建 uvcat
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DUVCPP_ROOT=/opt/uvcpp
+          cmake --build build -j"$(nproc)"
+
+      - name: 打包 Linux 产物
+        run: |
+          UVCPP_ROOT=/opt/uvcpp DIST_DIR="$PWD/dist" ./packaging/linux/build_linux.sh
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: windows packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      WINEDEBUG: -all
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: 安装交叉构建依赖
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ pkg-config zip unzip curl binutils \
+            wine wine64 wine32:i386 p7zip-full xvfb zstd
+          wine --version
+
+      - name: 构建 Windows 现代版产物
+        env:
+          DIST_DIR: ${{ github.workspace }}/dist
+          WIN_DEPS_CACHE: ${{ runner.temp }}/uvcat-win-deps
+          WIN_BUILD: ${{ runner.temp }}/win-build
+          WIN_UVCPP_WORK: ${{ runner.temp }}/win-uvcpp
+          UVCPP_WIN_ROOT: ${{ runner.temp }}/uvcat-win-deps/libuvcpp/libuvcpp-1.16.0-mingw64-msvcrt
+          INNO_DIR: ${{ runner.temp }}/innosetup
+          MINGW64_ROOT: ${{ runner.temp }}/mingw64-root
+          WINEPREFIX: ${{ runner.temp }}/wine
+        run: |
+          xvfb-run -a ./packaging/windows/build_windows.sh
+          ls -lh dist
+
+      - name: 准备 Win7 GCC 8.1 工具链
+        run: |
+          curl -fL --retry 3 --connect-timeout 20 --max-time 600 \
+            -o /tmp/mingw64-gcc8.1.0-toolchain.7z \
+            https://github.com/Antruly/libuvcpp/releases/download/v1.8.3/mingw64-gcc8.1.0-toolchain.7z
+          rm -rf /tmp/win7tool
+          mkdir -p /tmp/win7tool
+          7z x -y -o/tmp/win7tool /tmp/mingw64-gcc8.1.0-toolchain.7z
+          if [ ! -x /tmp/win7tool/mingw64/bin/gcc.exe ]; then
+            GCC_EXE=$(find /tmp/win7tool -type f -path '*/bin/gcc.exe' -print -quit)
+            if [ -z "$GCC_EXE" ]; then
+              echo "解压后未找到 bin/gcc.exe" >&2
+              find /tmp/win7tool -maxdepth 3 -print
+              exit 1
+            fi
+            TOP="${GCC_EXE%/bin/gcc.exe}"
+            if [ "$TOP" = "/tmp/win7tool" ]; then
+              TMP_MOVE=$(mktemp -d)
+              mv /tmp/win7tool "$TMP_MOVE/mingw64"
+              mv "$TMP_MOVE/mingw64" /tmp/win7tool
+              rmdir "$TMP_MOVE"
+            else
+              rm -rf /tmp/win7tool/mingw64
+              mv "$TOP" /tmp/win7tool/mingw64
+            fi
+          fi
+          test -x /tmp/win7tool/mingw64/bin/gcc.exe
+          ls -l /tmp/win7tool/mingw64/bin/gcc.exe
+
+      - name: 构建 Windows 7 SP1 产物
+        env:
+          DIST_DIR: ${{ github.workspace }}/dist
+          WIN7_TOOL_ROOT: /tmp/win7tool/mingw64
+          WIN7_BUILD: ${{ runner.temp }}/win7-build
+          WIN7_BIN_DIR: ${{ runner.temp }}/win7bin
+          WIN_DEPS_CACHE: ${{ runner.temp }}/uvcat-win-deps
+          WIN7_UVCPP_WORK: ${{ runner.temp }}/win7-uvcpp
+          UVCPP_WIN7_ROOT: ${{ runner.temp }}/libuvcpp-win7-install
+          INNO_DIR: ${{ runner.temp }}/innosetup-6.2.2
+          WINEPREFIX: ${{ runner.temp }}/wine
+        run: |
+          xvfb-run -a ./packaging/windows/build_windows_win7.sh
+          ls -lh dist
+
+      - name: 检查 Windows 产物
+        run: |
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          for f in \
+            "uvcat-${VERSION}-windows-x64.zip" \
+            "uvcat-${VERSION}-windows-x64-setup.exe" \
+            "uvcat-${VERSION}-windows-x64-win7.zip" \
+            "uvcat-${VERSION}-windows-x64-win7-setup.exe" \
+            sha256sums-windows.txt; do
+            if [ ! -s "dist/$f" ]; then
+              echo "缺少 Windows 产物: $f" >&2
+              ls -lh dist || true
+              exit 1
+            fi
+          done
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-dist'
+          merge-multiple: true
+          path: dist
+
+      - name: 检查发布资产
+        run: |
+          ls -lh dist || true
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          for f in \
+            "uvcat-${VERSION}-linux-x86_64.tar.gz" \
+            "uvcat_${VERSION}_amd64.deb" \
+            "uvcat-${VERSION}-1.x86_64.rpm" \
+            "uvcat-${VERSION}-windows-x64.zip" \
+            "uvcat-${VERSION}-windows-x64-setup.exe" \
+            "uvcat-${VERSION}-windows-x64-win7.zip" \
+            "uvcat-${VERSION}-windows-x64-win7-setup.exe" \
+            sha256sums.txt \
+            sha256sums-windows.txt; do
+            if [ ! -s "dist/$f" ]; then
+              echo "缺少发布资产: $f" >&2
+              ls -lh dist || true
+              exit 1
+            fi
+          done
+
+      - name: 生成 Release 说明
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          version = pathlib.Path("VERSION").read_text(encoding="utf-8").strip()
+          lines = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          pattern = re.compile(rf"^## {re.escape(version)} \(")
+          start = next((i for i, line in enumerate(lines) if pattern.match(line)), None)
+          if start is None:
+              notes = f"uvcat {version} 发布。\n"
+          else:
+              end = next(
+                  (i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")),
+                  len(lines),
+              )
+              notes = "\n".join(lines[start:end]).rstrip() + "\n"
+          pathlib.Path("release-notes.md").write_text(notes, encoding="utf-8")
+          print(notes)
+          PY
+
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "uvcat $TAG" \
+              --notes-file release-notes.md \
+              --verify-tag
+          fi
