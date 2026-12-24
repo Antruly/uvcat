@@ -580,7 +580,7 @@ onBeforeUnmount(() => {
     <div class="brand">
       <svg class="brand-svg" role="img" aria-label="uvcat" viewBox="-50 -40 740 620"><use href="#brand-logo"/></svg>
       <span class="brand-name">uvcat</span>
-      <span class="brand-ver">v0.3.5</span>
+      <span class="brand-ver">v0.3.6</span>
     </div>
     <div class="conn-pill" id="connPill" title="切换连接" role="button" tabindex="0" @click.stop="toggleConnPop">
       <DbIcon :kind="curConn ? curConn.db : 'mysql'" id="connIco" />
