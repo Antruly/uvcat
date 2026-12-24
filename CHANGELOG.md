@@ -1,5 +1,19 @@
 # 更新日志
 
+## 0.3.7 (2026-12-24)
+
+### 新增
+
+- **MySQL 过期密码修改引导**：连接 / 测试连接、对象树展开、加载库表或执行查询时，若 MySQL/MariaDB 返回 `Your password has expired...`（`ER_MUST_CHANGE_PASSWORD` / 1862 / 1820），自动弹出「修改过期密码」对话框；输入新密码并二次确认后提交，后端新增 `POST /api/connections/change_expired_password`，以 `CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS` 连接后执行 `ALTER USER USER() IDENTIFIED BY ...`（失败回退 `SET PASSWORD`），成功后更新已保存连接口令并自动重试连接。
+
+### 修复
+
+- **Windows MinGW 构建**：工具链启用 `-Wa,-mbig-obj`，修复大对象编译 `too many sections` 错误。
+
+### 构建与发布
+
+- 版本号统一为 0.3.7。
+
 ## 0.3.6 (2026-12-24)
 
 ### 修复

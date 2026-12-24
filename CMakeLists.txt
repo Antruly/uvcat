@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(uvcat VERSION 0.3.6 LANGUAGES CXX)
+project(uvcat VERSION 0.3.7 LANGUAGES CXX)
 if(WIN32)
   add_compile_options(-include ${CMAKE_SOURCE_DIR}/include/uvcat/win_compat.h)
 endif()
@@ -63,6 +63,7 @@ set(UVCAT_CORE_SOURCES
   src/db/import.cpp
   src/db/binary_cell.cpp
   src/db/connection_store.cpp
+  src/db/mysql_expired_password.cpp
   src/db/favorite_store.cpp
   src/db/query_history.cpp
   src/db/task_history.cpp

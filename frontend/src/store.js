@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { api, enc, rawFetch } from './api'
+import { api, enc, rawFetch, isExpiredPasswordError } from './api'
 import { DB_TYPES, DB_ICONS, TYPE_NAME, dbType } from './dbicons'
 import { fmtElapsed } from './format'
 import * as TB from './table'
@@ -123,6 +123,7 @@ export const S = reactive({
   history: [],
   historyTotal: 0,
   connModal: { open: false, conn: null },
+  pwdFix: { open: false, conn: null, msg: '' },
   wsNew: { open: false },
   sqlExport: { open: false, opts: null },
   ddlModal: { open: false, title: '', subtitle: '', content: '', error: '', loading: false, endpoint: '' },
@@ -222,6 +223,14 @@ export function panelLabel(name) { return { objects: '对象树', modules: '功�
 export function connById(id) { return S.connections.find(c => c.id === id) }
 export function activeConn() { return connById(S.curConnId) || S.connections[0] || null }
 
+/** 任意连接/查询错误若为 MySQL 密码过期，弹出全局修改密码对话框。 */
+export function notifyConnectionError(conn, msg) {
+  if (!conn || !isExpiredPasswordError(msg)) return false
+  const target = (conn.name && connById(conn.name)) || conn
+  S.pwdFix = { open: true, conn: target, msg: String(msg || '') }
+  return true
+}
+
 export async function loadConnections() {
   const j = await api('/api/connections')
   if (!j || j.ok === false) throw new Error((j && j.error) || '读取连接失败')
@@ -268,7 +277,11 @@ export async function ensureOpen(conn) {
     const p = conn._password || localStorage.getItem('uvcat.pass.' + conn.name) || ''
     if (p) body.password = p
     const j = await api('/api/connections/open', { method: 'POST', body })
-    if (!j || !j.ok || !j.connection_id) throw new Error((j && j.error) || '打开连接失败')
+    if (!j || !j.ok || !j.connection_id) {
+      const msg = (j && j.error) || '打开连接失败'
+      notifyConnectionError(conn, msg)
+      throw new Error(msg)
+    }
     conn._cid = j.connection_id
     return conn._cid
   })()
@@ -314,7 +327,9 @@ export async function recoverConnection(conn) {
       if (j && j.code === 'reconnect_failed') {
         // 数据库刚重启时可能短暂连不上：稍等重试几次再报错
         if (attempt < 2) { await new Promise((resolve) => setTimeout(resolve, 400)); continue }
-        throw new Error((j && j.error) || '重新连接失败')
+        const rmsg = (j && j.error) || '重新连接失败'
+        notifyConnectionError(conn, rmsg)
+        throw new Error(rmsg)
       }
       break
     }
@@ -424,6 +439,7 @@ export async function toggleConnTree(conn) {
     conn._loaded = true
   } catch (e) {
     conn._error = e.message || String(e)
+    notifyConnectionError(conn, conn._error)
     conn.open = false
   } finally { conn._loading = false }
 }
@@ -512,6 +528,7 @@ export async function toggleDbNode(conn, dbNode) {
       dbNode._loaded = true
     } catch (e) {
       dbNode._error = e.message || String(e)
+      notifyConnectionError(conn, dbNode._error)
     } finally { dbNode._loading = false }
   }
   dbNode.open = !dbNode.open
@@ -1098,7 +1115,11 @@ export async function openDdlModal(conn, dbName, name, type, database) {
       j = await api(endpoint)
       if (j && j.ok !== false && j.ddl) { S.ddlModal.content = j.ddl; return }
       if (kind === 'table') {
-        if (j && j.ok === false && j.error) { S.ddlModal.error = j.error; return }
+        if (j && j.ok === false && j.error) {
+          S.ddlModal.error = j.error
+          notifyConnectionError(conn, j.error)
+          return
+        }
       }
     }
     // 例程 / 触发器 / 事件 / 视图：从对应元数据接口取真实 DDL/定义
@@ -1108,7 +1129,11 @@ export async function openDdlModal(conn, dbName, name, type, database) {
       const endpoint = '/api/meta/' + ep + '?' + enc({ connection_id: cid, database: dbn, schema })
       S.ddlModal.endpoint = endpoint
       const mj = await api(endpoint)
-      if (!mj || mj.ok === false) { S.ddlModal.error = (mj && mj.error) || '读取对象定义失败'; return }
+      if (!mj || mj.ok === false) {
+        S.ddlModal.error = (mj && mj.error) || '读取对象定义失败'
+        notifyConnectionError(conn, S.ddlModal.error)
+        return
+      }
       const listKey = ep
       const list = mj[listKey] || []
       const hit = list.find(x => (typeof x === 'string' ? x : x.name) === name && (!database || !x.schema || x.schema === schema))
@@ -1120,8 +1145,10 @@ export async function openDdlModal(conn, dbName, name, type, database) {
       }
     }
     S.ddlModal.error = (j && j.error) || '读取对象定义失败'
+    notifyConnectionError(conn, S.ddlModal.error)
   } catch (e) {
     S.ddlModal.error = e.message || String(e)
+    notifyConnectionError(conn, S.ddlModal.error)
   } finally {
     S.ddlModal.loading = false
   }
@@ -1350,6 +1377,7 @@ export async function loadTableTab(tab, opts = {}) {
       } catch (e2) {}
     }
     tab.error = e.message || String(e)
+    notifyConnectionError(conn, tab.error)
   } finally {
     tab.loading = false
     tab.elapsed = Math.round(performance.now() - started)
@@ -1457,6 +1485,7 @@ async function runQueryStreamOnce(tab, opts, sql, token, conn, isMysql, dbForRun
             tab.ran = true
             ok = false
             tab.lastRun = { at: Date.now(), ms: resultObj.ms, ok: false, canceled: false }
+            notifyConnectionError(conn, fatal)
             fatal = ''
           }
         }
@@ -1505,6 +1534,7 @@ async function runQueryStreamOnce(tab, opts, sql, token, conn, isMysql, dbForRun
       tab.ran = true
       ok = false
       tab.lastRun = { at: Date.now(), ms: resultObj.ms, ok: false, canceled: false }
+      notifyConnectionError(conn, msg)
       return false
     }
     throw e
@@ -1528,8 +1558,10 @@ export async function runQueryTab(tab, opts = {}) {
   tab.startedAt = Date.now()
   let ms = 0
   let ok = false
+  let connRef = null
   try {
     const conn = connById(tab.connId) || activeConn()
+    connRef = conn
     if (!conn) throw new Error('请选择连接')
     const engNow = String(conn.db || '').toLowerCase()
     const isMysql = engNow === 'mysql' || engNow === 'mariadb'
@@ -1576,6 +1608,7 @@ export async function runQueryTab(tab, opts = {}) {
     if (!j || j.ok === false) {
       tab.result = null
       tab.error = (j && (j.error || j.code)) || '查询失败'
+      notifyConnectionError(conn, tab.error)
       tab.ran = true
       tab.lastRun = { at: Date.now(), ms, ok: false, canceled: false }
     } else {
@@ -1619,6 +1652,7 @@ export async function runQueryTab(tab, opts = {}) {
     if (tab._runToken !== token) return
     tab.result = null
     tab.error = e.message || String(e)
+    notifyConnectionError(connRef, tab.error)
     tab.ran = true
     ms = Math.max(0, Date.now() - (tab.startedAt || Date.now()))
     tab.lastRun = { at: Date.now(), ms, ok: false, canceled: false }

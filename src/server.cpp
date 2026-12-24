@@ -27,6 +27,7 @@
 #include "uvcat/db/objects.h"
 #include "uvcat/db/paging.h"
 #include "uvcat/db/connection_store.h"
+#include "uvcat/db/mysql_expired_password.h"
 #include "uvcat/db/favorite_store.h"
 #include "uvcat/db/snippet_store.h"
 #include "uvcat/db/import.h"
@@ -8593,6 +8594,136 @@ class UvcatServer::Impl {
           });
     });
 
+    // 修改 MySQL/MariaDB 过期密码：连接时带 CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS，
+    // 执行 ALTER USER USER() IDENTIFIED BY / SET PASSWORD。成功后同步更新已保存
+    // 连接的口令（仅当该连接原本存有口令，或请求显式 save_password=true）。
+    app_.post("/api/connections/change_expired_password",
+              [this](uvcpp_web_request& req, uvcpp_web_response& resp,
+                     uvcpp_web_next next) {
+      std::string body(req.body_data(), req.body_size());
+      nlohmann::json doc;
+      try {
+        doc = nlohmann::json::parse(body);
+      } catch (const std::exception& e) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"" +
+            json_escape(std::string("请求体不是合法 JSON: ") + e.what()) + "\"}");
+        resp.end();
+        return;
+      }
+      if (!doc.is_object()) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"请求体必须是 JSON 对象\"}");
+        resp.end();
+        return;
+      }
+      auto str_field = [&doc](const char* key) -> std::string {
+        auto it = doc.find(key);
+        return (it != doc.end() && it->is_string())
+                   ? it->get<std::string>() : std::string();
+      };
+      auto bool_field = [&doc](const char* key, bool fallback) -> bool {
+        auto it = doc.find(key);
+        return (it != doc.end() && it->is_boolean())
+                   ? it->get<bool>() : fallback;
+      };
+
+      std::string kind = str_field("kind");
+      for (size_t i = 0; i < kind.size(); ++i)
+        kind[i] = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(kind[i])));
+      if (kind.empty()) kind = "mysql";
+      if (kind != "mysql" && kind != "mariadb") {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"kind 仅支持 mysql / mariadb\"}");
+        resp.end();
+        return;
+      }
+      const std::string new_password = str_field("new_password");
+      if (new_password.empty()) {
+        resp.status(400).json_str(
+            "{\"ok\":false,\"error\":\"new_password 不能为空\"}");
+        resp.end();
+        return;
+      }
+      std::string old_password = str_field("old_password");
+      std::string connection_name = str_field("connection_name");
+      if (connection_name.empty())
+        connection_name = str_field("saved_connection");
+      const bool req_save_password = bool_field("save_password", false);
+
+      std::string host = str_field("host");
+      if (host.empty()) host = "127.0.0.1";
+      uint16_t port = 3306;
+      auto pit = doc.find("port");
+      if (pit != doc.end()) {
+        long long pv = 0;
+        if (pit->is_number_integer()) {
+          pv = pit->get<long long>();
+        } else if (pit->is_number_unsigned()) {
+          pv = static_cast<long long>(pit->get<unsigned long long>());
+        } else if (pit->is_string()) {
+          try {
+            pv = std::stoll(pit->get<std::string>());
+          } catch (...) {
+            pv = 0;
+          }
+        }
+        if (pv > 0 && pv <= 65535) port = static_cast<uint16_t>(pv);
+      }
+      const std::string user = str_field("user");
+
+      bool persist = false;
+      if (!connection_name.empty()) {
+        ConnectionSpec saved;
+        if (connections_.get(connection_name, &saved)) {
+          if (old_password.empty()) old_password = saved.password;
+          persist = connections_.has_password(connection_name) ||
+                    req_save_password;
+        }
+      }
+
+      ConnectionStore* reg = &connections_;
+      auto* rp = &resp;
+      uvcpp_web_next n = next;
+      auto* w = new uvcpp_work();
+      w->init();
+      w->queue_work(
+          app_.loop(),
+          [reg, host, port, user, old_password, new_password,
+           connection_name, persist, rp](uvcpp_work*) {
+            std::string err;
+            const bool ok = change_mysql_expired_password(
+                host, port, user, old_password, new_password, &err);
+            if (ok && persist) {
+              ConnectionSpec cur;
+              if (reg->get(connection_name, &cur)) {
+                cur.password = new_password;
+                cur.save_password = true;
+                std::string uerr;
+                if (!reg->update(cur, &uerr)) {
+                  std::fprintf(stderr,
+                               "uvcat: 更新已保存连接口令失败: %s\n",
+                               uerr.c_str());
+                }
+              }
+            }
+            if (ok) {
+              rp->json_str("{\"ok\":true,\"changed\":true}");
+            } else {
+              rp->status(400).json_str(
+                  "{\"ok\":false,\"code\":\"expired_password_change_failed\","
+                  "\"error\":\"" +
+                  json_escape(sanitize_error(err)) + "\"}");
+            }
+            rp->end();
+          },
+          [n, w](uvcpp_work*, int) {
+            n();
+            delete w;
+          });
+    });
+
     // 连接配置导出：GET 直接回内容；POST 带 output_path 时写盘并回路径。
     //
     // 默认**不含口令** —— 导出的是一份可以发给同事的配置清单。只有显式
@@ -16313,7 +16444,7 @@ class UvcatServer::Impl {
             {"tools", {{"listChanged", false}}},
             {"resources", {{"listChanged", false}}},
             {"prompts", {{"listChanged", false}}}};
-        result["serverInfo"] = {{"name", "uvcat"}, {"version", "0.3.6"}};
+        result["serverInfo"] = {{"name", "uvcat"}, {"version", "0.3.7"}};
         result["instructions"] =
             "UVcat local database service. Use uvcat_list_connections / uvcat_query "
             "to inspect data according to the API Key permissions; use "

@@ -19,6 +19,7 @@ import ModulesPanel from './components/ModulesPanel.vue'
 import HistoryPanel from './components/HistoryPanel.vue'
 import DetailsPanel from './components/DetailsPanel.vue'
 import ConnModal from './components/ConnModal.vue'
+import ChangePasswordModal from './components/ChangePasswordModal.vue'
 import DbIcon from './components/DbIcon.vue'
 import QueryPane from './components/QueryPane.vue'
 import TablePane from './components/TablePane.vue'
@@ -66,6 +67,26 @@ watch(() => [S.ws && S.ws.active, connTabCount.value, S.connBarHidden, S.layout.
 watch(connTabCount, measureCompact)
 
 function closeConnModal() { S.connModal.open = false; S.connModal.conn = null }
+const pwdFixConn = computed(() => S.pwdFix.conn || {})
+function closePwdFix() { S.pwdFix = { open: false, conn: null, msg: '' } }
+async function onPwdFixDone(newPass) {
+  const conn = S.pwdFix.conn
+  closePwdFix()
+  if (!conn) return
+  conn._password = newPass
+  conn.has_password = true
+  conn._cid = ''
+  conn._opening = null
+  conn._error = ''
+  try { if (conn.name) localStorage.setItem('uvcat.pass.' + conn.name, 'saved') } catch (e) {}
+  toast('密码已修改，请重试')
+  try {
+    conn._loaded = false
+    conn.children = []
+    if (conn.open) conn.open = false
+    await toggleConnTree(conn)
+  } catch (e) {}
+}
 function onConnTabClick(ctx, ev) {
   if (ev && ev.target.closest('.ct-x')) return
   activateCtx(ctx)
@@ -601,6 +622,19 @@ onBeforeUnmount(() => {
   </nav>
 
   <ConnModal v-if="S.connModal.open" :conn="S.connModal.conn" @close="closeConnModal" />
+  <ChangePasswordModal
+    v-if="S.pwdFix.open"
+    :kind="pwdFixConn.db || 'mysql'"
+    :host="pwdFixConn.host || '127.0.0.1'"
+    :port="pwdFixConn.port || 3306"
+    :user="pwdFixConn.user || ''"
+    :old-password="pwdFixConn._password || ''"
+    :database="pwdFixConn.dbname || ''"
+    :connection-name="pwdFixConn.name || pwdFixConn.id || ''"
+    :save-password="!!pwdFixConn.has_password"
+    @close="closePwdFix"
+    @done="onPwdFixDone"
+  />
 
   <SqlExportModal v-if="S.sqlExport.open" :opts="S.sqlExport.opts || {}" @close="S.sqlExport.open = false" />
   <DdlModal v-if="S.ddlModal.open" />

@@ -1,8 +1,10 @@
 <script setup>
-import { reactive, ref, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
+import { reactive, ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { DB_TYPES, dbType, S, toast, testConnection, saveConnection, loadConnections, deleteConnection, openConnTab, switchConnection, curWs, ensureCtx, connById } from '../store'
-import { api } from '../api'
+import { api, isExpiredPasswordError } from '../api'
+import { t } from '../i18n'
 import DbIcon from './DbIcon.vue'
+import ChangePasswordModal from './ChangePasswordModal.vue'
 
 const props = defineProps({ conn: { type: Object, default: null } })
 const emit = defineEmits(['close'])
@@ -31,6 +33,7 @@ const form = reactive({
   initItems: [{ enabled: true, sql: '' }]
 })
 const testState = reactive({ state: '', text: '' })
+const pwdModal = reactive({ open: false })
 const saving = ref(false)
 const nameEl = ref(null)
 const nameAuto = ref(!props.conn)
@@ -158,7 +161,11 @@ onMounted(async () => {
   document.addEventListener('keydown', onKey)
 })
 onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
-function onKey(e) { if (e.key === 'Escape') close() }
+function onKey(e) {
+  if (e.key !== 'Escape') return
+  if (pwdModal.open) return
+  close()
+}
 function close() { emit('close') }
 
 function payload() {
@@ -195,6 +202,51 @@ function onPassFocus(e) {
   }
 }
 
+const pwdTarget = computed(() => {
+  const port = isSqlite() ? 0 : (parseInt(form.port, 10) || typeInfo(form.type).port || 3306)
+  const hasSavedPass = !!props.conn && !!props.conn.has_password
+  const untouched = hasSavedPass && (form.pass === PASS_MASK || form.pass === '')
+  return {
+    kind: form.type,
+    host: isSqlite() ? '' : (String(form.host || '').trim() || '127.0.0.1'),
+    port,
+    user: isSqlite() ? '' : String(form.user || '').trim(),
+    oldPassword: isSqlite() || untouched ? '' : form.pass,
+    database: String(form.db || '').trim(),
+    connectionName: props.conn ? props.conn.name : '',
+    savePassword: !isSqlite() && !!form.remember
+  }
+})
+const showPwdFix = computed(() => testState.state === 'err' && isExpiredPasswordError(testState.text))
+
+function openPwdModal() {
+  pwdModal.open = true
+}
+function closePwdModal() {
+  pwdModal.open = false
+}
+function onPwdDone(newPass) {
+  pwdModal.open = false
+  form.pass = newPass
+  const saved = props.conn ? (connById(props.conn.name) || props.conn) : null
+  if (saved) {
+    saved._password = newPass
+    saved.has_password = true
+    saved._cid = ''
+    saved._error = ''
+  }
+  if (props.conn && props.conn !== saved) {
+    props.conn._password = newPass
+    props.conn.has_password = true
+    props.conn._cid = ''
+    props.conn._error = ''
+  }
+  try { if (props.conn && props.conn.name) localStorage.setItem('uvcat.pass.' + props.conn.name, 'saved') } catch (e) {}
+  testState.state = ''
+  testState.text = ''
+  nextTick(() => { testConn() })
+}
+
 async function testConn() {
   if (!form.name.trim()) { testState.state = 'err'; testState.text = '✗ 连接名不能为空'; return }
   if (!isSqlite() && !form.host.trim()) { testState.state = 'err'; testState.text = '✗ 请填写主机地址'; return }
@@ -217,13 +269,19 @@ async function testConn() {
       testState.text = '✓ 连接成功 · ' + t.label + ' (' + addr + ')'
     } else {
       let msg = (j && (j.error || j.message)) || '连接失败'
+      if (isExpiredPasswordError(msg)) pwdModal.open = true
       if (isSslCapable() && /certificate|证书|tls|ssl verification/i.test(msg)) {
         msg += '（可在「SSL 模式」选择「强制 SSL，不校验证书（require）」或「禁用 SSL（disable）」后重试）'
       }
       testState.state = 'err'
       testState.text = '✗ ' + msg
     }
-  } catch (e) { testState.state = 'err'; testState.text = '✗ ' + (e.message || String(e)) }
+  } catch (e) {
+    const msg = e.message || String(e)
+    if (isExpiredPasswordError(msg)) pwdModal.open = true
+    testState.state = 'err'
+    testState.text = '✗ ' + msg
+  }
 }
 
 async function save() {
@@ -378,7 +436,10 @@ async function save() {
             </div>
           </div>
         </details>
-        <div class="cm-test" id="cmTest" :class="testState.state">{{ testState.text }}</div>
+        <div class="cm-test" id="cmTest" :class="testState.state">
+          <span>{{ testState.text }}</span>
+          <button v-if="showPwdFix" type="button" class="btn ghost" id="cmFixPwdBtn" style="margin-left:8px;height:22px;padding:0 7px" @click="openPwdModal"><svg class="ic"><use href="#i-key"/></svg>{{ t('修改密码', 'Change password') }}</button>
+        </div>
       </div>
       <div class="modal-f">
         <button class="btn ghost" id="cmTestBtn" @click="testConn"><svg class="ic"><use href="#i-flask"/></svg>测试连接</button>
@@ -387,5 +448,18 @@ async function save() {
         <button class="btn run" id="cmSave" :disabled="saving" @click="save"><svg class="ic"><use href="#i-check"/></svg>保存</button>
       </div>
     </div>
+    <ChangePasswordModal
+      v-if="pwdModal.open"
+      :kind="pwdTarget.kind"
+      :host="pwdTarget.host"
+      :port="pwdTarget.port"
+      :user="pwdTarget.user"
+      :old-password="pwdTarget.oldPassword"
+      :database="pwdTarget.database"
+      :connection-name="pwdTarget.connectionName"
+      :save-password="pwdTarget.savePassword"
+      @close="closePwdModal"
+      @done="onPwdDone"
+    />
   </div>
 </template>

@@ -18,8 +18,8 @@ set(CMAKE_AR "${MINGW64_ROOT}/usr/bin/x86_64-w64-mingw32-ar" CACHE FILEPATH "")
 set(CMAKE_RANLIB "${MINGW64_ROOT}/usr/bin/x86_64-w64-mingw32-ranlib" CACHE FILEPATH "")
 set(CMAKE_STRIP "${MINGW64_ROOT}/usr/bin/x86_64-w64-mingw32-strip" CACHE FILEPATH "")
 
-set(CMAKE_CXX_FLAGS_INIT "-B${MINGW64_ROOT}/usr/lib/gcc/x86_64-w64-mingw32/16-posix/ -B${MINGW64_ROOT}/usr/bin/ --sysroot=${MINGW64_ROOT}")
-set(CMAKE_C_FLAGS_INIT   "-B${MINGW64_ROOT}/usr/lib/gcc/x86_64-w64-mingw32/16-posix/ -B${MINGW64_ROOT}/usr/bin/ --sysroot=${MINGW64_ROOT}")
+set(CMAKE_CXX_FLAGS_INIT "-B${MINGW64_ROOT}/usr/lib/gcc/x86_64-w64-mingw32/16-posix/ -B${MINGW64_ROOT}/usr/bin/ --sysroot=${MINGW64_ROOT} -Wa,-mbig-obj")
+set(CMAKE_C_FLAGS_INIT   "-B${MINGW64_ROOT}/usr/lib/gcc/x86_64-w64-mingw32/16-posix/ -B${MINGW64_ROOT}/usr/bin/ --sysroot=${MINGW64_ROOT} -Wa,-mbig-obj")
 
 set(CMAKE_FIND_ROOT_PATH "${MINGW64_ROOT}")
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)

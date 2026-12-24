@@ -161,7 +161,7 @@ onMounted(() => {
       <div class="login-top-brand">
         <svg class="login-top-logo" role="img" aria-label="uvcat" viewBox="-50 -40 740 620"><use href="#brand-logo"/></svg>
         <span class="login-top-name">uvcat</span>
-        <span class="login-top-ver">v0.3.6</span>
+        <span class="login-top-ver">v0.3.7</span>
       </div>
       <div class="login-corner">
         <button type="button" class="login-ghost" id="loginLang" data-no-i18n :title="isEn ? '切换中文' : 'Switch to English'" @click="toggleLang">
@@ -209,7 +209,7 @@ onMounted(() => {
           <svg class="login-logo" role="img" aria-label="uvcat" viewBox="-50 -40 740 620"><use href="#brand-logo"/></svg>
           <div>
             <div class="login-title">uvcat</div>
-            <div class="login-sub">{{ t('数据库工作台', 'Database Workbench') }} <span class="login-ver">v0.3.6</span></div>
+            <div class="login-sub">{{ t('数据库工作台', 'Database Workbench') }} <span class="login-ver">v0.3.7</span></div>
           </div>
         </div>
 
