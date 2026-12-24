@@ -16444,7 +16444,7 @@ class UvcatServer::Impl {
             {"tools", {{"listChanged", false}}},
             {"resources", {{"listChanged", false}}},
             {"prompts", {{"listChanged", false}}}};
-        result["serverInfo"] = {{"name", "uvcat"}, {"version", "0.3.7"}};
+        result["serverInfo"] = {{"name", "uvcat"}, {"version", "0.3.8"}};
         result["instructions"] =
             "UVcat local database service. Use uvcat_list_connections / uvcat_query "
             "to inspect data according to the API Key permissions; use "
@@ -20400,6 +20400,39 @@ class UvcatServer::Impl {
     return true;
   }
 
+  // 规范化并判断 child 是否严格位于 root 目录内（Windows 下路径分隔符与
+  // 盘符/路径大小写可能因 _fullpath 与调用方写法不同而变化）。
+  static std::string upload_norm_path(std::string p) {
+    for (char& c : p) if (c == '\\') c = '/';
+    while (p.size() > 1 && p[p.size() - 1] == '/') p.pop_back();
+#ifdef _WIN32
+    for (char& c : p) c = (char)std::tolower((unsigned char)c);
+#endif
+    return p;
+  }
+
+  static bool upload_path_within(const std::string& root,
+                                 const std::string& child) {
+    const std::string r = upload_norm_path(root);
+    const std::string c = upload_norm_path(child);
+    if (r.empty() || c.size() <= r.size()) return false;
+    auto has_dotdot = [](const std::string& p) {
+      size_t pos = 0;
+      while (pos <= p.size()) {
+        const size_t end = p.find('/', pos);
+        const size_t stop = end == std::string::npos ? p.size() : end;
+        if (stop - pos == 2 && p[pos] == '.' && p[pos + 1] == '.') return true;
+        if (end == std::string::npos) break;
+        pos = end + 1;
+      }
+      return false;
+    };
+    if (has_dotdot(r) || has_dotdot(c)) return false;
+    if (r == "/") return c[0] == '/';
+    if (c.compare(0, r.size(), r) != 0) return false;
+    return c[r.size()] == '/';
+  }
+
   static uint64_t upload_max_bytes() {
     const char* p = std::getenv("UVCAT_UPLOAD_MAX_BYTES");
     if (p && *p) {
@@ -20517,7 +20550,7 @@ class UvcatServer::Impl {
     }
     const std::string rp = rbuf;
     const std::string rd = dbuf;
-    if (rp.compare(0, rd.size() + 1, rd + "/") != 0) {
+    if (!upload_path_within(rd, rp)) {
       if (err) *err = "上传文件路径非法";
       return false;
     }
@@ -20606,7 +20639,7 @@ class UvcatServer::Impl {
     }
     const std::string rp = rbuf;
     const std::string rd = dbuf;
-    if (rp.compare(0, rd.size() + 1, rd + "/") != 0) {
+    if (!upload_path_within(rd, rp)) {
       if (err) *err = "上传文件路径非法";
       return false;
     }
