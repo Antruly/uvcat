@@ -122,3 +122,7 @@ export async function uploadBackupFile(file, kind) {
 export function deleteUpload(id) {
   return api('/api/uploads/delete', { method: 'POST', body: { id } })
 }
+
+export function downloadUploadFetch(id) {
+  return rawFetch('/api/uploads/download?' + enc({ id }))
+}

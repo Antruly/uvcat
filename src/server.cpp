@@ -2796,6 +2796,7 @@ class UvcatServer::Impl {
   }
 
   static bool path_requires_edit(const std::string& p) {
+    if (p == "/api/uploads/download") return false;
     static const char* prefixes[] = {
         "/api/edit/",
         "/api/import/", "/api/sync/", "/api/transfer", "/api/tx/",
@@ -20317,6 +20318,100 @@ class UvcatServer::Impl {
     return !owner.empty() && owner == a.username;
   }
 
+  // RFC 5987 百分号编码（用于 Content-Disposition 的 filename*）
+  static std::string upload_rfc5987(const std::string& s) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(s[i]);
+      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
+          c == '~') {
+        out.push_back(static_cast<char>(c));
+      } else {
+        out.push_back('%');
+        out.push_back(hex[c >> 4]);
+        out.push_back(hex[c & 15]);
+      }
+    }
+    return out;
+  }
+
+  static std::string upload_ext_of(const std::string& name) {
+    const size_t dot = name.rfind('.');
+    std::string ext =
+        dot == std::string::npos ? std::string() : name.substr(dot + 1);
+    for (size_t i = 0; i < ext.size(); ++i)
+      ext[i] = static_cast<char>(
+          std::tolower(static_cast<unsigned char>(ext[i])));
+    return ext;
+  }
+
+  static std::string upload_kind_of_ext(const std::string& ext) {
+    if (ext == "uvbak" || ext == "uvb" || ext == "nb3") return "uvb";
+    return "sql";
+  }
+
+  // 为无 <id>.json 的孤儿上传文件（旧版本/手工拷入的 <id>__<name>）补建元数据。
+  bool upload_build_legacy_meta(const std::string& id,
+                                       const std::string& entry,
+                                       nlohmann::json* meta,
+                                       std::string* abs_out,
+                                       std::string* err) {
+    if (err) err->clear();
+    if (!upload_id_valid(id)) {
+      if (err) *err = "非法上传文件 ID";
+      return false;
+    }
+    if (entry.size() <= id.size() + 2 ||
+        entry.compare(0, id.size(), id) != 0 ||
+        entry.compare(id.size(), 2, "__") != 0 ||
+        entry.find('/') != std::string::npos ||
+        entry.find('\\') != std::string::npos ||
+        entry.find("..") != std::string::npos) {
+      if (err) *err = "上传文件路径非法";
+      return false;
+    }
+    const std::string root = uploads_root();
+    const std::string abs = root + "/" + entry;
+    struct stat st;
+    if (::lstat(abs.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+      if (err) *err = "上传文件不存在";
+      return false;
+    }
+    char rbuf[PATH_MAX], dbuf[PATH_MAX];
+    if (!realpath(abs.c_str(), rbuf) || !realpath(root.c_str(), dbuf)) {
+      if (err) *err = "上传文件不存在";
+      return false;
+    }
+    const std::string rp = rbuf;
+    const std::string rd = dbuf;
+    if (rp.compare(0, rd.size() + 1, rd + "/") != 0) {
+      if (err) *err = "上传文件路径非法";
+      return false;
+    }
+    std::string display = entry.substr(id.size() + 2);
+    if (display.empty()) display = entry;
+    const std::string ext = upload_ext_of(display);
+    const std::string kind = upload_kind_of_ext(ext);
+    const int64_t mtime_ms = static_cast<int64_t>(st.st_mtime) * 1000LL;
+    nlohmann::json m;
+    m["id"] = id;
+    m["name"] = display;
+    m["file_name"] = entry;
+    m["size"] = static_cast<long long>(st.st_size);
+    m["created_at_ms"] = mtime_ms;
+    m["created_at"] = upload_iso_utc(mtime_ms);
+    m["kind"] = kind;
+    m["format"] = kind;
+    m["ext"] = ext;
+    m["owner"] = "";
+    m["legacy"] = true;
+    if (meta) *meta = m;
+    if (abs_out) *abs_out = rp;
+    return true;
+  }
+
   bool upload_meta_load(const std::string& id, nlohmann::json* meta,
                         std::string* abs_out, std::string* err) {
     if (err) err->clear();
@@ -20329,6 +20424,28 @@ class UvcatServer::Impl {
     const std::string meta_path = root + "/" + id + ".json";
     std::string raw;
     if (!tf_read_file(meta_path, &raw)) {
+      // 无元数据时尝试从 <id>__<name> 孤儿文件恢复
+      DIR* d = opendir(root.c_str());
+      if (d) {
+        struct dirent* e;
+        bool found = false;
+        nlohmann::json lm;
+        std::string labs, lerr;
+        while ((e = readdir(d)) != nullptr) {
+          const std::string en = e->d_name;
+          if (en.size() <= id.size() + 2) continue;
+          if (en.compare(0, id.size(), id) != 0 ||
+              en.compare(id.size(), 2, "__") != 0) continue;
+          if (upload_build_legacy_meta(id, en, &lm, &labs, &lerr)) {
+            if (meta) *meta = lm;
+            if (abs_out) *abs_out = labs;
+            found = true;
+            break;
+          }
+        }
+        closedir(d);
+        if (found) return true;
+      }
       if (err) *err = "上传文件不存在";
       return false;
     }
@@ -20425,33 +20542,78 @@ class UvcatServer::Impl {
       std::string id;
     };
     std::vector<Row> rows;
+    std::vector<std::string> names;
     DIR* d = opendir(root.c_str());
     if (d) {
       struct dirent* e;
       while ((e = readdir(d)) != nullptr) {
         const std::string name = e->d_name;
-        if (name.size() <= 5 ||
-            name.compare(name.size() - 5, 5, ".json") != 0)
-          continue;
-        const std::string id = name.substr(0, name.size() - 5);
-        if (!upload_id_valid(id)) continue;
-        nlohmann::json m;
-        std::string abs, err;
-        if (!upload_meta_load(id, &m, &abs, &err)) continue;
-        if (!kind_filter.empty() &&
-            tf_str(m, "kind", "sql") != kind_filter)
-          continue;
-        const std::string owner = tf_str(m, "owner", "");
-        if (!upload_visible_to(auth, owner)) continue;
-        std::string jid;
-        const bool in_use = upload_in_use(abs, &jid);
-        Row r;
-        r.j = upload_item_json(m, abs, in_use);
-        r.created = tf_num(m, "created_at_ms", 0);
-        r.id = id;
-        rows.push_back(r);
+        if (name == "." || name == "..") continue;
+        names.push_back(name);
       }
       closedir(d);
+    }
+    std::set<std::string> meta_ids;
+    for (size_t i = 0; i < names.size(); ++i) {
+      const std::string& name = names[i];
+      if (name.size() <= 5 ||
+          name.compare(name.size() - 5, 5, ".json") != 0)
+        continue;
+      const std::string id = name.substr(0, name.size() - 5);
+      if (upload_id_valid(id)) meta_ids.insert(id);
+    }
+    auto add_row = [&](const std::string& id, const nlohmann::json& m,
+                       const std::string& abs) {
+      if (!kind_filter.empty() && tf_str(m, "kind", "sql") != kind_filter)
+        return;
+      const std::string owner = tf_str(m, "owner", "");
+      if (!upload_visible_to(auth, owner)) return;
+      std::string jid;
+      const bool in_use = upload_in_use(abs, &jid);
+      Row r;
+      r.j = upload_item_json(m, abs, in_use);
+      r.created = tf_num(m, "created_at_ms", 0);
+      r.id = id;
+      rows.push_back(r);
+    };
+    for (size_t i = 0; i < names.size(); ++i) {
+      const std::string& name = names[i];
+      if (name.size() <= 5 ||
+          name.compare(name.size() - 5, 5, ".json") != 0)
+        continue;
+      const std::string id = name.substr(0, name.size() - 5);
+      if (!upload_id_valid(id)) continue;
+      nlohmann::json m;
+      std::string abs, err;
+      if (!upload_meta_load(id, &m, &abs, &err)) continue;
+      add_row(id, m, abs);
+    }
+    // 孤儿文件：无 <id>.json 的 <id>__<name>，补建元数据后出现在列表
+    std::set<std::string> orphan_seen;
+    for (size_t i = 0; i < names.size(); ++i) {
+      const std::string& name = names[i];
+      if (name.size() <= 5 ||
+          name.compare(name.size() - 5, 5, ".json") == 0)
+        continue;
+      const size_t sep = name.find("__");
+      if (sep == std::string::npos || sep == 0) continue;
+      const std::string id = name.substr(0, sep);
+      if (!upload_id_valid(id) || meta_ids.count(id) ||
+          orphan_seen.count(id))
+        continue;
+      nlohmann::json m;
+      std::string abs, err;
+      if (!upload_build_legacy_meta(id, name, &m, &abs, &err)) continue;
+      orphan_seen.insert(id);
+      const std::string meta_path = root + "/" + id + ".json";
+      struct stat ms;
+      if (::stat(meta_path.c_str(), &ms) != 0) {
+        tf_write_atomic_file(
+            meta_path,
+            m.dump(-1, ' ', false,
+                   nlohmann::json::error_handler_t::replace));
+      }
+      add_row(id, m, abs);
     }
     std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
       if (a.created != b.created) return a.created > b.created;
@@ -22638,7 +22800,7 @@ class UvcatServer::Impl {
             for (char& c : low) c = (char)std::tolower((unsigned char)c);
             size_t dot = low.rfind('.');
             std::string ext = dot == std::string::npos ? std::string() : low.substr(dot + 1);
-            if (ext == "uvb" || ext == "uvbak") fmt = "uvb";
+            if (ext == "uvb" || ext == "uvbak" || ext == "nb3") fmt = "uvb";
             else if (ext == "sql" && name.find("__native__") != std::string::npos) fmt = "native";
             else if (ext == "sql") fmt = "sql";
             else fmt = "native";
@@ -22886,6 +23048,71 @@ class UvcatServer::Impl {
       resp.json_str(out.dump(-1, ' ', false,
                              nlohmann::json::error_handler_t::replace));
       resp.end();
+    });
+
+    app_.get("/api/uploads/download", [this](uvcpp_web_request& req,
+                                              uvcpp_web_response& resp,
+                                              uvcpp_web_next next) {
+      auto send_err = [&resp](int status, const std::string& code,
+                              const std::string& msg) {
+        nlohmann::json e;
+        e["ok"] = false;
+        if (!code.empty()) e["code"] = code;
+        e["error"] = msg;
+        resp.status(status).json_str(e.dump(
+            -1, ' ', false, nlohmann::json::error_handler_t::replace));
+        resp.end();
+      };
+      const AuthInfo auth = auth_for(req);
+      const std::string id = qparam(req, "id");
+      if (id.empty()) {
+        send_err(400, "missing_id", "缺少上传文件 id");
+        return;
+      }
+      if (!upload_id_valid(id)) {
+        send_err(400, "invalid_upload_id", "非法上传文件 ID");
+        return;
+      }
+      nlohmann::json meta;
+      std::string abs, uerr;
+      if (!upload_meta_load(id, &meta, &abs, &uerr)) {
+        send_err(404, "upload_not_found",
+                 uerr.empty() ? "上传文件不存在" : uerr);
+        return;
+      }
+      if (!upload_visible_to(auth, tf_str(meta, "owner", ""))) {
+        send_err(404, "upload_not_found", "上传文件不存在或无权访问");
+        return;
+      }
+      struct stat st;
+      if (::stat(abs.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        send_err(404, "upload_not_found", "上传文件不存在");
+        return;
+      }
+      std::string fname = tf_str(meta, "name", "");
+      if (fname.empty()) fname = bk_basename(abs);
+      fname.erase(std::remove_if(fname.begin(), fname.end(),
+                                 [](unsigned char c) {
+                                   return c == '\r' || c == '\n';
+                                 }),
+                  fname.end());
+      std::string ascii;
+      for (size_t i = 0; i < fname.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(fname[i]);
+        if (c >= 32 && c < 127 && c != '"' && c != '\\')
+          ascii.push_back(static_cast<char>(c));
+        else
+          ascii.push_back('_');
+      }
+      if (ascii.empty()) ascii = "upload";
+      resp.set_header("Content-Type", "application/octet-stream");
+      resp.set_header("Content-Disposition",
+                      "attachment; filename=\"" + ascii +
+                          "\"; filename*=UTF-8''" + upload_rfc5987(fname));
+      resp.send_file(abs, static_cast<int64_t>(st.st_size),
+                     [](int, uint64_t) {});
+      resp.end();
+      next();
     });
 
     app_.post("/api/uploads/delete", [this](uvcpp_web_request& req,
@@ -27108,7 +27335,7 @@ class UvcatServer::Impl {
               const std::string low = lower(name);
               const size_t dot = low.rfind('.');
               const std::string ext = dot == std::string::npos ? std::string() : low.substr(dot + 1);
-              if (ext == "uvb" || ext == "uvbak") fmt = "uvb";
+              if (ext == "uvb" || ext == "uvbak" || ext == "nb3") fmt = "uvb";
               else if (ext == "sql" && name.find("__native__") != std::string::npos) fmt = "native";
               else if (ext == "sql") fmt = "sql";
               else fmt = "native";

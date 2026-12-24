@@ -15,7 +15,8 @@ import {
   importSql, deleteBackup, downloadBackupFetch, sqlStreamFetch, fetchSchemas,
   fetchTables, fetchMongoCollections, startBackupJob, fetchBackupJobs,
   fetchBackupJob, pauseBackupJob, resumeBackupJob, stopBackupJob, compressBackup,
-  deleteBackupJob, fetchUploads, uploadBackupFile, deleteUpload
+  deleteBackupJob, fetchUploads, uploadBackupFile, deleteUpload,
+  downloadUploadFetch
 } from './backup/backupApi'
 import JobPanel from './jobs/JobPanel.vue'
 import { t, translateJobMessage } from '../../../i18n'
@@ -1323,6 +1324,32 @@ async function submitUploadRestore() {
   }
 }
 
+async function downloadUpload(it) {
+  if (!it || !it.id) return
+  const key = 'up:' + it.id
+  if (isDownloading(key)) return
+  downloading.value = downloading.value.concat([key])
+  try {
+    const res = await downloadUploadFetch(it.id)
+    const ct = (res.headers.get('content-type') || '').toLowerCase()
+    if (!res.ok || ct.includes('application/json')) {
+      const text = await res.text()
+      let j = null
+      try { j = JSON.parse(text) } catch (e) {}
+      throw new Error((j && j.error) || text || ('HTTP ' + res.status))
+    }
+    const blob = await res.blob()
+    if (!alive) return
+    const name = it.name || it.file_name || it.id
+    triggerBlobDownload(name, blob)
+    toast(t('已开始下载：', 'Download started: ') + name)
+  } catch (e) {
+    if (alive) toast(t('下载失败：', 'Download failed: ') + errText(e), 'i-x')
+  } finally {
+    if (alive) downloading.value = downloading.value.filter(k => k !== key)
+  }
+}
+
 function openUploadDelete(it) {
   if (!it) return
   upDel.item = it
@@ -1867,6 +1894,7 @@ onBeforeUnmount(() => {
                     </td>
                     <td style="text-align:right;white-space:nowrap">
                       <button class="btn ghost bk-up-restore" :disabled="!sqlConns.length" @click="openUploadRestore(up)">{{ t('还原', 'Restore') }}</button>
+                      <button class="btn ghost bk-up-download" :disabled="isDownloading('up:' + up.id)" @click="downloadUpload(up)">{{ t('查看/下载', 'View / Download') }}</button>
                       <button class="btn ghost bk-up-delete" @click="openUploadDelete(up)">{{ t('删除', 'Delete') }}</button>
                     </td>
                   </tr>

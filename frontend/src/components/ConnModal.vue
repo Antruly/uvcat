@@ -304,7 +304,7 @@ async function save() {
 </script>
 
 <template>
-  <div class="modal-backdrop" id="connModal" @click.self="close">
+  <div class="modal-backdrop" id="connModal">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cmTitle">
       <div class="modal-h">
         <span id="cmTitle">{{ conn ? '编辑连接' : '新建连接' }}</span>

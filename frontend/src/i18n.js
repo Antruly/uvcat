@@ -949,8 +949,8 @@ const PATTERNS = [
   [/第 (\d+) \/ (\d+) 页/g, 'Page $1 / $2'],
   [/共 (\d+) 行/g, '$1 rows'],
   [/第 (\d+) \/ \? 页 · 统计行数中…/g, 'Page $1 / ? · Counting rows…'],
-  ['统计行数中…', 'Counting rows…'],
-  ['行数统计失败', 'Row count failed'],
+  [/统计行数中…/g, 'Counting rows…'],
+  [/行数统计失败/g, 'Row count failed'],
   [/^(\d+) 行$/g, '$1 rows'],
   [/^查询 (\d+)$/g, 'Query $1'],
   [/共 (\d+) 条匹配，已加载 (\d+) 条/g, '$1 matches, $2 loaded'],
@@ -1009,12 +1009,15 @@ export function translateString(raw, force) {
   // 带变量前缀的固定前缀词典（如「功能 · 12」）
   for (let i = PATTERNS.length - 1; i >= 0; i--) {
     const p = PATTERNS[i]
-    p[0].lastIndex = 0
-    if (p[0].test(body)) {
+    if (!Array.isArray(p) || !(p[0] instanceof RegExp)) continue
+    try {
       p[0].lastIndex = 0
-      const out = body.replace(p[0], p[1])
-      if (!/[\u4e00-\u9fff]/.test(out)) return lead + out + tail
-    }
+      if (p[0].test(body)) {
+        p[0].lastIndex = 0
+        const out = body.replace(p[0], p[1])
+        if (!/[\u4e00-\u9fff]/.test(out)) return lead + out + tail
+      }
+    } catch (e) {}
   }
   // 组合短语：长词优先替换（覆盖动态拼接文案）
   let out = body
@@ -1038,12 +1041,15 @@ export function translateJobMessage(raw) {
   if (Object.prototype.hasOwnProperty.call(EN, s)) return EN[s]
   for (let i = 0; i < PATTERNS.length; i++) {
     const p = PATTERNS[i]
-    p[0].lastIndex = 0
-    if (p[0].test(s)) {
+    if (!Array.isArray(p) || !(p[0] instanceof RegExp)) continue
+    try {
       p[0].lastIndex = 0
-      const out = s.replace(p[0], p[1])
-      if (!/[\u4e00-\u9fff]/.test(out)) return out
-    }
+      if (p[0].test(s)) {
+        p[0].lastIndex = 0
+        const out = s.replace(p[0], p[1])
+        if (!/[\u4e00-\u9fff]/.test(out)) return out
+      }
+    } catch (e) {}
   }
   return s
 }
